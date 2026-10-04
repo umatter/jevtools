@@ -133,7 +133,9 @@ def named_spans(source: SourceText, lex: _Lex) -> list[Mention]:
             t = tokens[j]
             glued = t.start == tokens[j - 1].end and j + 1 < len(tokens) and tokens[j + 1].start == t.end
             stop = t.kind == "punct" and not glued and t.text not in "-_/&+'’#"
-            if stop or t.folded in lex.prepositions or t.folded in lex.conjunctions:
+            gap = source.text[tokens[j - 1].end : t.start]
+            inside = not gap or gap.strip("_") == ""  # part of one identifier (``sales_by_date``)
+            if stop or (not inside and (t.folded in lex.prepositions or t.folded in lex.conjunctions)):
                 break
             j += 1
         if j > i + 1 and tokens[i + 1].kind != "punct":

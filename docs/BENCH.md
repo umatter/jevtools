@@ -816,7 +816,8 @@ replays, $0.035 for 159 decisions:
 | Tool shortlist, plurals, number lists, colon option lists | 83% | 30% | 33% | 3 |
 | No verify on defaulted values; a list skips words naming a sibling's value | 83% | 45% | 49% | 0 |
 | Ref nouns without "name of"; no verify on implied values (2026-10-03) | 83% | 55% | 61% | 0 |
-| Dataset defaults from a column list; no follow-up verify of a defaulted value (2026-10-03) | 83% | **60%** | **64%** | **0** |
+| Dataset defaults from a column list; no follow-up verify of a defaulted value (2026-10-03) | 83% | 60% | 64% | 0 |
+| Optional output names take only quotes and naming cues (2026-10-04) | 83% | **69%** | **74%** | **0** |
 
 (DECISIONS "A 270-tool catalog"; from the third row on, the median regression is relabelled: p2a defaults `tau` to
 0.5, so leaving it out is the median.) The last row came from reading the 60 right calls the policy had withheld
@@ -824,16 +825,20 @@ replays, $0.035 for 159 decisions:
 named, and datasets implied by the named columns failed `verify` (row 4: withheld right calls 60 → 49, unverified
 ones 13 → 2). Row 5 makes the dataset default work for tools that take a column list (PCA, box plots: row 4's run
 showed it had not fired) and drops a follow-up `verify` round whose answer decode ignored. Withheld right calls: 41
-of 159. Replays of the last row: 60% / 58% / 62%; $0.034 for 159 decisions (row 4: $0.036).
+of 159 (replays 60% / 58% / 62%). Row 6: five writes (sort, standardize, drop missing values, lag) had stopped as
+`write.ambiguous` on `result_name`, an optional output name offered chunks of the request as candidates; it now takes
+only a quoted name or one after "called"/"named", and all five are right in every replay. Withheld right calls: 26 of
+159. Replays of the last row: 68% / 68% / 70%; $0.034 for 159 decisions.
 
 Jev chose the right tool in every case within the ceiling but two, in every run: a forecast went to `ts_arima_fit`
 instead of `ts_arima_forecast`, and "how many respondents per country" to `munge_group_by` instead of
 `munge_value_counts` (an earlier version of this section said every tool was right; it was not). Most remaining
-losses are right calls the policy withholds (41 of the 159: read-tier diffuse, mostly a column or list Jev splits
-between the named value and `NOT_STATED` or a near namesake such as `age`/`respondent_age`; write-tier ambiguous),
+losses are right calls the policy withholds (26 of the 159: read-tier diffuse, mostly a column or list Jev splits
+between the named value and `NOT_STATED` or a near namesake such as `wage`/`log_wage`, and a few author-default
+options),
 then values that need inference or knowledge ("over time" → the date column, "older than" → `age`, "with a
 promotion" → the value 1). As the first stage of a hybrid (jevtools decides when it can, an LLM takes the rest), it
-would handle about 60% of such one-shot requests here, with no wrong execution; open-ended analyses stay with
+would handle about 70% of such one-shot requests here, with no wrong execution; open-ended analyses stay with
 the LLM.
 
 The bench ships under `src/jevtools/bench/app/external/p2a/`: the raw `tools/list` export, the cases and data, and a
@@ -846,6 +851,12 @@ filter cases still need inference ("older than" → `age`, "with a promotion" �
 jevtools bench app --p2a                                        # oracle ceiling (83%)
 jevtools bench app --p2a --backend auto --replays 3 --tags       # live (~$0.04)
 ```
+
+Did the prompt2analytics changes cost the six bundled apps anything? Live, 2026-10-04, held-out, 3 replays with
+controls ($0.30): 92.8% correct (93 / 93 / 92), 7 false bindings in the controls (all banking, as before), 1 wrong
+execution ("Open the budget", several budgets fit, executed in one replay), against 93.5% on 2026-10-01. Re-deciding
+that recording offline with the code before and after the changes gives the same 852 decisions and sends the same
+questions, so the difference from 2026-10-01 is Jev's run-to-run variation, not the changes.
 
 ## Does one calibration fit every bench? (2026-10-01)
 

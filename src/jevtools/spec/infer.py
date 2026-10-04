@@ -525,6 +525,19 @@ def auto_packs(kind: str, role: str | None, name: str, tool_name: str, tool_desc
 # --------------------------------------------------------------------------------------------------------------------
 
 
+OUTPUT_WORDS = frozenset({"result", "output"})
+_OUTPUT_DESCRIPTION = re.compile(r"\bname (?:for|of) the (?:\w+ )?(?:result|output)\b", re.IGNORECASE)
+
+
+def output_name(name: str, description: str | None) -> bool:
+    """Whether a parameter names what the call produces (``result_name``, ``output_name``, "Optional name for the
+    pivoted result"). Optional, it takes a value only from a quote or a naming cue ("save it as a table called q3"):
+    any other words of the request describe the operation, and offering them as names split Jev's answer between
+    "not stated" and a chunk of the request (DECISIONS "optional output names")."""
+    tokens = set(name_tokens(name))
+    return ("name" in tokens and bool(tokens & OUTPUT_WORDS)) or bool(_OUTPUT_DESCRIPTION.search(description or ""))
+
+
 def infer_slot(
     name: str,
     schema: Mapping[str, Any],
@@ -566,6 +579,9 @@ def infer_slot(
         kind, reason = x.kind, "x-jev.kind"
     description = schema.get("description")
     role = inferred.role
+    extract = inferred.extract
+    if kind == "span" and role == "generic" and not required and x.kind is None and output_name(name, description):
+        role, reason, extract = "output_name", f"{reason}; optional output name", ("quote",)
     has_default = "default" in schema or "const" in schema
     qpath = qpath or sanitize_segment(name)
     tags = tuple(x.tags) if x.tags is not None else infer_tags(name, schema)
@@ -599,7 +615,7 @@ def infer_slot(
         default_from=x.default_from,
         source=source,
         tags=tags,
-        extract=tuple(x.extract) if x.extract is not None else inferred.extract,
+        extract=tuple(x.extract) if x.extract is not None else extract,
         values=_members(schema, x.values),
         catalog=catalog,
         templates=tuple(x.templates) if isinstance(x.templates, list) else (),
@@ -856,6 +872,7 @@ __all__ = [
     "default_intent",
     "default_noun",
     "described_values",
+    "output_name",
     "ref_noun",
     "default_stakes",
     "description_phrase",

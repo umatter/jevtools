@@ -2206,3 +2206,14 @@ Reading the right calls the policy withheld in the live prompt2analytics run (60
   late recipes alike; when the elements disagree or none has it, the default is unavailable, as for a missing row. The prompt2analytics catalog now defaults `dataset` from a column
   list when a tool has no single column (PCA, k-means, a correlation over chosen columns).
 
+### Optional output names
+
+- §3.3.1 row 18: an optional generic string that names what the call produces (`result_name`, `output_name`, or a
+  description "name for the … result/output") takes candidates only from quotes and naming cues ("a table called
+  q3_totals", `"survey_z"`), role `output_name`. As a generic span it was offered chunks of the request ("the store
+  sales by date"); Jev answered `NOT_STATED` correctly (0.83–0.92), but the chunks held the rest, and five
+  prompt2analytics writes (sort, standardize, drop missing values, lag) stopped as `write.ambiguous` on that slot.
+  A required one (the call is about the name) and a rename's `new_name` keep the generic extractors.
+- §4.2.6 named spans: tokens joined by `_` or with no space between them belong to one name, so a preposition inside
+  an identifier no longer ends it ("called sales_by_date" gave "sales").
+

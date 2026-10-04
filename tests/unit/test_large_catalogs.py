@@ -145,3 +145,31 @@ def test_an_anchor_naming_a_siblings_value_leaves_the_list() -> None:
     assert _names_sibling(anchor({'"investment"': 0.9}, "investment"), taken)
     assert not _names_sibling(anchor({'"capital"': 0.98}, "capital"), taken)
     assert not _names_sibling(firm, set())
+
+
+@pytest.mark.parametrize(("name", "description", "required", "output"), [
+    ("result_name", "Optional name for the result.", False, True),
+    ("output_name", None, False, True),
+    ("table", "Optional name for the pivoted result.", False, True),
+    ("result_name", "Name for the result.", True, False),  # required: the call is about naming it
+    ("new_name", "The new file name, with its extension", False, False),  # a rename's target is not quoted
+    ("note", "A note.", False, False)])  # fmt: skip
+def test_an_optional_output_name_takes_only_quotes_and_naming_cues(
+    name: str, description: str | None, required: bool, output: bool
+) -> None:
+    schema = {"type": "string", **({"description": description} if description else {})}
+    slot = infer_slot(name, schema, required=required)
+    assert (slot.role == "output_name") is output
+    assert (slot.extract == ("quote",)) is output
+
+
+def test_an_output_name_is_offered_only_when_the_user_names_the_result() -> None:
+    from jevtools.extract import run_extractors
+    from jevtools.kinds.span import extractors_of
+
+    slot = infer_slot("result_name", {"type": "string", "description": "Optional name for the result."})
+    assert extractors_of(slot) == ("quote",)
+    spans = lambda text: [m.text for m in run_extractors(Context(messages=text), None).of("quote")]  # noqa: E731
+    assert spans("Sort the store sales by date") == []
+    assert spans("Sort the store sales by date into a table called sales_by_date") == ["sales_by_date"]
+    assert spans('Standardize income and save it as "survey_z"') == ["survey_z"]
