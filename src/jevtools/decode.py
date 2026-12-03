@@ -28,7 +28,7 @@ from typing import Any
 
 from jevtools.backends.errors import JevProtocolError
 from jevtools.ballot import Ballot, BallotQuestion, tool_qid
-from jevtools.candidates import Bottom, Candidate, Channel, Pool, display_value, label_key, value_key
+from jevtools.candidates import NO_TOOL, Bottom, Candidate, Channel, Pool, display_value, label_key, value_key
 from jevtools.confidence import CallMap, Composition, Factors, call_map
 from jevtools.kinds import late as late_recipes
 from jevtools.kinds.base import (
@@ -919,6 +919,18 @@ def with_tool(decoded: Decoded, name: str, p: float) -> Decoded:
     return replace(decoded, tool_dist=dist, tools=tools, call_map=cmap)
 
 
+def with_cancel(decoded: Decoded, p: float) -> Decoded:
+    """A cancel (a ``cancel`` click at ``p = 1``, a reply read as ``CANCEL`` at its ``p ≥ 0.5``): ``NO_TOOL`` takes
+    ``max(p, P(NO_TOOL))`` and the other labels share at most the rest, scaled down in proportion (never up), so
+    ``NO_TOOL`` is the argmax (first on a tie) and no ``tool`` answer of the same round can outvote the cancel."""
+    no_tool = max(p, decoded.tool_dist.get(NO_TOOL, 0.0))
+    others = {k: v for k, v in decoded.tool_dist.items() if k != NO_TOOL}
+    total = sum(others.values())
+    scale = min(1.0, (1.0 - no_tool) / total) if total > 0 else 1.0
+    dist = {NO_TOOL: no_tool, **{k: v * scale for k, v in others.items()}}
+    return replace(decoded, tool_dist=dist, call_map=call_map(dist, {n: t.Q for n, t in decoded.tools.items()}))
+
+
 def with_decision(decoded: Decoded, td: ToolDecode) -> Decoded:
     """Replace one tool's decoded call (after user bindings) and recompute the call MAP."""
     tools = {**decoded.tools, td.tool.name: td}
@@ -1015,6 +1027,7 @@ __all__ = [
     "tool_distribution",
     "top_keys",
     "value_origin",
+    "with_cancel",
     "with_decision",
     "with_tool",
 ]

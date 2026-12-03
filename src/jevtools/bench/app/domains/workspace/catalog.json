@@ -17,7 +17,7 @@
  {"type": "function", "function": {"name": "rename_file", "description": "Rename a workspace file (it stays in its folder).",
   "parameters": {"type": "object", "required": ["path", "new_name"], "properties": {
    "path": {"type": "string", "description": "The workspace path of the file to rename"},
-   "new_name": {"type": "string", "description": "The new file name, with its extension"}}},
+   "new_name": {"type": "string", "description": "The new file name, with its extension", "x-jev": {"kind": "span"}}}},
   "x-jev": {"risk": "write"}}},
  {"type": "function", "function": {"name": "search_files", "description": "Search the workspace for files about a topic.",
   "parameters": {"type": "object", "required": ["query"], "properties": {

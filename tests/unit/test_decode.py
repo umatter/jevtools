@@ -331,3 +331,34 @@ def test_list_only_placeholders_and_unfilled_markers(scenario_catalog: Catalog) 
     assert compose_late("Hi ⟨name⟩!", {"placeholders": ["to.first_name"]}, td.slots, rc) == "Hi Anna!"
     with pytest.raises(LateBindingError, match="marker"):
         compose_late("Hi ⟨a⟩ ⟨b⟩", {"placeholders": ["to.first_name"]}, td.slots, rc)
+
+
+@pytest.mark.parametrize(
+    ("dist", "p", "expected"),
+    [
+        ({"send": 0.98, "NO_TOOL": 0.02}, 0.5, {"NO_TOOL": 0.5, "send": 0.5}),
+        ({"send": 0.5, "NO_TOOL": 0.5}, 0.5, {"NO_TOOL": 0.5, "send": 0.5}),  # a tie: NO_TOOL is first
+        (
+            {"send": 0.6, "read": 0.38, "NO_TOOL": 0.02},
+            0.8,
+            {"NO_TOOL": 0.8, "send": 0.2 * 0.6 / 0.98, "read": 0.2 * 0.38 / 0.98},
+        ),
+        ({"send": 0.1, "NO_TOOL": 0.9}, 0.6, {"NO_TOOL": 0.9, "send": 0.1}),  # never scaled up, never lowered
+        ({"send": 0.98, "NO_TOOL": 0.02}, 1.0, {"NO_TOOL": 1.0, "send": 0.0}),  # the cancel click
+    ],
+)
+def test_a_cancel_makes_no_tool_the_argmax_whatever_the_tool_answer(
+    dist: dict[str, float], p: float, expected: dict[str, float]
+) -> None:
+    """``with_cancel``: a reply read as ``CANCEL`` (or the click) cannot be outvoted by the round's own ``tool``
+    answer, which the soft pick through ``with_tool`` allowed."""
+    from jevtools.confidence import call_map
+    from jevtools.decode import with_cancel, with_tool
+
+    decoded = Decoded(ballot=None, answers={}, tool_dist=dict(dist), tools={}, call_map=call_map(dist, {}))  # type: ignore[arg-type]
+    cancelled = with_cancel(decoded, p)
+    assert cancelled.chosen == "NO_TOOL"
+    assert cancelled.tool_dist == pytest.approx(expected)
+    assert with_cancel(cancelled, p).tool_dist == pytest.approx(expected)  # idempotent (re-applied per decode)
+    if dist["send"] > max(p, dist["NO_TOOL"]):
+        assert with_tool(decoded, "NO_TOOL", max(p, dist["NO_TOOL"])).chosen == "send"  # the old soft pick

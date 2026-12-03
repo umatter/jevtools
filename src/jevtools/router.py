@@ -33,7 +33,7 @@ from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError, JevProtocolError, JevValidationError
 from jevtools.ballot import Ballot, BallotOption, BallotQuestion
 from jevtools.budget import TokenEstimator
-from jevtools.candidates import CANCEL, Candidate, Channel, Pool, display_value, least_trusted, value_key
+from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
 from jevtools.context import Context, Message, Mode, Turn
@@ -60,6 +60,7 @@ from jevtools.decode import (
     decode_reply,
     policy_input,
     value_origin,
+    with_cancel,
     with_decision,
     with_tool,
 )
@@ -216,6 +217,8 @@ class _Session:
     bindings: dict[str, tuple[Any, float, str | None]] = field(default_factory=dict)
     """User bindings (clicks, reply picks, passthrough) applied after every decode: slot → (value, p, label)."""
     tool_pick: tuple[str, float] | None = None
+    """A tool the user picked (a reply read as a tool-menu option) at its ``p``; ``NO_TOOL``: a cancel
+    (:func:`~jevtools.decode.with_cancel`), which no later ``tool`` answer outvotes."""
     verified: set[tuple[str, tuple[str, ...], str]] = field(default_factory=set)
     """``(tool, slot path, value key)`` of every elected record a ``verify`` round has asked about."""
     replanned: bool = False
@@ -680,7 +683,12 @@ class Router:
             if card is not None and confirm is not None:
                 # the reply confirms the check card: bind the values it showed, as the click would (never re-decided)
                 return (yield from self._click(pending, card, confirm, s.ctx, reply=s))
-            self._apply_reply(s, state, pending)
+            if self._apply_reply(s, state, pending):
+                # a reply read as CANCEL ends the card as the cancel click does: the round's own tool answer, which
+                # a self-contradicting upstream may still give to the write, cannot re-elect it
+                assert state.decoded is not None
+                cancelled = PolicyResult(outcome=Outcome.ABSTAIN, rule=RULE_NO_TOOL, reason="cancelled")
+                return (yield from self._finish(s, state, cancelled, self._policy_input(s, state.decoded)))
         state, result, inp = yield from self._policy_loop(s, state)
         if result.outcome is Outcome.ESCALATE and self.escalator is not None and not s.escalated:
             return (yield from self._escalate(s, state, result, inp))
@@ -856,7 +864,8 @@ class Router:
 
     def _apply_bindings(self, s: _Session, decoded: Decoded, rc: ResolveContext) -> Decoded:
         if s.tool_pick is not None:
-            decoded = with_tool(decoded, *s.tool_pick)
+            name, p = s.tool_pick
+            decoded = with_cancel(decoded, p) if name == NO_TOOL else with_tool(decoded, name, p)
         td = decoded.decision
         if td is None or not s.bindings:
             return decoded
@@ -1155,7 +1164,14 @@ class Router:
         state = replace(live.state, decoded=live.state.decoded)
         if action.action == "cancel":
             result = PolicyResult(outcome=Outcome.ABSTAIN, rule=RULE_NO_TOOL, reason="cancelled")
-            return (yield from self._finish(s, None, result, None))
+            if state.decoded is None:
+                return (yield from self._finish(s, None, result, None))
+            # the click picks NO_TOOL (p = 1), as a reply read as CANCEL does at its p: the trace records the pick
+            # and the policy input, on which verify replays P1
+            s.tool_pick = (NO_TOOL, 1.0)
+            state.decoded = self._apply_bindings(s, state.decoded, replace(state.plan.rc,
+                                                                           questions=state.ballot.by_qid))  # fmt: skip
+            return (yield from self._finish(s, state, result, self._policy_input(s, state.decoded)))
         if action.action == "tool":
             fresh = _Session(ctx=ctx, mode=s.mode, tool_choice={"type": "function", "function": {"name": action.tool}},
                              resumed_from=handle.pending_id, loop=s.loop)  # fmt: skip
@@ -1213,17 +1229,19 @@ class Router:
         inp = self._policy_input(s, state.decoded) if state.decoded is not None else None
         return (yield from self._finish(s, state, result, inp))
 
-    def _apply_reply(self, s: _Session, state: _State, pending: Pending) -> None:
+    def _apply_reply(self, s: _Session, state: _State, pending: Pending) -> bool:
         """Resume round: the ``reply`` Choice replaces the clarified factor (or confirms / cancels / picks a tool);
-        a passthrough slot binds the reply verbatim."""
+        a passthrough slot binds the reply verbatim. Returns whether the reply cancelled the card (``CANCEL`` at
+        ``p ≥ 0.5``: ``NO_TOOL`` at ``max(p, P(NO_TOOL))``, the other tools scaled below it)."""
         assert state.decoded is not None
         choice, p, _ = decode_reply(state.ballot, state.answers)
         open_slot = pending.state.get("open_slot")
         tool = pending.state.get("tool")
+        cancelled = False
         if open_slot and tool and self._passthrough(tool, open_slot):
             s.bindings[open_slot] = (s.ctx.request, 1.0, None)
         elif choice == CANCEL and p >= 0.5:
-            s.tool_pick = ("NO_TOOL", max(p, state.decoded.tool_dist.get("NO_TOOL", 0.0)))
+            s.tool_pick, cancelled = (NO_TOOL, p), True
         elif choice in pending.options and p >= 0.5:
             action = pending.options[choice]
             if action.action == "bind" and action.slot:
@@ -1235,6 +1253,7 @@ class Router:
                 s.tool_pick = (action.tool, p)
         rc = replace(state.plan.rc, questions=state.ballot.by_qid)
         state.decoded = self._apply_bindings(s, state.decoded, rc)
+        return cancelled
 
     def _passthrough(self, tool: str, slot_name: str) -> bool:
         slot = self.catalog.get(tool).slot(slot_name)

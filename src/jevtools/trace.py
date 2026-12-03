@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from jevtools._version import SPEC_VERSION
 from jevtools.ballot import Ballot
-from jevtools.candidates import NO_TOOL, value_key
+from jevtools.candidates import CANCEL, NO_TOOL, value_key
 from jevtools.canonical import canonical_json, jsonable, round4, sha256_of
 from jevtools.confidence import Composition, compose, prior_of
 from jevtools.context import Context, Mode
@@ -467,12 +467,26 @@ def _redecode_tail(
     assert merged is not None
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
                         else None, mode=merged.mode)  # fmt: skip
-    decoded = decode_answers(merged, answers, rc, pools=pools)
+    decoded = _with_reply_cancel(decode_answers(merged, answers, rc, pools=pools), merged, answers)
     proposed = _proposed(trace, merged, answers, confirmed=confirmed)
     problems = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed)
     checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
     td = decoded.decision
     return checks, (td.slots if td is not None else {})
+
+
+def _with_reply_cancel(decoded: Decoded, ballot: Ballot, answers: Mapping[str, Any]) -> Decoded:
+    """Replay ``Router._apply_reply``'s cancel: a resume round whose ``reply`` Choice reads ``CANCEL`` with
+    ``p ≥ 0.5`` picks ``NO_TOOL`` at ``max(p, P(NO_TOOL))`` with every other tool below it
+    (:func:`~jevtools.decode.with_cancel`), so the round's ``tool`` answer cannot outvote it. Only the stored reply
+    answer decides this, never the trace's own tool claim, so a cancel cannot be claimed for a reply that did not
+    cancel, nor a tool for one that did."""
+    from jevtools.decode import decode_reply, with_cancel
+
+    choice, p, _ = decode_reply(ballot, answers)
+    if choice != CANCEL or p < 0.5:
+        return decoded
+    return with_cancel(decoded, p)
 
 
 def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:

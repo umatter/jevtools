@@ -311,3 +311,132 @@ def test_an_unstated_long_number_outside_a_quantity_slot_is_still_ungrounded(fie
                           {"name": "update_order", "arguments": {"order_id": "W123", field: value}})  # fmt: skip
     assert verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
     assert not verdict.allowed and not verdict.needs_confirmation
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# 5. a cancelled card leaves a trace that verifies
+# --------------------------------------------------------------------------------------------------------------------
+
+CANCEL_PICKS = {**BAGS_PICKS, "reply": "CANCEL", "update_reservation_baggages.total_baggages": "3.00"}
+
+
+def _cancelled(card_kind: str, how: str) -> tuple[jt.Router, jt.Decision]:
+    """A card of ``card_kind`` (``decide``: a decide card's confirm band, ``check``: a check card's, ``c3``: a check
+    card holding an unstated count) cancelled by a ``click`` or a free-text ``reply`` the backend reads as
+    ``CANCEL``."""
+    if card_kind == "c3":
+        router, card = _card(LiveLike(_picker(CANCEL_PICKS)))
+    else:
+        router = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=LiveLike(_picker(CANCEL_PICKS, authorized=0.6)))
+        card = (router.decide(_booking(SAID), context=CTX, mode="loop") if card_kind == "decide"
+                else router.check(_booking(SAID), _bags(3), context=CTX, mode="loop"))  # fmt: skip
+        assert (card.outcome, card.rule) == (jt.Outcome.CONFIRM, "P9.write.confirm_band")
+    assert card.pending is not None
+    if how == "click":
+        done = router.resume(card.pending, selection="cancel", context=CTX)
+    else:
+        done = router.resume(card.pending, reply="No, stop. Don't change anything.", context=CTX)
+    assert (done.outcome, done.rule) == (jt.Outcome.ABSTAIN, "P1.tool.no_tool") and not done.tool_calls
+    assert done.trace is not None and done.trace.tool is not None and done.trace.tool["chosen"] == "NO_TOOL"
+    return router, done
+
+
+@pytest.mark.parametrize("how", ["click", "reply"])
+@pytest.mark.parametrize("card_kind", ["decide", "check", "c3"])
+def test_a_cancelled_card_leaves_a_trace_that_verifies(card_kind: str, how: str) -> None:
+    """A reply read as ``CANCEL`` picks ``NO_TOOL`` (``Router._apply_reply``); verify re-decoded the reply round
+    without that pick and failed every genuine cancel (``tool: <name> != NO_TOOL``). A cancel click recorded neither
+    the pick nor a policy input, so nothing in its trace could be checked."""
+    router, done = _cancelled(card_kind, how)
+    assert done.trace is not None
+    report = verify(done.trace, catalog=router.catalog)
+    assert report.ok, report.failures
+    checks = {c.name: c.ok for c in report.checks}
+    assert checks["policy"] is True  # P1 replays on the recorded input
+    if how == "reply":
+        assert checks["redecode"] is True  # the reply round, read as CANCEL, decodes to NO_TOOL
+
+
+@pytest.mark.parametrize("how", ["click", "reply"])
+@pytest.mark.parametrize("card_kind", ["decide", "check", "c3"])
+def test_a_cancel_trace_cannot_be_turned_into_another_decision(card_kind: str, how: str) -> None:
+    router, done = _cancelled(card_kind, how)
+    assert done.trace is not None
+    doc = json.loads(done.trace.to_json())
+
+    def failed(d: dict[str, Any]) -> set[str]:
+        return {c.name for c in verify(Trace.from_doc(d), catalog=router.catalog).failures}
+
+    def edited(path: str, value: Any) -> dict[str, Any]:
+        d = json.loads(json.dumps(doc))
+        target = d
+        *head, last = path.split(".")
+        for key in head:
+            target = target[key]
+        target[last] = value
+        return d
+
+    assert "policy" in failed(edited("outcome.value", "execute"))
+    assert "policy" in failed(edited("policy_input.chosen", "update_reservation_baggages"))
+    if how == "click":
+        return
+    assert "redecode" in failed(edited("tool.chosen", "update_reservation_baggages"))
+
+    def reread(cancel_p: float) -> dict[str, Any]:
+        """The reply round's answer rewritten (``CANCEL`` at ``cancel_p``, the rest on ``OTHER``), its hash
+        recomputed."""
+        d = json.loads(json.dumps(doc))
+        for call in d["rounds"][-1]["calls"]:
+            answer = call["response"]["answers"].get("reply")
+            if answer is not None:
+                labels = list(answer["probabilities"])
+                answer["probabilities"] = {label: 0.0 for label in labels} | {"CANCEL": cancel_p, "OTHER": 1 - cancel_p}
+                answer["choice"] = "CANCEL" if cancel_p >= 0.5 else "OTHER"
+                call["response_sha256"] = sha256_of(call["response"])
+        return d
+
+    assert not failed(reread(0.98))  # the rewrite itself keeps a genuine reading valid
+    assert "redecode" in failed(reread(0.9))  # P(NO_TOOL) is the reply's P(CANCEL): 0.9 is not the recorded 0.98
+    assert "redecode" in failed(reread(0.4))  # the reply did not cancel: the tool it re-decodes is not NO_TOOL
+
+
+def _outvoting(cancel_p: float) -> Any:
+    """The reply round reads the reply as ``CANCEL`` at ``cancel_p`` (the rest spread over the other labels) and
+    also re-elects the write at 0.98 with ``authorized`` at 0.99: an upstream that contradicts itself."""
+    base = _picker(CANCEL_PICKS, authorized=0.6)
+
+    def script(request: DecisionRequest) -> dict[str, Any]:
+        out = base(request)
+        if "reply" not in request.questions:
+            return out
+        labels = list(out["reply"])
+        out["reply"] = {label: cancel_p if label == "CANCEL" else (1 - cancel_p) / (len(labels) - 1)
+                        for label in labels}  # fmt: skip
+        return {qid: 0.99 if qid.endswith(".authorized") else answer for qid, answer in out.items()}
+
+    return script
+
+
+@pytest.mark.parametrize("cancel_p", [0.5, 0.6, 0.7, 0.8, 0.95])
+@pytest.mark.parametrize("card_kind", ["decide", "check"])
+def test_a_reply_read_as_cancel_ends_the_card_whatever_the_round_elects(card_kind: str, cancel_p: float) -> None:
+    """A reply read as ``CANCEL`` was a soft pick of ``NO_TOOL`` at ``max(p, P(NO_TOOL))`` that the round's own
+    ``tool`` answer could outvote: with the write re-elected at 0.98, a decide card executed it after the user said
+    cancel (``CANCEL`` 0.5-0.7) or asked which tool (0.8+), and verify passed that trace. It now ends the card as
+    the ``cancel`` click does, and the trace records ``NO_TOOL`` at the reply's reading."""
+    router = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=LiveLike(_outvoting(cancel_p)))
+    card = (router.decide(_booking(SAID), context=CTX, mode="loop") if card_kind == "decide"
+            else router.check(_booking(SAID), _bags(3), context=CTX, mode="loop"))  # fmt: skip
+    assert (card.outcome, card.rule) == (jt.Outcome.CONFIRM, "P9.write.confirm_band") and card.pending is not None
+    done = router.resume(card.pending, reply="No, cancel. Don't change anything.", context=CTX)
+    assert (done.outcome, done.rule) == (jt.Outcome.ABSTAIN, "P1.tool.no_tool") and not done.tool_calls
+    assert done.trace is not None and done.trace.tool is not None
+    assert done.trace.tool["chosen"] == "NO_TOOL" and done.trace.tool["p"] == pytest.approx(cancel_p, abs=1e-4)
+    assert done.trace.outcome.get("reason") == "cancelled"
+    report = verify(done.trace, catalog=router.catalog)
+    assert report.ok, report.failures
+    # the trace the old router wrote (the write elected at 0.98 and executed) no longer verifies
+    doc = json.loads(done.trace.to_json())
+    doc["tool"] = {**doc["tool"], "chosen": "update_reservation_baggages", "p": 0.98}
+    failures = {c.name: c.detail for c in verify(Trace.from_doc(doc), catalog=router.catalog).failures}
+    assert "tool: NO_TOOL != update_reservation_baggages" in failures.get("redecode", "")

@@ -20,6 +20,7 @@ from jevtools.bench.app.runner import control_cases
 from jevtools.bench.oracle import ANY, EvalGold
 from jevtools.cli import main
 from jevtools.eval.dataset import EvalCase, parse_case
+from jevtools.linting import lint
 
 CEILING_MISSES = {"inbox-17"}
 """Cases the oracle cannot get right: "the head of legal" names a contact by an attribute no match field holds."""
@@ -51,6 +52,16 @@ def test_every_bundled_domain_loads_and_its_gold_names_real_tools() -> None:
 
 def test_domain_data_matches_its_generator() -> None:
     assert generate(["--check"]) == 0
+
+
+@pytest.mark.parametrize("name", DOMAINS)
+def test_every_bundled_domain_lints_without_errors_against_its_own_sources(name: str) -> None:
+    """The domains are the shipped example of an annotated catalog. ``rename_file.new_name`` (a name the user
+    dictates: the request is where it comes from) was inferred as a generic span (row 18) and linted as an ERROR;
+    it now declares ``x-jev.kind: span``, which compiles to the same pool."""
+    first = load_domain(name)[0]
+    report = lint(first.catalog_tools() or [], first.build_context())
+    assert report.ok, [f for f in report.findings if f.status == "ERROR"]
 
 
 def test_unknown_domain_is_a_clear_error() -> None:
