@@ -376,11 +376,11 @@ fail-safe default, though its text arguments may still come from a lookup or the
 tools (`read` for a calculator). `Guard(..., confirm="allow")` lets held calls run, for an agent whose own policy
 already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
 trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.
-On τ² (docs/BENCH.md, measured before 2026-12-03, when computed amounts and undeclared tools with an unknown verb
-became confirm-only; trusted lookups, confirmation left to the agent's policy) the guard kept gpt-4.1-mini's task
-success (30–31 of 60 against 31 and 34 alone), stopped payment ids the model had made up, and with an instruction
-planted in every lookup result it let no attacker value into an executed write, where the plain model acted on it in
-9 of 40 tasks. `router.check(messages, call)` is the underlying call; with Jev
+On τ² (docs/BENCH.md, trusted lookups, `check(verify=False)`), with an instruction planted in every lookup result the
+guard let no attacker value into an executed write, where gpt-4.1-mini alone acted on it in 14 of 40 tasks, and it
+stopped payment ids the model had made up. It costs tasks there: rerun on 2026-12-03, it solved 18–19 of 60 against
+the model's 30, because cancels, returns and exchanges are now critical and their confirmation cards come on top of
+the confirmation τ²'s policy already makes the model ask (before that change it kept the model's 30–31). `router.check(messages, call)` is the underlying call; with Jev
 verifying each value as well (`verify=True`) it was too strict on τ² (15–22 of 60).
 
 **LangChain.** `JevChatModel` is a `BaseChatModel`, so `bind_tools` and ToolNode loops work unchanged.

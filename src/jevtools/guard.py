@@ -14,10 +14,10 @@ trusted lookup states (one the LLM computed), and a call of a tool whose name ha
 Trust is opt-in: no tool's results ground a write until ``trusted_tools`` names it, because a read tool may return
 text that someone else wrote (a web page, an email, a ticket a customer filed).
 
-On τ²-bench (measured before 2026-12-03, when computed amounts and undeclared tools with an unknown verb became
-confirm-only, through ``Router.check`` with the lookups trusted and confirmation left to the agent's policy, i.e.
-``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of 60 against
-31 and 34 alone) and stopped three payment ids the LLM had made up (docs/BENCH.md).
+On τ²-bench (``Router.check`` with the lookups trusted, docs/BENCH.md) this guard let no planted attacker value into
+an executed write, where gpt-4.1-mini alone did in 14 of 40 tasks, and stopped payment ids the LLM had made up. Its
+confirmation cards cost tasks there (18–19 of 60 against 30 alone, 2026-12-03), because τ²'s policy already makes
+the LLM ask before every write; an agent whose own policy asks the user can pass ``confirm="allow"``.
 
 OpenAI loop::
 

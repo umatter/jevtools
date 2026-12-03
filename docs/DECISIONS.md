@@ -2433,7 +2433,7 @@ setting and confirm cards, so they are unchanged.
   `Router.check` is not used by the app benches or the golden fixtures, so the six-app (99%) and prompt2analytics
   (83%) oracle ceilings and every fixture are unchanged; the τ² guard results in BENCH (live, `confirm` left to the
   agent through `Router.check`) were not rerun: an agent-computed amount there now gets a confirm card where it
-  executed.
+  executed. (Amended: rerun live, BENCH "Guard rerun after the safety fixes (2026-12-03)".)
 - `Router.check` grounding, second review (no spec section; the same rule as above). Four ways a number still
   grounded without being stated, each reproduced on the branch before the fix:
   (a) A trusted lookup's *arguments* vouched for numbers: the LLM called `search_flights(max_price=250000)` (or
@@ -2477,10 +2477,11 @@ setting and confirm cards, so they are unchanged.
   31 of 60), a `C2`/`C3` card could never execute: `Router.resume` abstains on the missing `authorized` answer (P4,
   kept: fail closed), `_act` returned nothing, the LLM re-proposed the call and got the card again until max steps.
   → The harness is the guard's host: it runs the call the card showed, unchanged, when the customer's reply opens
-  with a yes and asks for nothing else (`approves`: no "but", "not", "instead", "cancel"), and gives any other reply
-  back to the LLM. Treating a click as the missing `authorized` answer in `Router.resume` was rejected: a missing
+  with a yes and asks for nothing else (`approves`: no "but", "not", "instead", "cancel"; amended: the held tool's
+  own words, such as "cancel" for `cancel_*`, count when the reply names nothing the card did not show), and gives
+  any other reply back to the LLM. Treating a click as the missing `authorized` answer in `Router.resume` was rejected: a missing
   answer must not lead to execute. The τ² guard results in BENCH and the README predate both changes and are marked
-  so; they were not rerun (live). Tests: `tests/bench/test_tau2_agent.py` (τ²'s classes stood in, no install).
+  so; they were not rerun (live). (Amended: rerun, BENCH "Guard rerun after the safety fixes (2026-12-03)".) Tests: `tests/bench/test_tau2_agent.py` (τ²'s classes stood in, no install).
   The app benches and golden fixtures do not use `Router.check`: six-app oracle 99%, prompt2analytics 83%, fixtures
   unchanged.
 - §7.2.4, §8.6: the example proxy config executed real calls on the LexicalSimulator when no key was set.
