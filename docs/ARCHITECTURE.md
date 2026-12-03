@@ -142,6 +142,7 @@ src/jevtools/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev
     config.py            ServeConfig from jevtools.toml (request_overrides: context fields a request may set;
                          request_user_fields: withheld profile fields a request's tools may bind)
+    fallback.py          what fallback_llm receives (read-tier tools, allow-listed parameters) and what is relayed back
   eval/
     dataset.py           EvalCase JSONL (§11.1)
     harness.py report.py metrics.py stats.py   run cases, score decisions, ECE/Brier/risk-coverage, exact statistics

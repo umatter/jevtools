@@ -45,8 +45,11 @@ provides = ["ticket_id"]
 
 [fallback_llm]                   # optional graceful degradation (OpenAI-compatible)
 base_url = "https://openrouter.ai/api/v1"
-model = "openai/gpt-4o-mini"
+model = "openai/gpt-4o-mini"     # required; the caller's `model` is never forwarded
 api_key_env = "OPENROUTER_API_KEY"
+tools = "read"                   # read (default): only read-tier tools are forwarded | all: every tool (opt-in)
+max_tokens = 1024                # cap on the caller's max_tokens / max_completion_tokens (sent when it names none)
+max_tokens_param = "max_tokens"  # the name the limit is sent as (max_completion_tokens for OpenAI reasoning models)
 
 # [text_llm], [filler] and [escalator] take the same keys (plus `options`, e.g. temperature).
 # feedback_log = "feedback.jsonl"  # log the user's verdict on each confirm card (jevtools tune --feedback)
@@ -60,9 +63,9 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from jevtools._compat import load_toml
 from jevtools.backends.base import Backend
@@ -139,8 +142,8 @@ class BackendConfig(_Model):
 
 
 class EndpointConfig(_Model):
-    """An OpenAI-compatible ``chat/completions`` endpoint (``text_llm``, ``filler``, ``escalator``,
-    ``fallback_llm``). ``model`` may be left out for ``fallback_llm`` (the request's model is forwarded)."""
+    """An OpenAI-compatible ``chat/completions`` endpoint (``text_llm``, ``filler``, ``escalator``; ``fallback_llm``
+    is a :class:`FallbackConfig`)."""
 
     model: str | None = None
     base_url: str = DEFAULT_BASE_URL
@@ -167,6 +170,30 @@ class EndpointConfig(_Model):
                 "timeout": self.timeout, "headers": self.headers or None, **self.options, **extra}  # fmt: skip
 
 
+class FallbackConfig(EndpointConfig):
+    """``[fallback_llm]``: where requests jevtools cannot serve are forwarded (§7.2.4 graceful degradation).
+
+    The model is the configuration's only (the caller's ``model`` is ignored), so ``model`` is required. ``tools``
+    limits what the fallback LLM may call: ``"read"`` (the default) forwards only tools whose inferred tier is read
+    (a tool that does not compile has no known tier and is not forwarded), and a returned call to any tool that was
+    not forwarded is dropped; ``"all"`` forwards every tool and relays its calls, unchecked by Jev (an explicit
+    opt-in). ``max_tokens`` caps the caller's ``max_tokens``/``max_completion_tokens`` and is sent when the request
+    names neither; exactly one limit is sent, named ``max_tokens_param`` (``"max_completion_tokens"`` for endpoints
+    that reject ``max_tokens``, such as OpenAI's reasoning models). ``options`` are the operator's and apply last (a
+    token limit among them replaces the cap)."""
+
+    tools: Literal["read", "all"] = "read"
+    max_tokens: int = Field(default=1024, ge=1)
+    max_tokens_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+
+    @model_validator(mode="after")
+    def _model_required(self) -> FallbackConfig:
+        if not self.model:
+            raise ValueError("[fallback_llm] needs `model`: the fallback LLM's model comes from the configuration "
+                             "only (the caller's `model` is never forwarded)")  # fmt: skip
+        return self
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # ServeConfig
 # --------------------------------------------------------------------------------------------------------------------
@@ -184,7 +211,7 @@ class ServeConfig(_Model):
     text_llm: EndpointConfig | None = None
     filler: EndpointConfig | None = None
     escalator: EndpointConfig | None = None
-    fallback_llm: EndpointConfig | None = None
+    fallback_llm: FallbackConfig | None = None
     feedback_log: str | None = None
     """A JSONL :class:`~jevtools.feedback.FeedbackLog` (relative to the config file): each confirm card the proxy
     resumes is logged with the user's verdict, for ``jevtools tune --feedback`` (§11.3)."""
@@ -223,6 +250,14 @@ class ServeConfig(_Model):
             raise ValueError(f"unsupported request_overrides field(s) {unknown}{note}; allowed: "
                              f"{', '.join(OVERRIDE_FIELDS)}")  # fmt: skip
         return list(dict.fromkeys(value))
+
+    @field_validator("fallback_llm", mode="before")
+    @classmethod
+    def _fallback_llm(cls, value: Any) -> Any:
+        # An EndpointConfig (this field's type before FallbackConfig) is revalidated as one, `model` rule included.
+        if isinstance(value, EndpointConfig) and not isinstance(value, FallbackConfig):
+            return value.model_dump()
+        return value
 
     @field_validator("context")
     @classmethod
@@ -312,6 +347,7 @@ __all__ = [
     "KEY_GUESSES",
     "BackendConfig",
     "EndpointConfig",
+    "FallbackConfig",
     "ServeConfig",
     "SourceConfig",
     "SourceType",

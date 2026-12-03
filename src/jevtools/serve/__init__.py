@@ -11,7 +11,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore
-from jevtools.serve.config import BackendConfig, EndpointConfig, ServeConfig, SourceConfig, build_sources
+from jevtools.serve.config import (
+    BackendConfig,
+    EndpointConfig,
+    FallbackConfig,
+    ServeConfig,
+    SourceConfig,
+    build_sources,
+)
 
 if TYPE_CHECKING:
     from jevtools.serve.app import create_app, run
@@ -19,6 +26,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BackendConfig",
     "EndpointConfig",
+    "FallbackConfig",
     "InMemoryPendingStore",
     "PendingStore",
     "ServeConfig",

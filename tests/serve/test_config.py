@@ -74,6 +74,7 @@ api_key = ""
 
 [fallback_llm]
 base_url = "https://llm.example/v1"
+model = "gpt-fallback"
 api_key_env = "JEVTOOLS_TEST_FALLBACK_KEY"
 """
 
@@ -113,7 +114,7 @@ def test_from_toml_builds_everything(tmp_path: Path) -> None:
     assert isinstance(text_llm, OpenAICompatibleTextLLM) and text_llm.model == "openai/gpt-4o-mini"
     assert config.build_filler() is None and config.build_escalator() is None
     assert config.fallback_llm is not None and config.fallback_llm.url == "https://llm.example/v1/chat/completions"
-    assert config.fallback_llm.model is None
+    assert config.fallback_llm.model == "gpt-fallback" and config.fallback_llm.tools == "read"
 
 
 def test_defaults_and_validation() -> None:

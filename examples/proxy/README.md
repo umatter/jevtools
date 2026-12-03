@@ -100,6 +100,26 @@ message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idemp
     its own `user` reads only that;
   - `sources` sends rows for this request only, for example `{"contacts": [...]}`;
   - `conversation_id` and `pending_id` identify the conversation and a pending card.
+- **Fallback LLM.** With `[fallback_llm]` configured, a request jevtools cannot serve (Jev down, a tool that does not
+  compile, a request the policy would escalate with no escalator) goes to that LLM instead, and the answer carries
+  `x_jev.outcome = "fallback"`. The LLM writes its own arguments and Jev never sees its calls, so the proxy limits
+  what it forwards:
+  - only read-tier tools are sent to it (`tools = "read"`, the default). A tool that does not compile has no known
+    tier and is not sent, and a returned call to any tool that was not sent is dropped and listed in
+    `x_jev.dropped_calls`. `tools = "all"` sends every tool and relays the LLM's calls to write and critical tools
+    unchecked, on your key; it is an explicit opt-in;
+  - the model is always the configured one (`model` is required; the request's `model` is ignored). Of the request's
+    parameters only `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`,
+    `tool_choice` (auto, none, required, or a tool that was sent), `parallel_tool_calls` and
+    `max_tokens`/`max_completion_tokens` are forwarded (a number that is not finite is dropped). Exactly one token
+    limit is sent: the smallest of the request's and the cap `max_tokens` (default 1024), named `max_tokens_param`
+    (`"max_tokens"` by default; set `"max_completion_tokens"` for OpenAI's reasoning models, which reject
+    `max_tokens`). Everything else (`n`, `logprobs`, `user`, `logit_bias`, `response_format`, provider routing…)
+    is dropped;
+  - tools with a name outside `^[a-zA-Z0-9_-]{1,64}$` or a schema that is not an object are never sent;
+  - an upstream error, or an answer that is not a strict-JSON chat completion, is a 502 `fallback_upstream_error`
+    naming only the upstream status (its body is never relayed); a timeout is a 504 `fallback_timeout`. The answer
+    is rebuilt from the completion's known fields only.
 
 ## 3. R: ellmer (spec §7.3)
 

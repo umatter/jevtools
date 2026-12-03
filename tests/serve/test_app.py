@@ -315,7 +315,7 @@ def test_fallback_on_jev_failure_strips_x_jev() -> None:
     forwarded = llm.body()
     assert "jevtools" not in forwarded and forwarded["model"] == "gpt-fallback" and forwarded["temperature"] == 0.1
     assert "x-jev" not in json.dumps(forwarded["tools"]) and "x_jev" not in json.dumps(forwarded["messages"])
-    assert [t["function"]["name"] for t in forwarded["tools"]] == [t["function"]["name"] for t in scenario_tools()]
+    assert [t["function"]["name"] for t in forwarded["tools"]] == ["get_weather", "read_file", "search_web"]  # read
     assert llm.requests[0].headers["authorization"] == "Bearer sk-fallback-key"
     assert llm.requests[0].url == "https://llm.example/v1/chat/completions" and failing.calls >= 1
 

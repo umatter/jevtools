@@ -55,6 +55,13 @@ synonyms = {config = ["conf", "cfg", "settings", "values", "yaml", "toml", "ini"
 # Optional LLM roles (OpenAI-compatible endpoints, e.g. OpenRouter with the same OPENROUTER_API_KEY):
 # [text_llm]                     # writes the answer when Jev says NO_TOOL (abstain)
 # model = "openai/gpt-4o-mini"
-# [fallback_llm]                 # anything jevtools cannot serve is forwarded unchanged (graceful degradation),
+# [fallback_llm]                 # anything jevtools cannot serve is forwarded (graceful degradation),
 #                                # except a tool naming an unregistered x-jev.source (a 400 jevtools_bad_tool)
-# model = "openai/gpt-4o-mini"
+# model = "openai/gpt-4o-mini"   # required: the caller's model is ignored
+# tools = "read"                 # default: only read-tier tools are forwarded, and a returned call to any other
+#                                # tool is dropped. "all" forwards write and critical tools too and relays the
+#                                # LLM's calls to them unchecked by Jev (on your key): opt in only if you accept that
+# max_tokens = 1024              # cap on the caller's max_tokens; only temperature, top_p, stop, seed, presence and
+#                                # frequency penalties, tool_choice and parallel_tool_calls are forwarded besides
+# max_tokens_param = "max_tokens"  # the name the limit is sent as; "max_completion_tokens" for OpenAI reasoning
+#                                # models, which reject max_tokens
