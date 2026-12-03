@@ -554,3 +554,41 @@ def test_an_endpoint_config_instance_is_still_accepted_as_fallback_llm() -> None
     assert cfg.fallback_llm.tools == "read" and cfg.fallback_llm.url == "https://x/v1/chat/completions"
     with pytest.raises(ValueError, match=r"\[fallback_llm\] needs `model`"):
         ServeConfig(fallback_llm=EndpointConfig(base_url="https://x/v1"))  # type: ignore[arg-type]
+
+
+# -- v0.2 integration fixes -------------------------------------------------------------------------------------------
+
+
+def test_a_deeply_nested_tool_schema_with_a_fallback_is_not_a_500() -> None:
+    """Repro: a schema nested 3,000 levels deep is a bad tool (its compile hits the recursion limit) and degrades;
+    ``forwarded_tools`` then stripped its ``x-jev`` recursively and the RecursionError became a 500. Now the tool
+    is dropped from what is forwarded, as any tool that cannot be forwarded."""
+    upstream = Upstream(content="ok")
+    depth = 3000
+    params = '{"type":"object","properties":{"a":' + '{"a":' * depth + "1" + "}" * depth + "}}"
+    raw = ('{"model":"j","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":'
+           '{"name":"t","parameters":' + params + "}}]}")  # fmt: skip
+    c = lenient(upstream)
+    response = raw_post(c, raw)
+    msg = message(response)
+    assert msg["x_jev"]["outcome"] == "fallback" and msg["x_jev"]["reason"] == "bad_tool"
+    assert len(upstream.requests) == 1 and "tools" not in upstream.body()
+    assert c.app.state.jevtools.gate.active == 0  # type: ignore[attr-defined]
+
+
+def test_an_unexpected_failure_while_forwarding_returns_jevtools_own_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Backstop: whatever ``forward`` raises besides the mapped errors, the caller gets jevtools' own error (or a
+    400 ``fallback_bad_request``), never a 500."""
+    from jevtools.serve import app as serve_app
+
+    async def broken(self: Any, body: Any, *, reason: str, base: Any = None) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(serve_app.ServeState, "forward", broken)
+    upstream = Upstream(content="ok")
+    response = post(lenient(upstream, backend=ScriptedBackend(scripts.R7, model=MODEL)), [UNCOMPILABLE])
+    assert response.status_code == 400 and error_of(response)["code"] == "jevtools_bad_tool", response.text
+    body = {"model": "j", "messages": scenario_messages("Book me a flight to Rome"), "tools": scenario_tools()}
+    response = raw_post(lenient(upstream, backend=ScriptedBackend(UNSUPPORTED, model=MODEL)), json.dumps(body))
+    assert response.status_code == 400 and error_of(response)["code"] == "fallback_bad_request", response.text
+    assert upstream.requests == []

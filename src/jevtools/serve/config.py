@@ -310,7 +310,8 @@ class LimitsConfig(_Model):
     max_body_bytes: int = Field(default=2 * 1024 * 1024, gt=0)
     """Request body size; a larger body is a 413 ``request_too_large``, enforced while reading."""
     max_messages: int = Field(default=1000, gt=0)
-    """Messages per request (413 ``too_many_messages``)."""
+    """Messages per request (413 ``too_many_messages``); request observations (``jevtools.context.observations``)
+    count with them (413 ``too_many_observations``)."""
     max_tools: int = Field(default=1024, gt=0)
     """Tools per request (413 ``too_many_tools``)."""
     max_request_sources: int = Field(default=16, gt=0)

@@ -66,7 +66,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
@@ -96,7 +96,7 @@ from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
-from jevtools.context import parse_messages
+from jevtools.context import Context, parse_messages
 from jevtools.decision import Decision
 from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
@@ -274,8 +274,9 @@ class FrontDoor:
             authorization = headers.getlist("authorization")
             principal = self.auth.principal(authorization[0]) if len(authorization) == 1 else None
             if principal is None and scope.get("path") not in OPEN_PATHS:
+                # No word may follow "bearer" in this text: api_error's redaction masks it as a credential.
                 err = api_error(401, "invalid_request_error", "invalid_api_key",
-                                "a valid bearer token is required (Authorization: Bearer <token>)",
+                                "a valid token is required in the Authorization header (scheme Bearer)",
                                 {"WWW-Authenticate": "Bearer"})  # fmt: skip
                 await _error_json(err)(scope, receive, send)
                 return
@@ -307,30 +308,59 @@ async def read_capped(chunks: AsyncIterable[bytes], limit: int, *, declared: str
     return bytes(body)
 
 
+def _nested_items(values: Iterable[Any]) -> int:
+    """Every list item and mapping entry inside ``values``, at any depth (iterative: no recursion limit)."""
+    count = 0
+    stack = list(values)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            count += len(node)
+            stack.extend(node)
+        elif isinstance(node, Mapping):
+            count += len(node)
+            stack.extend(node.values())
+    return count
+
+
+def _row_items(rows: list[Any]) -> int:
+    """A list of rows: one item per row, plus every list item and mapping entry inside a row's values (a row's own
+    fields are the row; a list of 150,000 aliases in one row is 150,000 items)."""
+    return len(rows) + sum(_nested_items(row.values() if isinstance(row, Mapping) else [row]) for row in rows)
+
+
 def _source_items(value: Any) -> int:
     """The list items one request-supplied source carries: a bare list's rows, or every list of a spec (``rows``,
-    ``paths``, ``match``, ``provides``, ``attrs``, ``list_fields``) plus each ``synonyms`` word and its synonyms.
-    Whatever a spec's validation later keeps or drops, the items were sent, parsed and may be built."""
+    ``paths``, ``match``, ``provides``, ``attrs``, ``list_fields``) plus each ``synonyms`` word and its synonyms,
+    and in both every list item and mapping entry inside a row. Whatever a spec's validation later keeps or drops,
+    the items were sent, parsed and may be built."""
     if isinstance(value, list):
-        return len(value)
+        return _row_items(value)
     if not isinstance(value, Mapping):
         return 0
     count = 0
     for field in value.values():
         if isinstance(field, list):
-            count += len(field)
+            count += _row_items(field)
         elif isinstance(field, Mapping):
-            count += len(field) + sum(len(v) for v in field.values() if isinstance(v, list))
+            count += _nested_items([field])
     return count
 
 
 def _over_limit(body: Mapping[str, Any], extras: Mapping[str, Any], limits: LimitsConfig) -> ErrorResponse | None:
-    """The 413 for a request beyond ``[serve.limits]``: messages, tools, the number of request-supplied sources and
-    their rows (every list item of every request source, counted together: splitting rows over many sources or
-    moving them into ``paths`` or ``synonyms`` does not get past the limit)."""
+    """The 413 for a request beyond ``[serve.limits]``: messages (``jevtools.context.observations`` count with
+    them), tools, the number of request-supplied sources and their rows (every list item of every request source,
+    rows' own lists included, counted together: splitting rows over many sources or moving them into ``paths``,
+    ``synonyms`` or a row's list values does not get past the limit)."""
     if len(body["messages"]) > limits.max_messages:
         return api_error(413, "invalid_request_error", "too_many_messages",
                          f"`messages` holds more than {limits.max_messages} messages")  # fmt: skip
+    context = extras.get("context")
+    observations = context.get("observations") if isinstance(context, Mapping) else None
+    if isinstance(observations, list) and len(body["messages"]) + len(observations) > limits.max_messages:
+        # request observations are tool results, as ``role: tool`` messages are: each is parsed and planned over
+        return api_error(413, "invalid_request_error", "too_many_observations", "`messages` and `jevtools.context."
+                         f"observations` hold more than {limits.max_messages} items together")  # fmt: skip
     tools = body.get("tools")
     if isinstance(tools, list) and len(tools) > limits.max_tools:
         return api_error(413, "invalid_request_error", "too_many_tools", f"`tools` holds more than {limits.max_tools} "
@@ -398,7 +428,9 @@ class ServeState:
 
     def base_router(self, extra: Mapping[str, Any] | None = None) -> Router:
         """The base router for a request's sources (configured sources, replaced by the request's of the same
-        name), cached by the sources' content."""
+        name), cached by the sources' content. Raises :class:`TypeError` when ``extra`` is not a mapping."""
+        if extra is not None and not isinstance(extra, Mapping):
+            raise TypeError(f"request sources must be an object (name → rows or spec), not {type(extra).__name__}")
         key = sha256_of(jsonable(dict(extra or {})))
         with self._lock:
             router = self._routers.get(key)
@@ -494,8 +526,8 @@ async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorRespons
     """Forward to ``fallback_llm`` when configured, else return ``err``. An upstream error is a 502
     ``fallback_upstream_error`` (its status named, its body never relayed), a timeout a 504 ``fallback_timeout``; an
     endpoint that cannot be reached returns ``err``, or a 502 ``fallback_unavailable`` naming the exception type; a
-    request JSON cannot encode (a ``NaN`` the parser let through) is not sent and returns ``err``, or a 400
-    ``fallback_bad_request``."""
+    request JSON cannot encode (a ``NaN`` the parser let through), or that fails to forward in any other way (logged),
+    is not sent and returns ``err``, or a 400 ``fallback_bad_request``."""
     if state.config.fallback_llm is not None:
         try:
             doc = await state.forward(body, reason=reason, base=base)
@@ -506,6 +538,11 @@ async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorRespons
         except httpx.HTTPError as exc:
             return _error_json(err or api_error(502, "upstream_error", "fallback_unavailable",
                                                 f"fallback_llm unreachable ({type(exc).__name__})"))  # fmt: skip
+        except Exception as exc:  # noqa: BLE001 - backstop: a request the fallback cannot send is never a 500
+            logging.getLogger("jevtools.serve").warning("jevtools serve: request not forwarded to fallback_llm (%s)",
+                                                        type(exc).__name__, exc_info=True)  # fmt: skip
+            return _error_json(err or api_error(400, "invalid_request_error", "fallback_bad_request",
+                                                f"the request cannot be forwarded ({type(exc).__name__})"))  # fmt: skip
         return _respond(doc, stream=stream)
     assert err is not None
     return _error_json(err)
@@ -546,6 +583,11 @@ async def chat_completions(request: Request) -> Response:
         return _error_json(
             api_error(400, "invalid_request_error", "jevtools_bad_extra", "`jevtools` must be an object")
         )
+    sources = extras.get("sources")
+    if sources is not None and not isinstance(sources, Mapping):
+        # Refused before the limits (which count a mapping's sources) and the gate: a list of pairs is not a spec.
+        return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_sources", "`jevtools.sources` must "
+                                     f"be an object (name → rows or spec), not {type(sources).__name__}"))  # fmt: skip
     too_big = _over_limit(body, extras, limits)
     if too_big is not None:
         return _error_json(too_big)
@@ -570,9 +612,19 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         base = await anyio.to_thread.run_sync(state.base_router, sources) if sources else state.base_router(sources)
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_sources", str(exc)))
-    # Every degrade path below comes after the source check: a tool that declares a source nobody registered is never
-    # forwarded (the fallback LLM cannot honour the source, and its tool call would come back unchecked), however
-    # else the request is broken (another tool that does not compile, messages, tool_choice).
+    # The request's own faults are answered before any degrade path, so a fallback never hides them: the context
+    # override (fields outside request_overrides, host fields, a bad value), and for tools that do not compile, the
+    # sources they declare and the withheld profile fields they read, both scanned in the raw JSON. A tool that declares
+    # a source nobody registered is never forwarded (the fallback LLM cannot honour the source, and its tool call
+    # would come back unchecked), however else the request is broken (messages, tool_choice).
+    override = extras.get("context")
+    try:  # derived routers share the base router's context (derive_router)
+        ctx = merge_context(base.context, override, allowed=state.config.request_overrides)
+    except ContextOverrideError as exc:
+        return _error_json(api_error(400, "invalid_request_error", "jevtools_context_not_allowed",
+                                     f"{exc} (jevtools.toml request_overrides)"))  # fmt: skip
+    except (ValueError, TypeError) as exc:
+        return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
     try:
         router = router_for(base, body.get("tools") or None)
     except Exception as exc:  # noqa: BLE001 - any failure to compile the request's tools is a bad tool
@@ -581,18 +633,16 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
             return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_tool",
                                          f"{unregistered}; the tools do not compile either: {type(exc).__name__}: "
                                          f"{str(exc)[:300]}"))  # fmt: skip
+        withheld = _withheld_raw_reads(body.get("tools"), base.context, override, state.config.request_user_fields)
+        if withheld is not None:
+            return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_tool",
+                                         f"{withheld}; the tools do not compile either: {type(exc).__name__}: "
+                                         f"{str(exc)[:300]}"))  # fmt: skip
         err = error_response(exc)
         if err.status != 400:
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
         return await _degrade(state, body, err, reason="bad_tool", stream=stream, base=base)
-    try:
-        ctx = merge_context(router.context, extras.get("context"), allowed=state.config.request_overrides)
-    except ContextOverrideError as exc:
-        return _error_json(api_error(400, "invalid_request_error", "jevtools_context_not_allowed",
-                                     f"{exc} (jevtools.toml request_overrides)"))  # fmt: skip
-    except (ValueError, TypeError) as exc:
-        return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
-    withheld = _withheld_profile_reads(router, extras.get("context"), state.config.request_user_fields)
+    withheld = _withheld_profile_reads(router, override, state.config.request_user_fields)
     if withheld is not None:
         # Never forwarded either: the message is the request's fault, and a fallback would hide it.
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_tool", withheld))
@@ -640,11 +690,24 @@ def _declared_sources(tools: Any) -> list[tuple[str, str]]:
     ``properties``, list ``items``, combinators, a tool's own), MCP ``_meta["x-jev"]`` and its ``properties``; a
     source object counts by :func:`~jevtools.spec.models.source_spec_name`. Once per tool and name, in order."""
     out: list[tuple[str, str]] = []
+    for label, block in _xjev_blocks(tools):
+        spec = block.get("source")
+        for entry in spec if isinstance(spec, list) else [spec] if spec is not None else []:
+            name = source_spec_name(entry)
+            if name is not None and (label, name) not in out:
+                out.append((label, name))
+    return out
+
+
+def _xjev_blocks(tools: Any) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """``(tool label, block)`` of every ``x-jev`` block of the raw request ``tools``, in document order: inline
+    ``x-jev`` at any depth (nested ``properties``, list ``items``, combinators, a tool's own), MCP
+    ``_meta["x-jev"]`` and each entry of its ``properties``. Iterative: no depth limit."""
     for i, tool in enumerate(tools if isinstance(tools, list) else []):
         function = tool.get("function") if isinstance(tool, Mapping) else None
         named = function if isinstance(function, Mapping) else tool if isinstance(tool, Mapping) else {}
         label = str(named.get("name") or f"tools[{i}]")
-        stack: list[tuple[Any, bool]] = [(tool, False)]  # (node, node is an x-jev block); iterative: no depth limit
+        stack: list[tuple[Any, bool]] = [(tool, False)]  # (node, node is an x-jev block)
         while stack:
             node, is_xjev = stack.pop()
             if isinstance(node, list):
@@ -653,17 +716,12 @@ def _declared_sources(tools: Any) -> list[tuple[str, str]]:
             if not isinstance(node, Mapping):
                 continue
             if is_xjev:
-                spec = node.get("source")
-                for entry in spec if isinstance(spec, list) else [spec] if spec is not None else []:
-                    name = source_spec_name(entry)
-                    if name is not None and (label, name) not in out:
-                        out.append((label, name))
+                yield label, node
                 props = node.get("properties")  # MCP _meta form: {"properties": {"<path key>": {x-jev keys}}}
                 if isinstance(props, Mapping):
                     stack.extend((sub, True) for sub in reversed(list(props.values())))
             for key, value in reversed(list(node.items())):
                 stack.append((value, key == XJEV))
-    return out
 
 
 def _unregistered_raw_sources(tools: Any, registered: Mapping[str, Any]) -> str | None:
@@ -689,22 +747,54 @@ def _withheld_profile_reads(router: Router, override: Any, readable: Collection[
     allowed = set(base.user_state(exclude=secret_user_fields(router.catalog, base))) | set(readable)
     refused: dict[str, list[str]] = {}
     for tool in router.catalog:
-        if "user" in tool.slot_names:  # ``user.<attr>`` names a sibling slot there (resolve_default)
-            continue
+        sibling = "user" in tool.slot_names  # ``user.<attr>`` names a sibling slot there (resolve_default)
         for top in tool.slots:
             for slot in top.walk():
-                head, _, rest = (slot.default_from or "").partition(".")
-                if head != "user":
-                    continue
-                field = rest.split(".", 1)[0]
-                if field and field in base.user and field not in allowed:
-                    refused.setdefault(tool.name, []).append(field)
-                elif not field and any(k not in allowed for k in base.user):
-                    refused.setdefault(tool.name, []).append("user")  # the whole profile
+                if sibling and slot.kind not in ("derived", "secret"):
+                    continue  # a late default from the sibling; derived and secret reads are checked whatever
+                _refuse_profile_read(refused, tool.name, slot.default_from, base.user, allowed)
+    return _withheld_message(refused)
+
+
+def _refuse_profile_read(refused: dict[str, list[str]], tool: str, default_from: Any, user: Mapping[str, Any],
+                         allowed: Collection[str]) -> None:  # fmt: skip
+    """Add to ``refused[tool]`` the profile field ``default_from`` reads when it is a ``user`` field not ``allowed``
+    (``"user"`` for a read of the whole profile)."""
+    head, _, rest = (default_from if isinstance(default_from, str) else "").partition(".")
+    if head != "user":
+        return
+    field = rest.split(".", 1)[0]
+    if field and field in user and field not in allowed:
+        refused.setdefault(tool, []).append(field)
+    elif not field and any(k not in allowed for k in user):
+        refused.setdefault(tool, []).append("user")  # the whole profile
+
+
+def _withheld_message(refused: Mapping[str, list[str]]) -> str | None:
     if not refused:
         return None
     parts = [f"{name}: default_from reads profile field(s) {sorted(set(fields))}" for name, fields in refused.items()]
     return f"{'; '.join(parts)}, which the operator withholds from requests (jevtools.toml request_user_fields)"
+
+
+def _withheld_raw_reads(tools: Any, base: Context, override: Any, readable: Collection[str]) -> str | None:
+    """:func:`_withheld_profile_reads` for raw request ``tools`` that do not compile (read from the JSON, as
+    :func:`_declared_sources` does): every ``x-jev`` ``default_from: user.<field>`` at any depth is checked, a
+    sibling slot named ``user`` or not, and a field a ``secret`` block reads is never in the Jev state. Fails closed:
+    such a request is refused rather than forwarded to the fallback LLM."""
+    if isinstance(override, Mapping) and "user" in override:
+        return None
+    blocks = list(_xjev_blocks(tools))
+    secret = {
+        block["default_from"][len("user."):].split(".", 1)[0]
+        for _, block in blocks
+        if block.get("kind") == "secret" and str(block.get("default_from")).startswith("user.")
+    }  # fmt: skip
+    allowed = set(base.user_state(exclude=secret_user_fields((), base) | secret)) | set(readable)
+    refused: dict[str, list[str]] = {}
+    for label, block in blocks:
+        _refuse_profile_read(refused, label, block.get("default_from"), base.user, allowed)
+    return _withheld_message(refused)
 
 
 def _bad_input(router: Router, body: Mapping[str, Any]) -> ErrorResponse | None:

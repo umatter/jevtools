@@ -154,9 +154,19 @@ def tool_tier(tool: Any, *, sidecar: Any = None, sources: Sequence[Any] = ()) ->
         return None
 
 
+def _forwardable(tool: Any) -> dict[str, Any] | None:
+    """:func:`openai_tool`, ``None`` when its schema is too deep to copy (a bad tool's compile failed the same way;
+    the encoder could not send it either)."""
+    try:
+        return openai_tool(tool)
+    except RecursionError:
+        return None
+
+
 def forwarded_tools(tools: Any, *, mode: str, sidecar: Any = None, sources: Sequence[Any] = ()) -> list[dict[str, Any]]:
-    """The request's tools the fallback LLM may see (see the module docstring), in request order."""
-    pairs = [(tool, openai_tool(tool)) for tool in (tools if isinstance(tools, list) else [])]
+    """The request's tools the fallback LLM may see (see the module docstring), in request order. A tool whose
+    schema cannot be copied (nested deeper than the recursion limit) is never forwarded."""
+    pairs = [(tool, _forwardable(tool)) for tool in (tools if isinstance(tools, list) else [])]
     counts = Counter(ft["function"]["name"] for _, ft in pairs if ft is not None)
     out: list[dict[str, Any]] = []
     for tool, ft in pairs:

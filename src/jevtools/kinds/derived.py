@@ -2,7 +2,8 @@
 
 - ``const`` (a ``derived`` slot with a schema ``const``/``default``) binds that value;
 - ``readOnly`` (``derived`` without a value) is omitted — the server fills it;
-- a ``default_from`` context path is read from the context (``derived`` or ``secret``);
+- a ``default_from`` context path is read from the context (``derived`` or ``secret``); a path whose head names a
+  slot of the tool is not a context path and is never read from the context;
 - ``secret`` values are supplied from the context only; a required secret that the context lacks is ``missing``.
 
 None of them is a factor; their pools are closed and empty (nothing reaches Jev).
@@ -44,7 +45,7 @@ class DerivedResolver:
     def decode(
         self, tool: ToolSpec, slot: SlotSpec, pool: Pool, answers: Mapping[str, Answer], rc: ResolveContext
     ) -> SlotResult:
-        found, value, channel = self._value(slot, rc)
+        found, value, channel = self._value(tool, slot, rc)
         if not found:
             bottom = Bottom.MISSING if slot.required and self.kind == "secret" else Bottom.OMIT
             return SlotResult(
@@ -79,8 +80,10 @@ class DerivedResolver:
             entries={key: ValueEntry(display=display, channel=channel, prov=prov, p=1.0)},
         )
 
-    def _value(self, slot: SlotSpec, rc: ResolveContext) -> tuple[bool, object, Channel | None]:
-        if slot.default_from:
+    def _value(self, tool: ToolSpec, slot: SlotSpec, rc: ResolveContext) -> tuple[bool, object, Channel | None]:
+        # A ``default_from`` whose head names a slot of the tool is that slot's path (resolve_default's rule), never a
+        # context path: with a slot named ``user``, ``user.ssn`` must not read the operator's profile.
+        if slot.default_from and slot.default_from.partition(".")[0] not in tool.slot_names:
             try:
                 return True, rc.ctx.lookup(slot.default_from), Channel.REGISTRY
             except KeyError:

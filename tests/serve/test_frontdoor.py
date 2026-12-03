@@ -36,6 +36,7 @@ MODEL = "~typesafe/jev-latest"
 ALICE = "alice-token-0123456789abcdef"
 BOB = "bob-token-0123456789abcdef"
 TOKENS = {"alice": ALICE, "bob": BOB}
+UNAUTHORIZED = "a valid token is required in the Authorization header (scheme Bearer)"
 # tests/conftest.py unsets DEFAULT_TOKENS_ENV for every test (no ambient tokens)
 
 
@@ -136,6 +137,7 @@ def test_missing_or_bad_token_is_a_401_on_every_v1_route(header: str | None) -> 
         assert response.headers["www-authenticate"] == "Bearer"
         err = error_of(response)
         assert err["type"] == "invalid_request_error" and err["code"] == "invalid_api_key"
+        assert err["message"] == UNAUTHORIZED, err["message"]  # the constant text, not mangled by redaction
         assert ALICE not in response.text and "alice" not in response.text and "wrong" not in response.text
     assert backend.requests == []
 
@@ -584,3 +586,101 @@ def test_the_first_refused_host_is_logged_once_naming_allowed_hosts(caplog: pyte
             assert c.get("/healthz", headers={"Host": host}).status_code == 400
     warnings = [r.getMessage() for r in caplog.records if r.name == "jevtools.serve"]
     assert len(warnings) == 1 and "allowed_hosts" in warnings[0] and "10.0.0.5" in warnings[0]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# v0.2 integration fixes
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sources", [[["people", _rows(50)], ["others", _rows(50)]], [["people", _rows(1)]], "x", 3])
+def test_request_sources_that_are_not_an_object_are_a_400_before_the_gate(sources: Any) -> None:
+    """Repro: a list of ``[name, rows]`` pairs skipped both source limits (``_over_limit`` counts only a mapping),
+    passed ``dict(extra)`` in ``base_router`` and failed in ``request_sources`` as an unhandled 500."""
+    limits = {"max_source_rows": 2, "max_request_sources": 1}
+    app = create_app(scenario_config(serve={"limits": limits}), backend=ScriptedBackend(scripts.R1, model=MODEL))
+    c = TestClient(app, base_url="http://localhost", raise_server_exceptions=False)
+    response = c.post("/v1/chat/completions", json={**r1_body(), "jevtools": {"sources": sources}})
+    assert response.status_code == 400, response.text
+    assert error_of(response)["code"] == "jevtools_bad_sources" and "object" in error_of(response)["message"]
+    assert app.state.jevtools._routers == {} and app.state.jevtools.gate.active == 0
+
+
+def test_base_router_refuses_sources_that_are_not_a_mapping() -> None:
+    state = create_app(scenario_config(), backend=ScriptedBackend(scripts.R1, model=MODEL)).state.jevtools
+    with pytest.raises(TypeError, match="object"):
+        state.base_router([["people", _rows(1)]])
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        {"contacts": {"key": "email", "rows": [{"email": "a@x.ch", "name": "Anna", "aliases": ["n"] * 101}],
+                      "match": ["name", "aliases"], "provides": ["email", "person"]}},
+        {"contacts": [{"email": "a@x.ch", "aliases": [f"n{i}" for i in range(101)]}]},
+        {"contacts": [{"email": "a@x.ch", "attrs": {"tags": [{"deep": ["t"] * 101}]}}]},
+    ],
+)  # fmt: skip
+def test_list_values_inside_request_source_rows_are_counted(sources: dict[str, Any]) -> None:
+    """Repro: one row carrying 150,000 aliases counted as 5 items and cost twice a request at the row limit. Every
+    list item (and mapping entry) inside a row counts against ``max_source_rows`` too."""
+    c, backend = client(scripts.R1, config=scenario_config(serve={"limits": {"max_source_rows": 100}}))
+    response = c.post("/v1/chat/completions", json={**r1_body(), "jevtools": {"sources": sources}})
+    assert response.status_code == 413 and error_of(response)["code"] == "too_many_source_rows", response.text
+    assert backend.requests == []
+
+
+def test_source_items_still_count_a_row_as_one() -> None:
+    assert serve_app._source_items(_rows(3)) == 3
+    assert serve_app._source_items({"key": "email", "rows": _rows(3), "match": ["email"]}) == 4
+    assert serve_app._source_items({"synonyms": {"w": ["x", "y"]}}) == 3
+    assert serve_app._source_items([{"email": "a", "aliases": ["b", "c"]}]) == 3
+
+
+def _observations(n: int) -> list[dict[str, Any]]:
+    return [{"step": i, "tool": "t", "content": "x"} for i in range(n)]
+
+
+def test_request_observations_count_against_max_messages() -> None:
+    """Repro: 300 ``jevtools.context.observations`` (14 KB) passed every limit and held the event loop for 15 s.
+    Request observations are tool results like ``role: tool`` messages, and count with the messages against
+    ``max_messages`` (413 ``too_many_observations`` before the gate)."""
+    limits = {"max_messages": 5, "max_body_bytes": 20_000}
+    overrides = ["now", "tz", "locale", "user", "shareable", "observations"]
+    c, backend = client(scripts.R1, config=scenario_config(serve={"limits": limits}, request_overrides=overrides))
+    response = c.post("/v1/chat/completions", json={**r1_body(), "jevtools": {"context": {
+        "observations": _observations(300)}}})  # fmt: skip
+    assert response.status_code == 413 and error_of(response)["code"] == "too_many_observations", response.text
+    assert backend.requests == []
+    room = limits["max_messages"] - len(r1_body()["messages"])
+    response = c.post("/v1/chat/completions", json={**r1_body(), "jevtools": {"context": {
+        "observations": _observations(room + 1)}}})  # fmt: skip
+    assert response.status_code == 413 and error_of(response)["code"] == "too_many_observations"
+    ok = c.post("/v1/chat/completions", json={**r1_body(), "jevtools": {"context": {
+        "observations": _observations(room)}}})  # fmt: skip
+    assert ok.status_code == 200, ok.text
+
+
+def test_the_zone_names_are_scanned_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``available_timezones()`` scans the zoneinfo directories (about 60 ms); it ran once per extracted text, so a
+    request's observations cost one scan each. The names are read once per process."""
+    from datetime import datetime, timezone
+
+    from jevtools.extract import temporal
+
+    calls: list[int] = []
+    real = temporal.available_timezones
+
+    def counting() -> set[str]:
+        calls.append(1)
+        return real()
+
+    temporal.zone_names.cache_clear()
+    monkeypatch.setattr(temporal, "available_timezones", counting)
+    try:
+        now = datetime(2026, 9, 24, 14, 5, tzinfo=timezone.utc)
+        for text in ("at 3pm Europe/Zurich", "at 4pm America/New_York", "tomorrow at 9 CET"):
+            assert temporal.parse(text, now, "Europe/Zurich")
+        assert len(calls) == 1 and "Europe/Zurich" in temporal.zone_names()
+    finally:
+        temporal.zone_names.cache_clear()

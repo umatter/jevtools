@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import cache
 from zoneinfo import available_timezones
 
 from jevtools.context import WEEKDAYS, zone_of
@@ -222,6 +223,13 @@ class TemporalValue:
 # --------------------------------------------------------------------------------------------------------------------
 # Calendar helpers (DST-aware)
 # --------------------------------------------------------------------------------------------------------------------
+
+
+@cache
+def zone_names() -> frozenset[str]:
+    """The IANA zone names with a ``/`` (``Europe/Zurich``), read once: :func:`zoneinfo.available_timezones` scans
+    the zoneinfo directories (tens of milliseconds), and every extracted text looks names up."""
+    return frozenset(n for n in available_timezones() if "/" in n)
 
 
 def localize(day: date, clock: time, zone_name: str) -> list[tuple[datetime, str | None, str]]:
@@ -817,7 +825,7 @@ class _Parser:
                 self._add(_Atom("tz", m.start(), m.end(), tz=zone, zones=(zone,)))
 
     def timezones(self) -> None:
-        names = {n for n in available_timezones() if "/" in n}
+        names = zone_names()
         offsets = [(a.start, a.end) for a in self.atoms if a.kind == "tz"]
         for m in re.finditer(r"\b([A-Z]{1,4}|[A-Z][A-Za-z]+/[A-Za-z_]+(?:/[A-Za-z_]+)?)\b", self.text):
             if any(a <= m.start() < b for a, b in offsets):
