@@ -453,7 +453,7 @@ response = client.chat.completions.create(model="jevtools", messages=messages, t
 
 `jevtools.toml` configures the backend, default context, sources (JSON/CSV registries, file indexes,
 `module:function` providers), an optional `text_llm`, `filler` and `escalator`, and a `fallback_llm` that receives
-anything jevtools cannot serve. See [examples/proxy/](examples/proxy/README.md). Every answer's `x_jev` names the
+anything jevtools cannot serve, except a tool naming an unregistered `x-jev.source` (always a 400 `jevtools_bad_tool`). See [examples/proxy/](examples/proxy/README.md). Every answer's `x_jev` names the
 `backend` and says whether it is an offline `test_double`. On a test double (`JEVTOOLS_BACKEND=simulator`) the proxy
 never executes a non-read call: it sends a confirm card, and only the user's click (or a short reply such as "yes"
 that names an option) runs the call shown on it. `jevtools serve --dev` (or `dev = true`) lifts that cap for

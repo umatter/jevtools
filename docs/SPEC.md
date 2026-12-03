@@ -344,7 +344,7 @@ Here `from_account` and `to_account` resolve to the `accounts` registry by tag m
 | `author` | Enums, catalogs, templates, schema `default`/`examples` |
 | `history` | Entities bound in earlier executed calls or named in assistant turns. Trust is inherited from the entity's *origin* channel. |
 | `tool_output` | Anything parsed from tool results. Untrusted. |
-| `generated` | LLM Filler or Escalator output. Untrusted until elected. |
+| `generated` | LLM Filler or Escalator output, and numbers an LLM proposer wrote that nobody stated (`Router.check`). Untrusted until elected or confirmed. |
 
 A derived candidate takes the least-trusted channel among its inputs. The trust order is user = registry = author > history(origin) > tool_output > generated.
 
@@ -357,7 +357,9 @@ A derived candidate takes the least-trusted channel among its inputs. The trust 
 | external | user, registry, author, history (trusted origin only) | user, registry, author, history, `tool_output`, `generated`*; either of the last two caps the outcome at CONFIRM | all |
 | critical | user, registry, author. Quantities: `user`, plus `registry`-derived ("all of it"). | user, registry, author | user, registry, author |
 
-\* `generated` enters only through FILL and must then be elected by Jev (§4.7).
+\* `generated` enters through FILL or an Escalator and must then be elected by Jev (§4.7), or as an unstated number in
+`Router.check`, which is held for confirmation (`C3.check.unstated`; DECISIONS, "Remaining safety and usability
+fixes").
 
 #### 3.4.3 Labels (visible to the model)
 
@@ -1510,7 +1512,7 @@ jevtools serve --config jevtools.toml --host 127.0.0.1 --port 8787
   2. `sha256(canonical(messages[0..k]))`, the prefix up to and including the assistant prompt message k. Clients echo the assistant text verbatim, so the next request's prefix reproduces the key without any visible marker.
 
   On a miss (expiry, restart) the proxy simply compiles a fresh turn. The history then contains the card and the reply as `user`-channel evidence, so the result is still correct at the cost of one round. The entity store is kept under the same `conversation_id` or prefix key.
-- **Graceful degradation.** If `fallback_llm` is configured, any request that jevtools cannot serve is forwarded unchanged to it, with x-jev stripped. This covers Jev failure (P0), `escalate` with no escalator, and compile errors in tools. The response is marked `x_jev.outcome = "fallback"`. Adopting jevtools therefore never makes the agent worse than today.
+- **Graceful degradation.** If `fallback_llm` is configured, any request that jevtools cannot serve is forwarded unchanged to it, with x-jev stripped. This covers Jev failure (P0), `escalate` with no escalator, and compile errors in tools. The response is marked `x_jev.outcome = "fallback"`. Adopting jevtools therefore never makes the agent worse than today. A tool that names an unregistered `x-jev.source` is never forwarded: it is a 400 `jevtools_bad_tool` (DECISIONS, "Remaining safety and usability fixes").
 - **Error mapping** (when there is no fallback):
 
   | Condition | HTTP | OpenAI error body |

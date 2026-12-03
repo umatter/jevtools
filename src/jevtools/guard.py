@@ -14,10 +14,10 @@ trusted lookup states (one the LLM computed), and a call of a tool whose name ha
 Trust is opt-in: no tool's results ground a write until ``trusted_tools`` names it, because a read tool may return
 text that someone else wrote (a web page, an email, a ticket a customer filed).
 
-On τ²-bench (measured before 2026-12-03, when undeclared tools with an unknown verb became confirm-only, through
-``Router.check`` with the lookups trusted and confirmation left to the agent's policy, i.e.
-``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of
-60 against 31 and 34 alone) and stopped three payment ids the LLM had made up (docs/BENCH.md).
+On τ²-bench (measured before 2026-12-03, when computed amounts and undeclared tools with an unknown verb became
+confirm-only, through ``Router.check`` with the lookups trusted and confirmation left to the agent's policy, i.e.
+``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of 60 against
+31 and 34 alone) and stopped three payment ids the LLM had made up (docs/BENCH.md).
 
 OpenAI loop::
 

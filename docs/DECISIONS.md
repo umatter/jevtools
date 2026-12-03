@@ -2461,13 +2461,13 @@ setting and confirm cards, so they are unchanged.
   `test_a_count_read_from_a_code_a_time_or_an_ordinal_is_held`, `test_digits_inside_an_id_do_not_ground_a_number`,
   `test_no_bags_and_a_bag_state_zero_and_one`, `test_a_counted_word_grounds_only_a_field_that_names_it`).
 - τ² guard harness (`bench/tau2_agent.py`), two consequences of the `C3` hold on the harness the BENCH guard results
-  come from. (a) τ²'s `calculate` names no risk verb, so §3.3.2's fail-safe gave it the `external` tier and the guard
-  held `calculate("(499 + 127) * 2")` (the 2 is two passengers named by name) as a card to the customer; BENCH lists
-  arithmetic in `calculate` as 15 of the 21 grounding blocks the refinements fixed. → The harness declares τ²'s
-  side-effect-free `calculate` `read` (`x-jev.risk`, `SIDE_EFFECT_FREE`) and passes it unchecked like a lookup; it
-  is never trusted, so a calculator's result does not vouch for the amount a later write carries, which is checked
-  (and held) there. The router's tier inference is unchanged; a `Guard` host with such a tool declares it the same
-  way (README). Exempting expressions from the hold in the router was rejected: an expression in a real write's
+  come from. (a) τ²'s `calculate` names no risk verb, so §3.3.2's fail-safe tier (`critical` since the fail-safe
+  entry above; `external` on the base this was written against) made the guard hold `calculate("(499 + 127) * 2")` (the 2 is two passengers named by name) as a card to the customer; BENCH lists
+  arithmetic in `calculate` as 15 of the 21 grounding blocks the refinements fixed. → τ²'s side-effect-free tools
+  (`calculate`, `think`) are declared `read` by `bench.tau2.declare_risks`, shared by both agents and `load_tools`
+  (it never overrides a declared risk), and pass unchecked like a lookup; they are never trusted, so a calculator's
+  result does not vouch for the amount a later write carries, which is checked (and held) there. A `Guard` host with
+  such a tool declares it the same way (README). Exempting expressions from the hold in the router was rejected: an expression in a real write's
   string field would then run on numbers nobody stated. (b) With `--guard-verify off` (the configuration of BENCH's
   31 of 60), a `C2`/`C3` card could never execute: `Router.resume` abstains on the missing `authorized` answer (P4,
   kept: fail closed), `_act` returned nothing, the LLM re-proposed the call and got the card again until max steps.
@@ -2538,7 +2538,8 @@ setting and confirm cards, so they are unchanged.
   client with no rows for a source it declares sends it empty: `"sources": {"contacts": []}` when the configured
   `contacts` declares its `key`, else a full spec with a `key`. `jevtools lint --sources` already marked an unregistered source of a `ref` slot `ERROR`; it
   now adds the same suggestion and also checks a declared source on a slot of any other kind (a `text` slot reads
-  its sources' `provides`). Without `--sources`, lint cannot know what is registered and still checks nothing. SPEC
+  its sources' `provides`). Without `--sources`, a sidecar's sources or a context (`jt.lint(..., context=...)`), lint
+  cannot know what is registered and checks nothing. SPEC
   is unchanged, since it never prescribed silence for an unregistered name. Evidence:
   `tests/unit/test_unregistered_sources.py` and
   `tests/serve/test_app.py::test_a_tool_naming_an_unregistered_source_is_a_400_and_the_request_may_supply_it`.
@@ -2609,11 +2610,12 @@ setting and confirm cards, so they are unchanged.
     declaring them. Test: `test_lint_empty_extract_on_an_identity_slot_is_still_a_generic_span`.
   - `jt.lint(..., context=ctx)` checked ref sources against the Catalog's compile-time sources and each source's
     `.name` as well as the context, but the Router looks them up in `context.sources` only (`kinds/ref.slot_sources`):
-    a `Catalog` built with `sources=[bills]` and a context without `bills` linted OK while `decide` clarified, and
+    a `Catalog` built with `sources=[bills]` and a context without `bills` linted OK while `decide` clarified (it now
+    raises `CatalogError`, per the unregistered-source entry above), and
     `Context(sources={"invoices": bills})` passed a slot naming `bills` → with a context, membership is the
     context's own keys; the Catalog's sources, `source_specs` and sidecar sources only supply the display details
     (`ref(bills.id)`, retriever, k). Without a context nothing changes (the CLI passes none). Test:
-    `test_library_lint_with_a_context_checks_the_contexts_own_keys` (also pins the Router's clarify/confirm).
+    `test_library_lint_with_a_context_checks_the_contexts_own_keys` (also pins the Router's `CatalogError`/confirm).
   - The impact list above left out the prompt2analytics catalog: `jevtools lint external/p2a/catalog.json` went from
     exit 0, `0 error(s), 65 warning(s), 827 weak` to exit 1, `27 error(s), 65 warning(s), 800 weak`, and
     `jt.lint` with its own `context.json` still reports 27 ERRORs (paths such as `export_dataset.path`, session ids,

@@ -7,6 +7,33 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- Tier inference fails safe: a tool whose name has no verb jevtools knows is `critical` (it was `external`, which
+  executes at C ≥ 0.80 while C is uncalibrated), and a money or destructive word anywhere in a name
+  (`issue_refund`, `process_payment`, `get_or_create_charge`) makes it critical. `openWorldHint` no longer lowers a
+  tool to external. SPEC §3.3.2 amended.
+- `Router.check` and `jt.Guard` ground numbers like strings: an amount or count is grounded only if the user's turns
+  state it (digits, separators, `1k`, number words), a trusted lookup returns it, or it is arithmetic over grounded
+  operands. An unstated one is never labelled `user`; on a write it is held under `C3.check.unstated`.
+- `jevtools serve` never executes a non-read call decided on an offline test double (the `LexicalSimulator`, scripted
+  or oracle backends) unless `[serve] dev = true` / `--dev`: it sends a confirm card (`P9.<tier>.test_double`).
+  `x_jev` names the backend and says whether it is a test double. The example proxy config no longer allows an
+  offline fallback.
+
+### Breaking
+
+- An `x-jev.source` that the request's context does not register raises `CatalogError` (a 400 `jevtools_bad_tool` in
+  the proxy, never forwarded to `fallback_llm`) instead of ending every request in a silent clarify.
+- `jevtools lint` exits 1 for an identity slot of a write, external or critical tool whose only candidates are
+  chunks of the request, and counts every finding in its summary.
+- Tools that relied on the `external` fail-safe now confirm; declare `x-jev.risk` (`read` for side-effect-free
+  tools such as a calculator).
+
+### Added
+
+- `jevtools.lint(tools_or_catalog, context=None)`: the lint report as structured findings.
+
 ### Changed
 
 - pydantic-ai 2.x is supported (`pydantic-ai-slim>=1.0.13,<3`).

@@ -48,5 +48,6 @@ synonyms = {config = ["conf", "cfg", "settings", "values", "yaml", "toml", "ini"
 # Optional LLM roles (OpenAI-compatible endpoints, e.g. OpenRouter with the same OPENROUTER_API_KEY):
 # [text_llm]                     # writes the answer when Jev says NO_TOOL (abstain)
 # model = "openai/gpt-4o-mini"
-# [fallback_llm]                 # anything jevtools cannot serve is forwarded unchanged (graceful degradation)
+# [fallback_llm]                 # anything jevtools cannot serve is forwarded unchanged (graceful degradation),
+#                                # except a tool naming an unregistered x-jev.source (a 400 jevtools_bad_tool)
 # model = "openai/gpt-4o-mini"

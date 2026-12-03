@@ -47,8 +47,10 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 
 - `jevtools serve` has no inbound authentication. It binds to `127.0.0.1` by default; do not expose it on another
   interface without an authenticating reverse proxy in front of it.
-- A tool whose name and description carry no recognizable verb falls back to the `external` tier; declare
-  `x-jev.risk` for every tool that moves money or deletes data, and run `jevtools lint --strict`.
+- Tier inference reads only a tool's name. A name with no verb jevtools knows is `critical` by the fail-safe default
+  (confirm-only until certified), and a money or destructive word in it makes the tool critical too; but a tool that
+  moves money under a harmless name (`update_reservation`, which can charge a fee) is inferred from its verb. Declare
+  `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the inferred ones.
 - An MCP tool's `readOnlyHint` is honoured before its verb (docs/SPEC.md §3.3.2), so only connect MCP servers you
   trust to annotate their tools honestly.
 - With `fallback_llm` configured, calls jevtools cannot bind are relayed from an LLM, which writes their arguments.
