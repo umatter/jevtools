@@ -1534,7 +1534,16 @@ def _keys(value: Any) -> Iterator[str]:
             yield from _keys(v)
 
 
-_QUANTITY_WORDS = frozenset({"amount", "price", "cost", "total", "fee", "balance", "count", "quantity", "number"})
+_QUANTITY_WORDS = frozenset({"amount", "price", "cost", "total", "fee", "balance", "count", "quantity"})
+
+
+def _quantity_key(key: str) -> bool:
+    """Whether an object key names a quantity (``amount``, ``total_price``, ``number_of_bags``). A bare ``number`` does
+    not: ``account_number``, ``card_number`` and ``flight_number`` are identifiers and must be grounded."""
+    lowered = key.lower()
+    return bool(set(lowered.split("_")) & _QUANTITY_WORDS) or "number_of" in lowered
+
+
 _EXPRESSION = re.compile(r"[\d\s.+\-*/()%]+")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
@@ -1594,7 +1603,7 @@ def _grounded_leaf(key: str, leaf: Any, user: str, trusted: set[str]) -> tuple[b
     if leaf is None or isinstance(leaf, bool):
         return True, True
     if isinstance(leaf, (int, float)):
-        if set(key.lower().split("_")) & _QUANTITY_WORDS or len(str(abs(int(leaf)))) < 4:
+        if _quantity_key(key) or len(str(abs(int(leaf)))) < 4:
             return True, True  # a quantity or a small count: left to the verify Noul
     raw = str(leaf)
     operator = any(op in raw for op in ("+", "*", "/", "(", " - "))  # not a date's or an id's hyphen

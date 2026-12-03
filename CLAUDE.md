@@ -17,8 +17,8 @@ never present such a number as evidence of Jev's accuracy.
 ## Commands
 
 ```bash
-uv venv && uv pip install -e ".[all,dev]"      # dev setup (.venv is gitignored)
-python -m pytest -q                             # ~1,400 offline tests, ~2 min; never touch the network
+uv venv --python 3.11 && uv pip install -e ".[all,dev]"   # dev setup (.venv is gitignored); 3.11 keeps the golden tests green
+python -m pytest -q                             # ~1,600 offline tests, ~2 min; never touch the network
 python -m pytest tests/unit/test_policy.py -k tier_ordering    # one file / one test
 python -m pytest -m fast                        # quick scripted/simulator tests (examples)
 python -m pytest -m live                        # live smoke suite; skipped unless TYPESAFE_API_KEY / OPENROUTER_API_KEY
@@ -55,8 +55,17 @@ reported as `backend_failures`, never counted as safe. Results and their costs g
 
 **Golden fixtures depend on the Python version.** They were generated on Python ≤ 3.11. Python 3.12 changed float
 `sum()` to compensated summation, which moves the last digit of some probabilities, so on 3.12
-`tests/golden/test_golden.py` fails in R1, R5 and `budget-split` even on a clean tree. Run the golden tests under
-3.10 or 3.11. Don't run `fixtures --update` on 3.12 to make them pass: that rewrites nine fixtures for float noise.
+`tests/golden/test_golden.py` fails in R1, R5 and `budget-split` even on a clean tree (`test_fixtures_are_up_to_date`
+and `test_cli_fixtures_update_and_check`; `jevtools fixtures` lists the nine files). Check `python --version` in the
+venv before reading those two failures as a regression. Run the golden tests under 3.10 or 3.11; with a 3.12 venv,
+this leaves it alone:
+
+```bash
+uv run --python 3.11 --no-project --with-editable ".[all,dev]" python -m pytest tests/golden -q
+```
+
+Don't run `fixtures --update` on 3.12 to make them pass: that rewrites nine fixtures for float noise. When a change
+does move decisions (a new flag, a changed question), regenerate under 3.11 and commit only the cases it touches.
 
 ## Docs are normative, and they are tested
 

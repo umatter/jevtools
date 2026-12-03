@@ -40,7 +40,8 @@ packages = ["src/jevtools"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--import-mode=importlib"
+# live tests run only on request (`pytest -m live`), also when an API key happens to be in the shell
+addopts = "--import-mode=importlib -m 'not live'"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [

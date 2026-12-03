@@ -476,6 +476,9 @@ def test_check_without_verification_grounds_only(to: str, outcome: Outcome) -> N
     ("credit_card_2135", False),                    # made up from the card's last four digits
     ({"first_name": "Kevin", "last_name": "Smith", "dob": "2001-04-12"}, True),  # a date the user wrote in words
     ({"payment_id": "credit_card_4643416", "amount": 2033}, True),               # an amount is a quantity, not an id
+    ({"account_number": 99887766, "routing_number": 12345678}, False),  # numbers that are ids
+    ({"card_number": 4111111111111111}, False),                                  # a made-up card number
+    ({"number_of_bags": 2033}, True),                                            # "number of" is a quantity
 ])  # fmt: skip
 def test_composed_values_are_grounded_field_by_field(value: Any, grounded: bool) -> None:
     from jevtools.context import Context, Observation

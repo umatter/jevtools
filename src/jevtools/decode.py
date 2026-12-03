@@ -388,6 +388,18 @@ def top_keys(result: SlotResult, n: int = MAP_TOP) -> list[str]:
     return real[:n]
 
 
+DEFAULT_FLAGS = ("defaulted", "implied")
+"""Flags that describe the elected value (a late default supplies or implies it), and that exempt it from verify."""
+
+
+def _flags_for(result: SlotResult, elected: SlotResult) -> tuple[str, ...]:
+    """``result``'s flags for ``elected``, which replaces it: the default flags hold only while the elected value is
+    the one the default supplied. A mention elected in its place is verified like any mention."""
+    if value_key(elected.value) == value_key(result.value):
+        return tuple(result.flags)
+    return tuple(f for f in result.flags if f not in DEFAULT_FLAGS)
+
+
 def reelect(result: SlotResult, key: str, *, out_of_pool: float) -> SlotResult:
     """Elect the real value ``key`` (constrained MAP / next value): factor ``D(key)`` unnormalized, alternatives
     recomputed, shape ``out_of_pool`` when ``D(⊥uncovered) ≥ out_of_pool``."""
@@ -404,6 +416,7 @@ def reelect(result: SlotResult, key: str, *, out_of_pool: float) -> SlotResult:
     )  # fmt: skip
     uncovered = result.dist.get(Bottom.UNCOVERED.value, 0.0) >= out_of_pool
     return result.with_(
+        flags=tuple(f for f in result.flags if f not in DEFAULT_FLAGS),  # another value than the elected one
         value=result.values[key], display=entry.display, label=entry.label, channel=entry.channel,
         prov=dict(entry.prov), late=entry.late, attrs=dict(entry.attrs), alternatives=alternatives,
         factor=None if result.stakes == "cosmetic" else result.dist.get(key, 0.0),
@@ -421,10 +434,10 @@ def discard_keys(result: SlotResult, keys: Iterable[str], *, out_of_pool: float,
     dist = {k: p for k, p in result.dist.items() if k not in keys}
     values = {k: v for k, v in result.values.items() if k not in keys}
     entries = {k: e for k, e in result.entries.items() if k not in keys}
-    return elect(path=result.path, kind=result.kind, stakes=result.stakes, dist=dist, values=values,
-                 entries=entries, out_of_pool=out_of_pool, qids=result.qids, sentinels=result.sentinels,
-                 notes=(*result.notes, f"{note} (error mass {lost:.4f})"), flags=result.flags,
-                 ).with_(normalizer=result.normalizer)  # fmt: skip
+    elected = elect(path=result.path, kind=result.kind, stakes=result.stakes, dist=dist, values=values,
+                    entries=entries, out_of_pool=out_of_pool, qids=result.qids, sentinels=result.sentinels,
+                    notes=(*result.notes, f"{note} (error mass {lost:.4f})"), flags=result.flags)  # fmt: skip
+    return elected.with_(normalizer=result.normalizer, flags=_flags_for(result, elected))
 
 
 def discard_values(slot: SlotSpec, result: SlotResult, keys: Iterable[str], rc: ResolveContext, *,
@@ -444,7 +457,9 @@ def discard_values(slot: SlotSpec, result: SlotResult, keys: Iterable[str], rc: 
                result.dist[k])
               for k, e in zip(remaining, entries, strict=True) if e is not None and e.channel is not None]  # fmt: skip
     redone = accept_result(slot, scored, rc, result.qids, result.normalizer or "")
-    return redone.with_(notes=(*result.notes, *redone.notes, f"{note} (error mass {lost:.4f})"), flags=result.flags)
+    return redone.with_(
+        notes=(*result.notes, *redone.notes, f"{note} (error mass {lost:.4f})"), flags=_flags_for(result, redone)
+    )
 
 
 def rekey(result: SlotResult, key: str, value: Any) -> SlotResult:
@@ -837,11 +852,51 @@ def bind_value(
     return rebuild_tool(td, {**td.slots, name: result}, rc)
 
 
+def _refresh_late_defaults(tool: ToolSpec, slots: dict[str, SlotResult], oop: float) -> dict[str, SlotResult]:
+    """Re-resolve ``default_from <sibling>.<attr>`` after the sibling was re-bound (a click on another account changes
+    the currency it supplies). The default's mass (kept on the ``⊥default`` entry) leaves the old value and goes to
+    the new row's attribute, or to ``⊥missing`` when the row has none; what the request itself gave the old value
+    stays with it, so a stated value can still win, now without the flag that exempted it from verify. Without a
+    recorded default mass only the flag is dropped."""
+    for slot in tool.slots:
+        source = sibling_source(tool, slot)
+        result = slots.get(slot.name)
+        if source is None or result is None or result.is_bottom or not set(result.flags) & set(DEFAULT_FLAGS):
+            continue
+        value = _late_value(slots, source, None)
+        key = elected_key(result)
+        if value is not None and value_key(value) == key:
+            continue
+        entry, default = result.entries.get(key), result.entries.get(LATE_DEFAULT)
+        flags = tuple(f for f in result.flags if f not in DEFAULT_FLAGS)
+        if default is None or LATE_DEFAULT in result.dist:
+            slots[slot.name] = result.with_(flags=flags, notes=(*result.notes, "late default changed; value kept"))
+            continue
+        dist = dict(result.dist)
+        mass = min(default.p, dist[key])
+        dist[key], dist[LATE_DEFAULT] = dist[key] - mass, mass
+        only_default = entry is not None and entry.prov.get("default") is True
+        drop = {key} if only_default else set()  # a value no option offered leaves with the default
+        pending = result.with_(dist={k: p for k, p in dist.items() if k not in drop}, flags=flags,
+                               values={k: v for k, v in result.values.items() if k not in drop},
+                               entries={k: e for k, e in result.entries.items() if k not in drop})  # fmt: skip
+        if value is None:
+            slots[slot.name] = _drop_late(pending, oop)
+            continue
+        sibling = slots[source[0]]
+        origin = sibling.entries.get(elected_key(sibling))
+        channel = (origin.channel if origin is not None else None) or sibling.channel or Channel.REGISTRY
+        slots[slot.name] = pending.bind_late_default(value, out_of_pool=oop, display=display_value(value),
+                                                     channel=channel)  # fmt: skip
+    return slots
+
+
 def rebuild_tool(td: ToolDecode, slots: dict[str, SlotResult], rc: ResolveContext, *, p_tool: float | None = None
                  ) -> ToolDecode:  # fmt: skip
     """Re-assemble a tool's call from (partly re-bound) slot results: late-bound values are recomputed from their
     templates (a new recipient changes ``⟨recipient's first name⟩``), then arguments, constraints and factors."""
-    slots, late_flags = late_bind(td.tool, dict(slots), rc)
+    slots = _refresh_late_defaults(td.tool, dict(slots), rc.policy.shapes.out_of_pool)
+    slots, late_flags = late_bind(td.tool, slots, rc)
     arguments, complete, flags = assemble(td.tool, slots, rc)
     flags = [*late_flags, *flags]
     kept = [f for f in td.flags if f not in RECOMPUTED_FLAGS]

@@ -166,14 +166,16 @@ def default_noun(name: str, description: str | None) -> str:
 _KEY_WORD = r"(?:e-?mail(?: address)?|id|identifier|key|path|name)"
 _KEY_WORDS = rf"{_KEY_WORD}(?: or {_KEY_WORD})?"
 _ARTICLE = r"(?:the|your|a|an|this)"
+_NAME_ADJECTIVE = r"(?:first|last|full|given|family|middle|display|new|old|short|long|legal|preferred|original)"
 _REF_NOUN_RULES = (
     # the recipient's email address → the recipient
     (re.compile(rf"^{_ARTICLE} (.+?)'s {_KEY_WORDS}$", re.IGNORECASE), r"the \1"),
     # the email address of the person to share with / the workspace path of the file → the person … / the file
     (re.compile(rf"^{_ARTICLE} (?:[\w-]+ )?{_KEY_WORDS} of ({_ARTICLE} .+)$", re.IGNORECASE), r"\1"),
     (re.compile(rf"^{_ARTICLE} (?:[\w-]+ )?{_KEY_WORDS} of (.+)$", re.IGNORECASE), r"the \1"),
-    # the recipient email address / the ticket id → the recipient / the ticket
-    (re.compile(rf"^{_ARTICLE} (.+?) {_KEY_WORDS}$", re.IGNORECASE), r"the \1"),
+    # the recipient email address / the ticket id → the recipient / the ticket; not "the customer's first name" or
+    # "the display name", where the word before "name" qualifies the name and names no entity
+    (re.compile(rf"^{_ARTICLE} (?!(?:.* )?{_NAME_ADJECTIVE} name$)(.+?) {_KEY_WORDS}$", re.IGNORECASE), r"the \1"),
 )
 
 
@@ -207,6 +209,9 @@ def date_format(name: str, description: str | None) -> str | None:
     return None
 
 
+_EXAMPLE_CUE = re.compile(
+    r"(?:\bexamples?|\be\.g\.?|\bfor example|\bfor instance|\bsuch as|\blike|\btypical \w+)\s*$", re.I
+)
 _COLON_LIST = re.compile(r":\s*((?:['\"][^'\"]{1,40}['\"](?:\s*\([^)]{0,40}\))?(?:\s*(?:,|\bor\b|\band\b))*\s*){2,})")
 
 
@@ -216,6 +221,8 @@ def described_values(description: str | None) -> list[str] | None:
     if not description:
         return None
     listed = _COLON_LIST.search(description)
+    if listed is not None and _EXAMPLE_CUE.search(description[: listed.start()]):
+        listed = None  # "Examples: '%Y-%m-%d', '%d/%m/%Y', …" lists some values, not the allowed ones
     if listed is not None:  # "Comparison operator: 'eq', 'ne', 'gt', …", "Method: 'a' or 'b'": a list after a colon
         values = [a or b for a, b in _QUOTED.findall(listed.group(1))]
         if len(set(values)) >= 3 or (len(set(values)) == 2 and re.search(r"\bor\b", listed.group(1))):
@@ -572,7 +579,8 @@ def infer_slot(
         catalog = x.values
         if x.kind is None:
             kind, reason = "enum", f"x-jev.values catalog {catalog}"
-    declared = x.source is not None and x.kind is None and schema_type(schema) == "string"
+    # an untyped schema is string-like, as in infer_kind; the kinds below exclude structured and numeric values
+    declared = x.source is not None and x.kind is None and schema_type(schema) in ("string", None)
     if declared and kind in ("span", "temporal", "text"):
         kind, reason = "ref", "x-jev.source"  # a declared source wins over name heuristics ("time" as a column)
     if x.kind is not None:

@@ -2217,3 +2217,49 @@ Reading the right calls the policy withheld in the live prompt2analytics run (60
 - §4.2.6 named spans: tokens joined by `_` or with no space between them belong to one name, so a preposition inside
   an identifier no longer ends it ("called sales_by_date" gave "sales").
 
+
+## Code review fixes (2026-11-19)
+
+Ten defects from a review of `src/jevtools` at commit `7c0138e`, each with a regression test. Golden fixtures
+and the six-app oracle ceiling are unchanged. Nothing here was rerun live.
+
+- §3.8.3 `defaulted`/`implied` describe the elected value, so they leave with it: `reelect` (constrained MAP) and
+  `discard_keys`/`discard_values` (late-bind or schema failure) drop both flags when another value is elected. A
+  mention elected in the default's place was still exempt from `verify`.
+- §5.4 `default_from <sibling>.<attr>` is re-resolved when the sibling is re-bound (`rebuild_tool`, after a click or a
+  reply). The default's mass, read from the `⊥default` entry, moves from the old value to the new row's attribute
+  (to `⊥missing` when the row has none); the mass the request itself gave the old value stays with it. "Move 250
+  from my savings" then a click on the EUR account gives EUR, no longer the first account's CHF. A stated currency
+  ("250 CHF") still wins, with the factor of the mention alone (R3 after a click on Travel savings: currency 0.95,
+  was 0.97) and without `implied`. Without a recorded default mass only the flags are dropped.
+- `Router.check` grounding (no spec section; see "What the guard diagnostic changed"): a number is a quantity under a key with `amount`, `price`, `cost`, `total`, `fee`,
+  `balance`, `count`, `quantity`, or containing `number_of`. A bare `number` no longer qualifies: `account_number`,
+  `card_number` and `routing_number` are identifiers and must appear in the user's turns or a trusted lookup.
+  Numbers under 1000 are still accepted ungrounded, also with `verify=False`: not changed here.
+- §4.4 fuzzy retrieval: a plural mention matches a term exactly only when the term is one word and is the mention's
+  singular ("regions" → the column `region`). It no longer matches one word of a longer value, so "the unpaid bills"
+  does not anchor the contact Bill Turner, and "survey respondents" does not anchor `respondent_age` and
+  `respondent_id`. A row whose whole name is one word ("Rose") is still matched by its plural.
+- §4.2.9 lists: a scalar REF sibling takes an anchor out of the list only when it reads one of the list's own sources
+  (the dataset `sales` is not the column `sales`), and each sibling accounts for one mention of its value: in
+  "regress wage on education and tenure, clustered by tenure" the second `tenure` stays a regressor.
+- §4.6 tool shortlist (the spec's "widen round with the next bucket" on `UNSUPPORTED ≥ 0.3` is still not
+  implemented):
+  - a resume round is shortlisted too, on the reply's words, and always offers the pending tool. It had offered the
+    whole catalog and raised `BallotError` above 252 tools.
+  - `aliases` are indexed, as the spec says.
+  - when no tool matches any word of the request (another language, a bare reply) and one Choice can hold the
+    catalog (≤ 252 tools), every tool is offered instead of the first 40 in catalog order. Above 252 tools the cut
+    remains.
+- §3.3.1 described values: a quoted list after a colon is not an enum when an example cue precedes the colon
+  ("Examples:", "e.g.:", "for example:", "such as:", "Typical names:").
+- §3.3.1 `x-jev.source` makes an untyped parameter a `ref`, as it did before the 270-tool work; a typed non-string
+  parameter is still left alone.
+- §3.2 `ref_noun` keeps "name" after an adjective that qualifies it ("the customer's first name", "the display
+  name", "the new name"); "the column name" → "the column" as before.
+- Tests: `live` tests are deselected by default (`addopts = -m 'not live'`); `python -m pytest -m live` runs them.
+  With a key in the shell, a plain run had called the backend. `.python-version` pins 3.11 for the golden fixtures.
+
+Effect on the prompt2analytics oracle run (BENCH): the narrower plural rule fixes p2a-27 (k-means columns) and three
+column coverage misses, and p2a-51 ("Run a regression on the wages data", should clarify) now executes with
+`y = wage`: "wages" used to anchor both `wage` and `log_wage`, and the tie was what stopped it.

@@ -76,8 +76,10 @@ def match_term(mention: str, term: str, *, alias: bool, fuzzy: bool = True) -> t
     for candidate in candidates:
         if m == candidate:
             return (SCORES["alias"], "alias") if alias else (SCORES["exact"], "exact")
-    if not alias and " " not in m and any(singular(m) == c for c in candidates if " " not in c):
-        return SCORES["exact"] - PLURAL_PENALTY, "exact"  # "regions" names the field "region"
+    if not alias and " " not in m and " " not in candidates[0] and singular(m) == candidates[0]:
+        # "regions" names the field "region". Only a whole one-word term: a word of a longer value is part of a
+        # name, and "the unpaid bills" must not match the contact Bill Turner.
+        return SCORES["exact"] - PLURAL_PENALTY, "exact"
     if not fuzzy:
         return None
     best: tuple[float, MatchHow] | None = None

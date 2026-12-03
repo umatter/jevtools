@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -99,27 +100,46 @@ def _odds(p: float) -> float:
     return q / (1 - q)
 
 
-def _names_sibling(part: SlotResult, taken: set[str]) -> bool:
-    """Whether an anchor's word names a sibling's value: it elects that value, or its most probable real option is
-    one ("Firm fixed effects": the anchor "Firm" is the entity variable, not a regressor)."""
+def _named_sibling(part: SlotResult, taken: Collection[str]) -> str | None:
+    """The sibling's value an anchor's word names, if any: the anchor elects that value, or its most probable real
+    option is one ("Firm fixed effects": the anchor "Firm" is the entity variable, not a regressor)."""
     if not taken:
-        return False
+        return None
     if not part.is_bottom and value_key(part.value) in taken:
-        return True
+        return value_key(part.value)
     real = [(p, key) for key, p in part.dist.items() if key in part.values]
-    return bool(real) and max(real)[1] in taken
+    return max(real)[1] if real and max(real)[1] in taken else None
 
 
-def _sibling_values(tool: ToolSpec, slot: SlotSpec, rc: ResolveContext) -> set[str]:
-    """Values the tool's scalar REF siblings already elected (decoded first: ``decode.decode_order``)."""
+def _names_sibling(part: SlotResult, taken: Collection[str]) -> bool:
+    """Whether an anchor's word names a sibling's value (:func:`_named_sibling`)."""
+    return _named_sibling(part, taken) is not None
+
+
+def _takes_anchor(part: SlotResult, taken: Counter[str]) -> bool:
+    """Whether a sibling takes this anchor, and if so uses up one of its claims: each sibling that elected a value
+    accounts for one mention of it. In "regress wage on education and tenure, clustered by tenure" one "tenure" is
+    the cluster variable and the other stays a regressor."""
+    key = _named_sibling(part, +taken)
+    if key is None:
+        return False
+    taken[key] -= 1
+    return True
+
+
+def _sibling_values(tool: ToolSpec, slot: SlotSpec, rc: ResolveContext) -> Counter[str]:
+    """Values the tool's scalar REF siblings already elected (decoded first: ``decode.decode_order``), with how many
+    siblings elected each. Only siblings over one of the list's own sources count: the dataset "sales" is not the
+    column "sales"."""
     results = rc.cache.get("slot_results", {})
-    out: set[str] = set()
+    sources = set((slot.item or slot).source_names)
+    out: Counter[str] = Counter()
     for sibling in tool.slots:
-        if sibling.name == slot.name or sibling.kind != "ref":
+        if sibling.name == slot.name or sibling.kind != "ref" or not sources & set(sibling.source_names):
             continue
         result = results.get((tool.name, sibling.name))
         if result is not None and not result.is_bottom:
-            out.add(value_key(result.value))
+            out[value_key(result.value)] += 1
     return out
 
 
@@ -502,14 +522,14 @@ class ListResolver:
             nouls = [(items or [])[int(q.meta["index"])] for q in questions if q.family == "item"]
             scored = [(c, _noul(answers, q.qid)) for c, q in zip(nouls, [q for q in questions if q.family == "item"],
                                                                   strict=True)]  # fmt: skip
-            tally.ranked(scored, n, _taken(tool, slot, rc) | _sibling_values(tool, slot, rc))
+            tally.ranked(scored, n, _taken(tool, slot, rc) | set(_sibling_values(tool, slot, rc)))
             return tally.result(slot, tuple(q.qid for q in questions), self.normalizer)
         taken = _sibling_values(tool, slot, rc)
         for q in questions:
             if q.family == "mention":
                 oop = rc.policy.shapes.out_of_pool
                 part = decode_choice(slot.item, q, answers.get(q.qid), out_of_pool=oop, attrs=attrs)
-                if _names_sibling(part, taken):
+                if _takes_anchor(part, taken):
                     continue  # the word names a sibling's value ("regress investment on …": investment is y)
                 tally.mention(f"m{q.meta['anchor']}", part)
             elif q.family == "item":

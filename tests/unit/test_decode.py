@@ -245,11 +245,25 @@ def test_assemble_and_bind_value(scenario_catalog: Catalog) -> None:
     clicked = bind_value(td, "from_account", "acc_4410", rc)
     assert clicked.slots["from_account"].factor == 1.0 and clicked.slots["from_account"].channel is Channel.USER
     assert clicked.slots["from_account"].attrs["nickname"] == "Travel savings"  # row attributes kept
-    assert clicked.factors.items["from_account"] == 1.0 and clicked.Q == pytest.approx(0.97 * 0.99 * 0.97)
+    assert clicked.factors.items["from_account"] == 1.0 and clicked.Q == pytest.approx(0.97 * 0.99 * 0.95)
+    # currency: the EUR account no longer lends its default mass (.02) to the stated CHF (.95)
     same = bind_value(td, "from_account", "acc_2210", rc)
     assert "infeasible" in same.flags and not same.complete  # from == to after the click
     args, complete, flags = assemble(td.tool, {**td.slots, "amount": _bottom(td.slots["amount"])}, rc)
     assert not complete and "amount" not in args and flags == []
+
+
+def test_a_click_on_another_row_refreshes_the_value_defaulted_from_it(scenario_catalog: Catalog) -> None:
+    script = {**r3_script(), "transfer_funds.currency": {"NOT_STATED": 0.96, "NONE_OF_THESE": 0.04}}
+    td = r3(scenario_catalog, script).decision  # "Move 250 from my savings": no currency stated
+    assert td is not None and td.arguments["currency"] == "CHF" and "defaulted" in td.slots["currency"].flags
+    rc = ResolveContext(ctx=scenario_context(R3_REQUEST), catalog=scenario_catalog)
+    clicked = bind_value(td, "from_account", "acc_4410", rc)  # Travel savings, a EUR account
+    assert clicked.arguments["currency"] == "EUR" and "defaulted" in clicked.slots["currency"].flags
+    assert clicked.slots["currency"].factor == pytest.approx(td.slots["currency"].factor)
+    stated = bind_value(r3(scenario_catalog, r3_script()).decision, "from_account", "acc_4410", rc)
+    assert stated.arguments["currency"] == "CHF"  # "250 CHF": the user's word stands
+    assert "implied" not in stated.slots["currency"].flags  # and the new row no longer implies it
 
 
 def _bottom(result: SlotResult) -> SlotResult:

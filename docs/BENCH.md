@@ -841,6 +841,14 @@ promotion" → the value 1). As the first stage of a hybrid (jevtools decides wh
 would handle about 70% of such one-shot requests here, with no wrong execution; open-ended analyses stay with
 the LLM.
 
+Code review fixes (2026-11-19; DECISIONS "Code review fixes"), oracle only, not rerun live, so the table above still
+describes the code before them. The ceiling stays at 83% (44 of 53) with two cases trading places. A plural no
+longer matches one word of a longer column name, which fixes p2a-27 (k-means on "income, respondent age and
+satisfaction": "respondents" had anchored `respondent_age` and `respondent_id`) and three column coverage misses
+(6 → 3). p2a-51 ("Run a regression on the wages data", which should clarify) now executes under the oracle with
+`y = wage`: "wages" used to anchor both `wage` and `log_wage`, and that tie was what stopped the call. Whether Jev
+answers `NOT_STATED` for `y` there needs a live run.
+
 The bench ships under `src/jevtools/bench/app/external/p2a/`: the raw `tools/list` export, the cases and data, and a
 `catalog.json` that `python -m jevtools.bench.app._p2a [--check]` rebuilds from the export by fixed rules (a test
 checks it). The rows before 2026-10-03 also bound `munge_filter`'s filter value to the variables ("parsed based on

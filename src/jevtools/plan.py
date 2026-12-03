@@ -156,9 +156,12 @@ def compile_round(
         if reply_options is None:
             reply_options = pending.state.get("options")
     considered = [] if choice == "none" else [catalog.get(named)] if named else list(catalog)
-    if not named and pending is None and 0 < policy.tool.shortlist < len(considered):
-        considered = shortlist_tools(considered, ctx, policy.tool.shortlist)
-        notes.append(f"tool shortlist: {len(considered)} of {len(catalog)} tools")
+    if not named and 0 < policy.tool.shortlist < len(considered):
+        # a resume round too: the reply's words rank the tools, and the pending tool is always offered
+        considered = shortlist_tools(considered, ctx, policy.tool.shortlist, keep=forced,
+                                     whole_under=limits.max_real_options)  # fmt: skip
+        if len(considered) < len(catalog):
+            notes.append(f"tool shortlist: {len(considered)} of {len(catalog)} tools")
     builder = _Builder(catalog, rc, considered, choice, speculate_only, extra_candidates or {}, forced=forced,
                        loop=loop)  # fmt: skip
     questions, tools = builder.build(policy)
@@ -234,23 +237,37 @@ _QUERY_SYNONYMS: dict[str, str] = {
 """Common request phrasings and the words tool descriptions use for them (the shortlist only)."""
 
 
-def _shortlist_order(tools: Sequence[ToolSpec], ctx: Context) -> list[str]:
-    """Tool names, best match for the user's words first (BM25 over each tool's name, description and parameter
-    descriptions; catalog order on ties)."""
-    docs = [_terms(" ".join([t.name.replace("_", " ")] * 2 + [t.description or ""]
+def _shortlist_scores(tools: Sequence[ToolSpec], ctx: Context) -> list[float]:
+    """Each tool's BM25 score for the user's words, over its name, ``aliases``, description and parameter
+    descriptions."""
+    docs = [_terms(" ".join([t.name.replace("_", " ")] * 2 + [*t.aliases, *t.aliases] + [t.description or ""]
                             + [f"{p.name.replace('_', ' ')} {p.description or ''}" for p in t.slots]))
             for t in tools]  # fmt: skip
     text = " ".join(turn.text for turn in ctx.user_turns if turn.text).lower()
     query = _terms(text) + [w for phrase, extra in _QUERY_SYNONYMS.items() if phrase in text for w in _terms(extra)]
     index = BM25(docs)
-    return [tools[i].name for i in sorted(range(len(tools)), key=lambda i: (-index.score(query, i), i))]
+    return [index.score(query, i) for i in range(len(tools))]
 
 
-def shortlist_tools(tools: Sequence[ToolSpec], ctx: Context, k: int) -> list[ToolSpec]:
-    """The ``k`` tools that best match the user's words (:func:`_shortlist_order`), in catalog order: a catalog
-    larger than ``tool.shortlist`` is not offered whole in the ``tool`` Choice."""
-    keep = set(_shortlist_order(tools, ctx)[:k])
-    return [t for t in tools if t.name in keep]
+def _shortlist_order(tools: Sequence[ToolSpec], ctx: Context) -> list[str]:
+    """Tool names, best match for the user's words first (:func:`_shortlist_scores`; catalog order on ties)."""
+    scores = _shortlist_scores(tools, ctx)
+    return [tools[i].name for i in sorted(range(len(tools)), key=lambda i: (-scores[i], i))]
+
+
+def shortlist_tools(tools: Sequence[ToolSpec], ctx: Context, k: int, *, keep: Sequence[str] = (),
+                    whole_under: int = 252) -> list[ToolSpec]:  # fmt: skip
+    """The ``k`` tools that best match the user's words (:func:`_shortlist_scores`) and the ``keep`` tools (a resume
+    round's pending tool), in catalog order: a catalog larger than ``tool.shortlist`` is not offered whole in the
+    ``tool`` Choice. When no tool matches any of the user's words (another language, a bare reply) there is nothing
+    to rank by, and the first ``k`` in catalog order would be an arbitrary cut: every tool is offered if one Choice
+    holds them (``whole_under``)."""
+    scores = _shortlist_scores(tools, ctx)
+    if len(tools) <= whole_under and not any(s > 0 for s in scores):
+        return list(tools)
+    order = sorted(range(len(tools)), key=lambda i: (-scores[i], i))
+    chosen = {tools[i].name for i in order[:k]} | set(keep)
+    return [t for t in tools if t.name in chosen]
 
 
 def parse_tool_choice(tool_choice: ToolChoice | None, catalog: Catalog) -> tuple[str, str | None]:

@@ -44,6 +44,14 @@ def test_plural_and_spaced_mentions_match_field_names(mention: str, term: str, h
     assert singular("countries") == "country" and singular("boxes") == "box" and singular("class") == "class"
 
 
+@pytest.mark.parametrize(("mention", "name"), [("bills", "Bill Turner"), ("roberts", "Robert Klein"),
+                                               ("roses", "Rose Meier")])  # fmt: skip
+def test_a_plural_noun_is_not_an_exact_match_for_a_word_of_a_longer_name(mention: str, name: str) -> None:
+    assert match_term(mention, name, alias=False, fuzzy=False) is None  # "the unpaid bills" is not Bill Turner
+    fuzzy = match_term(mention, name, alias=False)
+    assert fuzzy is None or fuzzy[1] != "exact"
+
+
 @pytest.mark.parametrize(("text", "numbers"), [("Fit an ARIMA(1,1,1) to sales", ["1", "1", "1"]),
                                               ("sales of 1,234,567 units", ["1234567"]), ("order 12,500", ["12500"]),
                                               ("a one-period lag", ["1"]), ("forty-five minutes", ["45"]),
@@ -57,7 +65,11 @@ def test_number_lists_and_hyphenated_number_words(text: str, numbers: list[str])
     ("Kernel function: 'triangular' (default), 'epanechnikov', or 'uniform'.",
      ["triangular", "epanechnikov", "uniform"]),
     ("Method: 'standardize' (z-score) or 'normalize' (0-1 range).", ["standardize", "normalize"]),
-    ("Examples: 'a', 'b'", None), ("Optional title: 'My chart'", None)])  # fmt: skip
+    ("Examples: 'a', 'b'", None), ("Optional title: 'My chart'", None),
+    ("Date format string. Examples: '%Y-%m-%d', '%d/%m/%Y', '%m-%d-%y'", None),
+    ("Columns to keep, e.g.: 'age', 'income', 'region'", None),
+    ("Name of the new column. Typical names: 'log_wage', 'wage_sq', 'exp2'", None),
+    ("Aggregation, for example: 'mean', 'median' or 'sum'", None)])  # fmt: skip
 def test_option_lists_after_a_colon(description: str, values: list[str] | None) -> None:
     assert described_values(description) == values
 
@@ -68,6 +80,27 @@ def test_a_declared_source_wins_over_a_temporal_name() -> None:
             "parameters": {"type": "object", "properties": {"time": column}}}}  # fmt: skip
     assert Catalog.from_openai([tool])["kaplan_meier"].slot("time").kind == "ref"
     assert infer_slot("time", {"type": "string"}).kind == "temporal"
+
+
+def test_a_declared_source_makes_an_untyped_parameter_a_ref() -> None:
+    from jevtools.spec.xjev import ParamXJev
+
+    xjevs = {"recipient": ParamXJev(source="contacts")}
+    assert infer_slot("recipient", {"description": "Who gets it"}, xjevs=xjevs).kind == "ref"
+    assert infer_slot("recipient", {"type": "string", "description": "Who gets it"}, xjevs=xjevs).kind == "ref"
+    assert infer_slot("limit", {"type": "integer"}, xjevs={"limit": ParamXJev(source="contacts")}).kind != "ref"
+
+
+@pytest.mark.parametrize(("noun", "expected"), [
+    ("the customer's first name", "the customer's first name"),
+    ("the assignee's full name", "the assignee's full name"),
+    ("the display name", "the display name"), ("the new name", "the new name"),
+    ("the column name", "the column"), ("the customer's name", "the customer"),
+    ("the name of the column containing the values", "the column containing the values")])  # fmt: skip
+def test_a_ref_noun_keeps_a_name_that_an_adjective_qualifies(noun: str, expected: str) -> None:
+    from jevtools.spec.infer import ref_noun
+
+    assert ref_noun(noun) == expected
 
 
 def test_a_late_default_that_decides_the_value_is_flagged_and_not_verified() -> None:
@@ -173,3 +206,111 @@ def test_an_output_name_is_offered_only_when_the_user_names_the_result() -> None
     assert spans("Sort the store sales by date") == []
     assert spans("Sort the store sales by date into a table called sales_by_date") == ["sales_by_date"]
     assert spans('Standardize income and save it as "survey_z"') == ["survey_z"]
+
+
+def _defaulted_with_a_weaker_mention():  # type: ignore[no-untyped-def]
+    from jevtools.kinds.base import LATE_DEFAULT, SlotResult
+
+    pending = SlotResult(path=("dataset",), kind="ref", stakes="identity", dist={LATE_DEFAULT: 0.6, '"survey"': 0.3},
+                         values={'"survey"': "survey"}, value="survey", shape="ok", factor=0.3)  # fmt: skip
+    bound = pending.bind_late_default("wages", out_of_pool=0.3)
+    assert bound.value == "wages" and "defaulted" in bound.flags
+    return bound
+
+
+def test_reelecting_a_mention_drops_the_default_flag_so_it_is_verified() -> None:
+    from jevtools.decode import _verifies, reelect, value_key
+
+    bound = _defaulted_with_a_weaker_mention()
+    mention = reelect(bound, value_key("survey"), out_of_pool=0.3)
+    assert mention.value == "survey" and "defaulted" not in mention.flags and "implied" not in mention.flags
+
+    class Q:
+        meta = {"candidate": {"value": "survey"}}
+
+    assert _verifies(Q(), mention)  # type: ignore[arg-type]
+
+
+def test_discarding_the_default_drops_its_flag_from_the_next_value() -> None:
+    from jevtools.decode import discard_keys, value_key
+
+    bound = _defaulted_with_a_weaker_mention()
+    mention = discard_keys(bound, [value_key("wages")], out_of_pool=0.3, note="late bind failed")
+    assert mention.value == "survey" and "defaulted" not in mention.flags
+    kept = discard_keys(bound, [value_key("survey")], out_of_pool=0.3, note="schema")
+    assert kept.value == "wages" and "defaulted" in kept.flags  # the default still carries the value
+
+
+def _big_catalog(n: int, *extra: dict) -> Catalog:
+    return Catalog.from_openai([_tool(f"other_tool_{i}", f"Unrelated thing number {i}.") for i in range(n)] + [*extra])
+
+
+def test_a_resume_round_on_a_catalog_too_large_for_one_choice_is_shortlisted_and_keeps_its_tool() -> None:
+    from types import SimpleNamespace
+
+    from jevtools.plan import compile_round
+
+    catalog = _big_catalog(270, _tool("zz_histogram", "Draw a histogram of a column."))
+    pending = SimpleNamespace(state={"tool": "zz_histogram"})  # the clarify card's tool; the reply names no tool
+    plan = compile_round(catalog, Context(messages="the wages one"), mode="resume", pending=pending)
+    tool = next(q for q in plan.ballot.questions if q.qid == "tool")
+    offered = [str(o.value) for o in tool.options]
+    assert "zz_histogram" in offered and len(offered) <= 41
+
+
+def test_the_shortlist_matches_a_tool_alias() -> None:
+    histogram = _tool("zz_histogram", "Draw a histogram of a column.")
+    histogram["function"]["x-jev"] = {"aliases": ["Histogramm", "Häufigkeitsverteilung"]}
+    tools = list(_big_catalog(60, histogram))
+    assert _shortlist_order(tools, Context(messages="Erstelle ein Histogramm der Löhne"))[0] == "zz_histogram"
+
+
+def test_a_request_that_matches_no_tool_is_not_cut_to_the_first_tools_in_the_catalog() -> None:
+    tools = list(_big_catalog(60, _tool("zz_histogram", "Draw a histogram of a column.")))
+    picked = shortlist_tools(tools, Context(messages="Bitte Verteilung zeigen"), 40)
+    assert "zz_histogram" in [t.name for t in picked] and len(picked) == 61  # nothing to rank by: offer every tool
+    assert len(shortlist_tools(tools, Context(messages="Draw a histogram"), 40)) == 40
+    huge = list(_big_catalog(300))
+    assert len(shortlist_tools(huge, Context(messages="Bitte Verteilung zeigen"), 40)) == 40  # over one Choice
+
+
+def test_only_a_sibling_over_the_same_source_takes_a_value_from_a_list() -> None:
+    from jevtools.kinds.base import ResolveContext, SlotResult
+    from jevtools.kinds.listing import _sibling_values
+
+    def ref(source: str) -> dict:
+        return {"type": "string", "x-jev": {"source": source}}
+
+    params = {"dataset": ref("datasets"), "cluster": ref("variables"),
+              "columns": {"type": "array", "items": ref("variables")}}  # fmt: skip
+    tool = {"type": "function", "function": {"name": "summarize", "description": "Summarize columns.",
+            "parameters": {"type": "object", "properties": params}}}  # fmt: skip
+    catalog = Catalog.from_openai([tool])
+    spec = catalog["summarize"]
+    rc = ResolveContext(ctx=Context(messages="summarize sales and profit in the sales dataset"), catalog=catalog)
+
+    def elected(name: str, value: str) -> SlotResult:
+        return SlotResult(path=(name,), kind="ref", stakes="identity", dist={f'"{value}"': 0.9},
+                          values={f'"{value}"': value}, value=value, shape="ok", factor=0.9)  # fmt: skip
+
+    rc.cache["slot_results"] = {("summarize", "dataset"): elected("dataset", "sales"),
+                                ("summarize", "cluster"): elected("cluster", "region")}  # fmt: skip
+    taken = _sibling_values(spec, spec.slot("columns"), rc)
+    assert '"sales"' not in taken  # the dataset "sales" is not the column "sales"
+    assert taken['"region"'] == 1  # the cluster variable is a column
+
+
+def test_a_sibling_takes_one_mention_of_its_value_and_a_second_mention_stays_in_the_list() -> None:
+    from collections import Counter
+
+    from jevtools.kinds.base import SlotResult
+    from jevtools.kinds.listing import _takes_anchor
+
+    def anchor(value: str) -> SlotResult:
+        return SlotResult(path=("x",), kind="ref", stakes="identity", dist={f'"{value}"': 0.9},
+                          values={f'"{value}"': value}, value=value, shape="ok", factor=0.9)  # fmt: skip
+
+    taken = Counter({'"tenure"': 1})  # "regress wage on education and tenure, clustered by tenure"
+    assert not _takes_anchor(anchor("education"), taken)
+    assert _takes_anchor(anchor("tenure"), taken)  # one "tenure" is the cluster variable
+    assert not _takes_anchor(anchor("tenure"), taken)  # the other is a regressor
