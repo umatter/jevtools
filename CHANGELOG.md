@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Security
 
 - Tier inference fails safe: a tool whose name has no verb jevtools knows is `critical` (it was `external`, which
@@ -77,7 +79,7 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - pydantic-ai 2.x is supported (`pydantic-ai-slim>=1.0.13,<3`).
 - The `dev` extra installs `langgraph`, so the GuardedToolNode interrupt tests run in CI.
 - CI uses actions/checkout, actions/upload-artifact and astral-sh/setup-uv v7 (Node 24).
-- The README's install commands pin the `v0.1.0` tag.
+- The README's install commands pin the release tag (`v0.2.0`).
 
 ### Fixed
 
@@ -132,5 +134,6 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/umatter/jevtools/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/umatter/jevtools/releases/tag/v0.1.0

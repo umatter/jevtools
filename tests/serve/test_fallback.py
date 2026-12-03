@@ -570,6 +570,12 @@ def test_a_deeply_nested_tool_schema_with_a_fallback_is_not_a_500() -> None:
            '{"name":"t","parameters":' + params + "}}]}")  # fmt: skip
     c = lenient(upstream)
     response = raw_post(c, raw)
+    try:
+        json.loads(raw)
+    except RecursionError:  # Python 3.11's parser stops at this depth: the body itself is the 400, nothing forwarded
+        assert response.status_code == 400 and response.json()["error"]["code"] == "invalid_json"
+        assert upstream.requests == [] and c.app.state.jevtools.gate.active == 0  # type: ignore[attr-defined]
+        return
     msg = message(response)
     assert msg["x_jev"]["outcome"] == "fallback" and msg["x_jev"]["reason"] == "bad_tool"
     assert len(upstream.requests) == 1 and "tools" not in upstream.body()

@@ -115,8 +115,8 @@ The normative protocol is [docs/SPEC.md](docs/SPEC.md): §3.3 inference, §4 the
 ## Quickstart
 
 ```bash
-pip install "jevtools @ git+https://github.com/umatter/jevtools@v0.1.0"          # or: uv add "jevtools @ git+…"
-pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools@v0.1.0" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
+pip install "jevtools @ git+https://github.com/umatter/jevtools@v0.2.0"          # or: uv add "jevtools @ git+…"
+pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools@v0.2.0" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
 ```
 
 You need Python ≥ 3.10. The only hard dependencies are `pydantic>=2.6` and `httpx>=0.27`, and the package is not
@@ -439,7 +439,7 @@ their usual `messages` and `tools`; the proxy holds the Jev key, the sources and
 cards are keyed by a hash of the conversation prefix, so stateless clients work.
 
 ```bash
-pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.1.0"
+pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.2.0"
 export JEVTOOLS_SERVE_TOKENS="alice:$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787
 curl -s http://127.0.0.1:8787/healthz    # {"status":"ok"}; with a token: …,"backend":"openrouter_decisions",…
