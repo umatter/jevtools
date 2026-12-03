@@ -31,10 +31,13 @@ from jevtools.wire import DecisionResponse
 
 if TYPE_CHECKING:
     from jevtools.decode import Decoded
+    from jevtools.spec.models import ToolSpec
 
 StoreBodies = Literal["full", "hash_only"]
 TOLERANCE = 1e-3
 """Absolute tolerance when comparing recomputed numbers with the (4-decimal) stored ones."""
+CONFIRM_OPTION = "ok"
+"""The option id of a confirm card's one ``confirm`` action (:func:`jevtools.prompts.confirm_card`)."""
 
 
 def _r(x: float | None) -> float | None:
@@ -188,14 +191,22 @@ def composition_doc(comp: Composition | None) -> dict[str, Any] | None:
     return comp.to_doc() if comp is not None else None
 
 
-def outcome_doc(result: PolicyResult) -> dict[str, Any]:
-    """``{value, rule, bottleneck, shape}`` (+ caps and reason when set)."""
+def outcome_doc(
+    result: PolicyResult, unstated: Sequence[str] = (), *, card_rounds: int | None = None
+) -> dict[str, Any]:
+    """``{value, rule, bottleneck, shape}`` (+ caps and reason when set, + ``unstated``: the slots a
+    ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``card_rounds``: the leading
+    rounds that are a check card's, whose ``ok`` a free-text reply confirmed)."""
     doc: dict[str, Any] = {"value": result.outcome.value, "rule": result.rule, "bottleneck": result.bottleneck,
                            "shape": result.shape}  # fmt: skip
     if result.caps:
         doc["caps"] = list(result.caps)
     if result.reason:
         doc["reason"] = result.reason
+    if unstated:
+        doc["unstated"] = list(unstated)
+    if card_rounds is not None:
+        doc["card_rounds"] = card_rounds
     return doc
 
 
@@ -215,8 +226,13 @@ def build_trace(
     flags: Sequence[str] = (),
     resumed_from: str | None = None,
     notes: Sequence[str] = (),
+    unstated: Sequence[str] = (),
+    card_rounds: Sequence[RoundRecord] | None = None,
 ) -> Trace:
-    """Assemble the trace of one decision (``ballot`` is the decode view: the merged same-state rounds)."""
+    """Assemble the trace of one decision (``ballot`` is the decode view: the merged same-state rounds;
+    ``unstated``: the slots of a ``C3.check.unstated`` hold, recorded in the outcome). ``card_rounds``: a free-text
+    reply read as a check card's ``ok`` binds the card's values, which the card's rounds decided, not the reply's;
+    they are recorded before this decision's ``rounds`` and counted in ``outcome["card_rounds"]``."""
     td = decoded.decision if decoded is not None else None
     tool = None
     if decoded is not None and decoded.chosen is not None:
@@ -229,10 +245,11 @@ def build_trace(
         policy={"version": policy.version, "sha256": policy.sha256}, catalog_sha256=catalog.sha256,
         context={"sha256": context.sha256, "sources": context.source_hashes(),
                  "now": context.current_time().isoformat(), "tz": context.timezone_name},
-        ballot_sha256=rounds[0].ballot_sha256 if rounds else None, rounds=list(rounds), tool=tool,
+        ballot_sha256=rounds[0].ballot_sha256 if rounds else None, rounds=[*(card_rounds or ()), *rounds], tool=tool,
         bindings={n: binding_doc(r, ballot) for n, r in td.slots.items()} if td is not None else {},
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
-        composition=composition_doc(comp), flags=list(flags), outcome=outcome_doc(result),
+        composition=composition_doc(comp), flags=list(flags),
+        outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds)),
         call=call.to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
         resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
@@ -294,10 +311,11 @@ def verify(
     ballots = _stored_ballots(trace)
     decoded_check, results = _check_redecode(trace, ballots, catalog, context, policy)
     checks += decoded_check
-    checks.append(_check_values(trace, ballots))
+    card = _card_rounds(trace)
+    checks.append(_check_values(trace, ballots[:card] if card is not None else ballots))
     checks.append(_check_channels(trace, catalog))
     checks.append(_check_composition(trace, policy))
-    checks.append(_check_policy(trace, policy))
+    checks.append(_check_policy(trace, policy, catalog))
     return VerifyReport(checks=checks)
 
 
@@ -347,12 +365,81 @@ def _check_redecode(
     context: Context | None,
     policy: Policy | None,
 ) -> tuple[list[Check], dict[str, SlotResult]]:
+    if "card_rounds" in trace.outcome:
+        return _check_reply_confirmed(trace, ballots, catalog, context, policy)
+    return _redecode_tail(trace, ballots, catalog, context, policy, end=len(trace.rounds))
+
+
+def _card_rounds(trace: Trace) -> int | None:
+    """``outcome["card_rounds"]`` (:func:`build_trace`) when it names leading rounds followed by the reply's."""
+    n = trace.outcome.get("card_rounds")
+    return n if isinstance(n, int) and not isinstance(n, bool) and 0 <= n < len(trace.rounds) else None
+
+
+def _check_reply_confirmed(
+    trace: Trace,
+    ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None],
+    catalog: Catalog | None,
+    context: Context | None,
+    policy: Policy | None,
+) -> tuple[list[Check], dict[str, SlotResult]]:
+    """A free-text reply read as a check card's ``ok`` (``Router._click``): the reply round after the card's rounds
+    must read the reply as the ``ok`` option with ``p ≥ 0.5`` (``confirm_card``'s one confirm action), and the
+    bindings must be the card's: re-decoded from the card's rounds, or, when the card asked nothing
+    (``check(verify=False)``), the proposed arguments bound with ``p = 1``. The values the card held
+    (``C3.check.unstated``) became the user's on the confirmation and are compared like proposed ones."""
+    from jevtools.decode import collect_answers, decode_reply
+
+    n = _card_rounds(trace)
+    if n is None:
+        return [Check(name="redecode", ok=False, detail="card_rounds does not name the card's rounds")], {}
+    if catalog is None:
+        return [Check(name="redecode", ok=None, detail="needs a catalog and stored rounds")], {}
+    reply = ballots[n]
+    if reply is None:
+        return [Check(name="redecode", ok=None, detail="bodies not stored")], {}
+    answers, _ = collect_answers(reply[0], reply[1])
+    choice, p, _ = decode_reply(reply[0], answers)
+    if choice != CONFIRM_OPTION or p < 0.5:
+        detail = f"the reply did not confirm the card: read as {choice!r} (p = {p:.4f})"
+        return [Check(name="redecode", ok=False, detail=detail)], {}
+    if n > 0:
+        return _redecode_tail(trace, ballots, catalog, context, policy, end=n, confirmed=True)
+    call = trace.call or {}
+    arguments = call.get("arguments") or {}
+    problems = []
+    if trace.tool is not None and trace.tool.get("chosen") != call.get("name"):
+        problems.append(f"tool: {trace.tool.get('chosen')} != {call.get('name')}")
+    for name, binding in trace.bindings.items():
+        prov = binding.get("prov") or {}
+        if not (prov.get("proposed") or prov.get("user")) or name not in arguments:
+            problems.append(f"{name}: not a proposed argument")
+            continue
+        if value_key(arguments[name]) != value_key(binding.get("value")):
+            problems.append(f"{name}: value differs")
+        if not math.isclose(1.0, binding.get("p") or 0.0, abs_tol=TOLERANCE):
+            problems.append(f"{name}: p differs")
+    return [Check(name="redecode", ok=not problems, detail="; ".join(problems))], {}
+
+
+def _redecode_tail(
+    trace: Trace,
+    ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None],
+    catalog: Catalog | None,
+    context: Context | None,
+    policy: Policy | None,
+    *,
+    end: int,
+    confirmed: bool = False,
+) -> tuple[list[Check], dict[str, SlotResult]]:
+    """Re-decode the decode tail of ``trace.rounds[:end]`` and compare it with the bindings. ``confirmed``: the
+    rounds are a check card's whose ``ok`` a reply confirmed (no Ballot rebuild: the context is the reply's)."""
     from jevtools.decode import collect_answers, decode_answers
     from jevtools.plan import compile_round, merge_ballots
 
-    if catalog is None or not trace.rounds:
+    if catalog is None or end == 0:
         return [Check(name="redecode", ok=None, detail="needs a catalog and stored rounds")], {}
-    tail = _decode_tail(trace)
+    tail = _decode_tail(trace, end)
     stored = [ballots[i] for i in tail]
     if any(s is None for s in stored):
         return [Check(name="redecode", ok=None, detail="bodies not stored")], {}
@@ -361,7 +448,7 @@ def _check_redecode(
     pools = {}
     ctx = context or _minimal_context(trace, stored[0][0])  # type: ignore[index]
     first_mode = trace.rounds[tail[0]].mode
-    if context is not None and tail[0] == 0 and first_mode in ("turn", "loop"):
+    if context is not None and not confirmed and tail[0] == 0 and first_mode in ("turn", "loop"):
         # only a decision's first round is a plain compile (later ones: re-plans, escalation gates, resumes)
         ballot = stored[0][0]  # type: ignore[index]
         mode: Mode = "loop" if first_mode == "loop" else "turn"
@@ -381,7 +468,8 @@ def _check_redecode(
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
                         else None, mode=merged.mode)  # fmt: skip
     decoded = decode_answers(merged, answers, rc, pools=pools)
-    problems = _compare_decoded(trace, decoded, with_rows=context is not None)
+    proposed = _proposed(trace, merged, answers, confirmed=confirmed)
+    problems = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed)
     checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
     td = decoded.decision
     return checks, (td.slots if td is not None else {})
@@ -399,9 +487,10 @@ def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:
     return "auto" if NO_TOOL in tool_question.sentinels else "required"
 
 
-def _decode_tail(trace: Trace) -> list[int]:
-    """Indices of the rounds decoded together for the final decision (the last round plus merged predecessors)."""
-    tail = [len(trace.rounds) - 1]
+def _decode_tail(trace: Trace, end: int | None = None) -> list[int]:
+    """Indices of the rounds decoded together for the final decision (the last round plus merged predecessors);
+    ``end``: of ``trace.rounds[:end]``."""
+    tail = [(len(trace.rounds) if end is None else end) - 1]
     while tail[0] > 0 and trace.rounds[tail[0]].merged:
         tail.insert(0, tail[0] - 1)
     return tail
@@ -417,9 +506,45 @@ def _minimal_context(trace: Trace, ballot: Ballot) -> Context:
     return Context(messages=str(state.get("request", "")), now=moment, tz=tz)
 
 
-def _compare_decoded(trace: Trace, decoded: Any, *, with_rows: bool) -> list[str]:
+def _proposed(
+    trace: Trace, ballot: Ballot, answers: Mapping[str, Any], *, confirmed: bool = False
+) -> dict[str, tuple[Any, float, bool]]:
+    """What re-decoding expects of each binding ``Router.check`` bound from the proposed call (``prov["proposed"]``)
+    rather than decoded: ``(value, p, verified another value)``. The value is the call's argument; ``p`` is the
+    product of the slot's ``verify`` answers (1 when none was asked). A slot whose own questions were asked (a
+    ``slot`` Choice, not only ``verify`` Nouls) is decoded as usual: a proposed binding is not taken there.
+    ``confirmed``: the card's ``ok`` was confirmed, which made a held proposed value the user's (``prov["user"]``,
+    same value and ``p``)."""
+    from jevtools.wire import NoulAnswer
+
+    call = trace.call or {}
+    arguments = call.get("arguments") or {}
+    out: dict[str, tuple[Any, float, bool]] = {}
+    for name, binding in trace.bindings.items():
+        prov = binding.get("prov") or {}
+        if not (prov.get("proposed") or (confirmed and prov.get("user"))) or name not in arguments:
+            continue
+        asked = [q for q in ballot.questions if q.tool == call.get("name") and q.path == (name,)]
+        if any(q.family != "verify" for q in asked):
+            continue
+        value = arguments[name]
+        parts = {value_key(v) for v in (value if isinstance(value, list) else [value])}
+        p = 1.0
+        other = False
+        for question in asked:
+            answer = answers.get(question.qid)
+            p *= answer.noul if isinstance(answer, NoulAnswer) else 0.0
+            other |= value_key((question.meta.get("candidate") or {}).get("value")) not in parts
+        out[name] = (value, p, other)
+    return out
+
+
+def _compare_decoded(
+    trace: Trace, decoded: Any, *, with_rows: bool, proposed: Mapping[str, tuple[Any, float, bool]] | None = None
+) -> list[str]:
     """Differences between the stored and the re-decoded tool and bindings. Without a context (``with_rows``
-    false) registry attributes are unknown, so late-bound values (placeholders, derivations) are not compared."""
+    false) registry attributes are unknown, so late-bound values (placeholders, derivations) are not compared. A
+    proposed binding (:func:`_proposed`) is compared with the call's argument and its ``verify`` answers instead."""
     problems: list[str] = []
     if trace.tool is not None:
         chosen = decoded.chosen
@@ -432,6 +557,15 @@ def _compare_decoded(trace: Trace, decoded: Any, *, with_rows: bool) -> list[str
         return problems
     for name, binding in trace.bindings.items():
         if binding.get("late") and not with_rows:
+            continue
+        if proposed and name in proposed:
+            value, p, other = proposed[name]
+            if value_key(value) != value_key(binding.get("value")):
+                problems.append(f"{name}: value differs")
+            if not math.isclose(p, binding.get("p") or 0.0, abs_tol=TOLERANCE):
+                problems.append(f"{name}: p differs")
+            if other:
+                problems.append(f"{name}: verified another value")
             continue
         result = td.slots.get(name)
         if result is None:
@@ -465,14 +599,33 @@ def _check_channels(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog is None or trace.call is None:
         return Check(name="channels", ok=None, detail="needs a catalog and a call")
     tool = catalog.get(trace.call["name"])
+    held = _held(trace.outcome)
     problems = []
+    for name, channel in _violations(trace, tool).items():
+        if not (name in held and channel == "generated"):  # a C3 card holds the proposer's numbers, shown
+            problems.append(f"{name}: channel {channel} not allowed")
+    return Check(name="channels", ok=not problems, detail="; ".join(problems))
+
+
+def _violations(trace: Trace, tool: ToolSpec) -> dict[str, str]:
+    """Bound slots whose channel is outside the slot's allow-list (I2), with that channel."""
+    out: dict[str, str] = {}
     for name, binding in trace.bindings.items():
         channel = binding.get("channel")
         if channel is None or binding.get("value") is None or (binding.get("prov") or {}).get("default"):
             continue
         if channel not in {c.value for c in tool.slot(name).channels}:
-            problems.append(f"{name}: channel {channel} not allowed")
-    return Check(name="channels", ok=not problems, detail="; ".join(problems))
+            out[name] = channel
+    return out
+
+
+def _held(outcome: Mapping[str, Any]) -> list[str]:
+    """The slots a stored ``C3.check.unstated`` card holds (``outcome["unstated"]``); empty for any other outcome."""
+    from jevtools.router import RULE_CHECK_UNSTATED
+
+    if outcome.get("rule") != RULE_CHECK_UNSTATED or outcome.get("value") != Outcome.CONFIRM.value:
+        return []
+    return [str(name) for name in outcome.get("unstated") or []]
 
 
 def _check_composition(trace: Trace, policy: Policy | None) -> Check:
@@ -491,7 +644,7 @@ def _check_composition(trace: Trace, policy: Policy | None) -> Check:
     return Check(name="composition", ok=not problems, detail=", ".join(f"{p} differs" for p in problems))
 
 
-def _check_policy(trace: Trace, policy: Policy | None) -> Check:
+def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None = None) -> Check:
     policy = policy or Policy()
     if trace.policy_input is None:
         return Check(name="policy", ok=None, detail="no policy input recorded")
@@ -502,9 +655,55 @@ def _check_policy(trace: Trace, policy: Policy | None) -> Check:
     same = result.rule == trace.outcome.get("rule") and result.outcome.value == trace.outcome.get("value")
     if not same and result.outcome is Outcome.EXECUTE and _test_double_capped(trace.outcome, inp):
         return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: test-double backend")
-    detail = "" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
+    if not same and result.outcome is Outcome.EXECUTE and _check_reply_capped(trace.outcome, inp):
+        return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: a reply to a check card")
+    if not same and _held(trace.outcome):
+        return _check_hold(trace, inp, result, policy, catalog)
+    detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
+
+
+def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy, catalog: Catalog | None) -> Check:
+    """Replay ``Router._hold_unstated``: the held slots carry the proposer's numbers (``generated``); when they are
+    the only channel violations (I2, checked with the ``catalog``), the policy is evaluated without that violation,
+    and an execute or a confirm is held at the ``C3`` confirm with the caps, bottleneck and reason it records.
+    Anything else (an ``authorized`` doubt, another slot's violation, a different hold) fails."""
+    held = _held(trace.outcome)
+    states = {slot.name: slot for slot in inp.slots}
+    if any(name not in states or states[name].channel != "generated" for name in held):
+        return Check(name="policy", ok=False, detail=f"C3 hold of {held}: not the proposer's numbers")
+    unchecked = False
+    if result.outcome is Outcome.REFUSE and result.reason == "channel_violation":
+        if catalog is not None and trace.call is not None:
+            violating = set(_violations(trace, catalog.get(trace.call["name"])))
+            if not violating <= set(held):
+                detail = f"channel violations outside the hold: {sorted(violating)}"
+                return Check(name="policy", ok=False, detail=detail)
+        else:
+            unchecked = True
+        slots = [s.model_copy(update={"flags": [f for f in s.flags if f != "channel_violation"]}) for s in inp.slots]
+        flags = [f for f in inp.flags if f != "channel_violation"]
+        result = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), policy)
+    outcome = trace.outcome
+    same = (result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM) and outcome.get("caps") == [*result.caps, "unstated"]
+            and outcome.get("bottleneck") == held[0] and outcome.get("reason") == "unstated")  # fmt: skip
+    if not same:
+        return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} is not held as recorded")
+    if unchecked:
+        return Check(name="policy", ok=None, detail="C3 hold: the catalog is needed to check its channel violations")
+    return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: numbers only the proposer states")
+
+
+def _check_reply_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:
+    """The stored outcome is the Router's cap of an execute after a free-text reply to a check card that did not
+    confirm it (``P9.<tier>.capped``, cap ``check_reply``)."""
+    from jevtools.router import CHECK_REPLY_CAP
+
+    tier = inp.tier or Tier.EXTERNAL
+    return (outcome.get("value") == Outcome.CONFIRM.value and not inp.confirmed
+            and outcome.get("rule") == tier_rule(tier, "capped")
+            and CHECK_REPLY_CAP in (outcome.get("caps") or []))  # fmt: skip
 
 
 def _test_double_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:

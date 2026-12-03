@@ -64,7 +64,7 @@ from jevtools.decode import (
     with_tool,
 )
 from jevtools.errors import PendingScopeError
-from jevtools.extract.base import SourceText, trusted_leaf
+from jevtools.extract.base import Mention, Mentions, SourceText, run_extractors, trusted_leaf
 from jevtools.extract.locales import get_locale
 from jevtools.extract.numbers import decimal_str
 from jevtools.extract.numbers import extract as extract_numbers
@@ -225,6 +225,16 @@ class _Session:
     unstated: tuple[str, ...] = ()
     """Slots of a checked write-side call holding a number only the proposer states (``C3.check.unstated``):
     confirming the card makes their values the user's."""
+    checked: bool = False
+    """The decision checks a call another component proposed (:meth:`Router.check`), or follows a reply to such a
+    decision's card: its card records it (``pending.state["checked"]``)."""
+    check_reply: bool = False
+    """A free-text reply to a check card: only the card's own call, confirmed, may execute (:meth:`Router._build`
+    shows anything else as a new card), and numbers read inside codes are not offered (:func:`_stated_mentions`)."""
+    card_rounds: list[RoundRecord] | None = None
+    """A free-text reply read as a check card's ``ok``: the card's rounds, which decided the bindings it bound (the
+    reply's rounds only read the reply). The trace records them before the reply's, so ``jt.verify`` re-decodes the
+    bindings from them; they are not this decision's rounds (``Decision.rounds``, ids, usage)."""
 
     @property
     def in_loop(self) -> bool:
@@ -281,7 +291,8 @@ class Router:
     ``test_double_cap=True`` (what ``jevtools serve`` sets unless ``dev``) shows a call the policy would execute as a
     confirm card instead (rule ``P9.<tier>.test_double``, cap ``test_double``) when the backend is an offline test
     double (:func:`~jevtools.backends.base.is_test_double`) and the tool is not read-tier; the user's click still
-    executes it. Off by default, so examples and tests on the simulator or a script keep executing.
+    executes it. ``Router.check(verify=False)`` asks the backend nothing, so it is not capped. Off by default, so
+    examples and tests on the simulator or a script keep executing.
     """
 
     def __init__(
@@ -437,6 +448,7 @@ class Router:
 
     def _check_flow(self, s: _Session, proposed: ProposedCall, *, verify: bool = True) -> Flow:
         tool = self.catalog.get(proposed.name)
+        s.checked = True
         plan = self._compile(s, tool_choice=s.tool_choice, extra_candidates=self._drafted(proposed))
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
@@ -652,8 +664,9 @@ class Router:
         reply_options: Sequence[Mapping[str, str]] | None = None,
         extra: Mapping[PoolKey, Sequence[Candidate]] | None = None,
         tool_choice: ToolChoice | None = None,
+        card: _Live | None = None,
     ) -> Flow:
-        """Plan → ask → decode → policy loop → finish."""
+        """Plan → ask → decode → policy loop → finish. ``card``: the live check card a free-text reply answers."""
         choice = s.tool_choice if tool_choice is None else tool_choice
         if choice == "none":
             result = PolicyResult(outcome=Outcome.ABSTAIN, rule=RULE_NO_TOOL, reason="tool_choice_none")
@@ -663,6 +676,10 @@ class Router:
         )
         state = yield from self._round(s, plan)
         if pending is not None and state.decoded is not None:
+            confirm = _confirming(state, pending) if card is not None else None
+            if card is not None and confirm is not None:
+                # the reply confirms the check card: bind the values it showed, as the click would (never re-decided)
+                return (yield from self._click(pending, card, confirm, s.ctx, reply=s))
             self._apply_reply(s, state, pending)
         state, result, inp = yield from self._policy_loop(s, state)
         if result.outcome is Outcome.ESCALATE and self.escalator is not None and not s.escalated:
@@ -670,6 +687,8 @@ class Router:
         return (yield from self._finish(s, state, result, inp, delayed=s.resumed_from is not None))
 
     def _compile(self, s: _Session, **kw: Any) -> RoundPlan:
+        if s.check_reply and kw.get("mentions") is None:
+            kw["mentions"] = _stated_mentions(s.ctx, self.catalog)
         return compile_round(self.catalog, s.ctx, self.policy, mode=s.mode, limits=self.round_limits(),
                              has_filler=self.filler is not None, round=len(s.rounds) + 1, **kw)  # fmt: skip
 
@@ -1093,11 +1112,13 @@ class Router:
             selection = parse_short_reply(reply, handle.state.get("options", []))
         self._log_card(handle, selection)
         loop = bool(handle.state.get("loop"))
+        checked = bool(handle.state.get("checked")) or (live is not None and live.session.checked)
         tool = handle.state.get("tool")
         unknown = bool(tool) and str(tool) not in self.catalog  # resumed on a router serving another tool list
         if handle.expired() or unknown or (selection is not None and live is None):
             s = _Session(ctx=ctx if reply is None else _with_reply(ctx, handle, reply), mode="loop" if loop else "turn",
-                         tool_choice="auto", resumed_from=handle.pending_id)  # fmt: skip
+                         tool_choice="auto", resumed_from=handle.pending_id, checked=checked,
+                         check_reply=checked)  # fmt: skip
             s.notes.append(f"pending tool {tool!r} is not in the tool list: recompiled" if unknown
                            else "pending expired or not in memory: recompiled")  # fmt: skip
             return (yield from self._flow(s))
@@ -1107,20 +1128,30 @@ class Router:
         if reply is None:
             raise ValueError("resume() needs a selection or a reply")
         s = _Session(ctx=_with_reply(ctx, handle, reply), mode="resume", tool_choice="auto",
-                     resumed_from=handle.pending_id, loop=loop)  # fmt: skip
+                     resumed_from=handle.pending_id, loop=loop, checked=checked, check_reply=checked)  # fmt: skip
         extra = self._reply_candidates(handle, reply)
         for key, carried in (_carried_candidates(live) if live is not None else {}).items():
             extra[key] = [*extra.get(key, []), *carried]
-        return (yield from self._flow(s, pending=handle, extra=extra))
+        return (yield from self._flow(s, pending=handle, extra=extra, card=live if checked else None))
 
-    def _click(self, handle: Pending, live: _Live, selection: str, ctx: Context) -> Flow:
-        """A click: no Jev call; the clicked value is bound with ``p = 1`` (channel ``user``)."""
+    def _click(
+        self, handle: Pending, live: _Live, selection: str, ctx: Context, *, reply: _Session | None = None
+    ) -> Flow:
+        """A click: no Jev call; the clicked value is bound with ``p = 1`` (channel ``user``). ``reply``: the resume
+        round that read a free-text reply to a check card as this option, the same binding; its rounds stay on the
+        record, and the confirmation counts as the backend's reading of the reply, not as a click."""
         try:
             action = handle.options[selection]
         except KeyError:
             raise ValueError(f"{selection!r} is not an option of {handle.pending_id}") from None
         s = replace(live.session, ctx=ctx, rounds=[], usage=_Usage(), notes=[], resumed_from=handle.pending_id,
-                    bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False)  # fmt: skip
+                    bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False,
+                    card_rounds=None)  # fmt: skip
+        if reply is not None:
+            # live.state was decided by the card's rounds (a card that itself followed a reply: by that card's)
+            card = live.session.card_rounds if live.session.card_rounds is not None else live.session.rounds
+            s = replace(s, rounds=reply.rounds, usage=reply.usage, check_reply=True, card_rounds=list(card),
+                        notes=[*reply.notes, f"reply read as {selection!r}: the card's values bound"])  # fmt: skip
         state = replace(live.state, decoded=live.state.decoded)
         if action.action == "cancel":
             result = PolicyResult(outcome=Outcome.ABSTAIN, rule=RULE_NO_TOOL, reason="cancelled")
@@ -1137,6 +1168,7 @@ class Router:
         complete_call = False
         if action.action == "confirm":
             s.confirmed_call = _call_key(handle.call) if handle.call is not None else None
+            s.confirmed_by_reply = reply is not None
             # the card showed the proposer's numbers (C3.check.unstated): the user's ok makes those values the user's
             td0 = state.decoded.decision if state.decoded is not None else None
             for name in s.unstated:
@@ -1267,8 +1299,9 @@ class Router:
         if result.outcome is Outcome.EXECUTE and td is not None and delayed and not s.replanned:
             problems = self.revalidate(td, s.ctx)
             if problems:
+                # a re-plan after a check card's confirmation shows what it elects: the user confirmed another call
                 fresh = _Session(ctx=s.ctx, mode=s.mode, tool_choice=s.tool_choice, resumed_from=s.resumed_from,
-                                 replanned=True, loop=s.loop)  # fmt: skip
+                                 replanned=True, loop=s.loop, checked=s.checked, check_reply=s.checked)  # fmt: skip
                 fresh.notes += [f"TOCTOU: {p}" for p in problems] + ["re-planned"]
                 return (yield from self._flow(fresh))
         if result.outcome is Outcome.ABSTAIN and content is None and self.text_llm is not None:
@@ -1300,8 +1333,13 @@ class Router:
         # on a test double, only a click confirms (its reading of a free-text reply is not the user's).
         confirmed = inp is not None and inp.confirmed
         clicked = confirmed and not s.confirmed_by_reply
-        if result.outcome is Outcome.EXECUTE and not clicked and self._test_double_capped(inp):
-            tier = (inp.tier if inp is not None else None) or Tier.EXTERNAL  # unknown tier: as P9, the safer side
+        # the tool's own tier names the rule (an unknown tier: as P9, the safer side)
+        tier = (inp.tier if inp is not None else None) or (td.tool.tier if td is not None else Tier.EXTERNAL)
+        if result.outcome is Outcome.EXECUTE and s.check_reply and not confirmed:
+            # a reply to a check card that did not confirm it: what the round elected is shown before it runs
+            result = result.model_copy(update={"outcome": Outcome.CONFIRM, "rule": tier_rule(tier, "capped"),
+                                               "caps": [*result.caps, CHECK_REPLY_CAP], "ask": "confirm"})  # fmt: skip
+        if result.outcome is Outcome.EXECUTE and not clicked and self._test_double_capped(inp, tier):
             result = result.model_copy(update={"outcome": Outcome.CONFIRM, "rule": tier_rule(tier, TEST_DOUBLE_BAND),
                                                "caps": [*result.caps, TEST_DOUBLE_BAND], "ask": "confirm"})  # fmt: skip
         if result.outcome is Outcome.EXECUTE and not confirmed and _sampled(ids.decision_id, self.policy.shadow_share):
@@ -1325,11 +1363,13 @@ class Router:
                 self._cards[pending.pending_id] = decision
         return decision
 
-    def _test_double_capped(self, inp: PolicyInput | None) -> bool:
-        """``test_double_cap`` is on, the backend is a test double and the call is not read-tier."""
-        if not self.test_double_cap or not is_test_double(self.backend):
+    def _test_double_capped(self, inp: PolicyInput | None, tier: Tier) -> bool:
+        """``test_double_cap`` is on, the backend is a test double, it decided something (a policy input: not
+        ``Router.check(verify=False)``, which asks nothing and executes on its grounding alone, whatever the backend)
+        and the call is not read-tier (``tier``: the tool's own)."""
+        if not self.test_double_cap or not is_test_double(self.backend) or inp is None:
             return False
-        return inp is None or inp.tier is not Tier.READ
+        return tier is not Tier.READ
 
     def _ids(self, s: _Session) -> DecisionIds:
         parts = [self.policy.sha256, s.ctx.sha256, s.resumed_from or ""]
@@ -1480,7 +1520,7 @@ class Router:
             state={"messages": [t.model_dump(mode="json") for t in s.ctx.messages], "tool": tool,
                    "prompt_text": prompt.text, "options": [o.model_dump() for o in prompt.options],
                    "open_slot": result.bottleneck if opened else None, "rule": result.rule,
-                   **({"loop": True} if s.in_loop else {})},
+                   **({"loop": True} if s.in_loop else {}), **({"checked": True} if s.checked else {})},
         )  # fmt: skip
 
     # -- trace --------------------------------------------------------------------------------------------------
@@ -1500,6 +1540,7 @@ class Router:
             decoded=state.decoded if state is not None else None, ballot=state.ballot if state is not None else None,
             comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
             state.decoded is not None else None, inp), resumed_from=s.resumed_from, notes=s.notes,
+            unstated=s.unstated if result.rule == RULE_CHECK_UNSTATED else (), card_rounds=s.card_rounds,
         )  # fmt: skip
 
 
@@ -1540,6 +1581,31 @@ def _with_slot_questions(
     kept = [q for q in ballot.questions if not (q.tool == tool and q.path == path)]
     merged = [*kept, *questions]
     return Ballot.model_validate({**ballot.model_dump(), "questions": merged, "calls": [[q.qid for q in merged]]})
+
+
+def _confirming(state: _State, pending: Pending) -> str | None:
+    """The option id of ``pending``'s confirm option when the resume round read the reply as it (``p ≥ 0.5``, as
+    :meth:`Router._apply_reply` takes a reply); else ``None``."""
+    choice, p, _ = decode_reply(state.ballot, state.answers)
+    action = pending.options.get(choice) if choice is not None else None
+    return choice if action is not None and action.action == "confirm" and p >= 0.5 else None
+
+
+def _stated_mentions(ctx: Context, catalog: Catalog) -> Mentions:
+    """The round's mentions without the numbers the extractor read inside a code, a time, an ordinal or a date
+    (:func:`_standalone`): the ``4`` of ``4WQ150`` in the user's turn, in the card's own text and in a lookup's
+    ``"reservations": ["4WQ150"]``. Offered on a check card's resume round, such a number was elected as the user's
+    or the lookup's (the reviewers' repro executed ``total_baggages = 4`` after a plain ``yes``)."""
+    mentions = run_extractors(ctx, catalog)
+
+    def misread(m: Mention) -> bool:
+        source = mentions.texts.get(m.source_ref)
+        return (m.kind == "number" and m.extractor.startswith("numbers/") and source is not None
+                and not _standalone(source.text, m.span))  # fmt: skip
+
+    kept = Mentions([m for m in mentions if not misread(m)], mentions.texts.values(), mentions.locale)
+    kept.failures = mentions.failures
+    return kept
 
 
 def _carried_candidates(live: _Live) -> dict[PoolKey, list[Candidate]]:
@@ -1817,17 +1883,19 @@ def _grounded_leaf(key: str, leaf: Any, sources: _Sources, slot: str = "") -> Ch
     structured fields), ``generated`` (a quantity or a small count that neither states: the proposer's own number,
     which :meth:`Router.check` never executes a write-side call on) or ``None`` (not grounded: a string, an id or a
     longer number that appears nowhere). A number is looked up among the numbers only, never as text: the digits of
-    an id (``mia_li_3668``) do not state the number 3668. ``slot`` names a top-level scalar's field (a count stated
-    with a determiner, ``no bags``, grounds a field named after the counted word)."""
+    an id (``mia_li_3668``) do not state the number 3668. ``slot`` names a top-level scalar's field (``key`` is then
+    empty): a count stated with a determiner, ``no bags``, grounds a field named after the counted word, and a
+    top-level ``amount`` of any size is a quantity like a nested ``payment.amount``."""
     if leaf is None or isinstance(leaf, bool):
         return Channel.USER
     number = _number_key(leaf)
     if number is not None:
-        if number in sources.user_numbers or _counted(number, key or slot, sources):
+        field_name = key or slot
+        if number in sources.user_numbers or _counted(number, field_name, sources):
             return Channel.USER
         if number in sources.trusted_numbers:
             return Channel.REGISTRY
-        if isinstance(leaf, (int, float)) and (_quantity_key(key) or len(str(abs(int(leaf)))) < 4):
+        if isinstance(leaf, (int, float)) and (_quantity_key(field_name) or len(str(abs(int(leaf)))) < 4):
             return Channel.GENERATED  # a quantity or a small count nobody stated: the proposer computed it
         return None  # a longer number nobody stated (an id, a card number)
     raw = str(leaf)
@@ -1887,6 +1955,9 @@ RULE_CHECK_GROUNDED = "C2.check.grounded"
 RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
+CHECK_REPLY_CAP = "check_reply"
+"""Cap of a would-be execute after a free-text reply to a check card that did not confirm the card's call: shown as a
+new card (``P9.<tier>.capped``) rather than run, since the card showed another call."""
 
 
 def _sampled(decision_id: str, share: float) -> bool:
