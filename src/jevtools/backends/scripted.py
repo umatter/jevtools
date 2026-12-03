@@ -46,6 +46,9 @@ class ScriptedBackend:
     silently confident guess. Every request is kept in :attr:`requests`.
     """
 
+    test_double: bool = True
+    """Scripted answers are never Jev's (:func:`jevtools.backends.base.is_test_double`)."""
+
     def __init__(
         self, script: Script | None = None, *, p_top: float = 0.92, model: str = "scripted", name: str = "scripted"
     ) -> None:

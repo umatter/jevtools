@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from jevtools.backends.base import Backend
+from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError, JevProtocolError, JevValidationError
 from jevtools.ballot import Ballot, BallotOption, BallotQuestion
 from jevtools.budget import TokenEstimator
@@ -86,6 +86,7 @@ from jevtools.policy import (
     RULE_NO_TOOL,
     RULE_NOT_SPECULATED,
     RULE_SLOT_SHAPE,
+    TEST_DOUBLE_BAND,
     Action,
     Outcome,
     Policy,
@@ -94,6 +95,7 @@ from jevtools.policy import (
     Tier,
     bottleneck_shape,
     evaluate,
+    tier_rule,
 )
 from jevtools.prompts import (
     Actions,
@@ -208,6 +210,9 @@ class _Session:
     confirmed_call: tuple[str, str] | None = None
     """The call the user confirmed (``ok``, or a complete-call option): ``(tool, canonical arguments digest)``. It
     confirms only a decoded call equal to it (§3.8.5: the option showed the whole resulting call)."""
+    confirmed_by_reply: bool = False
+    """``confirmed_call`` came from the backend's reading of a free-text reply (the ``reply`` Choice), not from a
+    click: under ``test_double_cap`` a test double's reading is not the user's confirmation."""
     bindings: dict[str, tuple[Any, float, str | None]] = field(default_factory=dict)
     """User bindings (clicks, reply picks, passthrough) applied after every decode: slot → (value, p, label)."""
     tool_pick: tuple[str, float] | None = None
@@ -272,6 +277,11 @@ class Router:
     against ``context``'s sources). ``revalidate`` replaces the default TOCTOU check; ``calibrators`` map a tier to
     a fitted :class:`~jevtools.confidence.IsotonicCalibrator`. Without ``limits``, the limits ``jevtools probe``
     cached for this backend and model are used (:func:`~jevtools.validate.cached_limits`), else the defaults.
+
+    ``test_double_cap=True`` (what ``jevtools serve`` sets unless ``dev``) shows a call the policy would execute as a
+    confirm card instead (rule ``P9.<tier>.test_double``, cap ``test_double``) when the backend is an offline test
+    double (:func:`~jevtools.backends.base.is_test_double`) and the tool is not read-tier; the user's click still
+    executes it. Off by default, so examples and tests on the simulator or a script keep executing.
     """
 
     def __init__(
@@ -291,6 +301,7 @@ class Router:
         revalidate: Revalidator | None = None,
         store_bodies: StoreBodies = "full",
         feedback: FeedbackLog | None = None,
+        test_double_cap: bool = False,
     ) -> None:
         self.context = context or Context()
         sources = list(self.context.sources.values())
@@ -307,6 +318,7 @@ class Router:
         self.revalidate = revalidate or self.default_revalidate
         self.store_bodies = store_bodies
         self.feedback = feedback
+        self.test_double_cap = test_double_cap
         self.pendings: dict[str, Pending] = {}
         self._live: dict[str, _Live] = {}
         self._cards: dict[str, Decision] = {}
@@ -1095,7 +1107,7 @@ class Router:
         except KeyError:
             raise ValueError(f"{selection!r} is not an option of {handle.pending_id}") from None
         s = replace(live.session, ctx=ctx, rounds=[], usage=_Usage(), notes=[], resumed_from=handle.pending_id,
-                    bindings=dict(live.session.bindings), confirmed_call=None)  # fmt: skip
+                    bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False)  # fmt: skip
         state = replace(live.state, decoded=live.state.decoded)
         if action.action == "cancel":
             result = PolicyResult(outcome=Outcome.ABSTAIN, rule=RULE_NO_TOOL, reason="cancelled")
@@ -1173,6 +1185,7 @@ class Router:
                 s.bindings[action.slot] = (action.value, p, action.label)
             elif action.action == "confirm" and pending.call is not None:
                 s.confirmed_call = _call_key(pending.call)  # confirms the card's call only (re-checked per decode)
+                s.confirmed_by_reply = True
             elif action.action == "tool" and action.tool:
                 s.tool_pick = (action.tool, p)
         rc = replace(state.plan.rc, questions=state.ballot.by_qid)
@@ -1270,7 +1283,14 @@ class Router:
             call = ToolCall.build(proposed.name, jsonable(proposed.arguments), trace_id=ids.trace_id)
         if result.outcome is Outcome.EXECUTE and (td is None or not td.complete):
             result = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})  # defensive: never guess
-        confirmed = s.confirmed_call is not None or (inp is not None and inp.confirmed)
+        # Only the decoded call the user confirmed counts (``inp.confirmed``), never a confirmation of another call;
+        # on a test double, only a click confirms (its reading of a free-text reply is not the user's).
+        confirmed = inp is not None and inp.confirmed
+        clicked = confirmed and not s.confirmed_by_reply
+        if result.outcome is Outcome.EXECUTE and not clicked and self._test_double_capped(inp):
+            tier = (inp.tier if inp is not None else None) or Tier.EXTERNAL  # unknown tier: as P9, the safer side
+            result = result.model_copy(update={"outcome": Outcome.CONFIRM, "rule": tier_rule(tier, TEST_DOUBLE_BAND),
+                                               "caps": [*result.caps, TEST_DOUBLE_BAND], "ask": "confirm"})  # fmt: skip
         if result.outcome is Outcome.EXECUTE and not confirmed and _sampled(ids.decision_id, self.policy.shadow_share):
             result = result.model_copy(update={"outcome": Outcome.CONFIRM, "caps": [*result.caps, "shadow"],
                                                "ask": "confirm"})  # as policy shadow mode does it  # fmt: skip
@@ -1291,6 +1311,12 @@ class Router:
             if self.feedback is not None and result.outcome is Outcome.CONFIRM and call is not None:
                 self._cards[pending.pending_id] = decision
         return decision
+
+    def _test_double_capped(self, inp: PolicyInput | None) -> bool:
+        """``test_double_cap`` is on, the backend is a test double and the call is not read-tier."""
+        if not self.test_double_cap or not is_test_double(self.backend):
+            return False
+        return inp is None or inp.tier is not Tier.READ
 
     def _ids(self, s: _Session) -> DecisionIds:
         parts = [self.policy.sha256, s.ctx.sha256, s.resumed_from or ""]

@@ -27,11 +27,17 @@ GET  /healthz
   answer that does not decode → 502 ``jev_protocol_error``; 5xx/timeout → 503 ``jev_unavailable``. A tool call is
   never produced on an error path.
 - ``stream: true`` is answered as server-sent events: one chunk with the whole message, one with the finish reason.
+- **Test-double backends**: every answer's ``x_jev`` names the ``backend`` and says whether it is an offline
+  ``test_double`` (the LexicalSimulator, a ScriptedBackend). Unless ``dev`` (config ``dev = true`` or
+  ``jevtools serve --dev``), a test double never executes a non-read call: the router shows it as a confirm card
+  (rule ``P9.<tier>.test_double``), and only the user's click (an option, or a short reply naming one) executes
+  the call shown on it; free text the test double reads as a confirmation brings back a card.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from collections import OrderedDict
@@ -57,7 +63,7 @@ from jevtools.adapters.openai import (
     error_response,
 )
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn
-from jevtools.backends.base import Backend
+from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
@@ -91,6 +97,7 @@ class CapturingBackend:
         self.inner = inner
         self.model = inner.model
         self.name = inner.name
+        self.test_double = is_test_double(inner)
 
     @staticmethod
     def _record(exc: BackendError) -> None:
@@ -124,7 +131,8 @@ def _error_json(err: ErrorResponse) -> JSONResponse:
 
 class ServeState:
     """Everything the proxy holds: configuration, backend, policy, LLM endpoints, the pending store and the base
-    routers (one per distinct set of per-request sources; tool sets are derived from them)."""
+    routers (one per distinct set of per-request sources; tool sets are derived from them). ``dev`` replaces the
+    configuration's (``None``: keep it)."""
 
     def __init__(
         self,
@@ -138,8 +146,10 @@ class ServeState:
         filler: Filler | None = None,
         escalator: Escalator | None = None,
         fallback_transport: httpx.AsyncBaseTransport | None = None,
+        dev: bool | None = None,
     ) -> None:
         self.config = config
+        self.dev = config.dev if dev is None else dev
         self.backend = CapturingBackend(backend if backend is not None else config.build_backend())
         self.policy = policy if policy is not None else config.build_policy()
         self.store: PendingStore = store if store is not None else InMemoryPendingStore(
@@ -168,12 +178,17 @@ class ServeState:
         sources = [s for s in self.sources if s.name not in names] + added
         router = Router([], backend=self.backend, policy=self.policy, context=self.config.build_context(sources),
                         filler=self.filler, escalator=self.escalator, text_llm=self.text_llm,
-                        calibrators=self.calibrators, feedback=self.feedback)  # fmt: skip
+                        calibrators=self.calibrators, feedback=self.feedback,
+                        test_double_cap=not self.dev)  # fmt: skip
         with self._lock:
             router = self._routers.setdefault(key, router)
             while len(self._routers) > max(1, self.config.max_routers):
                 self._routers.popitem(last=False)
         return router
+
+    def backend_fields(self) -> dict[str, Any]:
+        """``{backend, test_double}``: added to the ``x_jev`` of every answer jevtools produced."""
+        return {"backend": self.backend.name, "test_double": self.backend.test_double}
 
     # -- degradation --------------------------------------------------------------------------------------------
 
@@ -323,7 +338,10 @@ async def chat_completions(request: Request) -> Response:
             return await _degrade(state, body, failure, reason=_reason(decision), stream=stream)
         if failure is not None:
             return _error_json(failure)
-    return _respond(chat_completion(decision, model=str(body.get("model") or state.config.model_name)), stream=stream)
+    doc = chat_completion(decision, model=str(body.get("model") or state.config.model_name))
+    for choice in doc.get("choices") or []:
+        choice["message"].setdefault("x_jev", {}).update(state.backend_fields())
+    return _respond(doc, stream=stream)
 
 
 def _bad_input(router: Router, body: Mapping[str, Any]) -> ErrorResponse | None:
@@ -360,7 +378,8 @@ async def healthz(request: Request) -> Response:
     """``GET /healthz``: liveness plus what answers (backend, model, policy)."""
     state = _state(request)
     return JSONResponse({"status": "ok", "version": __version__, "spec": SPEC_VERSION, "backend": state.backend.name,
-                         "model": state.backend.model, "policy": state.policy.version,
+                         "model": state.backend.model, "test_double": state.backend.test_double, "dev": state.dev,
+                         "policy": state.policy.version,
                          "fallback": state.config.fallback_llm is not None})  # fmt: skip
 
 
@@ -375,12 +394,13 @@ def create_app(
     filler: Filler | None = None,
     escalator: Escalator | None = None,
     fallback_transport: httpx.AsyncBaseTransport | None = None,
+    dev: bool | None = None,
 ) -> Starlette:
     """The proxy as a Starlette ASGI app.
 
     ``config`` is a :class:`ServeConfig`, a path to ``jevtools.toml`` or a mapping; keyword arguments replace what
     the configuration would build (tests pass a ``ScriptedBackend``; ``fallback_transport`` replaces the network of
-    ``fallback_llm`` calls, e.g. an ``httpx.MockTransport``).
+    ``fallback_llm`` calls, e.g. an ``httpx.MockTransport``; ``dev`` the configuration's ``dev``).
     """
     if config is None:
         cfg = ServeConfig()
@@ -397,7 +417,7 @@ def create_app(
     ])  # fmt: skip
     app.state.jevtools = ServeState(cfg, backend=backend, policy=policy, store=store, calibrators=calibrators,
                                     text_llm=text_llm, filler=filler, escalator=escalator,
-                                    fallback_transport=fallback_transport)  # fmt: skip
+                                    fallback_transport=fallback_transport, dev=dev)  # fmt: skip
     return app
 
 
@@ -405,15 +425,24 @@ def run(
     config: ServeConfig | str | os.PathLike[str] | Mapping[str, Any] | None = None,
     host: str = "127.0.0.1",
     port: int = 8787,
+    dev: bool | None = None,
     **uvicorn_options: Any,
 ) -> None:
-    """Serve the proxy with uvicorn (what ``jevtools serve --config … --host … --port …`` calls); ``config`` is
-    what :func:`create_app` takes (a ``jevtools.toml`` path, a :class:`ServeConfig`, a mapping or ``None``)."""
+    """Serve the proxy with uvicorn (what ``jevtools serve --config … --host … --port … [--dev]`` calls); ``config``
+    is what :func:`create_app` takes (a ``jevtools.toml`` path, a :class:`ServeConfig`, a mapping or ``None``);
+    ``dev`` replaces the configuration's."""
     try:
         import uvicorn
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError("jevtools serve needs the `serve` extra: pip install 'jevtools[serve]'") from exc
-    uvicorn.run(create_app(config), host=host, port=port, **uvicorn_options)
+    app = create_app(config, dev=dev)
+    state: ServeState = app.state.jevtools
+    if state.backend.test_double:
+        logging.getLogger("jevtools.serve").warning(
+            "jevtools serve: the backend %r is an offline test double, not Jev; %s", state.backend.name,
+            "dev mode: it may execute non-read calls" if state.dev else "non-read calls are capped at confirm "
+            "(rule P9.<tier>.test_double; set dev = true or pass --dev to lift this)")  # fmt: skip
+    uvicorn.run(app, host=host, port=port, **uvicorn_options)
 
 
 __all__ = [

@@ -14,7 +14,8 @@ Two conversations:
    ``role: tool`` message → the proxy sees the observation and stops (``x_jev.outcome == "done"``).
 
 Per-request context goes in ``extra_body={"jevtools": {...}}`` (here: a fixed clock). Without a Jev key the example
-config falls back to the offline LexicalSimulator, whose answers are never evidence about Jev.
+config fails at startup; ``JEVTOOLS_BACKEND=simulator`` starts it on the offline LexicalSimulator, whose answers are
+never evidence about Jev (``x_jev.test_double`` is then true, and non-read calls come back as confirm cards).
 """
 
 from __future__ import annotations

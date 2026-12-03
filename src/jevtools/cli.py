@@ -7,7 +7,7 @@
     jevtools verify <trace.json> [--catalog catalog.json] [--sidecar …] [--sources …] [--context ctx.json]
                                  [--policy policy.toml]
     jevtools probe [--backend auto] [--allow-offline] [--path limits.json] [--no-write] [--no-smoke]
-    jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787]
+    jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev]
     jevtools eval <dataset.jsonl> [--backend auto] [--allow-offline] [--policy …] [--calibrators …] [--replays N]
                                   [--out report.json] [--no-traces]
     jevtools tune <report.json> [--out DIR] [--policy base.toml] [--alpha write=0.01 …] [--method cp|crc]
@@ -684,7 +684,8 @@ def _cmd_serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"jevtools serve: needs the serve extra ({exc}): pip install 'jevtools[serve]'", file=err)
         return 2
     print(f"jevtools serve on http://{args.host}:{args.port}/v1", file=out)
-    run(config=args.config, host=args.host, port=args.port)
+    options = {"dev": True} if args.dev else {}
+    run(config=args.config, host=args.host, port=args.port, **options)
     return 0
 
 
@@ -918,6 +919,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", help="jevtools.toml")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--dev", action="store_true", help="let an offline test-double backend (the simulator) execute "
+                   "non-read calls; never in production")  # fmt: skip
 
     p = sub.add_parser("eval", help="run a labelled JSONL dataset and report the §11.2 metrics")
     p.add_argument("dataset", help="JSONL dataset (§11.1)")

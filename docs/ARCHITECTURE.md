@@ -138,7 +138,7 @@ src/jevtools/
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4)
     _router.py           per-request router derivation and context overrides
   serve/
-    app.py               create_app: the OpenAI-compatible proxy (§7.2.4)
+    app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev
     config.py            ServeConfig from jevtools.toml
   eval/
     dataset.py           EvalCase JSONL (§11.1)

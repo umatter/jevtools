@@ -5,6 +5,7 @@ model_name = "jevtools"          # the model id clients send and GET /v1/models 
 policy = "policy.toml"           # optional; Appendix B defaults otherwise (paths are relative to this file)
 calibrators = "policy.calibrators.json"   # optional, written by `jevtools tune`
 pending_ttl_s = 900              # CONFIRM/CLARIFY handles live 15 minutes
+dev = false                      # true: a test-double backend may execute non-read calls (never in production)
 
 [backend]                        # or: backend = "auto"
 type = "auto"                    # auto | typesafe | openrouter_systemone | openrouter_decisions | simulator
@@ -180,6 +181,10 @@ class ServeConfig(_Model):
     pending_ttl_s: float = 900.0
     max_routers: int = 32
     """Base routers kept per distinct set of per-request sources (least recently used dropped first)."""
+    dev: bool = False
+    """Development mode. Off (the default), a backend that is an offline test double (the LexicalSimulator, a
+    ScriptedBackend: :func:`~jevtools.backends.base.is_test_double`) never executes a non-read call: the call comes
+    back as a confirm card (rule ``P9.<tier>.test_double``). ``dev = true`` or ``jevtools serve --dev`` lifts that."""
     _base_dir: Path | None = PrivateAttr(default=None)
 
     @field_validator("backend", mode="before")

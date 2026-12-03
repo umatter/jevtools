@@ -394,6 +394,8 @@ class LexicalSimulator:
     """
 
     name: str = "simulator"
+    test_double: bool = True
+    """An offline test double, never Jev (:func:`jevtools.backends.base.is_test_double`)."""
 
     def __init__(
         self,

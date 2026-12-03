@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from jevtools.backends.scripted import choice_answer, score_answer
 from jevtools.ballot import BallotQuestion
@@ -202,6 +202,8 @@ class OracleBackend:
     requests: list[DecisionRequest] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     """Question ids answered without ballot information (follow-up rounds): answered as uncertain."""
+    test_double: ClassVar[bool] = True
+    """Answers from a gold label, never Jev's (:func:`jevtools.backends.base.is_test_double`)."""
 
     @property
     def expected(self) -> tuple[str, Mapping[str, list[Any]]] | None:

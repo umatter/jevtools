@@ -25,7 +25,7 @@ from jevtools.confidence import Composition, compose, prior_of
 from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall
 from jevtools.kinds.base import ResolveContext, SlotResult
-from jevtools.policy import Outcome, Policy, PolicyInput, PolicyResult, Tier, evaluate
+from jevtools.policy import TEST_DOUBLE_BAND, Outcome, Policy, PolicyInput, PolicyResult, Tier, evaluate, tier_rule
 from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
@@ -497,11 +497,22 @@ def _check_policy(trace: Trace, policy: Policy | None) -> Check:
         return Check(name="policy", ok=None, detail="no policy input recorded")
     if policy.version != trace.policy.get("version"):
         return Check(name="policy", ok=None, detail=f"policy version {policy.version} != {trace.policy['version']}")
-    result = evaluate(PolicyInput.model_validate(trace.policy_input), policy)
+    inp = PolicyInput.model_validate(trace.policy_input)
+    result = evaluate(inp, policy)
     same = result.rule == trace.outcome.get("rule") and result.outcome.value == trace.outcome.get("value")
+    if not same and result.outcome is Outcome.EXECUTE and _test_double_capped(trace.outcome, inp):
+        return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: test-double backend")
     detail = "" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
+
+
+def _test_double_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:
+    """The stored outcome is the Router's test-double cap of an execute (``Router(test_double_cap=True)``)."""
+    tier = inp.tier or Tier.EXTERNAL
+    return (outcome.get("value") == Outcome.CONFIRM.value and tier is not Tier.READ
+            and outcome.get("rule") == tier_rule(tier, TEST_DOUBLE_BAND)
+            and TEST_DOUBLE_BAND in (outcome.get("caps") or []))  # fmt: skip
 
 
 __all__ = [

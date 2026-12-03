@@ -9,8 +9,9 @@ pending_ttl_s = 900              # CONFIRM/CLARIFY cards stay resumable for 15 m
 
 [backend]
 type = "auto"                    # TYPESAFE_API_KEY → TypeSafe; else OPENROUTER_API_KEY → OpenRouter Decisions
-allow_offline = true             # no key: the LexicalSimulator, an offline test double that is NOT Jev (a warning is
-                                 # printed; its answers are never evidence about Jev). Set false in production.
+allow_offline = false            # no key: fail at startup. To try the plumbing offline, start the proxy with
+                                 # JEVTOOLS_BACKEND=simulator: the LexicalSimulator, a test double that is NOT Jev.
+                                 # Its non-read calls come back as confirm cards unless `--dev` (dev = true).
 
 [context]                        # defaults of every request; a request may override them via extra_body
 tz = "Europe/Zurich"

@@ -384,3 +384,111 @@ def test_run_starts_uvicorn(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> N
     from jevtools import serve
 
     assert serve.run is serve_app.run and serve.create_app is create_app
+
+
+def test_run_passes_dev_through(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    uvicorn = pytest.importorskip("uvicorn")
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(app=app, **kw))
+    path = tmp_path / "jevtools.toml"
+    path.write_text('backend = "simulator"\n', encoding="utf-8")
+    serve_app.run(path, dev=True)
+    assert seen["app"].state.jevtools.dev is True
+    serve_app.run(path)
+    assert seen["app"].state.jevtools.dev is False
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# test-double backends (DECISIONS "Remaining safety and usability fixes"): no non-read execute without `dev`
+# --------------------------------------------------------------------------------------------------------------------
+
+SURE_EMAIL: dict[str, Any] = {
+    **scripts.R2,
+    "send_email.to": {scripts.KELLER: 0.99, scripts.ROSSI: 0.005, "NONE_OF_THESE": 0.005},
+    "send_email.to.present": 0.99,
+    "send_email.subject.accept.0": 0.99,
+    "send_email.body.accept.0": 0.99,
+}
+"""R2 with every slot near-certain: the router alone would execute ``send_email`` (C = 0.89 ≥ 0.80)."""
+
+
+class LiveLike(ScriptedBackend):
+    """A scripted backend that does not declare itself a test double (stands in for a real Jev backend)."""
+
+    test_double = False
+
+
+def test_a_test_double_backend_never_executes_a_send_without_dev() -> None:
+    c, backend = client(SURE_EMAIL)
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    card = message(chat(c, history))
+    assert card["x_jev"]["outcome"] == "confirm" and "tool_calls" not in card
+    assert card["x_jev"]["backend"] == "scripted" and card["x_jev"]["test_double"] is True
+    done = message(chat(c, [*history, {"role": "assistant", "content": card["content"]},
+                            {"role": "user", "content": "yes"}]))  # fmt: skip
+    assert done["x_jev"]["outcome"] == "execute" and done["tool_calls"][0]["function"]["name"] == "send_email"
+    assert len(backend.requests) == 1  # the user's click confirmed it
+
+
+def test_a_test_double_backend_executes_reads() -> None:
+    c, _ = client(scripts.R1)
+    msg = message(chat(c, scenario_messages(scripts.R1_REQUEST)))
+    assert msg["x_jev"]["outcome"] == "execute" and msg["x_jev"]["test_double"] is True
+
+
+def test_dev_mode_lets_a_test_double_execute() -> None:
+    for c, _ in (client(SURE_EMAIL, config=scenario_config(dev=True)), client(SURE_EMAIL, dev=True)):
+        msg = message(chat(c, scenario_messages(scripts.R2_REQUEST, history=True)))
+        assert msg["x_jev"]["outcome"] == "execute" and msg["x_jev"]["test_double"] is True
+        health = c.get("/healthz").json()
+        assert health["test_double"] is True and health["dev"] is True
+
+
+def test_a_real_backend_executes_and_says_so() -> None:
+    c, _ = client(backend=LiveLike(SURE_EMAIL, model=MODEL, name="typesafe"))
+    msg = message(chat(c, scenario_messages(scripts.R2_REQUEST, history=True)))
+    assert msg["x_jev"]["outcome"] == "execute" and msg["tool_calls"][0]["function"]["name"] == "send_email"
+    assert msg["x_jev"]["backend"] == "typesafe" and msg["x_jev"]["test_double"] is False
+    health = c.get("/healthz").json()
+    assert health["test_double"] is False and health["dev"] is False
+
+
+def test_the_capped_card_streams_with_the_backend_fields() -> None:
+    c, _ = client(SURE_EMAIL)
+    messages = scenario_messages(scripts.R2_REQUEST, history=True)
+    with c.stream("POST", "/v1/chat/completions", json={"model": "jevtools", "stream": True, "messages": messages,
+                                                        "tools": scenario_tools()}) as response:  # fmt: skip
+        lines = [line for line in response.iter_lines() if line.startswith("data: ")]
+    delta = json.loads(lines[0][6:])["choices"][0]["delta"]
+    assert "tool_calls" not in delta and delta["x_jev"]["outcome"] == "confirm" and delta["x_jev"]["test_double"]
+
+
+def _reply_turns(c: TestClient, reply: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The R2 card, then the card plus a free-text reply."""
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    card = message(chat(c, history))
+    assert card["x_jev"]["outcome"] == "confirm" and "tool_calls" not in card
+    return card, message(chat(c, [*history, {"role": "assistant", "content": card["content"]},
+                                  {"role": "user", "content": reply}]))  # fmt: skip
+
+
+def test_a_free_text_reply_never_runs_a_different_call_on_a_test_double() -> None:
+    def swap(req: DecisionRequest) -> Any:
+        if "reply" in req.questions:
+            to = {scripts.ROSSI: 0.99, scripts.KELLER: 0.005, "NONE_OF_THESE": 0.005}
+            return {**SURE_EMAIL, "send_email.to": to, "reply": {"Send": 0.9, "OTHER": 0.05, "CANCEL": 0.05}}
+        return SURE_EMAIL
+
+    c, _ = client(swap)
+    _, done = _reply_turns(c, "hmm, actually make that the other one")
+    assert "tool_calls" not in done and done["x_jev"]["outcome"] == "confirm" and done["x_jev"]["test_double"] is True
+    assert "anna.rossi@gmail.com" in done["content"]  # a fresh card for the call the user has not seen
+
+
+def test_the_simulator_never_reads_a_free_text_reply_as_a_click() -> None:
+    from jevtools.backends.simulator import LexicalSimulator
+
+    c, _ = client(backend=LexicalSimulator())
+    card, done = _reply_turns(c, "Send it to Rossi")
+    assert "tool_calls" not in done and done["x_jev"]["outcome"] != "execute", done["x_jev"]
+    assert done["x_jev"]["backend"] == "simulator" and done["x_jev"]["test_double"] is True

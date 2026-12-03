@@ -825,8 +825,10 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 
   Its agents registry provides `agent`, not `email`/`person`, so the invitee rule does not apply.
 - Proxy example:
-  - `examples/proxy/jevtools.toml` uses `backend.type = "auto"` with `allow_offline = true`, so it runs without a
-    key on the simulator, with a warning. The README and the TOML say to set it to `false` in production.
+  - `examples/proxy/jevtools.toml` uses `backend.type = "auto"` with `allow_offline = false`, so it fails at
+    startup without a key; `JEVTOOLS_BACKEND=simulator` asks for the simulator explicitly, and the proxy then caps
+    non-read calls at confirm unless `--dev` (superseded: it used `allow_offline = true` and ran on the simulator
+    with only a warning; see "Remaining safety and usability fixes (2026-12-03)").
   - `client.py` uses only the OpenAI SDK. `main(argv, http_client=…)` lets the test drive it through Starlette's
     `TestClient`.
   - The test uses a small stub of `openai.OpenAI` when the SDK is not installed. It was also verified with the
@@ -2473,3 +2475,46 @@ setting and confirm cards, so they are unchanged.
   so; they were not rerun (live). Tests: `tests/bench/test_tau2_agent.py` (τ²'s classes stood in, no install).
   The app benches and golden fixtures do not use `Router.check`: six-app oracle 99%, prompt2analytics 83%, fixtures
   unchanged.
+- §7.2.4, §8.6: the example proxy config executed real calls on the LexicalSimulator when no key was set.
+  `examples/proxy/jevtools.toml` had `allow_offline = true`, `auto()` only warned when it fell back to the simulator
+  (a lexical test double, not a model), and the proxy's `x_jev` did not name the backend, so a client could not tell
+  that a `send_email` executed at C = 0.84 came from a test double → three changes. (1) Backends declare themselves
+  test doubles (`test_double = True` on `LexicalSimulator`, `ScriptedBackend` and the bench `OracleBackend`; a
+  `Cassette` asks its inner backend, or for a replay-only cassette whether its records came from one;
+  `jevtools.backends.base.is_test_double`). A backend that declares nothing is taken as real, so a custom
+  `module:factory` backend or a cassette of real Jev answers is unaffected. `Router(test_double_cap=True)` shows a
+  call the policy would execute as a confirm card instead (rule `P9.<tier>.test_double`, cap `test_double`, ask
+  `confirm`) when the backend is a test double and the tool is not read-tier (an unknown tier counts as non-read).
+  The user's click on the card is the confirmation and executes the call (`P9.<tier>.confirmed`), so a test double
+  can never run a send, a write or a transfer by itself. `jevtools serve` turns the cap on unless `dev` (`dev = true`
+  in `jevtools.toml`, `jevtools serve --dev`, `create_app(dev=True)`); `run()` logs a warning naming the backend
+  when it is a test double. The cap lives in the Router (like `shadow_share`), not in `evaluate`, because the policy
+  input does not name the backend and adding a field would change every stored policy input; it is off by default
+  for library use, so the examples, the scenario tests and the benches on scripted, simulated or oracle answers
+  decide as before (golden fixtures and the oracle benches unchanged). `jt.verify` accepts a stored
+  `P9.<tier>.test_double` confirm when re-evaluating the policy input gives an execute. (2) Every answer the proxy
+  produces carries `x_jev.backend` and `x_jev.test_double` (streamed answers too), and `/healthz` reports
+  `test_double` and `dev`. (3) The example config sets `allow_offline = false`: without a key it fails at startup, and
+  `JEVTOOLS_BACKEND=simulator` asks for the simulator explicitly. The spec does not prescribe the example's
+  `allow_offline` or the shape of `x_jev` beyond its listed fields, so SPEC.md is unchanged. Tests:
+  `tests/unit/test_test_double_cap.py`; in `tests/serve/test_app.py`, the tests after "test-double backends" (a
+  near-certain scripted `send_email` comes back as a card without `dev` and executes with it or on a real backend);
+  `tests/serve/test_config.py::test_dev_is_off_by_default_and_the_example_needs_a_key`.
+- §3.8.5, §6.4: the test-double cap above was skipped whenever the session held any confirmation
+  (`s.confirmed_call is not None`), and a confirmation the backend read from free text counted as the user's. So on
+  a ScriptedBackend whose resume round read "yes please go ahead" as `Send` but re-elected the recipient, the proxy
+  without `dev` executed `send_email` to Anna Rossi (`P9.external.execute`) after a card that showed Anna Keller; and
+  on the LexicalSimulator the replies "Send it to Rossi", "Send, but to Anna Rossi" and "send it now? hmm, let me
+  think" each executed the card's call (`P9.external.confirmed`), the opposite of the first two → the cap now counts
+  a confirmation only for the decoded call it confirmed (`PolicyInput.confirmed`, which already compares the decode
+  with the card's call) and, on a test double, only when it came from a click: an option id, or a short reply that
+  `parse_short_reply` maps to one ("yes", "ok", "send"). A confirmation decoded from the `reply` Choice is marked
+  (`_Session.confirmed_by_reply`); under the cap such a call comes back as a `P9.<tier>.test_double` card (the
+  card's call, or a fresh card for a re-decoded one), and a click on that card executes it. Real backends are
+  unaffected: their reading of a free-text "yes" still confirms the card's call (`P9.<tier>.confirmed`). The
+  shadow sample (`shadow_share`) had the same session-wide test; it now skips only the confirmed call, so a
+  re-decoded call nobody saw is sampled like any other execute. `shadow_share` is 0 by default and the golden
+  fixtures and oracle benches do not move. The DECISIONS "Proxy example" bullet is updated to `allow_offline =
+  false`. Tests: in `tests/unit/test_test_double_cap.py`, the tests after "A card's confirmation counts only…"; in
+  `tests/serve/test_app.py`, `test_a_free_text_reply_never_runs_a_different_call_on_a_test_double` and
+  `test_the_simulator_never_reads_a_free_text_reply_as_a_click`.

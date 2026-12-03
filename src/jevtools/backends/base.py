@@ -24,4 +24,17 @@ class Backend(Protocol):
     async def adecide(self, request: DecisionRequest) -> DecisionResponse: ...
 
 
-__all__ = ["Backend", "BackendError"]
+TEST_DOUBLE_NAMES = frozenset({"simulator", "scripted", "oracle"})
+"""``name`` of the offline test doubles; a replay-only :class:`~jevtools.backends.cassette.Cassette` whose records
+came from one of them is a test double too."""
+
+
+def is_test_double(backend: object) -> bool:
+    """Whether ``backend`` declares itself an offline test double (``test_double = True``: ``LexicalSimulator``,
+    ``ScriptedBackend``, the bench ``OracleBackend``; wrappers ask what they wrap). Its answers are never Jev's, so
+    ``jevtools serve`` does not let it execute a non-read call without ``dev`` (``Router(test_double_cap=True)``).
+    A backend that declares nothing is taken as real: the attribute is optional and not part of :class:`Backend`."""
+    return getattr(backend, "test_double", False) is True
+
+
+__all__ = ["TEST_DOUBLE_NAMES", "Backend", "BackendError", "is_test_double"]

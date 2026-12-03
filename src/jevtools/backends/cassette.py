@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from jevtools.backends.base import Backend
+from jevtools.backends.base import TEST_DOUBLE_NAMES, Backend, is_test_double
 from jevtools.backends.errors import BackendConfigError
 from jevtools.canonical import canonical_str, sha256_of
 from jevtools.errors import JevtoolsError
@@ -84,6 +84,14 @@ class Cassette:
         self.name: str = name or (inner.name if inner is not None else str(recorded.get("backend") or "cassette"))
         self.hits = 0
         self.misses = 0
+
+    @property
+    def test_double(self) -> bool:
+        """What it wraps is a test double, or (replay only) its records came from one
+        (:data:`~jevtools.backends.base.TEST_DOUBLE_NAMES`): replaying a simulator's answers is still the simulator."""
+        if self.inner is not None:
+            return is_test_double(self.inner)
+        return self.name in TEST_DOUBLE_NAMES
 
     def __repr__(self) -> str:
         return f"Cassette({str(self.path)!r}, mode={self.mode!r}, inner={self.inner!r})"

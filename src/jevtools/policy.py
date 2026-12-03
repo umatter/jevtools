@@ -376,9 +376,13 @@ RULE_NOT_SPECULATED = "P6.tool.not_speculated"
 RULE_SLOT_SHAPE = "P7.slot.shape"
 RULE_CONSISTENCY = "P8.consistency"
 RULE_LOOP_DONE = "P10.loop.done"
+TEST_DOUBLE_BAND = "test_double"
+"""Band and cap of a would-be execute shown as a confirm card because the backend is an offline test double and the
+router runs with ``test_double_cap`` (``jevtools serve`` without ``dev``). Applied by the Router, not by
+:func:`evaluate`: the policy input does not name the backend."""
 TIER_BANDS: tuple[str, ...] = (
     "execute", "confirm_band", "capped", "confirm_always", "confirmed", "ambiguous", "missing", "diffuse",
-    "unverified",
+    "unverified", TEST_DOUBLE_BAND,
 )  # fmt: skip
 """Bands of rule P9 (``P9.<tier>.<band>``): the tier comparison, its caps, click confirmations and shape routing."""
 RULE_PREFIXES: tuple[str, ...] = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10")
@@ -484,7 +488,7 @@ class PolicyResult(BaseModel):
 
     ``action`` is an internal round (``widen``/``fill``) the router should try first; ``outcome`` is what happens
     when it cannot. ``caps`` lists what kept the call below execute (``authorized``, ``untrusted_channel``,
-    ``content_accept``, ``channels``, ``present``, ``confirm_always``, ``shadow``).
+    ``content_accept``, ``channels``, ``present``, ``confirm_always``, ``shadow``, ``test_double``).
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -771,6 +775,7 @@ __all__ = [
     "RULE_SLOT_SHAPE",
     "RULE_TOOL_AMBIGUOUS",
     "RULE_UNSUPPORTED",
+    "TEST_DOUBLE_BAND",
     "TIER_BANDS",
     "Action",
     "Ask",

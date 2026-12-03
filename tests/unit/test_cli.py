@@ -236,6 +236,8 @@ def test_serve_dispatches_to_the_serve_module(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setitem(sys.modules, "jevtools.serve", fake)
     assert run("serve", "--port", "9999")[0] == 0
     assert called == {"config": None, "host": "127.0.0.1", "port": 9999}
+    assert run("serve", "--dev")[0] == 0
+    assert called["dev"] is True  # test-double backends may execute non-read calls (never in production)
 
 
 def test_serve_calls_the_real_serve_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

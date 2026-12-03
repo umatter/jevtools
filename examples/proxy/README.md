@@ -30,10 +30,20 @@ jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 878
 
 Relative paths resolve against the TOML file.
 
-**Without a key**, the example config sets `allow_offline = true`, so the proxy starts on the offline
-`LexicalSimulator` and prints a warning. The simulator is a lexical test double, not a model. Use it to try the
-plumbing only: its answers are never evidence about Jev's accuracy. Set `allow_offline = false` in production, so a
-missing key fails at startup.
+**Without a key**, the example config fails at startup (`allow_offline = false`). To try the plumbing offline, ask
+for the `LexicalSimulator` explicitly:
+
+```bash
+JEVTOOLS_BACKEND=simulator jevtools serve --config examples/proxy/jevtools.toml
+```
+
+The simulator is a lexical test double, not a model: its answers are never evidence about Jev's accuracy. So that
+it cannot send an email or move money by itself, the proxy never executes a non-read call on a test double. Such a
+call comes back as a confirm card (rule `P9.<tier>.test_double`), and only the user's click runs it: choosing an
+option, or a short reply such as "yes" or "send" that names one. Free text the test double reads as a confirmation,
+or as a change, brings back a card and runs nothing. Reads still execute. Every answer's `x_jev` carries `backend` and `test_double`, and `/healthz` reports both plus `dev`, so a
+client can tell what answered. `--dev` (or `dev = true` in the TOML) lets a test double execute non-read calls; use
+it for development only.
 
 Check the proxy is up:
 
@@ -65,7 +75,7 @@ response = client.chat.completions.create(
 message = response.choices[0].message
 message.tool_calls  # set when the call can run now
 message.content  # otherwise: the card or menu text
-message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idempotency_key
+message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idempotency_key, backend, test_double
 ```
 
 - **Cards and menus.** Show `content` and the `x_jev.options` to the user. Echo the assistant message back

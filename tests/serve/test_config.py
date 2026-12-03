@@ -191,3 +191,12 @@ def test_request_sources_reuse_configured_settings() -> None:
     assert guessed.key == "email"
     with pytest.raises(ValueError, match="expected a list"):
         request_sources({"contacts": "nope"})
+
+
+def test_dev_is_off_by_default_and_the_example_needs_a_key() -> None:
+    """The example proxy config must not fall back to the LexicalSimulator when no key is set."""
+    assert ServeConfig().dev is False and ServeConfig.from_dict({"dev": True}).dev is True
+    example = ServeConfig.from_toml(Path(__file__).parents[2] / "examples" / "proxy" / "jevtools.toml")
+    assert example.dev is False and example.backend.allow_offline is False
+    with pytest.raises(BackendConfigError):
+        example.build_backend(env={})
