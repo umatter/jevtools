@@ -417,9 +417,17 @@ def _cmd_serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     except ImportError as exc:
         print(f"jevtools serve: needs the serve extra ({exc}): pip install 'jevtools[serve]'", file=err)
         return 2
-    print(f"jevtools serve on http://{args.host}:{args.port}/v1", file=out)
+    from jevtools.backends.errors import BackendError
+
+    def ready() -> None:  # the app and its backend are built: the URL is announced only once it will be served
+        print(f"jevtools serve on http://{args.host}:{args.port}/v1", file=out)
+
     options = {"dev": True} if args.dev else {}
-    run(config=args.config, host=args.host, port=args.port, **options)
+    try:
+        run(config=args.config, host=args.host, port=args.port, on_ready=ready, **options)
+    except BackendError as exc:  # no API key (BackendConfigError), an unknown backend name: one line, no traceback
+        print(f"jevtools serve: {type(exc).__name__}: {exc}", file=err)
+        return 1
     return 0
 
 

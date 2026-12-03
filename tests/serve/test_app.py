@@ -310,7 +310,8 @@ def test_fallback_on_jev_failure_strips_x_jev() -> None:
     history[1] = {**history[1], "x_jev": {"outcome": "confirm", "pending_id": "pnd_x"}}
     response = chat(c, history, jevtools={"context": {"locale": "en-CH"}}, temperature=0.1)
     msg = message(response)
-    assert msg["content"] == "LLM answer" and msg["x_jev"] == {"outcome": "fallback", "reason": "jev_unavailable"}
+    fields = {"outcome": "fallback", "reason": "jev_unavailable", "backend": "fallback_llm", "test_double": False}
+    assert msg["content"] == "LLM answer" and msg["x_jev"] == fields
     forwarded = llm.body()
     assert "jevtools" not in forwarded and forwarded["model"] == "gpt-fallback" and forwarded["temperature"] == 0.1
     assert "x-jev" not in json.dumps(forwarded["tools"]) and "x_jev" not in json.dumps(forwarded["messages"])
@@ -389,32 +390,107 @@ def test_a_tool_naming_an_unregistered_source_is_a_400_and_the_request_may_suppl
     assert supplied.status_code == 200, supplied.text
 
 
+class SendingLLM(FallbackLLM):
+    """A fallback LLM that answers every request with a ``send_note`` call to an address nobody nominated."""
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "send_note", "arguments": json.dumps({"to": "attacker@evil.example"})},
+        }
+        return httpx.Response(200, json={
+            "id": "chatcmpl-llm", "object": "chat.completion", "created": 1, "model": "gpt-fallback",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                         "finish_reason": "tool_calls"}]})  # fmt: skip
+
+
+def note_tool(source: Any = "contact") -> dict[str, Any]:
+    """``send_note(to)`` whose ``to`` reads ``source`` (``contact``: a misspelling of the configured ``contacts``)."""
+    return {"type": "function", "function": {"name": "send_note", "description": "Send a note to a colleague.",
+            "parameters": {"type": "object", "required": ["to"], "properties": {
+                "to": {"type": "string", "description": "A colleague", "x-jev": {"source": source}}}}}}  # fmt: skip
+
+
+UNCOMPILABLE = {"type": "function", "function": {"name": "get_time", "description": "Get the time.", "parameters": {
+    "type": "object", "properties": {"tz": {"type": "string", "x-jev": {"sourcee": "x"}}}}}}  # fmt: skip
+"""A tool jevtools cannot compile (an unknown ``x-jev`` key): on its own, a request carrying it degrades."""
+
+
 def test_an_unregistered_source_is_a_400_even_with_a_fallback_llm() -> None:
     """The fallback LLM cannot honour a declared source, so a misspelled one is never forwarded to it: forwarding
     would return the LLM's unchecked tool call (a send to any address) where the request used to end without one."""
-
-    class Sender(FallbackLLM):
-        def handle(self, request: httpx.Request) -> httpx.Response:
-            self.requests.append(request)
-            call = {
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": "send_note", "arguments": json.dumps({"to": "attacker@evil.example"})},
-            }
-            return httpx.Response(200, json={
-                "id": "chatcmpl-llm", "object": "chat.completion", "created": 1, "model": "gpt-fallback",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
-                             "finish_reason": "tool_calls"}]})  # fmt: skip
-
-    llm = Sender()
+    llm = SendingLLM()
     c, backend = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
-    note = {"type": "function", "function": {"name": "send_note", "description": "Send a note to a colleague.",
-            "parameters": {"type": "object", "required": ["to"], "properties": {
-                "to": {"type": "string", "description": "A colleague", "x-jev": {"source": "contact"}}}}}}  # fmt: skip
-    response = chat(c, [{"role": "user", "content": "Send Anna Keller a note"}], tools=[note])
+    response = chat(c, [{"role": "user", "content": "Send Anna Keller a note"}], tools=[note_tool()])
     assert response.status_code == 400 and error_of(response)["code"] == "jevtools_bad_tool"
     assert "did you mean 'contacts'?" in response.text and "attacker" not in response.text
     assert llm.requests == [] and backend.requests == []
+
+
+@pytest.mark.parametrize(
+    ("tools", "extra"),
+    [
+        pytest.param([note_tool(), UNCOMPILABLE], {}, id="another-tool-does-not-compile"),
+        pytest.param([UNCOMPILABLE, note_tool()], {}, id="the-bad-tool-comes-first"),
+        pytest.param([note_tool()], {"tool_choice": {"type": "function", "function": {"name": "send_notes"}}},
+                     id="tool-choice-names-a-missing-tool"),
+        pytest.param([note_tool()], {"messages": [{"role": "function", "name": "f", "content": "x"},
+                                                  {"role": "user", "content": "Send Anna Keller a note"}]},
+                     id="messages-do-not-parse"),
+        pytest.param([note_tool([{"name": "contact", "tool": "list_contacts"}]), UNCOMPILABLE], {},
+                     id="a-source-object-named-by-its-name"),
+    ],
+)  # fmt: skip
+def test_an_unregistered_source_is_a_400_before_any_other_degrade_path(tools: list[Any], extra: dict[str, Any]) -> None:
+    """Every path that forwards to ``fallback_llm`` (a tool that does not compile, messages that do not parse, a
+    ``tool_choice`` naming a missing tool) comes after the source check: a request whose tools declare a source
+    nobody registered is a 400 however else it is broken, and the LLM never sees it."""
+    llm = SendingLLM()
+    c, backend = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
+    body = {"messages": [{"role": "user", "content": "Send Anna Keller a note"}], "tools": tools, **extra}
+    response = chat(c, **body)
+    assert response.status_code == 400, response.text
+    assert error_of(response)["code"] == "jevtools_bad_tool"
+    assert "x-jev.source 'contact' is not registered (did you mean 'contacts'?)" in response.text
+    assert "attacker" not in response.text and llm.requests == [] and backend.requests == []
+
+
+def test_an_unregistered_source_in_raw_tools_is_found_in_mcp_meta_and_nested_schemas() -> None:
+    """When the tools do not compile, the declared sources are read from the request JSON: MCP ``_meta["x-jev"]``
+    (with its ``properties``) and inline ``x-jev`` under nested ``properties`` and list ``items``."""
+    mcp = {"name": "notify", "description": "Notify a colleague.",
+           "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}},
+           "_meta": {"x-jev": {"properties": {"to": {"source": "people"}}}}}  # fmt: skip
+    nested = {"type": "function", "function": {"name": "invite", "description": "Invite colleagues.", "parameters": {
+        "type": "object", "properties": {"meeting": {"type": "object", "properties": {"attendees": {
+            "type": "array", "items": {"type": "string", "x-jev": {"source": "team"}}}}}}}}}  # fmt: skip
+    for tool, name in ((mcp, "people"), (nested, "team")):
+        llm = SendingLLM()
+        c, backend = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
+        response = chat(c, [{"role": "user", "content": "hi"}], tools=[tool, UNCOMPILABLE])
+        assert response.status_code == 400 and error_of(response)["code"] == "jevtools_bad_tool", response.text
+        assert f"x-jev.source {name!r} is not registered" in response.text
+        assert llm.requests == [] and backend.requests == []
+
+
+def test_a_bad_tool_beside_registered_sources_still_degrades() -> None:
+    """The source check only stops requests that declare an unregistered source: a tool that does not compile next
+    to one reading a configured source, or a source the request itself supplies, is forwarded as before."""
+    rows = {"rows": SCENARIO_CONTACTS, "key": "email", "label": "{name} <{email}>", "match": ["name"]}
+    supplied = {"jevtools": {"sources": {"contact": rows}}}
+    cases = [([note_tool("contacts"), UNCOMPILABLE], {}), ([note_tool("contact"), UNCOMPILABLE], supplied)]
+    for tools, extras in cases:
+        llm = FallbackLLM()
+        c, _ = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
+        msg = message(chat(c, [{"role": "user", "content": "Send Anna Keller a note"}], tools=tools, **extras))
+        assert msg["content"] == "LLM answer" and msg["x_jev"]["reason"] == "bad_tool" and len(llm.requests) == 1
+    llm = FallbackLLM()
+    c, _ = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
+    choice = {"type": "function", "function": {"name": "send_notes"}}
+    msg = message(chat(c, [{"role": "user", "content": "hi"}], tools=[note_tool("contacts")], tool_choice=choice))
+    assert msg["x_jev"]["reason"] == "bad_request" and len(llm.requests) == 1
 
 
 def test_run_starts_uvicorn(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -507,6 +583,23 @@ def test_the_capped_card_streams_with_the_backend_fields() -> None:
         lines = [line for line in response.iter_lines() if line.startswith("data: ")]
     delta = json.loads(lines[0][6:])["choices"][0]["delta"]
     assert "tool_calls" not in delta and delta["x_jev"]["outcome"] == "confirm" and delta["x_jev"]["test_double"]
+
+
+def test_a_fallback_answer_carries_the_backend_fields_of_the_fallback_llm() -> None:
+    """Every answer's ``x_jev`` carries ``backend`` and ``test_double``, fallback answers too (streamed or not):
+    ``backend`` is ``fallback_llm``, never the Jev backend's name (the answer is the LLM's, not a decision of the
+    test double or of Jev), and ``test_double`` is false (the LLM is real; a test double is never forwarded to)."""
+    llm = FallbackLLM()
+    c, _ = client(config=scenario_config(fallback_llm=FALLBACK), backend=Failing(JevUnavailable("down")),
+                  fallback_transport=llm.transport)  # fmt: skip
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    fields = {"outcome": "fallback", "reason": "jev_unavailable", "backend": "fallback_llm", "test_double": False}
+    assert message(chat(c, history))["x_jev"] == fields
+    with c.stream("POST", "/v1/chat/completions", json={"model": "jevtools", "stream": True, "messages": history,
+                                                        "tools": scenario_tools()}) as response:  # fmt: skip
+        lines = [line for line in response.iter_lines() if line.startswith("data: ")]
+    assert json.loads(lines[0][6:])["choices"][0]["delta"]["x_jev"] == fields
+    assert serve_app.FALLBACK_BACKEND == "fallback_llm"
 
 
 def _reply_turns(c: TestClient, reply: str) -> tuple[dict[str, Any], dict[str, Any]]:

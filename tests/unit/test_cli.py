@@ -365,8 +365,14 @@ def test_serve_dispatches_to_the_serve_module(monkeypatch: pytest.MonkeyPatch) -
     fake = types.ModuleType("jevtools.serve")
     fake.run = lambda **kw: called.update(kw)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "jevtools.serve", fake)
-    assert run("serve", "--port", "9999")[0] == 0
+    code, out, _ = run("serve", "--port", "9999")
+    assert code == 0 and out == ""  # the URL is announced by on_ready, once run has built the app
+    on_ready = called.pop("on_ready")
     assert called == {"config": None, "host": "127.0.0.1", "port": 9999}
+    out_io = io.StringIO()
+    assert main(["serve", "--port", "9999"], out=out_io, err=io.StringIO()) == 0
+    called.pop("on_ready")()
+    assert out_io.getvalue() == "jevtools serve on http://127.0.0.1:9999/v1\n" and callable(on_ready)
     assert run("serve", "--dev")[0] == 0
     assert called["dev"] is True  # test-double backends may execute non-read calls (never in production)
 
@@ -381,6 +387,20 @@ def test_serve_calls_the_real_serve_run(monkeypatch: pytest.MonkeyPatch, tmp_pat
     code, out, _ = run("serve", "--config", str(config), "--port", "9998")
     assert code == 0 and "http://127.0.0.1:9998/v1" in out
     assert seen["port"] == 9998 and seen["app"].state.jevtools.config.model_name == "jt"
+
+
+def test_serve_without_a_key_fails_cleanly_before_announcing_a_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The example config sets ``allow_offline = false``: with no key, ``jevtools serve`` prints one line naming the
+    problem and exits 1 (as ``probe`` does), never a URL it will not serve and never a traceback."""
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    for key in ("JEVTOOLS_BACKEND", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: pytest.fail("uvicorn started without a backend"))
+    config = Path(__file__).resolve().parents[2] / "examples" / "proxy" / "jevtools.toml"
+    code, out, err = run("serve", "--config", str(config))
+    assert code == 1 and out == ""
+    assert err.startswith("jevtools serve: BackendConfigError: no Jev backend configured") and "Traceback" not in err
 
 
 def test_serve_reports_a_missing_module(monkeypatch: pytest.MonkeyPatch) -> None:

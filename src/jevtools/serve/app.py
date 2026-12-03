@@ -19,8 +19,10 @@ GET  /healthz
 - **Graceful degradation**: with ``fallback_llm`` configured, a request jevtools cannot serve — a bad tool schema,
   Jev failure (P0), or a decision the policy would escalate while no escalator is configured (``UNSUPPORTED``, a
   diffuse tool or slot) — is forwarded unchanged to it with ``x-jev`` stripped; the answer is marked
-  ``x_jev.outcome = "fallback"``. A tool that reads a source nobody registered is never forwarded: it is a 400
-  ``jevtools_bad_tool`` with or without a fallback (the LLM cannot honour the source it names).
+  ``x_jev.outcome = "fallback"``, ``x_jev.backend = "fallback_llm"``, ``x_jev.test_double = false``. A tool that
+  reads a source nobody registered is never forwarded: it is a 400 ``jevtools_bad_tool`` with or without a fallback
+  (the LLM cannot honour the source it names), checked before every forwarding path (another tool that does not
+  compile, messages that do not parse, a bad ``tool_choice``).
 - **Error mapping** without a fallback (§7.2.4, :func:`jevtools.adapters.openai.error_response`): bad tool 400
   ``jevtools_bad_tool``; messages that do not parse 400 ``invalid_messages``; an unsupported ``tool_choice`` 400
   ``jevtools_bad_tool_choice``; a non-object ``jevtools.context`` 400 ``jevtools_bad_context``; Jev 400/422 → 502
@@ -42,7 +44,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
@@ -76,10 +78,13 @@ from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
 from jevtools.router import Router
 from jevtools.serve.config import ServeConfig, request_sources
-from jevtools.spec.catalog import strip_xjev
+from jevtools.spec.catalog import XJEV, strip_xjev, unregistered_note
+from jevtools.spec.models import source_spec_name
 
 FALLBACK = "fallback"
 """``x_jev.outcome`` of an answer produced by ``fallback_llm``."""
+FALLBACK_BACKEND = "fallback_llm"
+"""``x_jev.backend`` of an answer produced by ``fallback_llm`` (the config section's name, never a Jev backend's)."""
 _CAPTURED: ContextVar[list[BackendError] | None] = ContextVar("jevtools_serve_backend_errors", default=None)
 
 
@@ -205,7 +210,8 @@ class ServeState:
 
     async def forward(self, body: Mapping[str, Any], *, reason: str) -> tuple[int, Any]:
         """Send the request unchanged (``jevtools`` extras dropped, ``x-jev`` stripped from tools and messages) to
-        ``fallback_llm``; returns the status and the JSON document, marked ``x_jev.outcome = "fallback"``."""
+        ``fallback_llm``; returns the status and the JSON document, marked ``x_jev.outcome = "fallback"`` with the
+        backend fields every answer carries (``backend = "fallback_llm"``, ``test_double = false``)."""
         cfg = self.config.fallback_llm
         assert cfg is not None
         payload = {k: v for k, v in body.items() if k not in ("jevtools", "stream", "stream_options")}
@@ -227,7 +233,8 @@ class ServeState:
             for choice in doc.get("choices") or []:
                 message = choice.get("message") if isinstance(choice, dict) else None
                 if isinstance(message, dict):
-                    message["x_jev"] = {"outcome": FALLBACK, "reason": reason}
+                    message["x_jev"] = {"outcome": FALLBACK, "reason": reason, "backend": FALLBACK_BACKEND,
+                                        "test_double": False}  # fmt: skip
         return response.status_code, doc
 
 
@@ -305,9 +312,17 @@ async def chat_completions(request: Request) -> Response:
         base = state.base_router(extras.get("sources"))
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_sources", str(exc)))
+    # Every degrade path below comes after the source check: a tool that declares a source nobody registered is never
+    # forwarded (the fallback LLM cannot honour the source, and its tool call would come back unchecked), however
+    # else the request is broken (another tool that does not compile, messages, tool_choice).
     try:
         router = router_for(base, body.get("tools") or None)
     except Exception as exc:  # noqa: BLE001 - any failure to compile the request's tools is a bad tool
+        unregistered = _unregistered_raw_sources(body.get("tools"), base.context.sources)
+        if unregistered is not None:
+            return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_tool",
+                                         f"{unregistered}; the tools do not compile either: {type(exc).__name__}: "
+                                         f"{str(exc)[:300]}"))  # fmt: skip
         err = error_response(exc)
         if err.status != 400:
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
@@ -316,6 +331,10 @@ async def chat_completions(request: Request) -> Response:
         ctx = merge_context(router.context, extras.get("context"))
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
+    try:
+        router.catalog.check_sources((ctx or router.context).sources)
+    except CatalogError as exc:
+        return _error_json(error_response(exc))
     bad = _bad_input(router, body)
     if bad is not None:
         return await _degrade(state, body, bad, reason="bad_request", stream=stream)
@@ -348,6 +367,49 @@ async def chat_completions(request: Request) -> Response:
     for choice in doc.get("choices") or []:
         choice["message"].setdefault("x_jev", {}).update(state.backend_fields())
     return _respond(doc, stream=stream)
+
+
+def _declared_sources(tools: Any) -> list[tuple[str, str]]:
+    """``(tool, source name)`` of every source an ``x-jev`` block of the raw request ``tools`` declares, read from
+    the JSON rather than a catalog (used when the tools do not compile): inline ``x-jev`` at any depth (nested
+    ``properties``, list ``items``, combinators, a tool's own), MCP ``_meta["x-jev"]`` and its ``properties``; a
+    source object counts by :func:`~jevtools.spec.models.source_spec_name`. Once per tool and name, in order."""
+    out: list[tuple[str, str]] = []
+    for i, tool in enumerate(tools if isinstance(tools, list) else []):
+        function = tool.get("function") if isinstance(tool, Mapping) else None
+        named = function if isinstance(function, Mapping) else tool if isinstance(tool, Mapping) else {}
+        label = str(named.get("name") or f"tools[{i}]")
+        stack: list[tuple[Any, bool]] = [(tool, False)]  # (node, node is an x-jev block); iterative: no depth limit
+        while stack:
+            node, is_xjev = stack.pop()
+            if isinstance(node, list):
+                stack.extend((item, False) for item in reversed(node))
+                continue
+            if not isinstance(node, Mapping):
+                continue
+            if is_xjev:
+                spec = node.get("source")
+                for entry in spec if isinstance(spec, list) else [spec] if spec is not None else []:
+                    name = source_spec_name(entry)
+                    if name is not None and (label, name) not in out:
+                        out.append((label, name))
+                props = node.get("properties")  # MCP _meta form: {"properties": {"<path key>": {x-jev keys}}}
+                if isinstance(props, Mapping):
+                    stack.extend((sub, True) for sub in reversed(list(props.values())))
+            for key, value in reversed(list(node.items())):
+                stack.append((value, key == XJEV))
+    return out
+
+
+def _unregistered_raw_sources(tools: Any, registered: Mapping[str, Any]) -> str | None:
+    """The ``jevtools_bad_tool`` message for sources the raw ``tools`` declare that are not among ``registered``
+    (the request's effective sources), or ``None`` when every declared source is registered."""
+    names = sorted(registered)
+    missing = [(tool, name) for tool, name in _declared_sources(tools) if name not in registered]
+    if not missing:
+        return None
+    parts = [f"{tool}: x-jev.{unregistered_note(name, names)}" for tool, name in missing]
+    return "; ".join(parts) + f"; registered sources: {', '.join(repr(n) for n in names) or 'none'}"
 
 
 def _bad_input(router: Router, body: Mapping[str, Any]) -> ErrorResponse | None:
@@ -432,11 +494,14 @@ def run(
     host: str = "127.0.0.1",
     port: int = 8787,
     dev: bool | None = None,
+    *,
+    on_ready: Callable[[], None] | None = None,
     **uvicorn_options: Any,
 ) -> None:
     """Serve the proxy with uvicorn (what ``jevtools serve --config … --host … --port … [--dev]`` calls); ``config``
     is what :func:`create_app` takes (a ``jevtools.toml`` path, a :class:`ServeConfig`, a mapping or ``None``);
-    ``dev`` replaces the configuration's."""
+    ``dev`` replaces the configuration's. The app (and its backend) is built first, so a missing key raises
+    :class:`~jevtools.backends.errors.BackendConfigError` before ``on_ready`` runs and before uvicorn starts."""
     try:
         import uvicorn
     except ImportError as exc:  # pragma: no cover - depends on the environment
@@ -448,11 +513,14 @@ def run(
             "jevtools serve: the backend %r is an offline test double, not Jev; %s", state.backend.name,
             "dev mode: it may execute non-read calls" if state.dev else "non-read calls are capped at confirm "
             "(rule P9.<tier>.test_double; set dev = true or pass --dev to lift this)")  # fmt: skip
+    if on_ready is not None:
+        on_ready()
     uvicorn.run(app, host=host, port=port, **uvicorn_options)
 
 
 __all__ = [
     "FALLBACK",
+    "FALLBACK_BACKEND",
     "CapturingBackend",
     "InMemoryPendingStore",
     "PendingStore",
