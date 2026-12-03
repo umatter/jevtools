@@ -1,0 +1,25 @@
+name: Live smoke tests
+
+# Calls the real Jev endpoint and costs money, so it runs only by hand. It needs an OPENROUTER_API_KEY (or
+# TYPESAFE_API_KEY) repository secret; without one every live test is skipped.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python 3.11
+          uv pip install -e ".[all,dev]"
+      - name: Live smoke suite
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+        run: uv run --no-sync python -m pytest -m live -q
