@@ -81,7 +81,9 @@ class Upstream:
 def client(upstream: Upstream, *, jev_down: bool = True, **fallback: Any) -> TestClient:
     config = scenario_config(fallback_llm={**FALLBACK, **fallback})
     backend = Failing(JevUnavailable("HTTP 503", status=503)) if jev_down else ScriptedBackend(scripts.R7, model=MODEL)
-    return TestClient(create_app(config, backend=backend, fallback_transport=upstream.transport), base_url="http://localhost")
+    return TestClient(
+        create_app(config, backend=backend, fallback_transport=upstream.transport), base_url="http://localhost"
+    )
 
 
 def post(c: TestClient, tools: list[Any], **body: Any) -> httpx.Response:

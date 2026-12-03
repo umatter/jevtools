@@ -488,6 +488,7 @@ def test_trace_store_and_verify(scenario_catalog: Catalog, stubs: list[Any]) -> 
         "values",
         "channels",
         "composition",
+        "decision",
         "policy",
     }
     assert d.trace.composition["PI"] == pytest.approx(0.7137312)  # type: ignore[index]

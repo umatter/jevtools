@@ -19,11 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from jevtools._version import SPEC_VERSION
 from jevtools.ballot import Ballot
-from jevtools.candidates import CANCEL, NO_TOOL, value_key
+from jevtools.candidates import CANCEL, NO_TOOL, Bottom, Channel, value_key
 from jevtools.canonical import canonical_json, jsonable, round4, sha256_of
 from jevtools.confidence import Composition, compose, prior_of
 from jevtools.context import Context, Mode
-from jevtools.decision import DecisionIds, ToolCall
+from jevtools.decision import DecisionIds, ToolCall, idempotency_key
 from jevtools.kinds.base import ResolveContext, SlotResult
 from jevtools.policy import TEST_DOUBLE_BAND, Outcome, Policy, PolicyInput, PolicyResult, Tier, evaluate, tier_rule
 from jevtools.spec.catalog import Catalog
@@ -299,22 +299,30 @@ def verify(
     catalog: Catalog | None = None,
     context: Context | None = None,
     policy: Policy | None = None,
+    card: Trace | Mapping[str, Any] | None = None,
 ) -> VerifyReport:
     """Re-check a trace with the model out of the loop (§3.9): (1) body hashes, (2) re-decoding the stored
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
-    allowed, (5) the composition recomputes, (6) the policy (same version) yields the same rule and outcome.
+    allowed, (5) the composition recomputes, (6) the decision's own claims agree with each other (the policy input
+    with the tool, bindings and composition; the call with the tool and bindings; an execute has a call and its
+    idempotency key), (7) the policy (same version) yields the same rule and outcome.
 
-    Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared.
+    Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. A click
+    on a card has no rounds of its own: an execute it led to is re-checked against the card's trace (``card``,
+    itself verified), and reported unverifiable (``redecode`` skipped, saying so) without it.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
     checks = [*_check_hashes(trace)]
     ballots = _stored_ballots(trace)
-    decoded_check, results = _check_redecode(trace, ballots, catalog, context, policy)
-    checks += decoded_check
-    card = _card_rounds(trace)
-    checks.append(_check_values(trace, ballots[:card] if card is not None else ballots))
+    if not trace.rounds and trace.outcome.get("value") == Outcome.EXECUTE.value:
+        checks.append(_check_rounds_less(trace, card, catalog, policy))
+    else:
+        checks += _check_redecode(trace, ballots, catalog, context, policy)[0]
+    rounds = _card_rounds(trace)
+    checks.append(_check_values(trace, ballots[:rounds] if rounds is not None else ballots))
     checks.append(_check_channels(trace, catalog))
     checks.append(_check_composition(trace, policy))
+    checks.append(_check_decision(trace, catalog))
     checks.append(_check_policy(trace, policy, catalog))
     return VerifyReport(checks=checks)
 
@@ -420,6 +428,53 @@ def _check_reply_confirmed(
         if not math.isclose(1.0, binding.get("p") or 0.0, abs_tol=TOLERANCE):
             problems.append(f"{name}: p differs")
     return [Check(name="redecode", ok=not problems, detail="; ".join(problems))], {}
+
+
+def _check_rounds_less(
+    trace: Trace, card: Trace | Mapping[str, Any] | None, catalog: Catalog | None, policy: Policy | None
+) -> Check:
+    """An execute with no rounds of its own to re-decode. ``Router.check(verify=False)`` asks nothing
+    (``C2.check.grounded``, no policy input): its bindings must be the proposed values at ``p = 1``, and its
+    grounding is re-checked only by running ``check`` again. A click on a card (``resumed_from``) was decided by the
+    card's rounds: with the card's trace (``card``), the click must resume that card, keep its tool and bind the
+    card's values or values the user clicked (``prov["user"]``, ``p = 1``), and the card's trace must verify; without
+    it the execute is unverifiable, which the check says. Any other execute with no rounds fails."""
+    from jevtools.router import RULE_CHECK_GROUNDED
+
+    if trace.resumed_from is None:
+        if trace.outcome.get("rule") == RULE_CHECK_GROUNDED and trace.policy_input is None:
+            problems = [name for name, b in trace.bindings.items() if b.get("value") is not None
+                        and not (b.get("prov") or {}).get("default")
+                        and not ((b.get("prov") or {}).get("proposed")
+                                 and math.isclose(1.0, b.get("p") or 0.0, abs_tol=TOLERANCE))]  # fmt: skip
+            if problems:
+                return Check(name="redecode", ok=False, detail=f"not proposed values at p = 1: {', '.join(problems)}")
+            return Check(name="redecode", ok=None, detail="asked nothing (C2.check.grounded): re-run check to "
+                                                          "re-check its grounding")  # fmt: skip
+        return Check(name="redecode", ok=False, detail="an execute with no rounds that decide it, and not a click")
+    if card is None:
+        return Check(name="redecode", ok=None, detail=f"a click on {trace.resumed_from} has no rounds of its own: "
+                                                      f"unverifiable without its card's trace (card=)")  # fmt: skip
+    shown = card if isinstance(card, Trace) else Trace.from_doc(card)
+    problems = []
+    if "pnd_" + shown.trace_id.removeprefix("tr_") != trace.resumed_from:
+        problems.append(f"the card is {shown.trace_id}, not the one of {trace.resumed_from}")
+    if shown.outcome.get("value") not in (Outcome.CONFIRM.value, Outcome.CLARIFY.value):
+        problems.append(f"the card's outcome is {shown.outcome.get('value')}, not a card")
+    clicked_tool, card_tool = (trace.tool or {}).get("chosen"), (shown.tool or {}).get("chosen")
+    if clicked_tool != card_tool:
+        problems.append(f"tool: {clicked_tool} is not the card's {card_tool}")
+    for name, binding in trace.bindings.items():
+        before = shown.bindings.get(name)
+        if before is not None and value_key(before.get("value")) == value_key(binding.get("value")):
+            continue
+        clicked = (binding.get("prov") or {}).get("user") and binding.get("channel") == Channel.USER.value
+        if not (clicked and math.isclose(1.0, binding.get("p") or 0.0, abs_tol=TOLERANCE)):
+            problems.append(f"{name}: neither the card's value nor one the user clicked")
+    failed = verify(shown, catalog=catalog, policy=policy).failures
+    if failed:
+        problems.append(f"the card's trace does not verify ({', '.join(c.name for c in failed)})")
+    return Check(name="redecode", ok=not problems, detail="; ".join(problems))
 
 
 def _redecode_tail(
@@ -656,6 +711,86 @@ def _check_composition(trace: Trace, policy: Policy | None) -> Check:
         if not math.isclose(c, comp["C"], abs_tol=TOLERANCE):
             problems.append("C")
     return Check(name="composition", ok=not problems, detail=", ".join(f"{p} differs" for p in problems))
+
+
+def _check_decision(trace: Trace, catalog: Catalog | None) -> Check:
+    """The decision's own claims agree with each other, so none can be swapped in alone: the policy only replays its
+    recorded input, re-decoding sees only the tool and the bindings, and the hashes are no signatures. An execute
+    has a call of the chosen tool and the idempotency key of that call; the call's arguments are the bindings'
+    values; the policy input elected the trace's tool at its probabilities, with the bindings' slots, factors and
+    channels, the composition's ``C``, the ``authorized`` gate and the tool's tier."""
+    problems: list[str] = []
+    tool = trace.tool or {}
+    chosen = tool.get("chosen")
+    call = trace.call
+    if trace.outcome.get("value") == Outcome.EXECUTE.value:
+        if call is None:
+            problems.append("an execute without a call")
+        elif trace.idempotency_key != idempotency_key(trace.trace_id, call["name"], call.get("arguments") or {}):
+            problems.append("idempotency_key is not the call's")
+    elif trace.idempotency_key is not None:
+        problems.append("an idempotency key without an execute")
+    if call is not None and trace.tool is not None and call.get("name") != chosen:
+        problems.append(f"call: {call.get('name')} is not the chosen {chosen}")
+    if call is not None and trace.tool is not None:
+        arguments = call.get("arguments") or {}
+        for name, binding in trace.bindings.items():
+            if binding.get("value") is None or name not in arguments:
+                continue
+            if value_key(arguments[name]) != value_key(binding["value"]):
+                problems.append(f"call: {name} is not the bound value")
+    if trace.policy_input is not None:
+        problems += _policy_input_problems(trace, PolicyInput.model_validate(trace.policy_input), catalog)
+    return Check(name="decision", ok=not problems, detail="; ".join(problems))
+
+
+def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | None) -> list[str]:
+    """Where the recorded policy input disagrees with the trace's tool, bindings, factors and composition (a failed
+    round's input carries none of them, and :func:`~jevtools.policy.evaluate` never executes it)."""
+    if inp.failed:
+        return []
+    problems: list[str] = []
+    tool = trace.tool or {}
+    if inp.chosen != tool.get("chosen"):
+        problems.append(f"policy_input: chosen {inp.chosen} is not the tool {tool.get('chosen')}")
+    elif trace.tool is not None:
+        if not math.isclose(inp.chosen_p, tool.get("p") or 0.0, abs_tol=TOLERANCE):
+            problems.append("policy_input: the tool's probability differs")
+        rivals = {k: v for k, v in inp.tools.items() if k != inp.chosen and v >= 0.01}
+        listed = tool.get("alternatives") or {}
+        if set(rivals) != set(listed) or any(not math.isclose(v, listed[k], abs_tol=TOLERANCE)
+                                             for k, v in rivals.items()):  # fmt: skip
+            problems.append("policy_input: the alternatives differ")
+        if inp.call_map != tool.get("call_map"):
+            problems.append("policy_input: call_map differs")
+    if {s.name for s in inp.slots} != set(trace.bindings):
+        problems.append("policy_input: its slots are not the bindings")
+    for slot in inp.slots:
+        binding = trace.bindings.get(slot.name)
+        if binding is None:
+            continue
+        if slot.factor is not None and not math.isclose(slot.factor, binding.get("p") or 0.0, abs_tol=TOLERANCE):
+            problems.append(f"policy_input: {slot.name} factor differs")
+        bottom = binding.get("bottom")
+        if slot.channel != (binding.get("channel") if bottom is None else None):
+            problems.append(f"policy_input: {slot.name} channel differs")
+        if slot.bottom != (None if bottom == Bottom.OMIT.value else bottom):
+            problems.append(f"policy_input: {slot.name} bottom differs")
+    for name, factor in trace.factors.items():
+        binding = trace.bindings.get(name)
+        if binding is not None and not math.isclose(factor, binding.get("p") or 0.0, abs_tol=TOLERANCE):
+            problems.append(f"factors: {name} is not the binding's p")
+    comp = trace.composition
+    if inp.C is not None and comp is not None and comp.get("C") is not None \
+            and not math.isclose(inp.C, comp["C"], abs_tol=TOLERANCE):  # fmt: skip
+        problems.append("policy_input: C is not the composition's")
+    gate = trace.gates.get("authorized")
+    if inp.authorized is not None and gate is not None and not math.isclose(inp.authorized, gate, abs_tol=TOLERANCE):
+        problems.append("policy_input: authorized is not the gate's")
+    if catalog is not None and inp.chosen_is_tool and inp.chosen in catalog:
+        if inp.tier is not catalog.get(str(inp.chosen)).tier:
+            problems.append("policy_input: tier is not the tool's")
+    return problems
 
 
 def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None = None) -> Check:

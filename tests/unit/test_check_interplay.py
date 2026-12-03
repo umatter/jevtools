@@ -12,6 +12,7 @@ import pytest
 import jevtools as jt
 from jevtools.backends.scripted import ScriptedBackend
 from jevtools.canonical import sha256_of
+from jevtools.decision import idempotency_key
 from jevtools.trace import Trace, verify
 from jevtools.wire import DecisionRequest
 from tests.unit.test_guard import BAGS, BOOK, SEARCH, USER_LOOKUP, _bags, _booking
@@ -320,22 +321,30 @@ def test_an_unstated_long_number_outside_a_quantity_slot_is_still_ungrounded(fie
 CANCEL_PICKS = {**BAGS_PICKS, "reply": "CANCEL", "update_reservation_baggages.total_baggages": "3.00"}
 
 
-def _cancelled(card_kind: str, how: str) -> tuple[jt.Router, jt.Decision]:
+def _answered(card_kind: str, how: str, *, confirm: bool) -> tuple[jt.Router, jt.Decision, jt.Decision]:
     """A card of ``card_kind`` (``decide``: a decide card's confirm band, ``check``: a check card's, ``c3``: a check
-    card holding an unstated count) cancelled by a ``click`` or a free-text ``reply`` the backend reads as
-    ``CANCEL``."""
+    card holding an unstated count) answered by a ``click`` or a free-text ``reply`` the backend reads as ``CANCEL``
+    (with ``confirm``: as the card's confirmation): the router, the card and the answer."""
+    picks = {**CANCEL_PICKS, "reply": "Update"} if confirm else CANCEL_PICKS
     if card_kind == "c3":
-        router, card = _card(LiveLike(_picker(CANCEL_PICKS)))
+        router, card = _card(LiveLike(_picker(picks)))
     else:
-        router = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=LiveLike(_picker(CANCEL_PICKS, authorized=0.6)))
+        router = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=LiveLike(_picker(picks, authorized=0.6)))
         card = (router.decide(_booking(SAID), context=CTX, mode="loop") if card_kind == "decide"
                 else router.check(_booking(SAID), _bags(3), context=CTX, mode="loop"))  # fmt: skip
         assert (card.outcome, card.rule) == (jt.Outcome.CONFIRM, "P9.write.confirm_band")
     assert card.pending is not None
     if how == "click":
-        done = router.resume(card.pending, selection="cancel", context=CTX)
+        done = router.resume(card.pending, selection="ok" if confirm else "cancel", context=CTX)
     else:
-        done = router.resume(card.pending, reply="No, stop. Don't change anything.", context=CTX)
+        text = "Yes, please go ahead." if confirm else "No, stop. Don't change anything."
+        done = router.resume(card.pending, reply=text, context=CTX)
+    return router, card, done
+
+
+def _cancelled(card_kind: str, how: str) -> tuple[jt.Router, jt.Decision]:
+    """A card of ``card_kind`` cancelled by a ``click`` or a free-text ``reply`` (:func:`_answered`)."""
+    router, _, done = _answered(card_kind, how, confirm=False)
     assert (done.outcome, done.rule) == (jt.Outcome.ABSTAIN, "P1.tool.no_tool") and not done.tool_calls
     assert done.trace is not None and done.trace.tool is not None and done.trace.tool["chosen"] == "NO_TOOL"
     return router, done
@@ -398,6 +407,63 @@ def test_a_cancel_trace_cannot_be_turned_into_another_decision(card_kind: str, h
     assert not failed(reread(0.98))  # the rewrite itself keeps a genuine reading valid
     assert "redecode" in failed(reread(0.9))  # P(NO_TOOL) is the reply's P(CANCEL): 0.9 is not the recorded 0.98
     assert "redecode" in failed(reread(0.4))  # the reply did not cancel: the tool it re-decodes is not NO_TOOL
+
+
+EXECUTED = ("outcome", "policy_input", "call", "idempotency_key")
+"""What an executed decision says it did."""
+DECIDED = (*EXECUTED, "tool", "bindings", "composition", "gates", "factors")
+"""All of a decision's own claims (the rounds and the ids stay the cancel's)."""
+
+
+@pytest.mark.parametrize("how", ["click", "reply"])
+@pytest.mark.parametrize("card_kind", ["decide", "check", "c3"])
+def test_a_cancel_trace_cannot_take_over_an_executed_decision(card_kind: str, how: str) -> None:
+    """verify bound none of a trace's claims to each other: a cancel trace given an executed decision's outcome,
+    policy input, call and key (for a click: its tool, bindings and composition too) still verified, so a trace
+    whose reply round decodes to ``CANCEL`` said "execute update_reservation_baggages". Edited together, even with
+    the idempotency key recomputed for the cancel's trace id, they no longer verify; a rounds-less click that takes
+    over all of them is reported as unverifiable without its card, never as re-decoded."""
+    router, cancel = _cancelled(card_kind, how)
+    _, _, ran = _answered(card_kind, how, confirm=True)
+    assert ran.outcome is jt.Outcome.EXECUTE and ran.tool_calls and ran.trace is not None
+    assert verify(ran.trace, catalog=router.catalog).ok
+    assert cancel.trace is not None
+    doc, executed = json.loads(cancel.trace.to_json()), json.loads(ran.trace.to_json())
+    for fields in (EXECUTED, DECIDED):
+        for rekey in (False, True):
+            forged = json.loads(json.dumps(doc)) | {k: executed[k] for k in fields}
+            if rekey:
+                forged["idempotency_key"] = idempotency_key(forged["trace_id"], forged["call"]["name"],
+                                                            forged["call"]["arguments"])  # fmt: skip
+            report = verify(Trace.from_doc(forged), catalog=router.catalog)
+            if how == "click" and fields == DECIDED and rekey:
+                # nothing on a click's trace records which option was clicked: only its card can tell
+                redecode = next(c for c in report.checks if c.name == "redecode")
+                assert redecode.ok is None and "card" in redecode.detail
+                continue
+            assert not report.ok, (fields, rekey)
+
+
+def test_a_rounds_less_execute_is_tied_to_its_card_or_reported_unverifiable() -> None:
+    """A click's trace has no rounds to re-decode: verify says so (never re-decoded), ties it to the card's trace
+    when given one (``card=``), and fails an execute with no rounds that is no click at all."""
+    router, card, ran = _answered("decide", "click", confirm=True)
+    assert ran.outcome is jt.Outcome.EXECUTE and ran.trace is not None and card.trace is not None
+    assert card.pending_id is not None
+    alone = {c.name: c for c in verify(ran.trace, catalog=router.catalog).checks}
+    assert alone["redecode"].ok is None and card.pending_id in alone["redecode"].detail
+    tied = verify(ran.trace, catalog=router.catalog, card=card.trace)
+    assert tied.ok and {c.name: c.ok for c in tied.checks}["redecode"] is True
+    _, other, _ = _answered("check", "click", confirm=True)
+    assert other.trace is not None
+    assert "redecode" in {c.name for c in verify(ran.trace, catalog=router.catalog, card=other.trace).failures}
+    shown = json.loads(card.trace.to_json())
+    shown["bindings"]["total_baggages"] = {**shown["bindings"]["total_baggages"], "value": 4}
+    report = verify(ran.trace, catalog=router.catalog, card=Trace.from_doc(shown))
+    assert "redecode" in {c.name for c in report.failures}  # the click bound a count the card did not show
+    doc = json.loads(ran.trace.to_json())
+    doc["resumed_from"] = None  # an execute with no rounds that is no click
+    assert "redecode" in {c.name for c in verify(Trace.from_doc(doc), catalog=router.catalog).failures}
 
 
 def _outvoting(cancel_p: float) -> Any:

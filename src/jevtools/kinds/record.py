@@ -88,11 +88,13 @@ def decode_children(
     answers: Mapping[str, Answer],
     rc: ResolveContext,
 ) -> tuple[dict[str, Any], dict[str, SlotResult]]:
-    """Decode every leaf; the object holds the non-bottom leaf values under their names."""
+    """Decode every leaf; the object holds the non-bottom leaf values under their names. A leaf without its pool
+    (a stored Ballot decoded on its own, as ``verify`` does without a context) decodes from an empty one."""
     obj: dict[str, Any] = {}
     parts: dict[str, SlotResult] = {}
     for child in children:
-        result = get_resolver(child.kind).decode(tool, child, pools[child.key], answers, rc)
+        pool = pools.get(child.key) or Pool(tool=tool.name, path=child.path, kind=child.kind)
+        result = get_resolver(child.kind).decode(tool, child, pool, answers, rc)
         parts[child.key] = result
         if not result.is_bottom:
             obj[child.name] = result.value
@@ -152,7 +154,7 @@ class RecordResolver:
     def decode(
         self, tool: ToolSpec, slot: SlotSpec, pool: Pool, answers: Mapping[str, Answer], rc: ResolveContext
     ) -> SlotResult:
-        obj, parts = decode_children(tool, slot.children, pool.meta["children"], answers, rc)
+        obj, parts = decode_children(tool, slot.children, pool.meta.get("children", {}), answers, rc)
         return assemble(slot, obj, parts, normalizer=self.normalizer)
 
 
@@ -218,12 +220,14 @@ class UnionResolver:
         if choice.is_bottom:
             return choice.with_(normalizer=self.normalizer)
         branch = slot.branches[int(choice.value)]
-        if pool.meta["branch_viability"][branch.qpath] != "ok":
-            state = pool.meta["branch_viability"][branch.qpath]
+        # an empty pool (a stored Ballot decoded on its own) knows no viability: the Ballot asked what was viable
+        state = pool.meta.get("branch_viability", {}).get(branch.qpath, "ok")
+        if state != "ok":
             return choice.with_(
                 shape="missing", notes=(f"branch {branch.name!r} is not viable ({state})",), normalizer=self.normalizer
             )
-        obj, parts = decode_children(tool, branch.children, pool.meta["branches"][branch.qpath], answers, rc)
+        pools = pool.meta.get("branches", {}).get(branch.qpath, {})
+        obj, parts = decode_children(tool, branch.children, pools, answers, rc)
         parts = {"branch": choice, **parts}
         result = assemble(
             slot,

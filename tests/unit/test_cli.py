@@ -315,6 +315,19 @@ def test_verify_with_catalog_and_context(tmp_path: Path) -> None:
     assert code == 1 and not err and "FAIL  ballot_rebuild" in out
 
 
+def test_verify_ties_a_click_to_its_card(tmp_path: Path) -> None:
+    router, _ = scenario_router(scripts.R2)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    done = router.resume(card.pending_id or "", selection="ok")
+    trace = _trace_file(tmp_path, done)
+    code, out, _ = run("verify", trace)  # a click has no rounds: unverifiable without its card, and said so
+    assert code == 0 and f"SKIP  redecode        a click on {card.pending_id}" in out
+    code, out, _ = run("verify", trace, "--card", _trace_file(tmp_path, card, "card.json"))
+    assert code == 0 and "OK    redecode" in out, out
+    code, out, _ = run("verify", trace, "--card", trace)  # not the card it resumed
+    assert code == 1 and "FAIL  redecode" in out
+
+
 def test_verify_detects_a_tampered_trace(tmp_path: Path) -> None:
     router, _ = weather_router()
     doc = router.decide(WEATHER_REQUEST).trace.to_doc()

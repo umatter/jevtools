@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.context import Context
 from jevtools.policy import Policy
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
@@ -58,7 +59,8 @@ def test_verify_passes_and_detects_tampering(decided: Any, scenario_catalog: Cat
     wrong_rule = trace.model_copy(update={"outcome": {**trace.outcome, "rule": "P9.external.execute"}})
     assert {c.name for c in verify(wrong_rule).failures} == {"policy"}
     wrong_factors = trace.model_copy(update={"factors": {**trace.factors, "to": 0.5}})
-    assert {c.name for c in verify(wrong_factors).failures} == {"composition"}
+    # the factors no longer recompute the composition, and the slot's factor is no longer its binding's p
+    assert {c.name for c in verify(wrong_factors).failures} == {"composition", "decision"}
     other = verify(trace, policy=Policy.from_dict({"version": "custom"}))
     assert next(c for c in other.checks if c.name == "policy").ok is None
 
@@ -73,3 +75,27 @@ def test_hash_only_bodies(scenario_catalog: Catalog) -> None:
     assert call.request is None and call.response is None and call.request_sha256.startswith("sha256:")
     report = verify(trace, catalog=scenario_catalog)
     assert report.ok and next(c for c in report.checks if c.name == "redecode").ok is None
+
+
+BOOK_NESTED: dict[str, Any] = {"type": "function", "function": {
+    "name": "book_reservation", "description": "Book a flight reservation.",
+    "parameters": {"type": "object", "required": ["flight_number", "payment"], "properties": {
+        "flight_number": {"type": "string"},
+        "payment": {"type": "object", "required": ["payment_id", "amount"],
+                    "properties": {"payment_id": {"type": "string"}, "amount": {"type": "number"}}}}}}}  # fmt: skip
+
+
+def test_verify_with_only_a_catalog_redecodes_a_record_slot() -> None:
+    """Without a context the round's pools are not rebuilt, and a record slot read its children from an empty pool:
+    ``verify(trace, catalog=…)`` raised ``KeyError('children')`` on any trace that speculated a nested object. A
+    stored Ballot decodes on its own, record slots included."""
+    messages = [{"role": "user", "content": "Book flight HAT136 and pay 348 with card credit_card_4421486."}]
+    router = Router([BOOK_NESTED], backend=ScriptedBackend({}))
+    trace = router.decide(messages).trace
+    assert trace is not None
+    questions = (trace.rounds[0].ballot or {}).get("questions", [])
+    assert any(q["qid"].startswith("book_reservation.payment") for q in questions)
+    assert verify(trace, catalog=router.catalog, context=Context(messages=messages)).ok
+    report = verify(trace, catalog=router.catalog)
+    assert report.ok, report.failures
+    assert {c.name: c.ok for c in report.checks}["redecode"] is True
