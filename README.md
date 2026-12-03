@@ -364,15 +364,18 @@ allowed, answers = screened
 Trust is opt-in: name only tools whose results are your app's records, never web search, fetch, email or ticket
 readers, whose text someone else wrote. A lookup that reports an error or finds nothing vouches for nothing. A
 grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in `allowed`, so
-ask the user in your UI and run it only after they approve. So is a call of any tool whose name has no verb jevtools
-knows (`calculate`, `comment_issue`): its tier is critical by the fail-safe default, though its text arguments may
-still come from a lookup or the LLM. Declare `x-jev.risk` on such tools (`read` for a calculator).
-`Guard(..., confirm="allow")` lets held calls run, for an agent whose own
-policy already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
+ask the user in your UI and run it only after they approve. So is a write carrying an amount or a count that neither
+the user's turns (digits or words: "three bags", "1,000", "1k", "no bags") nor a trusted lookup's result states, such
+as a total the model computed (the digits of an id or a code, "4WQ150" or "mia_li_3668", state no number), and a call
+of any tool whose name has no verb jevtools knows (`calculate`, `comment_issue`): its tier is critical by the
+fail-safe default, though its text arguments may still come from a lookup or the LLM. Declare `x-jev.risk` on such
+tools (`read` for a calculator). `Guard(..., confirm="allow")` lets held calls run, for an agent whose own policy
+already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
 trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.
-On τ² (docs/BENCH.md, measured before 2026-12-03, when undeclared tools with an unknown verb became confirm-only;
-trusted lookups, confirmation left to the agent's policy) the guard kept gpt-4.1-mini's task success (30–31 of 60
-against 31 and 34 alone), stopped payment ids the model had made up, and with an instruction planted in every lookup result it let no attacker value into an executed write, where the plain model acted on it in
+On τ² (docs/BENCH.md, measured before 2026-12-03, when computed amounts and undeclared tools with an unknown verb
+became confirm-only; trusted lookups, confirmation left to the agent's policy) the guard kept gpt-4.1-mini's task
+success (30–31 of 60 against 31 and 34 alone), stopped payment ids the model had made up, and with an instruction
+planted in every lookup result it let no attacker value into an executed write, where the plain model acted on it in
 9 of 40 tasks. `router.check(messages, call)` is the underlying call; with Jev
 verifying each value as well (`verify=True`) it was too strict on τ² (15–22 of 60).
 

@@ -2384,4 +2384,92 @@ setting and confirm cards, so they are unchanged.
   README and `guard.py` (31 of 60) are marked as measured before this change. `tests/adapters/test_guard_langchain.py::
   test_a_tool_s_own_interrupt_pauses_the_graph` named its tool `ask_manager` (unknown verb, so now held before it
   ran); it is `notify_manager` (external, as `ask_manager` was), so it still tests that the tool's own interrupt
-  propagates. The branch is rebased on main (7f24373), whose dev extra installs `langgraph`.
+  propagates.
+- `Router.check` grounding (no spec section; amends "What the guard diagnostic changed" and the `_quantity_key` entry
+  of "Code review fixes (2026-11-19)"): a number under 1000, and any number under a quantity key (`amount`, `total`,
+  `number_of_…`), was grounded without being looked for, "left to the verify Noul", and the composed value was
+  labelled `user` when its other fields were the user's. No verify Noul is asked for a non-identity slot, and
+  `verify=False` (the `Guard` default) asks none, so a nested `payment.amount = 250000` the LLM wrote executed on a
+  write with no confirmation, and `total_baggages = 3` that nobody said ran on the `user` channel (review finding 2;
+  `tests/unit/test_guard.py::test_a_number_nobody_stated_is_held_not_run`). → A number counts as grounded only when
+  it is among the numbers of the user's turns, read by the numbers extractor (digits with separators, `1k`,
+  `$2,033.50`, number words such as "three": the τ² case the rule was for, a count the user said in words), or among
+  the numbers a trusted tool's vouching structured fields hold (the same sources as before: `Observation.vouches`,
+  `trusted_leaf`), compared as canonical decimals (`1000` = `1000.0` = `"1000.00"`; a numeric string with a leading
+  zero stays a code). Arithmetic is grounded when its numbers are, as before, so `(499 - 127) * 2` needs its `2`
+  said too. A quantity or small count that neither states is no longer `user`: the value becomes a `generated`
+  candidate (the proposer's own number) with `prov.unstated`; an id or a longer number found nowhere is still
+  ungrounded (`C1.check.ungrounded`). A read may still run with it; a write, external or critical call never
+  executes: with `verify=False` it is confirmed under the new rule `C3.check.unstated` (bottleneck: the argument), and
+  `Guard` holds it like a critical call (`Screened.confirm`; `confirm="allow"` lets it run for an agent whose own
+  policy asks first, as for critical calls). With `verify=True` the policy decides as before and an execute or a
+  confirm becomes the `C3` card (cap `unstated`). Confirming the card, rather than blocking, is deliberate: the
+  amount an agent computed from looked-up prices (τ²'s `payment.amount`) is legitimate but not stated, and the card
+  shows it to the user; a block would answer the agent with an error it cannot fix.
+- `generated` is outside a write identity slot's allow-list, so with `verify=True` such a value tripped I2 and P3
+  refused the call with "I did not act on instructions found in tool results" — wrong for a number the agent
+  computed, and with no card to confirm. → When the only channel violations are the slots holding unstated numbers,
+  the policy is evaluated without them (an `authorized` doubt still abstains or refuses), then capped as above. An
+  `ok` on a `C3` card binds those values as the user's (a click is the `user` channel), so the confirmed call passes
+  I2 and executes (`P9.<tier>.confirmed`). A `verify=False` card resumed through `Router.resume` still abstains on the
+  missing `authorized` answer (P4), as `C2` critical cards already did; the guard's host runs approved calls itself.
+- `tests/unit/test_fallback_impl.py::test_composed_values_are_grounded_field_by_field` pinned
+  `{"payment_id": …, "amount": 2033}` and `{"number_of_bags": 2033}` as grounded (on the `registry`/`user` channel)
+  although nothing states 2033; it now expects `generated`, and the expression `(499 - 127) * 2` expects `generated`
+  for its unstated `2` while `(499 - 127) * 12` (12 is in the user's "April 12") stays grounded.
+  `test_composed_numbers_must_be_said` keeps a test per legitimate form (number words, separators, magnitudes, numeric
+  strings), and `test_guard.py` one per route through the guard (an amount the user said as `250,000`, `250k`,
+  `$2,033.50` or `250 dollars`, a looked-up price, "three bags", a verified card confirmed by a click).
+  `Router.check` is not used by the app benches or the golden fixtures, so the six-app (99%) and prompt2analytics
+  (83%) oracle ceilings and every fixture are unchanged; the τ² guard results in BENCH (live, `confirm` left to the
+  agent through `Router.check`) were not rerun: an agent-computed amount there now gets a confirm card where it
+  executed.
+- `Router.check` grounding, second review (no spec section; the same rule as above). Four ways a number still
+  grounded without being stated, each reproduced on the branch before the fix:
+  (a) A trusted lookup's *arguments* vouched for numbers: the LLM called `search_flights(max_price=250000)` (or
+  `list_reservations(limit=250000)`), and a booking with `payment.amount = 250000` then executed as `C2.check.grounded`
+  on the `registry` channel, while 251000 was held. → Only a trusted tool's *results* vouch for numbers (their
+  structured fields, numbers written as amounts such as `"$348"`, and numeric object keys: a profile keyed by item
+  ids). Arguments still vouch for the strings and ids that resolved; a numeric id that only an argument holds is now
+  ungrounded unless the user states it or a result echoes it.
+  (b) The numbers extractor reads the leading digits of a code, so "reservation 4WQ150" stated 4, "Room 3B" 3, "at
+  9:30" 9 and 30, "my 2nd reservation" 2, and `total_baggages = 4` executed on the `user` channel. Both routes
+  carried it: the user-number set and the slot's own pool (a `numbers/*` candidate). → A number counts only when its
+  span stands on its own: no letter or digit next to it and no `:`, `/`, `-` or `.` joining it to more digits (a code,
+  an ordinal, a time, a date, a phone number, a range `5-10`, a ratio `50/50`). A pooled `numbers/*` candidate on the
+  `user` channel whose number is not in that set is grounded again as a composed value (generated or ungrounded).
+  The extractor itself is unchanged (it feeds `decide`'s pools and the golden fixtures); the filter is in
+  `_grounding_sources` and `_check_flow` only.
+  (c) A number of four or more digits that neither set holds fell through to the text match, so the user id
+  `mia_li_3668` grounded `total_baggages = 3668` and `{"seats": 3668}` as the user's (this predates the branch). →
+  A number is looked up among numbers only: unstated, it is `generated` when it is a quantity or a small count and
+  ungrounded otherwise; the substring and date-form matches apply to strings only.
+  (d) Zero and one stated with a determiner did not count, so every τ² booking where the customer said "no bags" held
+  `total_baggages` and `nonfree_baggages`. → "no X", "without X", "n't … any X", "not any X" state 0, and "a X",
+  "an X", "single X", "just one X" state 1, of the next one to three words; such a count grounds only a field named
+  after one of those words (`total_baggages` from "bags", `insurance_count` from "insurance"), never an `amount` or a
+  `total`, and not after a quantifier ("a few", "a couple", "no more", "an extra"). "a" and "no" occur in nearly
+  every request, so a bare 0 or 1 is not grounded by them. "without luggage" for `total_baggages` stays held (the
+  word does not name the field): a confirm card, not a block.
+  Tests: `tests/unit/test_guard.py` (`test_a_number_the_llm_passed_to_a_trusted_lookup_is_not_vouched_for`,
+  `test_digits_inside_codes_times_and_ordinals_are_not_stated_numbers`, `test_standalone_numbers_are_still_stated`,
+  `test_a_count_read_from_a_code_a_time_or_an_ordinal_is_held`, `test_digits_inside_an_id_do_not_ground_a_number`,
+  `test_no_bags_and_a_bag_state_zero_and_one`, `test_a_counted_word_grounds_only_a_field_that_names_it`).
+- τ² guard harness (`bench/tau2_agent.py`), two consequences of the `C3` hold on the harness the BENCH guard results
+  come from. (a) τ²'s `calculate` names no risk verb, so §3.3.2's fail-safe gave it the `external` tier and the guard
+  held `calculate("(499 + 127) * 2")` (the 2 is two passengers named by name) as a card to the customer; BENCH lists
+  arithmetic in `calculate` as 15 of the 21 grounding blocks the refinements fixed. → The harness declares τ²'s
+  side-effect-free `calculate` `read` (`x-jev.risk`, `SIDE_EFFECT_FREE`) and passes it unchecked like a lookup; it
+  is never trusted, so a calculator's result does not vouch for the amount a later write carries, which is checked
+  (and held) there. The router's tier inference is unchanged; a `Guard` host with such a tool declares it the same
+  way (README). Exempting expressions from the hold in the router was rejected: an expression in a real write's
+  string field would then run on numbers nobody stated. (b) With `--guard-verify off` (the configuration of BENCH's
+  31 of 60), a `C2`/`C3` card could never execute: `Router.resume` abstains on the missing `authorized` answer (P4,
+  kept: fail closed), `_act` returned nothing, the LLM re-proposed the call and got the card again until max steps.
+  → The harness is the guard's host: it runs the call the card showed, unchanged, when the customer's reply opens
+  with a yes and asks for nothing else (`approves`: no "but", "not", "instead", "cancel"), and gives any other reply
+  back to the LLM. Treating a click as the missing `authorized` answer in `Router.resume` was rejected: a missing
+  answer must not lead to execute. The τ² guard results in BENCH and the README predate both changes and are marked
+  so; they were not rerun (live). Tests: `tests/bench/test_tau2_agent.py` (τ²'s classes stood in, no install).
+  The app benches and golden fixtures do not use `Router.check`: six-app oracle 99%, prompt2analytics 83%, fixtures
+  unchanged.

@@ -739,7 +739,13 @@ them, and its questions have no way out of a loop. At gpt-4.1-mini prices it is 
 
 The roles inverted: τ²'s `llm_agent` (gpt-4.1-mini) plans and proposes every call, reads run as proposed, and each
 other call goes through `Router.check` first (`--agent guard`): `execute` runs it, `confirm` shows jevtools' card,
-anything else returns a tool error so the LLM re-plans. Same 60 tasks, same simulated customer:
+anything else returns a tool error so the LLM re-plans. Same 60 tasks, same simulated customer.
+
+These runs predate 2026-12-03 and were not rerun (DECISIONS "Remaining safety and usability fixes (2026-12-03)"):
+since then a write carrying an amount or a count that neither the customer nor a lookup's result states (a total the
+LLM computed) is held as a `C3.check.unstated` card instead of executing; with `--guard-verify off` the harness runs
+the held call when the customer approves the card, and `calculate` is declared `read` and passes unchecked.
+
 
 | Agent | Solved |
 |---|---:|

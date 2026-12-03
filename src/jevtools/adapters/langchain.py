@@ -362,7 +362,8 @@ class GuardedToolNode:
 
     No tool's results are trusted unless ``trusted_tools`` names it (or pass your own ``guard=Guard(...)``).
 
-    Grounded critical-tier calls (a refund, a payment) are held: before any tool runs, the node calls LangGraph's
+    Grounded critical-tier calls (a refund, a payment) and writes with an amount or count only the model states are
+    held: before any tool runs, the node calls LangGraph's
     ``interrupt()`` with ``{"kind": "jevtools_guard", "outcome": "confirm", "calls": [{"id", "name", "args"}, ...]}``.
     Resume with ``Command(resume=...)``: ``True`` or ``{"approve": True}`` runs them all; ``{"approve": ["<id>", ...]}``
     or a bare list of ids runs the listed ones; anything else declines (each declined call is answered with an error

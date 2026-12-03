@@ -5,9 +5,10 @@ identity value of a write (an id, an address, an account, each field of an objec
 come from the user's turns or from the results of a tool the host names as trusted; a call with a value that appears
 nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, is blocked and answered
 with a tool error that names the value, so the LLM can look it up or ask. Read tools pass unchecked. A grounded call
-of a critical-tier tool (a refund, a payment) is held for the user's confirmation (``Screened.confirm``), which the
-host asks for outside the LLM's conversation; so is a call of a tool whose name has no verb the tier table knows
-(critical by the fail-safe default, §3.3.2: declare ``x-jev.risk``). No model is called
+of a critical-tier tool (a refund, a payment), a write carrying an amount or a count that neither the user nor a
+trusted lookup states (one the LLM computed), and a call of a tool whose name has no verb the tier table knows
+(critical by the fail-safe default, §3.3.2: declare ``x-jev.risk``) are held for the user's confirmation
+(``Screened.confirm``), which the host asks for outside the LLM's conversation. No model is called
 (:meth:`jevtools.router.Router.check` with ``verify=False``).
 
 Trust is opt-in: no tool's results ground a write until ``trusted_tools`` names it, because a read tool may return
@@ -85,9 +86,10 @@ class Verdict:
     """Why the call is blocked (the argument and value the conversation does not support)."""
     tool_call_id: str | None = None
     needs_confirmation: bool = False
-    """A grounded call of a critical-tier tool (a refund, a payment): it runs only after the user explicitly confirmed
-    it. With ``Guard(confirm="hold")`` (the default) it is not ``allowed`` and is listed in ``Screened.confirm``; with
-    ``confirm="allow"`` it is allowed, and the host relies on the agent's own conversation having asked."""
+    """A grounded call of a critical-tier tool (a refund, a payment), or a write with a number only the LLM states
+    (rule ``C3.check.unstated``): it runs only after the user explicitly confirmed it. With ``Guard(confirm="hold")``
+    (the default) it is not ``allowed`` and is listed in ``Screened.confirm``; with ``confirm="allow"`` it is allowed,
+    and the host relies on the agent's own conversation having asked."""
     decision: Decision | None = None
     """The check's decision (``None`` for a read tool, which passes unchecked)."""
 
@@ -103,7 +105,8 @@ class Screened:
     ones and the held ones, in call order. A host that runs a held call after the user approved it replaces that
     call's answer with the result."""
     confirm: list[Any] = field(default_factory=list)
-    """Grounded critical-tier calls held for the user's explicit confirmation (``Guard(confirm="hold")``)."""
+    """Grounded critical-tier calls and writes with unstated numbers, held for the user's explicit confirmation
+    (``Guard(confirm="hold")``)."""
     verdicts: list[Verdict] = field(default_factory=list)
 
     def __iter__(self) -> Any:
@@ -140,7 +143,8 @@ class Guard:
       lookup that found something) may be used in writes. Default: none. Name only lookups whose output nobody outside
       the app writes: not web search, fetch, email or ticket readers, and not write tools (a write's result echoes
       the arguments the LLM wrote). Unknown names are an error.
-    - ``confirm``: ``"hold"`` (default) keeps grounded critical-tier calls out of ``allowed`` and lists them in
+    - ``confirm``: ``"hold"`` (default) keeps grounded critical-tier calls (and writes with numbers only the LLM
+      states) out of ``allowed`` and lists them in
       ``Screened.confirm``; ``"allow"`` lets them run, for an agent whose own policy asks the user first (τ²).
     - ``context``: a base :class:`~jevtools.context.Context` (user profile, sources, time).
     - ``backend`` / ``verify``: with a Jev backend and ``verify=True``, Jev also verifies each grounded value and the
@@ -181,7 +185,7 @@ class Guard:
         ctx = self._context(messages)
         decision = self.router.check(ctx.messages, {"name": name, "arguments": arguments}, context=ctx,
                                      mode="loop", verify=self.verify)  # fmt: skip
-        confirm = not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith("C2")
+        confirm = not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith(("C2", "C3"))
         allowed = decision.outcome is Outcome.EXECUTE or (confirm and self.confirm == "allow")
         reason = None
         if not allowed:

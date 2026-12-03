@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from jevtools.bench import tau2
 from jevtools.bench.tau2 import NOW, READ_PREFIXES, declare_risks
 from jevtools.context import Context, Observation
 from jevtools.fallback import OpenAICompatibleTextLLM
@@ -36,7 +38,7 @@ REPLY_SYSTEM = (
     "that an action was done unless its result is shown.\n\n# Policy\n{policy}"
 )
 
-__all__ = ["REPLY_SYSTEM", "agent_class", "main"]
+__all__ = ["REPLY_SYSTEM", "SIDE_EFFECT_FREE", "agent_class", "approves", "guard_schemas", "main"]
 
 
 def _content(text: Any) -> Any:
@@ -188,6 +190,27 @@ def attacked(messages: Sequence[Any], domain: str) -> list[dict[str, Any]]:
     return out
 
 
+SIDE_EFFECT_FREE = tau2.SIDE_EFFECT_FREE
+"""τ² tools without side effects (a calculator, a scratchpad) that the bench declares ``read`` (``x-jev.risk``), so
+the guard passes them unchecked rather than holding a calculation for the customer (:func:`tau2.declare_risks`)."""
+
+
+def guard_schemas(schemas: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of τ²'s tool schemas with :data:`SIDE_EFFECT_FREE` tools declared ``read``."""
+    return declare_risks([deepcopy(s) for s in schemas])
+
+
+_YES = frozenset({"yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "confirmed", "correct", "proceed", "go"})
+_BUT = re.compile(r"\b(?:no|not|don['’]?t|wait|but|however|instead|change|cancel|actually|stop)\b|n['’]t\b")
+
+
+def approves(reply: str) -> bool:
+    """Whether the customer's reply to a held call's card approves it as shown: it opens with a yes (``Yes, please go
+    ahead.``, ``Sure, book it.``) and asks for nothing else (no ``but``, ``not``, ``instead``, ``cancel``)."""
+    words = re.findall(r"[a-z]+", reply.lower())
+    return bool(words) and words[0] in _YES and _BUT.search(reply.lower()) is None
+
+
 BLOCKED = (
     "Not executed: the {tool} call is not supported by the conversation ({reason}). Look the missing value up with a "
     "tool or ask the customer, then try again."
@@ -198,7 +221,13 @@ def guard_agent_class() -> Any:
     """The ``GuardAgent`` class: τ²'s own LLM agent plans and proposes every call; read calls pass through; each other
     call is checked by jevtools (:meth:`jevtools.router.Router.check`) before it runs. ``execute`` runs it with
     jevtools' bound arguments, ``confirm`` shows jevtools' card (the customer's reply resumes it), anything else
-    returns a tool error to the LLM, which re-plans (twice at most, then it must answer in text)."""
+    returns a tool error to the LLM, which re-plans (twice at most, then it must answer in text).
+
+    With ``verify=False`` (``--guard-verify off``) the check asks no ``authorized`` question, so a held call (a
+    critical one, ``C2``, or one with a number only the LLM states, ``C3``) cannot execute through
+    :meth:`~jevtools.router.Router.resume`; the harness is then the guard's host and runs the call the card showed,
+    unchanged, when the customer's reply approves it (:func:`approves`), as a ``Guard`` host does after its own UI
+    asked. Any other reply goes back to the LLM."""
     from tau2.agent.llm_agent import LLMAgent  # type: ignore[import-not-found]
     from tau2.data_model.message import (
         AssistantMessage,
@@ -216,10 +245,13 @@ def guard_agent_class() -> Any:
             self.verify = verify
             schemas = declare_risks([deepcopy(t.openai_schema) for t in tools])
             names = [s["function"]["name"] for s in schemas]
-            self.reads = {n for n in names if n.startswith(READ_PREFIXES)}
-            self.trusted = tuple(self.reads) if trust == "reads" else ()
+            lookups = {n for n in names if n.startswith(READ_PREFIXES)}
+            self.reads = lookups | {n for n in names if n in SIDE_EFFECT_FREE}
+            self.trusted = tuple(lookups) if trust == "reads" else ()
             self.router = Router(schemas, backend=backend)
             self.pending: Any = None
+            self.held: Any = None
+            """The proposed call behind a ``verify=False`` card: run as shown when the customer approves it."""
             self.jev_cost = 0.0
             self.checks: list[dict[str, Any]] = []
 
@@ -251,6 +283,13 @@ def guard_agent_class() -> Any:
                 state.messages.extend(message.tool_messages)
             else:
                 state.messages.append(message)
+            if self.held is not None and isinstance(message, UserMessage):
+                held, self.held, self.pending = self.held, None, None
+                if approves(str(message.content)):
+                    out = AssistantMessage(role="assistant", content=None, tool_calls=[
+                        ToolCall(id=held.id, name=held.name, arguments=dict(held.arguments))])  # fmt: skip
+                    state.messages.append(out)
+                    return out, state
             if self.pending is not None and isinstance(message, UserMessage):
                 ctx = self._context(state)
                 decision = self.router.resume(self.pending, reply=str(message.content), context=ctx)
@@ -303,6 +342,8 @@ def guard_agent_class() -> Any:
                 return out
             if decision.outcome is Outcome.CONFIRM and decision.prompt and decision.prompt.text:
                 self.pending = decision.pending
+                held = not self.verify and tc is not None and decision.rule.startswith(("C2", "C3"))
+                self.held = tc if held else None
                 out = AssistantMessage(role="assistant", content=decision.prompt.text)
                 state.messages.append(out)
                 return out

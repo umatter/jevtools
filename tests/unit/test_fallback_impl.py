@@ -469,18 +469,24 @@ def test_check_without_verification_grounds_only(to: str, outcome: Outcome) -> N
         assert d.rule == "C1.check.ungrounded" and not d.tool_calls
 
 
-@pytest.mark.parametrize(("value", "grounded"), [
-    ("(499 - 127) * 2", True),                      # arithmetic over looked-up prices
-    ("(499 - 9999) * 2", False),                    # a number that appears nowhere
-    ("credit_card_4643416", True),                  # a key of the profile's payment methods
-    ("credit_card_2135", False),                    # made up from the card's last four digits
-    ({"first_name": "Kevin", "last_name": "Smith", "dob": "2001-04-12"}, True),  # a date the user wrote in words
-    ({"payment_id": "credit_card_4643416", "amount": 2033}, True),               # an amount is a quantity, not an id
-    ({"account_number": 99887766, "routing_number": 12345678}, False),  # numbers that are ids
-    ({"card_number": 4111111111111111}, False),                                  # a made-up card number
-    ({"number_of_bags": 2033}, True),                                            # "number of" is a quantity
+# channel of the composed candidate; None: not grounded (blocked). "generated": a quantity or small count that neither
+# the user nor a trusted lookup states is the proposer's number, never the user's (Router.check holds a write with one
+# for confirmation). Until 2026-12-03 such numbers were grounded unconditionally and labelled as the user's, so an
+# amount of 2033 that nobody stated ran on the user channel (DECISIONS "Remaining safety and usability fixes").
+@pytest.mark.parametrize(("value", "channel"), [
+    ("(499 - 127) * 12", "registry"),               # arithmetic over looked-up prices and a number the user said
+    ("(499 - 127) * 2", "generated"),               # the multiplier 2 is said nowhere
+    ("(499 - 9999) * 2", None),                     # a number that appears nowhere
+    ("credit_card_4643416", "registry"),            # a key of the profile's payment methods
+    ("credit_card_2135", None),                     # made up from the card's last four digits
+    ({"first_name": "Kevin", "last_name": "Smith", "dob": "2001-04-12"}, "user"),  # a date the user wrote in words
+    ({"payment_id": "credit_card_4643416", "amount": 499}, "registry"),           # the looked-up price
+    ({"payment_id": "credit_card_4643416", "amount": 2033}, "generated"),         # an amount nobody stated
+    ({"account_number": 99887766, "routing_number": 12345678}, None),  # numbers that are ids
+    ({"card_number": 4111111111111111}, None),                                    # a made-up card number
+    ({"number_of_bags": 2033}, "generated"),                                      # "number of" is a quantity
 ])  # fmt: skip
-def test_composed_values_are_grounded_field_by_field(value: Any, grounded: bool) -> None:
+def test_composed_values_are_grounded_field_by_field(value: Any, channel: str | None) -> None:
     from jevtools.context import Context, Observation
     from jevtools.router import _composed, _grounding_sources
 
@@ -489,4 +495,26 @@ def test_composed_values_are_grounded_field_by_field(value: Any, grounded: bool)
                   observations=[Observation(step=1, tool="get_user_details", content=profile),
                                 Observation(step=2, tool="get_flight", content={"price": 127})],
                   trusted_tools=("get_user_details", "get_flight"))  # fmt: skip
-    assert (_composed(value, _grounding_sources(ctx)) is not None) is grounded
+    found = _composed(value, _grounding_sources(ctx))
+    assert (found.channel.value if found is not None else None) == channel
+
+
+@pytest.mark.parametrize(("said", "value", "channel"), [
+    ("Add two bags, please.", {"number_of_bags": 2}, "user"),             # a number word (τ²'s legitimate case)
+    ("Add 2 bags, please.", {"number_of_bags": 2}, "user"),
+    ("Add 2 bags, please.", {"number_of_bags": 3}, "generated"),          # not the number the user said
+    ("Charge 1,000 to my card.", {"amount": 1000}, "user"),               # a thousands separator
+    ("Charge 1k to my card.", {"amount": 1000.0}, "user"),                # a magnitude suffix
+    ("Charge $49.99 to my card.", {"amount": 49.99}, "user"),
+    ("Charge 50 to my card.", {"amount": "50.00"}, "user"),               # a numeric string
+    ("Charge 50 to my card.", {"amount": 500}, "generated"),              # not a substring match
+    ("Split it 50/50.", "(120 + 80) / 2", "generated"),                   # 120, 80 and 2 are said nowhere
+    ("Add 120 and 80, then halve it.", "(120 + 80) / 2", "generated"),    # "halve" is not the number 2
+    ("Add 120 and 80, then divide by two.", "(120 + 80) / 2", "user"),
+])  # fmt: skip
+def test_composed_numbers_must_be_said(said: str, value: Any, channel: str) -> None:
+    from jevtools.context import Context
+    from jevtools.router import _composed, _grounding_sources
+
+    found = _composed(value, _grounding_sources(Context(messages=[{"role": "user", "content": said}])))
+    assert found is not None and found.channel.value == channel

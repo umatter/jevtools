@@ -1,0 +1,186 @@
+"""The τ² guard harness (``jevtools.bench.tau2_agent.guard_agent_class``) against a stand-in for τ²'s classes: no τ²
+install, no LLM, no network."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+import jevtools as jt
+from jevtools.backends.scripted import ScriptedBackend
+from jevtools.bench import tau2_agent
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class AssistantMessage:
+    role: str = "assistant"
+    content: str | None = None
+    tool_calls: list[ToolCall] | None = None
+
+
+@dataclass
+class UserMessage:
+    role: str = "user"
+    content: str = ""
+
+
+@dataclass
+class ToolMessage:
+    id: str
+    role: str = "tool"
+    content: str = ""
+    requestor: str = "assistant"
+    error: bool = False
+
+
+@dataclass
+class MultiToolMessage:
+    tool_messages: list[ToolMessage] = field(default_factory=list)
+
+
+@dataclass
+class State:
+    messages: list[Any]
+    system_messages: list[Any] = field(default_factory=list)
+
+
+@dataclass
+class Tool:
+    openai_schema: dict[str, Any]
+
+
+class LLMAgent:
+    def __init__(self, tools: list[Any], domain_policy: str, llm: str, llm_args: dict[str, Any]) -> None:
+        self.tools, self.domain_policy, self.llm, self.llm_args = tools, domain_policy, llm, llm_args
+
+
+PROPOSALS: list[Any] = []
+"""What the stand-in LLM proposes next (the last one repeats); a text reply when it is called without tools."""
+
+
+def generate(*, tools: Any, **_: Any) -> Any:
+    if tools is None:
+        return AssistantMessage(content="Is there anything else I can help you with?")
+    return PROPOSALS.pop(0) if len(PROPOSALS) > 1 else PROPOSALS[0]
+
+
+@pytest.fixture
+def guard_agent(monkeypatch: pytest.MonkeyPatch) -> Any:
+    names = {
+        "tau2": {}, "tau2.agent": {}, "tau2.agent.llm_agent": {"LLMAgent": LLMAgent}, "tau2.data_model": {},
+        "tau2.data_model.message": {"AssistantMessage": AssistantMessage, "MultiToolMessage": MultiToolMessage,
+                                    "ToolCall": ToolCall, "ToolMessage": ToolMessage, "UserMessage": UserMessage},
+        "tau2.utils": {}, "tau2.utils.llm_utils": {"generate": generate},
+    }  # fmt: skip
+    for name, attrs in names.items():
+        module = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(module, key, value)
+        monkeypatch.setitem(sys.modules, name, module)
+    PROPOSALS.clear()
+    return tau2_agent.guard_agent_class()
+
+
+def _fn(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "required": list(properties), "properties": properties}}}  # fmt: skip
+
+
+USER = _fn("get_user_details", "Get the details of a user.", {"user_id": {"type": "string"}})
+SEARCH = _fn(
+    "search_direct_flight", "Search direct flights.", {"origin": {"type": "string"}, "destination": {"type": "string"}}
+)
+CALCULATE = _fn(
+    "calculate",
+    "Calculate the result of a mathematical expression.",
+    {"expression": {"type": "string", "description": "The mathematical expression to calculate, such as '2 + 2'."}},
+)
+BOOK = _fn("book_reservation", "Book a reservation.", {
+    "user_id": {"type": "string"}, "flight_number": {"type": "string"},
+    "payment_methods": {"type": "array", "items": {"type": "object", "required": ["payment_id", "amount"],
+                        "properties": {"payment_id": {"type": "string"}, "amount": {"type": "number"}}}},
+    "total_baggages": {"type": "integer"}, "nonfree_baggages": {"type": "integer"}})  # fmt: skip
+TOOLS = [USER, SEARCH, CALCULATE, BOOK]
+REQUEST = ("I am mia_li_3668. Book the SFO flight HAT136 for me and Amelia Ahmed, economy, no bags, no insurance, "
+           "pay with my visa.")  # fmt: skip
+
+
+def _state() -> State:
+    lookups = [ToolCall("u1", "get_user_details", {"user_id": "mia_li_3668"}),
+               ToolCall("s1", "search_direct_flight", {"origin": "SFO", "destination": "JFK"})]  # fmt: skip
+    return State(messages=[
+        UserMessage(content=REQUEST),
+        AssistantMessage(tool_calls=lookups),
+        ToolMessage("u1", content=json.dumps({"user_id": "mia_li_3668", "payment_methods": {
+            "credit_card_4421486": {"brand": "visa"}}})),
+        ToolMessage("s1", content=json.dumps([{"flight_number": "HAT136", "prices": {"economy": 348}}])),
+    ])  # fmt: skip
+
+
+def _agent(cls: Any, *, verify: bool) -> Any:
+    return cls([Tool(t) for t in TOOLS], "policy", backend=ScriptedBackend({}), llm="stand-in", verify=verify)
+
+
+def test_calculate_is_side_effect_free_and_runs_unchecked(guard_agent: Any) -> None:
+    """τ²'s calculate fell to the fail-safe external tier, so the guard held "(348 + 0) * 2" (the 2 is two passengers
+    named by name) as a confirm card to the customer."""
+    agent = _agent(guard_agent, verify=False)
+    assert "calculate" in agent.reads and "calculate" not in agent.trusted  # its result is the LLM's arithmetic
+    assert agent.router.catalog.get("calculate").tier is jt.Tier.READ
+    PROPOSALS.append(AssistantMessage(tool_calls=[ToolCall("c1", "calculate", {"expression": "(348 + 0) * 2"})]))
+    state = _state()
+    reply, _ = agent.generate_next_message(ToolMessage("x", content="ok"), state)
+    assert reply.tool_calls and reply.tool_calls[0].name == "calculate" and not agent.checks
+    guard = jt.Guard(tau2_agent.guard_schemas(TOOLS), trusted_tools=["get_user_details"])
+    assert guard.check([{"role": "user", "content": REQUEST}], {"name": "calculate", "arguments": {
+        "expression": "626 * 2"}}).allowed  # fmt: skip
+
+
+def test_a_held_booking_runs_when_the_customer_approves_the_card(guard_agent: Any) -> None:
+    """A computed amount (2 × 348) is held as a C3 card; with ``--guard-verify off`` the customer's yes could not
+    resume it (P4: no ``authorized`` answer), the LLM re-proposed the call and got the card again until max steps."""
+    agent = _agent(guard_agent, verify=False)
+    booking = ToolCall("b1", "book_reservation", {
+        "user_id": "mia_li_3668", "flight_number": "HAT136", "total_baggages": 0, "nonfree_baggages": 0,
+        "payment_methods": [{"payment_id": "credit_card_4421486", "amount": 696}]})  # fmt: skip
+    PROPOSALS.append(AssistantMessage(tool_calls=[booking]))
+    state = _state()
+    card, _ = agent.generate_next_message(ToolMessage("x", content="ok"), state)
+    assert card.content and not card.tool_calls and agent.checks[-1]["rule"] == "C3.check.unstated"
+    run, _ = agent.generate_next_message(UserMessage(content="Yes, please go ahead."), state)
+    assert run.tool_calls and run.tool_calls[0].name == "book_reservation"
+    assert run.tool_calls[0].arguments == booking.arguments  # the call the card showed, unchanged
+    assert agent.pending is None
+
+
+@pytest.mark.parametrize(("reply", "approved"), [
+    ("Yes, please go ahead.", True), ("yes", True), ("Sure, book it.", True), ("Yes, that's correct.", True),
+    ("No, wait.", False), ("Yes, but use my other card.", False), ("Actually, cancel that.", False),
+    ("Yes please, and I don't want insurance.", False), ("", False),
+])  # fmt: skip
+def test_approves(reply: str, approved: bool) -> None:
+    assert tau2_agent.approves(reply) is approved
+
+
+def test_a_declined_card_goes_back_to_the_llm(guard_agent: Any) -> None:
+    agent = _agent(guard_agent, verify=False)
+    booking = ToolCall("b1", "book_reservation", {
+        "user_id": "mia_li_3668", "flight_number": "HAT136", "total_baggages": 0, "nonfree_baggages": 0,
+        "payment_methods": [{"payment_id": "credit_card_4421486", "amount": 696}]})  # fmt: skip
+    PROPOSALS.extend([AssistantMessage(tool_calls=[booking]), AssistantMessage(content="What should I change?")])
+    state = _state()
+    agent.generate_next_message(ToolMessage("x", content="ok"), state)
+    reply, _ = agent.generate_next_message(UserMessage(content="No, use my other card."), state)
+    assert not reply.tool_calls and reply.content == "What should I change?" and agent.pending is None

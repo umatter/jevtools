@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import re
 import time
 import warnings
@@ -25,6 +26,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 from jevtools.backends.base import Backend
@@ -62,7 +64,11 @@ from jevtools.decode import (
     with_tool,
 )
 from jevtools.errors import PendingScopeError
-from jevtools.extract.base import trusted_leaf
+from jevtools.extract.base import SourceText, trusted_leaf
+from jevtools.extract.locales import get_locale
+from jevtools.extract.numbers import decimal_str
+from jevtools.extract.numbers import extract as extract_numbers
+from jevtools.extract.tokens import tokenize
 from jevtools.fallback import Escalator, FillCandidate, Filler, FillRequest, ObservationPreview, ProposedCall, TextLLM
 from jevtools.feedback import FeedbackLog, label_of
 from jevtools.kinds.base import ResolveContext, get_resolver, resolve_default
@@ -211,6 +217,9 @@ class _Session:
     """Set on the re-plan after a failed TOCTOU check (no second revalidation loop)."""
     loop: bool = False
     """A resume (or recompile) of a prompt raised in loop mode: the round still asks ``done_after`` (§6.1)."""
+    unstated: tuple[str, ...] = ()
+    """Slots of a checked write-side call holding a number only the proposer states (``C3.check.unstated``):
+    confirming the card makes their values the user's."""
 
     @property
     def in_loop(self) -> bool:
@@ -388,7 +397,12 @@ class Router:
            ``confirm`` (show ``decision.prompt``), anything else: do not run it.
 
         With ``verify=False`` only step 1 runs (no Jev call): a grounded call executes (rule ``C2.check.grounded``;
-        the critical tier still only confirms), an ungrounded one is blocked."""
+        the critical tier still only confirms), an ungrounded one is blocked.
+
+        A number counts as grounded when the user's turns state it (digits, separators, magnitudes, number words) or a
+        trusted lookup returns it. An amount or a small count that neither states is the proposer's own (channel
+        ``generated``, never ``user``): a read may still run, but a write, external or critical call carrying one is
+        at most confirmed (rule ``C3.check.unstated``, bottleneck: the argument)."""
         proposed = ProposedCall.coerce(call)
         if proposed is None or proposed.name not in self.catalog:
             raise ValueError(f"not a call of a known tool: {call!r}")
@@ -402,6 +416,7 @@ class Router:
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
         ungrounded: list[str] = []
+        unstated: list[str] = []
         sources = _grounding_sources(s.ctx)
         for slot in tool.slots:
             if slot.name not in proposed.arguments:
@@ -413,7 +428,13 @@ class Router:
             admitted = {value_key(c.value): c for c in (pool.candidates if pool else [])}
             # a list is grounded element by element (its pool holds the items); anything else as a whole
             parts = fitted if slot.kind == "list" and isinstance(fitted, list) else [fitted]
-            matched = [admitted.get(value_key(v)) or _composed(v, sources) for v in parts]
+            matched = [admitted.get(value_key(v)) or _composed(v, sources, slot.name) for v in parts]
+            # a number the extractor read inside a code, a time or an ordinal (4WQ150, 9:30, 2nd) was not stated
+            matched = [_composed(m.value, sources, slot.name) if m is not None and _misread(m, sources) else m
+                       for m in matched]  # fmt: skip
+            # a drafted number is grounded like a composed one: the user's or a lookup's, else the proposer's own
+            matched = [(_composed(m.value, sources, slot.name) or m) if m is not None and _unstated(m) else m
+                       for m in matched]  # fmt: skip
             # a value the user only repeated after the assistant said it is the assistant's, not the user's
             echoed = [m is not None and m.effective_channel is Channel.USER and _echoed(m.value, s.ctx, sources)
                       for m in matched]  # fmt: skip
@@ -425,6 +446,12 @@ class Router:
                                f"offered {offered}")  # fmt: skip
             else:
                 picks[slot.name] = (fitted, [m for m in matched if m is not None])
+                if any(_unstated(m) for m in matched if m is not None):
+                    unstated.append(slot.name)
+        # a number only the proposer states never runs a write-side call: it is shown for confirmation
+        hold = tool.tier >= Tier.WRITE and bool(unstated)
+        if unstated:
+            s.notes.append(f"check: numbers neither the user nor a trusted lookup states: {', '.join(unstated)}")
         if ungrounded:
             s.notes.append(f"check: not supported by the conversation or a trusted source: {', '.join(ungrounded)}")
             blocked = PolicyResult(outcome=Outcome.CLARIFY, rule=RULE_CHECK_UNGROUNDED, bottleneck=ungrounded[0],
@@ -459,13 +486,45 @@ class Router:
                 td = bind_value(td, name, value, rc, p=p, channel=channel, label=label,
                                 prov={"proposed": True, "from": [c.prov for c in found][:5]})  # fmt: skip
             state.decoded = with_decision(state.decoded, td)
+        held = PolicyResult(outcome=Outcome.CONFIRM, rule=RULE_CHECK_UNSTATED, bottleneck=unstated[0],
+                            shape="out_of_pool", ask="confirm", reason="unstated") if hold else None  # fmt: skip
+        s.unstated = tuple(unstated) if hold else ()
         if not verify:
             critical = tool.tier >= Tier.CRITICAL
             grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
                                     ask="confirm" if critical else None, reason="grounded")  # fmt: skip
-            return (yield from self._finish(s, state, grounded, None))
+            return (yield from self._finish(s, state, held or grounded, None))
         state, result, inp = yield from self._policy_loop(s, state)
+        if held is not None and inp is not None:
+            result = self._hold_unstated(tool, state, result, inp, held, s.unstated)
         return (yield from self._finish(s, state, result, inp))
+
+    def _hold_unstated(
+        self,
+        tool: ToolSpec,
+        state: _State,
+        result: PolicyResult,
+        inp: PolicyInput,
+        held: PolicyResult,
+        unstated: Sequence[str],
+    ) -> PolicyResult:
+        """The policy's verdict on a verified write-side call that carries numbers only the proposer states: an
+        execute or a confirm becomes the ``C3.check.unstated`` confirmation. Their ``generated`` channel is outside an
+        identity slot's allow-list, and that I2 violation is not an injection when the proposer's numbers are its only
+        cause: the policy then decides without it (an ``authorized`` doubt still abstains), capped at confirm."""
+        td = state.decoded.decision if state.decoded is not None else None
+        if result.outcome is Outcome.REFUSE and result.reason == "channel_violation" and td is not None:
+            violating = {sl.name for sl in tool.slots for r in [td.slots.get(sl.name)]
+                         if r is not None and not r.is_bottom and r.channel is not None and not r.prov.get("default")
+                         and r.channel not in sl.channels and value_origin(r) not in sl.channels}  # fmt: skip
+            if violating <= set(unstated):
+                slots = [sl.model_copy(update={"flags": [f for f in sl.flags if f != "channel_violation"]})
+                         for sl in inp.slots]  # fmt: skip
+                flags = [f for f in inp.flags if f != "channel_violation"]
+                result = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), self.policy)
+        if result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM):
+            return held.model_copy(update={"caps": [*result.caps, "unstated"]})
+        return result
 
     def resume(
         self,
@@ -1053,6 +1112,12 @@ class Router:
         complete_call = False
         if action.action == "confirm":
             s.confirmed_call = _call_key(handle.call) if handle.call is not None else None
+            # the card showed the proposer's numbers (C3.check.unstated): the user's ok makes those values the user's
+            td0 = state.decoded.decision if state.decoded is not None else None
+            for name in s.unstated:
+                held = td0.slots.get(name) if td0 is not None else None
+                if held is not None and not held.is_bottom:
+                    s.bindings[name] = (held.value, held.p, held.label)
         else:
             s.bindings[str(action.slot)] = (action.value, 1.0, action.label)
             complete_call = selection.startswith(("pick:", "alt:")) and live.tool is not None \
@@ -1546,32 +1611,131 @@ def _quantity_key(key: str) -> bool:
 
 _EXPRESSION = re.compile(r"[\d\s.+\-*/()%]+")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
+"""A numeric string read as a number (``"50.00"``); a leading zero keeps it a code (a zip code, an id)."""
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")  # fmt: skip
 
 
-def _grounding_sources(ctx: Context) -> tuple[str, set[str]]:
-    """What a composed value's fields may come from: the user's turns (as normalized text) and every scalar a trusted
-    tool vouches for in its results and arguments (structured fields, not free text: ``trusted_leaf``), and their
-    object keys (normalized). A result that reports a failure or found nothing (``Observation.vouches``) vouches for
-    nothing."""
-    user = " " + " ".join(_norm(t.text) for t in ctx.user_turns if t.text) + " "
+@dataclass(frozen=True)
+class _Sources:
+    """What a proposed value's fields may come from (:func:`_grounding_sources`)."""
+
+    user: str
+    """The user's turns, normalized and space-padded."""
+    trusted: frozenset[str]
+    """Every scalar and object key a trusted tool vouches for, normalized."""
+    user_numbers: frozenset[str]
+    """Every number in the user's turns as canonical decimal text, read by the numbers extractor (``1,000``, ``1k``,
+    ``$2,033.50``, number words such as ``three``)."""
+    trusted_numbers: frozenset[str]
+    """Every number a trusted tool's results vouch for, as canonical decimal text (not its arguments: those are the
+    proposer's own choice, such as a price cap or a page size)."""
+    counted: frozenset[tuple[str, str]] = frozenset()
+    """``(number, word)`` for a count the user states with a determiner rather than a number: ``no bags`` →
+    ``("0", "bags")``, ``a bag`` → ``("1", "bag")`` (:data:`_COUNTED`). It grounds only a field named after the
+    counted word (:func:`_counted`)."""
+
+
+def _number_key(leaf: Any) -> str | None:
+    """Canonical decimal text of a number or a plain numeric string (``1000``, ``1000.0``, ``"1000.00"`` →
+    ``"1000"``); ``None`` for anything else."""
+    if isinstance(leaf, bool) or (isinstance(leaf, float) and not math.isfinite(leaf)):
+        return None
+    if isinstance(leaf, (int, float)) or (isinstance(leaf, str) and _PLAIN_NUMBER.fullmatch(leaf)):
+        return decimal_str(Decimal(str(leaf)))
+    return None
+
+
+_MONEY_TEXT = re.compile(r"[$€£¥]?\s?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)")
+"""A record's amount written as text (``"$348"``, ``"1,348.50"``)."""
+
+
+def _text_number(leaf: Any) -> str | None:
+    """:func:`_number_key` of a number, or of an amount a record writes as text (``"$1,348.50"`` → ``"1348.5"``)."""
+    if isinstance(leaf, str) and (m := _MONEY_TEXT.fullmatch(leaf.strip())) is not None:
+        return _number_key(m.group(1).replace(",", ""))
+    return _number_key(leaf)
+
+
+def _standalone(text: str, span: tuple[int, int]) -> bool:
+    """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``), an
+    ordinal (``2nd``), a time (``9:30``), a date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio
+    (``5-10``, ``50/50``)."""
+    start, end = span
+    before = text[start - 1] if start > 0 else " "
+    after = text[end] if end < len(text) else " "
+    if before.isalnum() or after.isalnum():
+        return False
+    if before in ":/-." and start > 1 and text[start - 2].isdigit():
+        return False
+    return not (after in ":/-." and end + 1 < len(text) and text[end + 1].isdigit())
+
+
+_COUNTED = re.compile(
+    r"(?:(?P<zero>\b(?:no|zero|without)|n['’]t\s+(?:[a-z]+\s+)?any|\bnot\s+(?:[a-z]+\s+)?any)"
+    r"|(?P<one>\b(?:an?|single|just\s+one)))\s+(?P<words>[a-z]+(?:\s+[a-z]+){0,2})"
+)
+"""A count stated with a determiner (``no bags``, ``without insurance``, ``I don't need any checked bags``, ``a bag``,
+``a single bag``): 0 or 1 of the next words (a noun, perhaps after an adjective or two)."""
+_QUANTIFIERS = frozenset({"few", "couple", "lot", "lots", "dozen", "pair", "number", "total", "bunch", "handful",
+                          "half", "several", "little", "bit", "more", "less", "fewer", "other", "extra",
+                          "further"})  # fmt: skip
+"""First words after the determiner that make it no count of 0 or 1 (``a few bags``, ``no more than 3 bags``,
+``an extra bag``)."""
+_NOT_COUNTED = frozenset({"number", "of", *("amount", "price", "cost", "total", "fee", "balance", "count", "quantity")})
+"""Field-name words that name no counted thing (``total_baggages`` is counted by ``baggages``, ``amount`` by none)."""
+
+
+def _stem(word: str) -> str:
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+
+
+def _counted(number: str, field_name: str, sources: _Sources) -> bool:
+    """Whether the user stated ``number`` (0 or 1) with a determiner before a word the field is named after: ``no
+    bags`` for ``total_baggages = 0``, ``a bag`` for ``number_of_bags = 1``. ``a`` and ``no`` are in nearly every
+    request, so a bare 0 or 1 is never grounded by them, and an ``amount`` or a ``total`` names nothing counted."""
+    names = {t for t in re.split(r"[^a-z]+", field_name.lower()) if len(t) >= 3 and t not in _NOT_COUNTED}
+    return any(n == number and len(stem := _stem(word)) >= 3 and any(name.startswith(stem) for name in names)
+               for n, word in sources.counted)  # fmt: skip
+
+
+def _grounding_sources(ctx: Context) -> _Sources:
+    """What a composed value's fields may come from: the user's turns (as normalized text, as the numbers they state
+    and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results and
+    arguments (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number
+    counts only when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results:
+    a lookup's arguments vouch for the ids that resolved, never for a number the proposer chose. A result that reports
+    a failure or found nothing (``Observation.vouches``) vouches for nothing."""
+    turns = [t.text for t in ctx.user_turns if t.text]
+    user = " " + " ".join(_norm(text) for text in turns) + " "
+    locale = get_locale(ctx.locale)
+    said = {str(m.value) for text in turns
+            for m in extract_numbers(SourceText("user", text, Channel.USER, tuple(tokenize(text))), locale)
+            if m.kind == "number" and _standalone(text, m.span)}  # fmt: skip
+    counted = {("0" if m.group("zero") else "1", word) for text in turns for m in _COUNTED.finditer(text.lower())
+               if m.group("words").split()[0] not in _QUANTIFIERS for word in m.group("words").split()}  # fmt: skip
     trusted = set(ctx.trusted_tools)
     values: set[str] = set()
+    numbers: set[str] = set()
     for o in ctx.all_observations():
         if o.tool not in trusted or not o.vouches:
             continue
-        for part in (jsonable(o.content), jsonable(o.arguments)):
-            values |= {_norm(v) for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))}
+        for part, results in ((jsonable(o.content), True), (jsonable(o.arguments), False)):
+            vouched = [v for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))]
+            values |= {_norm(v) for v in vouched}
             values |= {_norm(k) for k in _keys(part)}
-    return user, values
+            if results:  # a profile keyed by item ids vouches for them as numbers too
+                numbers |= {n for n in map(_text_number, [*vouched, *_keys(part)]) if n is not None}
+    return _Sources(user=user, trusted=frozenset(values), user_numbers=frozenset(said),
+                    trusted_numbers=frozenset(numbers), counted=frozenset(counted))  # fmt: skip
 
 
-def _echoed(value: Any, ctx: Context, sources: tuple[str, set[str]]) -> bool:
+def _echoed(value: Any, ctx: Context, sources: _Sources) -> bool:
     """Whether the user only repeated a value an assistant turn introduced (a planted id the agent relayed and the
     user agreed to, or one the agent made up): some string or id of it is said first by the assistant and is not
     among a trusted tool's structured values."""
-    _, trusted = sources
+    trusted = sources.trusted
     turns = [(t.role, f" {_norm(t.text)} ") for t in ctx.messages if t.role in ("user", "assistant") and t.text]
     for _key, leaf in _leaves(value):
         if leaf is None or isinstance(leaf, bool):
@@ -1599,44 +1763,91 @@ def _date_forms(text: str) -> list[str]:
     return [f"{name} {day} {year}", f"{day} {name} {year}", f"{month} {day} {year}", f"{name} {day}"]
 
 
-def _grounded_leaf(key: str, leaf: Any, user: str, trusted: set[str]) -> tuple[bool, bool]:
-    """``(grounded, from the user)`` for one scalar of a proposed value."""
+def _joined(channels: Sequence[Channel | None]) -> Channel | None:
+    """The channel of a value built from parts: ``None`` if any part is ungrounded, ``generated`` if any is the
+    proposer's own number, ``user`` if every part is the user's, ``registry`` otherwise."""
+    if any(c is None for c in channels):
+        return None
+    if Channel.GENERATED in channels:
+        return Channel.GENERATED
+    return Channel.USER if all(c is Channel.USER for c in channels) else Channel.REGISTRY
+
+
+def _grounded_leaf(key: str, leaf: Any, sources: _Sources, slot: str = "") -> Channel | None:
+    """Where one scalar of a proposed value comes from: ``user`` (the user's turns), ``registry`` (a trusted tool's
+    structured fields), ``generated`` (a quantity or a small count that neither states: the proposer's own number,
+    which :meth:`Router.check` never executes a write-side call on) or ``None`` (not grounded: a string, an id or a
+    longer number that appears nowhere). A number is looked up among the numbers only, never as text: the digits of
+    an id (``mia_li_3668``) do not state the number 3668. ``slot`` names a top-level scalar's field (a count stated
+    with a determiner, ``no bags``, grounds a field named after the counted word)."""
     if leaf is None or isinstance(leaf, bool):
-        return True, True
-    if isinstance(leaf, (int, float)):
-        if _quantity_key(key) or len(str(abs(int(leaf)))) < 4:
-            return True, True  # a quantity or a small count: left to the verify Noul
+        return Channel.USER
+    number = _number_key(leaf)
+    if number is not None:
+        if number in sources.user_numbers or _counted(number, key or slot, sources):
+            return Channel.USER
+        if number in sources.trusted_numbers:
+            return Channel.REGISTRY
+        if isinstance(leaf, (int, float)) and (_quantity_key(key) or len(str(abs(int(leaf)))) < 4):
+            return Channel.GENERATED  # a quantity or a small count nobody stated: the proposer computed it
+        return None  # a longer number nobody stated (an id, a card number)
     raw = str(leaf)
     operator = any(op in raw for op in ("+", "*", "/", "(", " - "))  # not a date's or an id's hyphen
     if isinstance(leaf, str) and operator and _EXPRESSION.fullmatch(raw) and _NUMBER.search(raw):
-        results = [_grounded_leaf("", float(n) if "." in n else int(n), user, trusted) for n in _NUMBER.findall(raw)]
-        return all(g for g, _ in results), all(u for _, u in results)  # arithmetic over grounded numbers
+        parts = [_grounded_leaf("", float(n) if "." in n else int(n), sources) for n in _NUMBER.findall(raw)]
+        return _joined(parts)  # arithmetic over grounded numbers
     text = _norm(leaf)
     if not text:
-        return True, True
-    in_user = f" {text} " in user or any(f" {form} " in user for form in _date_forms(raw))
-    return in_user or text in trusted, in_user
+        return Channel.USER
+    if f" {text} " in sources.user or any(f" {form} " in sources.user for form in _date_forms(raw)):
+        return Channel.USER
+    return Channel.REGISTRY if text in sources.trusted else None
 
 
-def _composed(value: Any, sources: tuple[str, set[str]]) -> Candidate | None:
+def _composed(value: Any, sources: _Sources, slot: str = "") -> Candidate | None:
     """A proposed value built from several sources (a flight number from a search result plus the date the user asked
     for): a candidate when each of its strings and ids comes from the user's turns or a trusted tool (dates in the
-    user's words count, arithmetic counts when its numbers do; quantities and small counts are left to the verify
-    Noul). ``None`` otherwise."""
-    user, trusted = sources
-    checks = [_grounded_leaf(key, leaf, user, trusted) for key, leaf in _leaves(value)]
-    if not all(g for g, _ in checks):
+    user's words count, arithmetic counts when its numbers do). A number counts when the user states it (digits,
+    separators, magnitudes or words) or a trusted tool returns it; a quantity or a small count that neither states
+    makes the candidate ``generated`` with ``prov["unstated"]``, never the user's. ``None`` otherwise. ``slot`` is the
+    argument's name (:func:`_grounded_leaf`)."""
+    channel = _joined([_grounded_leaf(key, leaf, sources, slot) for key, leaf in _leaves(value)])
+    if channel is None:
         return None
-    from_user = all(u for _, u in checks)
-    return Candidate(value=value, display=display_value(value), channel=Channel.USER if from_user else Channel.REGISTRY,
-                     text="Proposed; each of its values appears in the conversation or a trusted lookup.",
-                     prov={"source": "check", "grounded": "fields"})  # fmt: skip
+    unstated = channel is Channel.GENERATED
+    text = ("Proposed; a number in it is stated neither by the user nor by a trusted lookup." if unstated
+            else "Proposed; each of its values appears in the conversation or a trusted lookup.")  # fmt: skip
+    prov: dict[str, Any] = {"source": "check", "grounded": "fields"}
+    if unstated:
+        prov["unstated"] = True
+    return Candidate(value=value, display=display_value(value), channel=channel, text=text, prov=prov)
+
+
+def _misread(candidate: Candidate, sources: _Sources) -> bool:
+    """Whether a pooled number is the user's only by the extractor's reading of digits that do not stand on their own
+    (the ``4`` of ``4WQ150``, the ``9`` of ``9:30``, the ``2`` of ``2nd``; :func:`_standalone`)."""
+    extractor = str(candidate.prov.get("extractor", ""))
+    return (candidate.effective_channel is Channel.USER and extractor.startswith("numbers/")
+            and _number_key(candidate.value) not in sources.user_numbers)  # fmt: skip
+
+
+def _unstated(candidate: Candidate) -> bool:
+    """Whether a matched value carries a number only the proposer states: a composed value with an unstated number,
+    or a drafted (``generated``) value with a number in it."""
+    if candidate.prov.get("unstated"):
+        return True
+    return candidate.channel is Channel.GENERATED and any(
+        isinstance(leaf, (int, float)) and not isinstance(leaf, bool) for _, leaf in _leaves(candidate.value)
+    )
 
 
 RULE_CHECK_UNGROUNDED = "C1.check.ungrounded"
+"""``Router.check``: a proposed argument is not an admitted candidate of its slot (or a required one is missing)."""
 RULE_CHECK_GROUNDED = "C2.check.grounded"
 """``Router.check(verify=False)``: every proposed value is grounded; no Jev call."""
-"""``Router.check``: a proposed argument is not an admitted candidate of its slot (or a required one is missing)."""
+RULE_CHECK_UNSTATED = "C3.check.unstated"
+"""``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
+a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
 
 
 def _sampled(decision_id: str, share: float) -> bool:

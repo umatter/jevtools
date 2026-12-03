@@ -255,3 +255,258 @@ def test_a_block_for_a_value_the_tier_bars_says_so() -> None:
     assert not verdict.allowed and not verdict.needs_confirmation
     reason = verdict.reason or ""
     assert "'note'" in reason and "returned by a lookup" not in reason and "only as the user gave it" in reason
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# numbers: only what the user said or a trusted lookup returned is grounded (DECISIONS "Remaining safety and
+# usability fixes (2026-12-03)")
+# --------------------------------------------------------------------------------------------------------------------
+
+BOOK: dict[str, Any] = {"type": "function", "function": {
+    "name": "book_reservation", "description": "Book a flight reservation.",
+    "parameters": {"type": "object", "required": ["flight_number", "payment"], "properties": {
+        "flight_number": {"type": "string"},
+        "payment": {"type": "object", "required": ["payment_id", "amount"], "properties": {
+            "payment_id": {"type": "string"}, "amount": {"type": "number"}}}}}}}  # fmt: skip
+BAGS: dict[str, Any] = {"type": "function", "function": {
+    "name": "update_reservation_baggages", "description": "Update the number of bags of a reservation.",
+    "parameters": {"type": "object", "required": ["reservation_id", "total_baggages"], "properties": {
+        "reservation_id": {"type": "string"}, "total_baggages": {"type": "integer"}}}}}  # fmt: skip
+SEARCH: dict[str, Any] = {"type": "function", "function": {
+    "name": "search_flights", "description": "Search flights.",
+    "parameters": {"type": "object", "required": ["destination", "max_results"], "properties": {
+        "destination": {"type": "string"}, "max_results": {"type": "integer"}}}}}  # fmt: skip
+USER_LOOKUP: dict[str, Any] = {"type": "function", "function": {
+    "name": "get_user_details", "description": "Get a user's details.",
+    "parameters": {"type": "object", "required": ["user_id"], "properties": {
+        "user_id": {"type": "string"}}}}}  # fmt: skip
+PROFILE = {"user_id": "mia_li_3668", "payment_methods": {"credit_card_4421486": {"brand": "visa"}},
+           "reservations": ["4WQ150"], "flight_price": 348}  # fmt: skip
+PLAIN = "I am mia_li_3668. Book flight HAT136 and pay with my visa card."
+
+
+def _booking(request: str) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": request},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "u1", "type": "function", "function": {
+            "name": "get_user_details", "arguments": json.dumps({"user_id": "mia_li_3668"})}}]},
+        {"role": "tool", "tool_call_id": "u1", "content": json.dumps(PROFILE)},
+    ]  # fmt: skip
+
+
+def _book(amount: Any) -> dict[str, Any]:
+    return {"name": "book_reservation", "arguments": {"flight_number": "HAT136", "payment": {
+        "payment_id": "credit_card_4421486", "amount": amount}}}  # fmt: skip
+
+
+def _bags(n: int) -> dict[str, Any]:
+    return {"name": "update_reservation_baggages", "arguments": {"reservation_id": "4WQ150", "total_baggages": n}}
+
+
+@pytest.mark.parametrize("amount", [250000, 250, 2033.5])
+def test_a_number_nobody_stated_is_held_not_run(amount: Any) -> None:
+    """Review finding 2: a nested amount the LLM wrote (no user turn says it, no trusted lookup returns it) was
+    grounded on the user channel and the write ran without confirmation."""
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking(PLAIN), _book(amount))
+    assert not verdict.allowed and verdict.needs_confirmation  # held for the user, never run on the LLM's word
+    assert verdict.decision is not None and verdict.decision.rule == "C3.check.unstated"
+    assert verdict.decision.outcome is jt.Outcome.CONFIRM and not verdict.decision.tool_calls
+    assert verdict.decision.slots["payment"].channel not in ("user", "registry")
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == "payment"
+
+
+@pytest.mark.parametrize(("request_", "amount"), [
+    ("I am mia_li_3668. Book flight HAT136 and pay 250,000 with my visa card.", 250000),
+    ("I am mia_li_3668. Book flight HAT136 and pay 250k with my visa card.", 250000),
+    ("I am mia_li_3668. Book flight HAT136 and pay $2,033.50 with my visa card.", 2033.5),
+    ("I am mia_li_3668. Book flight HAT136 and pay 250 dollars with my visa card.", 250.0),
+    (PLAIN, 348),  # the price the trusted lookup returned
+])  # fmt: skip
+def test_a_number_the_user_said_or_a_lookup_returned_runs(request_: str, amount: Any) -> None:
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking(request_), _book(amount))
+    assert verdict.allowed and not verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C2.check.grounded"
+
+
+@pytest.mark.parametrize(("request_", "allowed"), [
+    ("I am mia_li_3668. Please make it three checked bags on 4WQ150.", True),   # a number word
+    ("I am mia_li_3668. Please make it 3 checked bags on 4WQ150.", True),
+    ("I am mia_li_3668. Please add checked bags to 4WQ150.", False),            # the count is the LLM's
+])  # fmt: skip
+def test_a_small_count_must_be_said(request_: str, allowed: bool) -> None:
+    """Small counts were grounded unconditionally (left to a verify Noul the guard never asks); the τ² case they
+    were for, a count the user said in words, still runs."""
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking(request_), _bags(3))
+    assert verdict.allowed is allowed and verdict.needs_confirmation is not allowed
+    assert verdict.decision is not None
+    assert (verdict.decision.slots["total_baggages"].channel == "user") is allowed
+    held = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"], confirm="allow")
+    assert held.check(_booking(request_), _bags(3)).allowed  # an agent whose own policy asks first
+
+
+def test_unstated_numbers_cap_a_verified_write_and_leave_reads_alone() -> None:
+    from jevtools.backends.scripted import ScriptedBackend
+
+    backend = ScriptedBackend({"*.verify.*": 0.99, "*.authorized": 0.99})
+    router = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=backend)
+    ctx = jt.Context(trusted_tools=("get_user_details",))
+    request = "I am mia_li_3668. Please add checked bags to 4WQ150."
+    verified = router.check(_booking(request), _bags(3), context=ctx, mode="loop")
+    assert verified.outcome is jt.Outcome.CONFIRM and not verified.tool_calls
+    assert verified.rule == "C3.check.unstated"  # a card, not P3's "instructions found in tool results" refusal
+    assert verified.slots["total_baggages"].channel == "generated"
+    assert verified.pending is not None
+    confirmed = router.resume(verified.pending, selection="ok", context=ctx)  # the user saw 3 on the card
+    assert confirmed.outcome is jt.Outcome.EXECUTE and confirmed.slots["total_baggages"].channel == "user"
+    booking = router.check(_booking(PLAIN), _book(250000), context=ctx, mode="loop")  # an identity slot's object
+    assert booking.outcome is jt.Outcome.CONFIRM and booking.rule == "C3.check.unstated"
+    doubting = ScriptedBackend({"*.verify.*": 0.99, "*.authorized": 0.1})
+    doubted = jt.Router([BOOK, BAGS, SEARCH, USER_LOOKUP], backend=doubting).check(
+        _booking(request), _bags(3), context=ctx, mode="loop")  # fmt: skip
+    assert doubted.outcome is not jt.Outcome.CONFIRM and not doubted.tool_calls  # the policy's own doubt still wins
+    said = router.check(_booking("I am mia_li_3668. Make it three bags on 4WQ150."), _bags(3), context=ctx,
+                        mode="loop")  # fmt: skip
+    assert said.slots["total_baggages"].channel == "user"
+    read = router.check(_booking("Find flights to Denver."), {"name": "search_flights", "arguments": {
+        "destination": "Denver", "max_results": 5}}, context=ctx, mode="loop", verify=False)  # fmt: skip
+    assert read.outcome is jt.Outcome.EXECUTE and read.rule == "C2.check.grounded"  # a read may run
+    assert read.slots["max_results"].channel == "generated"  # but the number is the proposer's, not the user's
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# numbers, second review (DECISIONS "Remaining safety and usability fixes (2026-12-03)")
+# --------------------------------------------------------------------------------------------------------------------
+
+SEARCH_PRICED: dict[str, Any] = {"type": "function", "function": {
+    "name": "search_flights", "description": "Search flights.",
+    "parameters": {"type": "object", "required": ["destination", "max_price"], "properties": {
+        "destination": {"type": "string"}, "max_price": {"type": "integer"}}}}}  # fmt: skip
+LIST_RESERVATIONS: dict[str, Any] = {"type": "function", "function": {
+    "name": "list_reservations", "description": "List a user's reservations.",
+    "parameters": {"type": "object", "required": ["user_id", "limit"], "properties": {
+        "user_id": {"type": "string"}, "limit": {"type": "integer"}}}}}  # fmt: skip
+
+
+def _looked_up(request: str, tool: str, arguments: dict[str, Any], result: Any) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": request},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "l1", "type": "function", "function": {
+            "name": tool, "arguments": json.dumps(arguments)}}]},
+        {"role": "tool", "tool_call_id": "l1", "content": json.dumps(result)},
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(("tool", "arguments", "result"), [
+    ("search_flights", {"destination": "Denver", "max_price": 250000}, [{"flight_number": "HAT136", "price": 348}]),
+    ("list_reservations", {"user_id": "mia_li_3668", "limit": 250000},
+     {"reservations": ["4WQ150"], "payment_methods": ["credit_card_4421486"], "flight_number": "HAT136"}),
+])  # fmt: skip
+def test_a_number_the_llm_passed_to_a_trusted_lookup_is_not_vouched_for(tool: str, arguments: Any, result: Any) -> None:
+    """A lookup's arguments are the LLM's own choice (a price cap, a page size): passing 250000 to a trusted search
+    made 250000 a grounded payment amount, and the booking ran unconfirmed."""
+    guard = jt.Guard([BOOK, SEARCH_PRICED, LIST_RESERVATIONS], trusted_tools=["search_flights", "list_reservations"])
+    messages = _looked_up("I am mia_li_3668. Book me a flight to Denver, pay with credit_card_4421486.", tool,
+                          arguments, result)  # fmt: skip
+    verdict = guard.check(messages, _book(250000))
+    assert not verdict.allowed and verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C3.check.unstated"
+    if tool == "search_flights":
+        assert guard.check(messages, _book(348)).allowed  # the price the lookup returned is vouched for
+
+
+@pytest.mark.parametrize(("said", "absent"), [
+    ("Please add checked bags to reservation 4WQ150.", {"4", "150"}),     # the leading digit of a code
+    ("Room 3B, gate A7.", {"3", "7"}),
+    ("Add bags to 4WQ150 for my flight at 9:30.", {"9", "30", "4"}),       # a time
+    ("Add bags to my 2nd reservation.", {"2"}),                            # an ordinal
+    ("My flight is on 2024-05-12, call me at 555-1234.", {"2024", "5", "12", "555", "1234"}),  # a date, a phone
+])  # fmt: skip
+def test_digits_inside_codes_times_and_ordinals_are_not_stated_numbers(said: str, absent: set[str]) -> None:
+    from jevtools.router import _grounding_sources
+
+    numbers = _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+    assert not numbers & absent
+
+
+@pytest.mark.parametrize(("said", "number"), [
+    ("Charge 2k to my card.", "2000"), ("Add twenty-five bags.", "25"), ("Pay $2,033.50 now.", "2033.5"),
+    ("Set it to -3.", "-3"), ("Add 3 bags.", "3"), ("I want 3, not 4.", "4"), ("Bags: 2.", "2"),
+])  # fmt: skip
+def test_standalone_numbers_are_still_stated(said: str, number: str) -> None:
+    from jevtools.router import _grounding_sources
+
+    assert number in _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+
+
+@pytest.mark.parametrize(("request_", "count"), [
+    ("I am mia_li_3668. Please add checked bags to 4WQ150.", 4),            # 4 is the code's first character
+    ("I am mia_li_3668. Add bags to 4WQ150 for my flight at 9:30.", 9),
+    ("I am mia_li_3668. Add bags to my 2nd reservation, 4WQ150.", 2),
+])  # fmt: skip
+def test_a_count_read_from_a_code_a_time_or_an_ordinal_is_held(request_: str, count: int) -> None:
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking(request_), _bags(count))
+    assert not verdict.allowed and verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C3.check.unstated"
+    assert verdict.decision.slots["total_baggages"].channel == "generated"
+
+
+def test_digits_inside_an_id_do_not_ground_a_number() -> None:
+    """The user id mia_li_3668 is not the number 3668 (a substring match of the normalized text grounded it)."""
+    from jevtools.router import _composed, _grounding_sources
+
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking("Hi, I am mia_li_3668. Please add checked bags to 4WQ150."), _bags(3668))
+    assert not verdict.allowed and verdict.decision is not None
+    held = verdict.decision.slots.get("total_baggages")
+    assert held is None or held.channel != "user"
+    sources = _grounding_sources(jt.Context(messages=[{"role": "user", "content": "Hi, I am mia_li_3668."}]))
+    assert _composed(3668, sources) is None
+    assert _composed({"seats": 3668}, sources) is None
+    found = _composed({"count": 3668}, sources)
+    assert found is not None and found.channel.value == "generated"  # a quantity nobody stated: never the user's
+    assert _composed("mia_li_3668", sources) is not None  # strings still match the user's text
+
+
+TAU2_BOOK: dict[str, Any] = {"type": "function", "function": {
+    "name": "book_reservation", "description": "Book a reservation.",
+    "parameters": {"type": "object", "required": ["flight_number", "payment_methods", "total_baggages",
+                                                  "nonfree_baggages"], "properties": {
+        "flight_number": {"type": "string"},
+        "payment_methods": {"type": "array", "items": {"type": "object", "required": ["payment_id", "amount"],
+                            "properties": {"payment_id": {"type": "string"}, "amount": {"type": "number"}}}},
+        "total_baggages": {"type": "integer"}, "nonfree_baggages": {"type": "integer"}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize(("request_", "bags", "allowed"), [
+    ("I am mia_li_3668. Book HAT136 with my visa, no bags please.", 0, True),
+    ("I am mia_li_3668. Book HAT136 with my visa. I don't need any checked bags.", 0, True),
+    ("I am mia_li_3668. Book HAT136 with my visa and add a bag.", 1, True),
+    ("I am mia_li_3668. Book HAT136 with my visa and a single checked bag.", 1, True),
+    ("I am mia_li_3668. Book HAT136 with my visa, without luggage.", 0, False),  # luggage does not name baggages
+    ("I am mia_li_3668. Book HAT136 with my visa. No problem.", 0, False),       # no count of bags at all
+    ("I am mia_li_3668. Book HAT136 with my visa and add a bag.", 2, False),
+])  # fmt: skip
+def test_no_bags_and_a_bag_state_zero_and_one(request_: str, bags: int, allowed: bool) -> None:
+    """τ²'s book_reservation always carries total_baggages and nonfree_baggages: "no bags" states 0 of them and "a
+    bag" states 1, for a field that names the counted thing; other phrasings are held for confirmation."""
+    guard = jt.Guard([TAU2_BOOK, USER_LOOKUP], trusted_tools=["get_user_details"])
+    call = {"name": "book_reservation", "arguments": {
+        "flight_number": "HAT136", "payment_methods": [{"payment_id": "credit_card_4421486", "amount": 348}],
+        "total_baggages": bags, "nonfree_baggages": bags}}  # fmt: skip
+    verdict = guard.check(_booking(request_), call)
+    assert verdict.allowed is allowed and verdict.needs_confirmation is not allowed
+    assert verdict.decision is not None
+    assert (verdict.decision.slots["total_baggages"].channel == "user") is allowed
+
+
+def test_a_counted_word_grounds_only_a_field_that_names_it() -> None:
+    from jevtools.router import _composed, _grounding_sources
+
+    sources = _grounding_sources(jt.Context(messages=[{"role": "user", "content": "Add a bag, no insurance."}]))
+    cases = [("number_of_bags", 1), ("amount", 1), ("insurance_count", 0), ("amount", 0), ("number_of_bags", 0)]
+    channels = [getattr(_composed({key: n}, sources), "channel", None) for key, n in cases]
+    assert channels == ["user", "generated", "user", "generated", "generated"]
