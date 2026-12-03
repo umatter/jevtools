@@ -81,7 +81,7 @@ class Upstream:
 def client(upstream: Upstream, *, jev_down: bool = True, **fallback: Any) -> TestClient:
     config = scenario_config(fallback_llm={**FALLBACK, **fallback})
     backend = Failing(JevUnavailable("HTTP 503", status=503)) if jev_down else ScriptedBackend(scripts.R7, model=MODEL)
-    return TestClient(create_app(config, backend=backend, fallback_transport=upstream.transport))
+    return TestClient(create_app(config, backend=backend, fallback_transport=upstream.transport), base_url="http://localhost")
 
 
 def post(c: TestClient, tools: list[Any], **body: Any) -> httpx.Response:
@@ -204,7 +204,7 @@ def test_the_legacy_function_call_field_is_never_relayed() -> None:
 
     config = scenario_config(fallback_llm=FALLBACK)
     c = TestClient(create_app(config, backend=Failing(JevUnavailable("down")),
-                              fallback_transport=httpx.MockTransport(handle)))  # fmt: skip
+                              fallback_transport=httpx.MockTransport(handle)), base_url="http://localhost")  # fmt: skip
     response = post(c, [SEND_MONEY])
     msg = message(response)
     assert "function_call" not in msg and "send_money" not in json.dumps(msg["content"])
@@ -352,7 +352,7 @@ def test_an_unreachable_upstream_without_a_jevtools_error_is_a_generic_502() -> 
     unsupported = {**scripts.R7, "tool": {"UNSUPPORTED": 0.9, "NO_TOOL": 0.05, "search_web": 0.05}}
     config = scenario_config(fallback_llm=FALLBACK)
     c = TestClient(create_app(config, backend=ScriptedBackend(unsupported, model=MODEL),
-                              fallback_transport=upstream.transport))  # fmt: skip
+                              fallback_transport=upstream.transport), base_url="http://localhost")  # fmt: skip
     response = post(c, scenario_tools(), messages=scenario_messages("Book me a flight to Rome"))
     assert response.status_code == 502 and error_of(response)["code"] == "fallback_unavailable", response.text
     assert "llm.example" not in response.text and "ConnectError" in response.text
@@ -403,7 +403,8 @@ def lenient(upstream: Upstream, *, backend: Any = None) -> TestClient:
     """A client that turns an unhandled exception into a 500 response (what a caller would see) instead of raising."""
     backend = backend or Failing(JevUnavailable("HTTP 503", status=503))
     return TestClient(create_app(scenario_config(fallback_llm=FALLBACK), backend=backend,
-                                 fallback_transport=upstream.transport), raise_server_exceptions=False)  # fmt: skip
+                                 fallback_transport=upstream.transport), raise_server_exceptions=False,
+                      base_url="http://localhost")  # fmt: skip
 
 
 UNSUPPORTED = {**scripts.R7, "tool": {"UNSUPPORTED": 0.9, "NO_TOOL": 0.05, "search_web": 0.05}}

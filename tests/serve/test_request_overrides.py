@@ -34,7 +34,7 @@ def private_config(**fields: Any) -> ServeConfig:
 
 def ask(context: Any, config: ServeConfig | None = None) -> tuple[httpx.Response, ScriptedBackend]:
     backend = ScriptedBackend(scripts.R1, model="~typesafe/jev-latest")
-    c = TestClient(create_app(config or private_config(), backend=backend))
+    c = TestClient(create_app(config or private_config(), backend=backend), base_url="http://localhost")
     response = c.post("/v1/chat/completions", json={"model": "jevtools", "tools": scenario_tools(),
                                                     "messages": scenario_messages(scripts.R1_REQUEST),
                                                     "jevtools": {"context": context}})  # fmt: skip
@@ -156,7 +156,7 @@ def profile_request(
         operator["shareable"] = list(shareable)
     backend = Recording()
     extra = {} if readable is None else {"request_user_fields": readable}
-    c = TestClient(create_app(scenario_config(context=operator, **extra), backend=backend))
+    c = TestClient(create_app(scenario_config(context=operator, **extra), backend=backend), base_url="http://localhost")
     body: dict[str, Any] = {"model": "jevtools", "tools": [tool], "messages": [{"role": "user", "content": text}]}
     if context is not None:
         body["jevtools"] = {"context": context}
