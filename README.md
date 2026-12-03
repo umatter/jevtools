@@ -218,9 +218,11 @@ print([(s.name, s.kind, s.stakes) for s in router.catalog.get("send_email").slot
 ```
 
 `jevtools lint tools.json --sources sources.toml` prints one line per slot: its kind, where its candidates come
-from, and `WEAK` wherever inference fell back to a generic span. Fix those with a source or a hint. MCP
-`tools/list` results load with `jt.Catalog.from_mcp(result)`. Only annotation hints that are *explicitly present*
-count toward the tier.
+from, and `WEAK` wherever inference fell back to a generic span. On an identity slot of a write, external or critical
+tool that fallback is an `ERROR` (exit 1): its only candidates would be chunks of the request. Fix those with a source
+or a hint. The summary counts every finding, not only each line's worst. `jt.lint(tools, context=ctx)` runs the same
+checks against a context's sources and returns the findings. MCP `tools/list` results load with
+`jt.Catalog.from_mcp(result)`. Only annotation hints that are *explicitly present* count toward the tier.
 
 ### `x-jev` hints
 
@@ -604,7 +606,7 @@ open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain tra
 
 | Command | What it does |
 |---|---|
-| `jevtools lint CATALOG [--sidecar F] [--sources F] [--filler] [--strict]` | one line per tool and slot: tier, kind, candidate source, `OK`/`WEAK`/`WARN`/`ERROR` |
+| `jevtools lint CATALOG [--sidecar F] [--sources F] [--filler] [--strict]` | one line per tool and slot: tier, kind, candidate source, `OK`/`WEAK`/`WARN`/`ERROR`; exit 1 on an `ERROR` (`--strict`: any finding); `jt.lint` in code |
 | `jevtools explain TRACE [--policy F]` | a readable account of a decision: bindings, alternatives, sentinels, factors, thresholds, rounds |
 | `jevtools verify TRACE [--catalog F --sources F --context F --policy F]` | replay a trace without the model; exit 1 on any failed check |
 | `jevtools probe [--backend auto] [--no-smoke]` | 19 live requests (16 with `--no-smoke`; more when a rejected size is halved; plus `GET /v1/models` on TypeSafe), of up to 400 questions and 8,000-character fields, that measure undocumented wire limits and cache them for the validator |

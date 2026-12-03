@@ -15,6 +15,7 @@ import pytest
 
 from jevtools.cli import jaccard, lint, main
 from jevtools.decision import Decision
+from jevtools.errors import CatalogError
 from tests.adapters.support import SEARCH_TOOL, WEATHER_REQUEST, WEATHER_TOOL, weather_router
 from tests.scenario import scripts
 from tests.scenario.fixtures import scenario_messages, scenario_router
@@ -65,10 +66,55 @@ def test_lint_scenario_catalog_with_sources() -> None:
 
 def test_lint_without_sources_marks_generic_spans_weak_and_filler_covers_bodies() -> None:
     code, out, _ = run("lint", str(CATALOG), "--filler")
-    assert code == 0
+    assert code == 1  # transfer_funds' accounts fall back to generic spans (below)
     assert "WEAK  row 18: generic string" in _line(out, "read_file.path")
     assert "WEAK" not in _line(out, "send_email.body")
-    assert run("lint", str(CATALOG), "--strict")[0] == 1  # weak slots fail --strict
+    assert out.strip().endswith("2 error(s), 0 warning(s), 1 weak")
+
+
+def test_lint_strict_fails_on_weak_slots(tmp_path: Path) -> None:
+    tools = [_tool("get_widget", "Get a widget.", {"widget": {"type": "string", "description": "The widget"}})]
+    path = _write(tmp_path / "tools.json", tools)
+    assert run("lint", path)[0] == 0
+    assert run("lint", path, "--strict")[0] == 1  # weak slots fail --strict
+
+
+def test_lint_summary_counts_a_weak_slot_behind_a_warning(tmp_path: Path) -> None:
+    """A line shows its worst status, but the summary counts every finding: a WARN does not hide a WEAK."""
+    tools = [_tool("get_widget", "Get a widget.", {"widget": {"type": "string"}})]
+    code, out, _ = run("lint", _write(tmp_path / "tools.json", tools))
+    line = _line(out, "get_widget.widget")
+    assert "WARN" in line and "row 18: generic string" in line and "no description" in line
+    assert out.strip().endswith("0 error(s), 1 warning(s), 1 weak") and code == 0
+
+
+def test_lint_identity_slot_of_a_writing_tool_from_a_generic_span_is_an_error(tmp_path: Path) -> None:
+    """An identity slot of a write/external/critical tool whose only candidates are generic spans of the request is
+    an ERROR (exit 1 without --strict); declaring a source, a kind or extractors, or lower stakes, clears it."""
+    code, out, _ = run("lint", str(CATALOG))
+    assert code == 1
+    account = _line(out, "transfer_funds.from_account")
+    assert "ERROR" in account and "identity slot of a critical tool" in account
+    assert "ERROR" in _line(out, "transfer_funds.to_account")
+    assert "ERROR" not in _line(out, "read_file.path")  # a read tool's generic span stays WEAK
+    tools = [
+        _tool("update_widget", "Update a widget.", {"target": {"type": "string", "description": "The target"}}),
+        _tool("rename_widget", "Rename a widget.", {
+            "alias": {"type": "string", "description": "The alias", "x-jev": {"stakes": "cosmetic"}},
+            "code": {"type": "string", "description": "The code", "x-jev": {"extract": ["quote"]}},
+            "slug": {"type": "string", "description": "The slug", "x-jev": {"kind": "span"}},
+            "widget": {"type": "string", "description": "The widget", "x-jev": {"source": "widgets"}}}),
+        _tool("get_widget", "Get a widget.", {"target": {"type": "string", "description": "The target"}}),
+    ]  # fmt: skip
+    sources = _write(tmp_path / "sources.json", [{"name": "widgets", "provides": ["widget"]}])
+    code, out, _ = run("lint", _write(tmp_path / "tools.json", tools), "--sources", sources)
+    assert code == 1
+    target = _line(out, "update_widget.target")
+    assert "ERROR" in target and "identity slot of a write tool" in target
+    for name in ("alias", "code", "slug", "widget"):
+        assert "ERROR" not in _line(out, f"rename_widget.{name}"), name
+    assert "WEAK" in _line(out, "rename_widget.alias") and "WEAK" in _line(out, "get_widget.target")
+    assert out.strip().endswith("1 error(s), 0 warning(s), 3 weak")
 
 
 def _tool(name: str, description: str, properties: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -81,6 +127,7 @@ def test_lint_applies_the_runtime_source_defaults(tmp_path: Path) -> None:
     """``type = "files"`` (the proxy spelling) without ``provides`` lints like the built FileIndex: path and file."""
     sources = tmp_path / "sources.toml"
     sources.write_text('[[sources]]\nname = "contacts"\ntype = "registry"\nprovides = ["email"]\n\n'
+                       '[[sources]]\nname = "accounts"\ntype = "registry"\nprovides = ["account_id"]\n\n'
                        '[[sources]]\nname = "files"\ntype = "files"\n', encoding="utf-8")  # fmt: skip
     code, out, _ = run("lint", str(CATALOG), "--sources", str(sources))
     assert code == 0
@@ -119,7 +166,91 @@ def test_lint_reads_mcp_tools_list_and_a_sidecar(tmp_path: Path) -> None:
     code, out, _ = run("lint", _write(tmp_path / "list.json", listing), "--sidecar", sidecar)
     assert "tier=read (annotation readOnlyHint)" in _line(out, "TOOL list_issues")
     assert "tier=critical (annotation destructiveHint)" in _line(out, "TOOL close_issue")
-    assert "tier=external (x-jev.risk)" in _line(out, "TOOL comment_issue") and code == 0
+    assert "tier=external (x-jev.risk)" in _line(out, "TOOL comment_issue")
+    # `repo` is a generic span: an ERROR in the critical and external tools, WEAK in the read tool
+    assert code == 1 and "ERROR" in _line(out, "comment_issue.repo") and "WEAK" in _line(out, "list_issues.repo")
+
+
+def test_library_lint_returns_structured_findings() -> None:
+    """``jt.lint`` is the CLI's check as a library call: per-line findings, every status counted."""
+    import jevtools as jt
+
+    report = jt.lint(json.loads(CATALOG.read_text(encoding="utf-8")))
+    assert isinstance(report, jt.LintReport) and not report.ok
+    assert report.counts == {"OK": report.counts["OK"], "WEAK": 2, "WARN": 0, "ERROR": 2}
+    errors = [f for f in report.findings if f.status == "ERROR"]
+    assert [f.name for f in errors] == ["transfer_funds.from_account", "transfer_funds.to_account"]
+    assert all(f.tool == "transfer_funds" and "x-jev" in f.message for f in errors)
+    assert report.lines[0].name == "TOOL get_weather" and report.lines[0].findings == ()
+    assert run("lint", str(CATALOG))[1].splitlines()[:-1] == report.render()
+
+
+def test_library_lint_with_a_context_checks_its_sources() -> None:
+    """With a Context the slots compile against its sources (as the Router compiles them), and a ref slot naming a
+    source the context does not register is an ERROR."""
+    import jevtools as jt
+
+    tools = json.loads(CATALOG.read_text(encoding="utf-8"))
+    accounts = jt.Registry("accounts", [{"id": "CH-1", "name": "Savings"}], key="id", provides=["account"])
+    contacts = jt.Registry("contacts", [{"email": "a@example.com"}], key="email", provides=["email"])
+    files = jt.FileIndex("files", ["docs/a.md"])
+    report = jt.lint(tools, context=jt.Context(sources=[accounts, contacts, files]))
+    assert report.ok, report.render()
+    account = next(line for line in report.lines if line.name == "transfer_funds.from_account")
+    assert account.what.startswith("ref(accounts.id)") and account.status == "OK"
+    assert next(line for line in report.lines if line.name == "read_file.path").what.startswith("ref(files) bm25")
+    catalog = jt.Catalog.from_openai(
+        [_tool("pay_bill", "Pay a bill.", {"bill": {"type": "string", "description": "The bill",
+                                                  "x-jev": {"source": "bills"}}})], sources=[accounts])  # fmt: skip
+    assert jt.lint(catalog).ok  # no context: the sources are not checked
+    missing = jt.lint(catalog, context=jt.Context(sources=[accounts]))
+    errors = [f for f in missing.findings if f.status == "ERROR"]
+    assert [f.name for f in errors] == ["pay_bill.bill"] and "source 'bills' is not registered" in errors[0].message
+
+
+def test_library_lint_with_a_context_checks_the_contexts_own_keys() -> None:
+    """The Router looks ref sources up in ``context.sources`` only, so lint does too: a source the Catalog was
+    compiled with, or registered under another key than its name, does not count as registered."""
+    import jevtools as jt
+    from jevtools.backends.simulator import LexicalSimulator
+
+    bills = jt.Registry("bills", [{"id": "B-1", "name": "Electricity"}], key="id", provides=["bill"])
+    accounts = jt.Registry("accounts", [{"id": "CH-1", "name": "Savings"}], key="id", provides=["account"])
+    pay = [_tool("pay_bill", "Pay a bill.", {"bill": {"type": "string", "description": "The bill",
+                                                      "x-jev": {"source": "bills"}}})]  # fmt: skip
+    pay[0]["function"]["parameters"]["required"] = ["bill"]
+    catalog = jt.Catalog.from_openai(pay, sources=[bills])
+    context = jt.Context(sources=[accounts])
+    request = "Pay the Electricity bill B-1"
+    with pytest.raises(CatalogError, match="'bills' is not registered"):  # the Router refuses it as lint reports it
+        jt.Router(catalog, backend=LexicalSimulator(), context=context).decide(request)
+    both = jt.Context(sources=[bills, accounts])
+    assert jt.Router(catalog, backend=LexicalSimulator(), context=both).decide(request).outcome == "confirm"
+    report = jt.lint(catalog, context=context)
+    assert not report.ok and report.counts["ERROR"] == 1, report.render()
+    assert "source 'bills' is not registered" in next(f for f in report.findings if f.status == "ERROR").message
+    assert jt.lint(catalog, context=both).ok
+    renamed = jt.Context(sources={"invoices": bills})
+    assert "bills" not in renamed.sources
+    assert not jt.lint(pay, context=renamed).ok
+    assert not jt.lint(jt.Catalog.from_openai(pay, sources=[bills]), context=renamed).ok
+
+
+def test_lint_empty_extract_on_an_identity_slot_is_still_a_generic_span(tmp_path: Path) -> None:
+    """``x-jev.extract: []`` declares nothing: the runtime still offers the generic extractors, so the identity slot
+    of a critical tool is an ERROR as without it."""
+    from jevtools.kinds.span import extractors_of
+
+    slot = {"type": "string", "description": "Destination account", "x-jev": {"extract": []}}
+    tools = [_tool("transfer_funds", "Transfer funds.", {"to_account": slot})]
+    import jevtools as jt
+
+    spec = jt.Catalog.from_openai(tools).get("transfer_funds").slots[0]
+    assert set(extractors_of(spec)) <= {"clause", "quote", "noun_phrase", "proper_noun", "code"}
+    code, out, _ = run("lint", _write(tmp_path / "tools.json", tools))
+    assert code == 1 and "ERROR" in _line(out, "transfer_funds.to_account")
+    assert out.strip().endswith("1 error(s), 0 warning(s), 0 weak")
+    assert not jt.lint(tools).ok
 
 
 def test_lint_function_and_jaccard() -> None:

@@ -5,6 +5,7 @@
 - declare tools: :func:`tool`, :class:`Catalog` (OpenAI, MCP, callables, pydantic), :func:`strip_xjev`, :data:`hints`
   and the ``Annotated`` markers (:class:`Ref`, :class:`Span`, :class:`Money`, …);
 - give them evidence: :class:`Context` with sources (:class:`Registry`, :class:`FileIndex`, :class:`Provider`);
+- check a catalog: :func:`lint` (spec §7.5, the ``jevtools lint`` checks as structured findings);
 - decide: :class:`Router` (``decide``/``resume``) over a backend from :mod:`jevtools.backends` (``auto()``, the
   HTTP backends, ``ScriptedBackend``, ``LexicalSimulator``, ``Cassette``), governed by a :class:`Policy`; the result
   is a :class:`Decision` with its :class:`Trace`, replayable by :func:`verify`;
@@ -54,6 +55,7 @@ from jevtools.fallback import (
 )
 from jevtools.guard import Guard, Verdict
 from jevtools.kinds import ResolveContext, Resolver, SlotResult, register_resolver
+from jevtools.linting import Finding, LintLine, LintReport, lint
 from jevtools.loop import (
     Agent,
     Entity,
@@ -132,9 +134,12 @@ __all__ = [
     "FillCandidate",
     "FillRequest",
     "Filler",
+    "Finding",
     "IsotonicCalibrator",
     "JevtoolsError",
     "Limits",
+    "LintLine",
+    "LintReport",
     "ListOf",
     "LoopBudget",
     "LoopObservation",
@@ -201,6 +206,7 @@ __all__ = [
     "evaluate",
     "hints",
     "ingest_observation",
+    "lint",
     "openai",
     "plan_round",
     "preflight",

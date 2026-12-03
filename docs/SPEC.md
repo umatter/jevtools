@@ -278,7 +278,7 @@ Here `from_account` and `to_account` resolve to the `accounts` registry by tag m
 | 15 | string named `subject title label heading name` | `text`, cosmetic |
 | 16 | string named `body message content text description note comment`, or `maxLength > 200` | `text`, content |
 | 17 | string named `city place location country address destination` | `span` (place extractor, optional gazetteer canon) |
-| 18 | any other string | `span` (clause/quote/noun-phrase extractors, `pattern` as a filter). Lint marks it **WEAK**. |
+| 18 | any other string | `span` (clause/quote/noun-phrase extractors, `pattern` as a filter). Lint marks it **WEAK** (**ERROR** for an identity slot of a write, external or critical tool). |
 
 **Other signals:**
 - `default` sets what NOT_STATED decodes to. A non-required slot with no default decodes NOT_STATED to "omit the argument".
@@ -1085,7 +1085,7 @@ The model cannot choose an omitted value [V: SKILL.md]. Coverage is therefore ch
 | Coverage probe | defaulted slot with an empty pool | `P(NONE_OF_THESE)` on the 2-option probe | ≥ 0.30 → the user stated something code did not catch → widen/clarify, never a silent default |
 | `present` Noul | REF slots, tier external or critical | disagreement with the Choice | flag `presence_conflict` → clarify |
 | Accept-Noul maximum | TEXT slots | `max n < 0.5` | shape `uncovered_text` → FILL or clarify(open) |
-| Static lint | `jevtools lint` | a slot with no source, generic span inference, content text without a Filler | WEAK verdict with a fix |
+| Static lint | `jevtools lint` | a slot with no source, generic span inference, content text without a Filler | WEAK verdict with a fix (ERROR, exit 1, for a generic-span identity slot of a write, external or critical tool) |
 | Offline recall@K | eval E9, per kind and locale | extractor / retriever recall | sets K and the locale claims; caps every downstream metric |
 
 Whether `NONE_OF_THESE` really moves mass when the gold candidate is absent is tested by E2. Until then, the critical tier also requires `present ≥ 0.8`.
@@ -1616,7 +1616,7 @@ DESCRIPTIONS  'read_file' vs 'search_web': token overlap 0.12      OK   (warn �
 - missing tool or param descriptions;
 - description overlap between tools (token Jaccard ≥ 0.5 → WARN), because tool selection depends on descriptions;
 - descriptions that don't start with a verb (the inferred `intent` reads badly);
-- slots inferred as generic span (WEAK);
+- slots inferred as generic span (WEAK; ERROR for an identity slot of a write, external or critical tool);
 - content text with no Filler;
 - default-tier fallbacks ("declare x-jev.risk");
 - REF slots with no source;

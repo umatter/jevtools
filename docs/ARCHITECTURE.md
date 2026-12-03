@@ -86,6 +86,7 @@ src/jevtools/
   guard.py               Guard: ground an LLM agent's proposed calls (Router.check, no model call); screen()
   compat.py              cookbook_policy, from_jev_fn: migration from existing Jev usage (§7.4)
   probe.py               conformance probe: measure undocumented wire limits (§8.7, E1)
+  linting.py             jt.lint → LintReport (lines, findings, counts): the catalog checks of §7.5
   cli.py                 `jevtools lint | explain | verify | probe | serve | eval | tune | fixtures`
   spec/
     xjev.py              the x-jev vocabulary as strict models (§3.2)

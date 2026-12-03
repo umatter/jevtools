@@ -623,6 +623,7 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   `x-jev.intent`), k > 120, description overlap ≥ 0.5. WEAK: generic span (row 18), content text without a Filler
   (`--filler`, or a declared fallback other than `fill`). `channels=` is shown for critical tools and declared
   allow-lists. `DESCRIPTIONS` lists every pair ≥ 0.5, else the most overlapping pair (token Jaccard, stopwords off).
+  Counts and the identity-span ERROR changed: see "Remaining safety and usability fixes (2026-12-03)".
 - Sources files: JSON/TOML/YAML `{"sources": [...]}`, a list, or `[sources.<name>]` tables of the source specs
   shared with `jevtools.toml` and evaluation contexts (`jevtools.sources.specs`, merge); the CLI spellings `kind`,
   `rows_file`, `paths`, `paths_file` are accepted there too. Entries without data are inference descriptors (lint).
@@ -2216,6 +2217,8 @@ Reading the right calls the policy withheld in the live prompt2analytics run (60
   sales by date"); Jev answered `NOT_STATED` correctly (0.83–0.92), but the chunks held the rest, and five
   prompt2analytics writes (sort, standardize, drop missing values, lag) stopped as `write.ambiguous` on that slot.
   A required one (the call is about the name) and a rename's `new_name` keep the generic extractors.
+  Lint makes such a slot of a write tool an ERROR until it declares `x-jev.kind: span`: see "Remaining safety and
+  usability fixes (2026-12-03)".
 - §4.2.6 named spans: tokens joined by `_` or with no space between them belong to one name, so a preposition inside
   an identifier no longer ends it ("called sales_by_date" gave "sales").
 
@@ -2572,3 +2575,54 @@ setting and confirm cards, so they are unchanged.
   `test_resuming_a_stored_pending_on_a_router_without_the_source_raises` resumes a stored Pending on a fresh Router
   whose context lacks the declared source (by free-text reply and by click) and asserts `CatalogError` and no new
   Jev request; it fails when `_checked` is removed from the resume path. SPEC is unchanged.
+- §7.5 lint hid the riskiest problem and exited 0 → three changes, in a new module `jevtools/linting.py` (the CLI
+  keeps its output and calls it):
+  - The summary counted lines by their worst status, so a WARN on a line hid its WEAK: a slot with a generic-span
+    fallback and no description printed `WARN` and the summary read "0 weak" → the line still shows its worst status
+    (the "worst wins" rule above), but the summary counts every finding (`LintReport.counts`). On the bundled MCP
+    fixture (`tests/adapters/fixtures/mcp_tools_list.json`) the three `repo` slots carry both.
+  - An identity slot of a write, external or critical tool that fell back to a generic span (row 18: no declared
+    kind, source, extractors or values) was only WEAK, so `jevtools lint` exited 0 without `--strict`. On the §13
+    scenario catalog without sources, `transfer_funds.from_account`/`to_account` (critical) took their only
+    candidates from chunks of the request → that case is an ERROR (exit 1). "Identity" is the stakes the §3.4.2
+    allow-lists (I2) guard; amounts are identity slots too (money/quantity only narrow the critical list), and a
+    money slot is never a span. Read tools, content/cosmetic stakes and slots with a declared `kind`, `source`,
+    `extract` or `values` keep WEAK. SPEC §7.5's check list said "generic span (WEAK)"; its bullet now names the
+    ERROR case. `tests/unit/test_cli.py` covers both changes. Catalogs that lint without their sources now fail:
+    the §13 scenario, every golden case's catalog and the six app-bench domains (2–5 errors each, all
+    identity-span lines; no other line changed, checked against the old CLI). Linted with `jt.lint` against their
+    own `context.json` sources, the golden cases and five domains have no ERROR; workspace keeps one,
+    `rename_file.new_name`, a new name the user dictates, so its candidates are rightly chunks of the request.
+    Declaring `x-jev.kind: span` there records that choice; the bench data is left as generated (lint does not
+    run in the bench).
+  - There was no library call → `jt.lint(tools_or_catalog, context=None, *, sidecar, source_specs, filler, policy)`
+    returns a `LintReport` (lines with `Finding`s, `counts`, `ok`, `render()`, `summary()`). A `Catalog` is linted as
+    compiled (as the Router uses it); tool lists compile against the context's sources. With a context, a ref slot
+    naming a source the context does not register is an ERROR, as with `--sources`. The Router does not run it.
+- Review of the lint change above, four defects:
+  - `x-jev.extract: []` hid the identity-span ERROR (the check read `extract is None`), yet the runtime treats an
+    empty list as undeclared (`kinds/span.extractors_of`: `slot.extract or (clause, quote, noun_phrase)`), so a
+    critical tool's `to_account` still took chunks of the request while lint printed WEAK and exited 0 → an empty
+    `extract` counts as undeclared (`not slot.xjev.extract`); a non-empty declared list is an author's choice the
+    runtime honours and keeps WEAK. The ERROR now also names `stakes` as a fix (`declare x-jev.source, kind,
+    extract or stakes`), since a slot whose identity stakes are only a default (`author`, `subtitle`) is cleared by
+    declaring them. Test: `test_lint_empty_extract_on_an_identity_slot_is_still_a_generic_span`.
+  - `jt.lint(..., context=ctx)` checked ref sources against the Catalog's compile-time sources and each source's
+    `.name` as well as the context, but the Router looks them up in `context.sources` only (`kinds/ref.slot_sources`):
+    a `Catalog` built with `sources=[bills]` and a context without `bills` linted OK while `decide` clarified, and
+    `Context(sources={"invoices": bills})` passed a slot naming `bills` → with a context, membership is the
+    context's own keys; the Catalog's sources, `source_specs` and sidecar sources only supply the display details
+    (`ref(bills.id)`, retriever, k). Without a context nothing changes (the CLI passes none). Test:
+    `test_library_lint_with_a_context_checks_the_contexts_own_keys` (also pins the Router's clarify/confirm).
+  - The impact list above left out the prompt2analytics catalog: `jevtools lint external/p2a/catalog.json` went from
+    exit 0, `0 error(s), 65 warning(s), 827 weak` to exit 1, `27 error(s), 65 warning(s), 800 weak`, and
+    `jt.lint` with its own `context.json` still reports 27 ERRORs (paths such as `export_dataset.path`, session ids,
+    `munge_filter.value`, and slots whose identity stakes are only the default, `generate_report.author`/`subtitle`,
+    `create_dataset.csv_content`). They stay ERRORs: the catalog is generated from a real `tools/list` export
+    and the bench reads it as is (declaring kinds or stakes there would move bench decisions), and nothing in the
+    bench runs lint. "Optional output names" (§3.3.1 row 18, above) keeps the generic extractors for a required
+    output name and a rename's `new_name` at runtime; lint now asks such a slot on a write tool to say so with
+    `x-jev.kind: span` (or `stakes`). No name-based exemption (`new_*`), since `new_owner` or `new_account` is a
+    recipient or an account. That entry carries a pointer here.
+  - SPEC still prescribed the old verdict in two places → §3.3.1 row 18 and the §4.5 "Static lint" row now name
+    the ERROR case as the §7.5 bullet does (text only, no code block touched).
