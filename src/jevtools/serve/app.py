@@ -41,6 +41,14 @@ GET  /healthz
   ``jev_invalid_request``; 401/403 → 502 ``jev_auth`` (never the key); 429 → 429 with ``Retry-After``; a Jev
   answer that does not decode → 502 ``jev_protocol_error``; 5xx/timeout → 503 ``jev_unavailable``. A tool call is
   never produced on an error path.
+- **Front door** (:class:`FrontDoor`, before every route): a ``Host`` outside ``localhost``, ``127.0.0.1``,
+  ``[::1]``, the bind host and ``[serve] allowed_hosts`` is a 400 ``invalid_host`` (DNS rebinding). With bearer
+  tokens (``JEVTOOLS_SERVE_TOKENS`` or ``[serve.auth] tokens_env``; never in the TOML), every path but ``/healthz``
+  needs ``Authorization: Bearer <token>`` (401 ``invalid_api_key``), and the token's name is the principal mixed
+  into the pending scope: another client never resumes a card, by prefix or by ``pending_id``. ``[serve.limits]``:
+  body bytes (413, enforced while reading), messages, tools, request sources and their rows counted together
+  (413; built in a worker thread), requests in flight (429 ``server_busy``). :func:`run` refuses a non-loopback
+  bind without tokens unless ``insecure_no_auth``.
 - ``stream: true`` is answered as server-sent events: one chunk with the whole message, one with the finish reason.
 - **Test-double backends**: every answer's ``x_jev`` names the ``backend`` and says whether it is an offline
   ``test_double`` (the LexicalSimulator, a ScriptedBackend). Unless ``dev`` (config ``dev = true`` or
@@ -51,21 +59,27 @@ GET  /healthz
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
 
+import anyio.to_thread
 import httpx
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from jevtools._version import SPEC_VERSION, __version__
 from jevtools.adapters._router import ContextOverrideError, merge_context, router_for
@@ -77,7 +91,7 @@ from jevtools.adapters.openai import (
     decision_error,
     error_response,
 )
-from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn
+from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn, pending_scope
 from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError
 from jevtools.canonical import jsonable, sha256_of
@@ -90,7 +104,16 @@ from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
 from jevtools.router import Router
-from jevtools.serve.config import ServeConfig, request_sources
+from jevtools.serve.config import (
+    LOOPBACK_HOSTS,
+    LimitsConfig,
+    ServeConfig,
+    ServeConfigError,
+    host_name,
+    is_loopback_host,
+    parse_tokens,
+    request_sources,
+)
 from jevtools.serve.fallback import (
     FallbackError,
     UnencodableRequest,
@@ -150,6 +173,181 @@ class CapturingBackend:
 
 
 # --------------------------------------------------------------------------------------------------------------------
+# The front door: Host allow-list, bearer tokens, limits
+# --------------------------------------------------------------------------------------------------------------------
+
+PRINCIPAL_SCOPE_KEY = "jevtools.principal"
+"""ASGI scope key holding the authenticated principal (the bearer token's name; ``None`` without auth)."""
+OPEN_PATHS = frozenset({"/healthz"})
+"""Paths served without a token when auth is on (``/healthz`` then reports only ``{"status": "ok"}``)."""
+
+
+class BearerAuth:
+    """The configured bearer tokens. :meth:`principal` compares the presented token with every configured one in
+    constant time (SHA-256 digests through :func:`hmac.compare_digest`, no early exit) and returns its name."""
+
+    def __init__(self, tokens: Iterable[tuple[str, str]]) -> None:
+        self._entries = [(name, hashlib.sha256(token.encode("utf-8")).digest()) for name, token in tokens]
+        if not self._entries:
+            raise ValueError("BearerAuth needs at least one token")
+
+    @property
+    def principals(self) -> list[str]:
+        """The configured names, in order, once each."""
+        return list(dict.fromkeys(name for name, _ in self._entries))
+
+    def principal(self, authorization: str | None) -> str | None:
+        """The name of the token in an ``Authorization: Bearer <token>`` header, or ``None``."""
+        scheme, _, token = (authorization or "").strip().partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            return None
+        digest = hashlib.sha256(token.encode("utf-8")).digest()
+        found: str | None = None
+        for name, expected in self._entries:
+            if hmac.compare_digest(expected, digest) and found is None:
+                found = name
+        return found
+
+
+class Gate:
+    """The per-process bound on chat completions in flight (``[serve.limits] max_concurrency``). Saturated, a request
+    is refused at once (429) rather than queued: OpenAI SDKs retry a 429 with backoff, and a queue would hold read
+    bodies and open connections while hiding the overload. Thread-safe, bound to no event loop."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.active = 0
+        self._lock = threading.Lock()
+
+    def enter(self) -> bool:
+        """Take a slot; ``False`` when all are taken."""
+        with self._lock:
+            if self.active >= self.limit:
+                return False
+            self.active += 1
+            return True
+
+    def leave(self) -> None:
+        """Give a slot back."""
+        with self._lock:
+            self.active = max(0, self.active - 1)
+
+
+def allowed_hosts(configured: Iterable[str], bind_host: str | None = None) -> frozenset[str] | None:
+    """The normalized Host names the proxy answers: :data:`LOOPBACK_HOSTS`, the bind host (unless a wildcard
+    address) and ``configured`` (``[serve] allowed_hosts``); ``None`` (any Host) when ``configured`` holds ``"*"``."""
+    names = [h.strip() for h in configured]
+    if "*" in names:
+        return None
+    extra = [bind_host] if bind_host and host_name(bind_host) not in ("0.0.0.0", "[::]", "") else []
+    return frozenset(host_name(h) for h in (*LOOPBACK_HOSTS, *extra, *names) if host_name(h))
+
+
+class FrontDoor:
+    """ASGI middleware run before every route: a request whose ``Host`` is not allowed is a 400 ``invalid_host``
+    (DNS rebinding: a page on an attacker's name that resolves to 127.0.0.1 still sends its own name as Host); with
+    tokens configured, every path except :data:`OPEN_PATHS` needs a valid bearer token (else 401
+    ``invalid_api_key``, the same answer for a missing and a wrong token). The token's name goes into the scope under
+    :data:`PRINCIPAL_SCOPE_KEY`."""
+
+    def __init__(self, app: ASGIApp, *, hosts: frozenset[str] | None, auth: BearerAuth | None) -> None:
+        self.app = app
+        self.hosts = hosts
+        self.auth = auth
+        self._refused_logged = False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if self.hosts is not None:
+            host = headers.getlist("host")
+            if len(host) != 1 or host_name(host[0]) not in self.hosts:
+                self._log_refused(host)
+                err = api_error(400, "invalid_request_error", "invalid_host", "the Host header is not allowed")
+                await _error_json(err)(scope, receive, send)
+                return
+        principal: str | None = None
+        if self.auth is not None:
+            authorization = headers.getlist("authorization")
+            principal = self.auth.principal(authorization[0]) if len(authorization) == 1 else None
+            if principal is None and scope.get("path") not in OPEN_PATHS:
+                err = api_error(401, "invalid_request_error", "invalid_api_key",
+                                "a valid bearer token is required (Authorization: Bearer <token>)",
+                                {"WWW-Authenticate": "Bearer"})  # fmt: skip
+                await _error_json(err)(scope, receive, send)
+                return
+        scope[PRINCIPAL_SCOPE_KEY] = principal
+        await self.app(scope, receive, send)
+
+    def _log_refused(self, host: Sequence[str]) -> None:
+        """Say once per app why a Host was refused: an app served by the caller's own server (``create_app``
+        under uvicorn or gunicorn) answers only the loopback names until ``[serve] allowed_hosts`` lists more."""
+        if self._refused_logged:
+            return
+        self._refused_logged = True
+        shown = ", ".join(repr(h[:100]) for h in host) if host else "none"
+        logging.getLogger("jevtools.serve").warning(
+            "jevtools serve: refused Host %s (400 invalid_host; logged once): accepted are %s; list the names clients "
+            "use in [serve] allowed_hosts", shown, ", ".join(sorted(self.hosts or ())))  # fmt: skip
+
+
+async def read_capped(chunks: AsyncIterable[bytes], limit: int, *, declared: str | None) -> bytes | None:
+    """The request body, or ``None`` when it is larger than ``limit`` bytes: refused unread when ``Content-Length``
+    (``declared``) says so, else as soon as the chunks read so far pass the limit (the rest is never read)."""
+    if declared is not None and declared.strip().isdigit() and int(declared) > limit:
+        return None
+    body = bytearray()
+    async for chunk in chunks:
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _source_items(value: Any) -> int:
+    """The list items one request-supplied source carries: a bare list's rows, or every list of a spec (``rows``,
+    ``paths``, ``match``, ``provides``, ``attrs``, ``list_fields``) plus each ``synonyms`` word and its synonyms.
+    Whatever a spec's validation later keeps or drops, the items were sent, parsed and may be built."""
+    if isinstance(value, list):
+        return len(value)
+    if not isinstance(value, Mapping):
+        return 0
+    count = 0
+    for field in value.values():
+        if isinstance(field, list):
+            count += len(field)
+        elif isinstance(field, Mapping):
+            count += len(field) + sum(len(v) for v in field.values() if isinstance(v, list))
+    return count
+
+
+def _over_limit(body: Mapping[str, Any], extras: Mapping[str, Any], limits: LimitsConfig) -> ErrorResponse | None:
+    """The 413 for a request beyond ``[serve.limits]``: messages, tools, the number of request-supplied sources and
+    their rows (every list item of every request source, counted together: splitting rows over many sources or
+    moving them into ``paths`` or ``synonyms`` does not get past the limit)."""
+    if len(body["messages"]) > limits.max_messages:
+        return api_error(413, "invalid_request_error", "too_many_messages",
+                         f"`messages` holds more than {limits.max_messages} messages")  # fmt: skip
+    tools = body.get("tools")
+    if isinstance(tools, list) and len(tools) > limits.max_tools:
+        return api_error(413, "invalid_request_error", "too_many_tools", f"`tools` holds more than {limits.max_tools} "
+                         "tools")  # fmt: skip
+    sources = extras.get("sources")
+    if not isinstance(sources, Mapping):
+        return None
+    if len(sources) > limits.max_request_sources:
+        return api_error(413, "invalid_request_error", "too_many_sources",
+                         f"`jevtools.sources` names more than {limits.max_request_sources} sources")  # fmt: skip
+    if sum(_source_items(value) for value in sources.values()) > limits.max_source_rows:
+        return api_error(413, "invalid_request_error", "too_many_source_rows",
+                         f"`jevtools.sources` hold more than {limits.max_source_rows} rows in all")  # fmt: skip
+    return None
+
+
+# --------------------------------------------------------------------------------------------------------------------
 # State
 # --------------------------------------------------------------------------------------------------------------------
 
@@ -159,9 +357,10 @@ def _error_json(err: ErrorResponse) -> JSONResponse:
 
 
 class ServeState:
-    """Everything the proxy holds: configuration, backend, policy, LLM endpoints, the pending store and the base
-    routers (one per distinct set of per-request sources; tool sets are derived from them). ``dev`` replaces the
-    configuration's (``None``: keep it)."""
+    """Everything the proxy holds: configuration, backend, policy, LLM endpoints, the pending store, the base
+    routers (one per distinct set of per-request sources; tool sets are derived from them), the bearer tokens
+    (``auth``, ``None`` without tokens) and the concurrency :class:`Gate`. ``dev`` replaces the configuration's
+    (``None``: keep it); ``tokens`` replaces the configured tokens (``None``: read ``[serve.auth]``'s variable)."""
 
     def __init__(
         self,
@@ -176,9 +375,13 @@ class ServeState:
         escalator: Escalator | None = None,
         fallback_transport: httpx.AsyncBaseTransport | None = None,
         dev: bool | None = None,
+        tokens: Iterable[tuple[str, str]] | None = None,
     ) -> None:
         self.config = config
         self.dev = config.dev if dev is None else dev
+        loaded = list(tokens) if tokens is not None else config.serve.auth.load_tokens()
+        self.auth = BearerAuth(loaded) if loaded else None
+        self.gate = Gate(config.serve.limits.max_concurrency)
         self.backend = CapturingBackend(backend if backend is not None else config.build_backend())
         self.policy = policy if policy is not None else config.build_policy()
         self.store: PendingStore = store if store is not None else InMemoryPendingStore(
@@ -326,9 +529,14 @@ async def chat_completions(request: Request) -> Response:
         # JSON bodies are served, so such a request can never trigger Jev calls on a local proxy.
         return _error_json(api_error(415, "invalid_request_error", "unsupported_media_type",
                                      "the request body must be application/json"))  # fmt: skip
+    limits = state.config.serve.limits
+    raw = await read_capped(request.stream(), limits.max_body_bytes, declared=request.headers.get("content-length"))
+    if raw is None:
+        return _error_json(api_error(413, "invalid_request_error", "request_too_large",
+                                     f"the request body is larger than {limits.max_body_bytes} bytes"))  # fmt: skip
     try:
-        body = await request.json()
-    except ValueError:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):  # RecursionError: nesting deeper than the parser's recursion limit
         return _error_json(api_error(400, "invalid_request_error", "invalid_json", "the request body is not JSON"))
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return _error_json(api_error(400, "invalid_request_error", "missing_messages", "`messages` must be a "
@@ -338,9 +546,28 @@ async def chat_completions(request: Request) -> Response:
         return _error_json(
             api_error(400, "invalid_request_error", "jevtools_bad_extra", "`jevtools` must be an object")
         )
-    stream = bool(body.get("stream"))
+    too_big = _over_limit(body, extras, limits)
+    if too_big is not None:
+        return _error_json(too_big)
+    if not state.gate.enter():
+        return _error_json(api_error(429, "rate_limit_error", "server_busy", "too many requests in flight; retry "
+                                     "shortly", {"Retry-After": "1"}))  # fmt: skip
     try:
-        base = state.base_router(extras.get("sources"))
+        return await _complete(state, body, extras, principal=request.scope.get(PRINCIPAL_SCOPE_KEY))
+    finally:
+        state.gate.leave()
+
+
+async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str, Any], *,
+                    principal: str | None) -> Response:  # fmt: skip
+    """A chat completion past the front door: compile the request's tools, decide (or resume the pending card of
+    the same requester and ``principal``), answer or degrade."""
+    stream = bool(body.get("stream"))
+    sources = extras.get("sources")
+    try:
+        # Request-supplied sources build their registries (up to max_source_rows rows) in a worker thread, inside the
+        # gate: the event loop keeps answering other requests meanwhile. The configured sources' router is cached.
+        base = await anyio.to_thread.run_sync(state.base_router, sources) if sources else state.base_router(sources)
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_sources", str(exc)))
     # Every degrade path below comes after the source check: a tool that declares a source nobody registered is never
@@ -383,7 +610,7 @@ async def chat_completions(request: Request) -> Response:
         decision = await adecide_turn(
             router, body["messages"], context=ctx, tool_choice=tool_choice,
             parallel_tool_calls=bool(body.get("parallel_tool_calls")), store=state.store,
-            pending_id=extras.get("pending_id"),
+            pending_id=extras.get("pending_id"), scope=pending_scope(router, ctx, principal=principal),
         )  # fmt: skip
     except CatalogError as exc:
         # A source a tool reads is not registered (Router.check_sources). Never forwarded: the fallback LLM cannot
@@ -511,12 +738,15 @@ async def models(request: Request) -> Response:
 
 
 async def healthz(request: Request) -> Response:
-    """``GET /healthz``: liveness plus what answers (backend, model, policy)."""
+    """``GET /healthz``: liveness plus what answers (backend, model, policy). With tokens configured, a request
+    without a valid one gets only ``{"status": "ok"}``."""
     state = _state(request)
+    if state.auth is not None and request.scope.get(PRINCIPAL_SCOPE_KEY) is None:
+        return JSONResponse({"status": "ok"})
     return JSONResponse({"status": "ok", "version": __version__, "spec": SPEC_VERSION, "backend": state.backend.name,
                          "model": state.backend.model, "test_double": state.backend.test_double, "dev": state.dev,
-                         "policy": state.policy.version,
-                         "fallback": state.config.fallback_llm is not None})  # fmt: skip
+                         "policy": state.policy.version, "fallback": state.config.fallback_llm is not None,
+                         "auth": state.auth is not None})  # fmt: skip
 
 
 def create_app(
@@ -531,30 +761,64 @@ def create_app(
     escalator: Escalator | None = None,
     fallback_transport: httpx.AsyncBaseTransport | None = None,
     dev: bool | None = None,
+    tokens: Mapping[str, str | Sequence[str]] | Iterable[tuple[str, str]] | None = None,
+    bind_host: str | None = None,
 ) -> Starlette:
     """The proxy as a Starlette ASGI app.
 
     ``config`` is a :class:`ServeConfig`, a path to ``jevtools.toml`` or a mapping; keyword arguments replace what
     the configuration would build (tests pass a ``ScriptedBackend``; ``fallback_transport`` replaces the network of
-    ``fallback_llm`` calls, e.g. an ``httpx.MockTransport``; ``dev`` the configuration's ``dev``).
+    ``fallback_llm`` calls, e.g. an ``httpx.MockTransport``; ``dev`` the configuration's ``dev``; ``tokens`` the
+    bearer tokens of ``[serve.auth]``, as ``{name: token | [tokens]}`` or ``(name, token)`` pairs, empty for none).
+    ``bind_host`` is added to the Host allow-list (:func:`run` passes the host it binds).
+
+    Served by your own uvicorn or gunicorn (several workers sharing a ``store``), the app gets none of :func:`run`'s
+    startup checks: list the Host names clients use in ``[serve] allowed_hosts`` (or pass ``bind_host``), since
+    only ``localhost``, ``127.0.0.1`` and ``[::1]`` are accepted otherwise (the first refusal is logged), and
+    configure bearer tokens whenever the app is reachable from another machine (nothing refuses the bind).
     """
-    if config is None:
-        cfg = ServeConfig()
-    elif isinstance(config, ServeConfig):
-        cfg = config
-    elif isinstance(config, Mapping):
-        cfg = ServeConfig.from_dict(config)
-    else:
-        cfg = ServeConfig.from_toml(config)
+    cfg = _config(config)
+    pairs: list[tuple[str, str]] | None = None
+    if tokens is not None:  # validated as the environment variable is
+        grouped: dict[str, list[Any]] = {}
+        for name, value in tokens.items() if isinstance(tokens, Mapping) else tokens:
+            grouped.setdefault(name, []).extend([value] if isinstance(value, str) else list(value))
+        pairs = parse_tokens(json.dumps(grouped), source="tokens") if grouped else []
+    state = ServeState(cfg, backend=backend, policy=policy, store=store, calibrators=calibrators, text_llm=text_llm,
+                       filler=filler, escalator=escalator, fallback_transport=fallback_transport, dev=dev,
+                       tokens=pairs)  # fmt: skip
     app = Starlette(routes=[
         Route("/v1/chat/completions", chat_completions, methods=["POST"]),
         Route("/v1/models", models, methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
+    ], middleware=[
+        Middleware(FrontDoor, hosts=allowed_hosts(cfg.serve.allowed_hosts, bind_host), auth=state.auth),
     ])  # fmt: skip
-    app.state.jevtools = ServeState(cfg, backend=backend, policy=policy, store=store, calibrators=calibrators,
-                                    text_llm=text_llm, filler=filler, escalator=escalator,
-                                    fallback_transport=fallback_transport, dev=dev)  # fmt: skip
+    app.state.jevtools = state
     return app
+
+
+def _config(config: ServeConfig | str | os.PathLike[str] | Mapping[str, Any] | None) -> ServeConfig:
+    if config is None:
+        return ServeConfig()
+    if isinstance(config, ServeConfig):
+        return config
+    if isinstance(config, Mapping):
+        return ServeConfig.from_dict(config)
+    return ServeConfig.from_toml(config)
+
+
+def check_bind(host: str, *, authenticated: bool, insecure_no_auth: bool, env_name: str) -> None:
+    """Refuse (:class:`ServeConfigError`) to bind a non-loopback ``host`` without bearer tokens unless
+    ``insecure_no_auth``; warn loudly when that flag lets it through."""
+    if authenticated or is_loopback_host(host):
+        return
+    if not insecure_no_auth:
+        raise ServeConfigError(f"refusing to bind {host!r} without auth tokens: set {env_name} (name:token,…; see "
+                               "[serve.auth]), bind 127.0.0.1, or pass --insecure-no-auth")  # fmt: skip
+    logging.getLogger("jevtools.serve").warning(
+        "jevtools serve: listening on %r WITHOUT AUTHENTICATION (--insecure-no-auth / insecure_no_auth = true): anyone "
+        "who can reach this address can make Jev calls on your key and resume pending cards", host)  # fmt: skip
 
 
 def run(
@@ -563,19 +827,34 @@ def run(
     port: int = 8787,
     dev: bool | None = None,
     *,
+    insecure_no_auth: bool = False,
     on_ready: Callable[[], None] | None = None,
     **uvicorn_options: Any,
 ) -> None:
-    """Serve the proxy with uvicorn (what ``jevtools serve --config … --host … --port … [--dev]`` calls); ``config``
-    is what :func:`create_app` takes (a ``jevtools.toml`` path, a :class:`ServeConfig`, a mapping or ``None``);
-    ``dev`` replaces the configuration's. The app (and its backend) is built first, so a missing key raises
-    :class:`~jevtools.backends.errors.BackendConfigError` before ``on_ready`` runs and before uvicorn starts."""
+    """Serve the proxy with uvicorn (what ``jevtools serve --config … --host … --port … [--dev]
+    [--insecure-no-auth]`` calls); ``config`` is what :func:`create_app` takes (a ``jevtools.toml`` path, a
+    :class:`ServeConfig`, a mapping or ``None``); ``dev`` replaces the configuration's.
+
+    Bearer tokens are read first (:class:`~jevtools.serve.config.ServeConfigError` on malformed ones), then a
+    non-loopback ``host`` without tokens is refused (:func:`check_bind`) unless ``insecure_no_auth`` (or
+    ``[serve] insecure_no_auth``). The app (and its backend) is built next, so a missing key raises
+    :class:`~jevtools.backends.errors.BackendConfigError` before ``on_ready`` runs and before uvicorn starts.
+    uvicorn's ``limit_concurrency`` defaults to ``[serve.limits] max_connections``."""
     try:
         import uvicorn
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError("jevtools serve needs the `serve` extra: pip install 'jevtools[serve]'") from exc
-    app = create_app(config, dev=dev)
+    cfg = _config(config)
+    tokens = cfg.serve.auth.load_tokens()
+    check_bind(host, authenticated=bool(tokens), insecure_no_auth=insecure_no_auth or cfg.serve.insecure_no_auth,
+               env_name=cfg.serve.auth.env_name)  # fmt: skip
+    if host_name(host) in ("0.0.0.0", "[::]") and not cfg.serve.allowed_hosts:
+        logging.getLogger("jevtools.serve").warning(
+            "jevtools serve: bound to %r, but only the Host names %s are accepted; list the names clients use in "
+            "[serve] allowed_hosts", host, ", ".join(LOOPBACK_HOSTS))  # fmt: skip
+    app = create_app(cfg, dev=dev, tokens=tokens, bind_host=host)
     state: ServeState = app.state.jevtools
+    uvicorn_options.setdefault("limit_concurrency", cfg.serve.limits.max_connections)
     if state.backend.test_double:
         logging.getLogger("jevtools.serve").warning(
             "jevtools serve: the backend %r is an offline test double, not Jev; %s", state.backend.name,
@@ -593,13 +872,21 @@ def run(
 __all__ = [
     "FALLBACK",
     "FALLBACK_BACKEND",
+    "OPEN_PATHS",
+    "PRINCIPAL_SCOPE_KEY",
+    "BearerAuth",
     "CapturingBackend",
+    "FrontDoor",
+    "Gate",
     "InMemoryPendingStore",
     "PendingStore",
     "ServeState",
+    "allowed_hosts",
     "chat_completions",
+    "check_bind",
     "create_app",
     "healthz",
     "models",
+    "read_capped",
     "run",
 ]

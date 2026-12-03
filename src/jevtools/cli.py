@@ -7,7 +7,7 @@
     jevtools verify <trace.json> [--catalog catalog.json] [--sidecar …] [--sources …] [--context ctx.json]
                                  [--policy policy.toml]
     jevtools probe [--backend auto] [--allow-offline] [--path limits.json] [--no-write] [--no-smoke]
-    jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev]
+    jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev] [--insecure-no-auth]
     jevtools eval <dataset.jsonl> [--backend auto] [--allow-offline] [--policy …] [--calibrators …] [--replays N]
                                   [--out report.json] [--no-traces]
     jevtools tune <report.json> [--out DIR] [--policy base.toml] [--alpha write=0.01 …] [--method cp|crc]
@@ -422,11 +422,16 @@ def _cmd_serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     def ready() -> None:  # the app and its backend are built: the URL is announced only once it will be served
         print(f"jevtools serve on http://{args.host}:{args.port}/v1", file=out)
 
-    options = {"dev": True} if args.dev else {}
+    options: dict[str, Any] = {"dev": True} if args.dev else {}
+    if args.insecure_no_auth:
+        options["insecure_no_auth"] = True
     try:
         run(config=args.config, host=args.host, port=args.port, on_ready=ready, **options)
     except BackendError as exc:  # no API key (BackendConfigError), an unknown backend name: one line, no traceback
         print(f"jevtools serve: {type(exc).__name__}: {exc}", file=err)
+        return 1
+    except JevtoolsError as exc:  # ServeConfigError: bad tokens, a public bind without them: one line, no traceback
+        print(f"jevtools serve: {exc}", file=err)
         return 1
     return 0
 
@@ -663,6 +668,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--dev", action="store_true", help="let an offline test-double backend (the simulator) execute "
                    "non-read calls; never in production")  # fmt: skip
+    p.add_argument("--insecure-no-auth", action="store_true", help="bind a non-loopback --host without bearer tokens "
+                   "(JEVTOOLS_SERVE_TOKENS / [serve.auth]); anyone who reaches it spends your Jev key")  # fmt: skip
 
     p = sub.add_parser("eval", help="run a labelled JSONL dataset and report the §11.2 metrics")
     p.add_argument("dataset", help="JSONL dataset (§11.1)")

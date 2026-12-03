@@ -440,16 +440,37 @@ cards are keyed by a hash of the conversation prefix, so stateless clients work.
 
 ```bash
 pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.1.0"
+export JEVTOOLS_SERVE_TOKENS="alice:$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787
-curl -s http://127.0.0.1:8787/healthz    # {"status":"ok",…,"backend":"openrouter_decisions",…}
+curl -s http://127.0.0.1:8787/healthz    # {"status":"ok"}; with a token: …,"backend":"openrouter_decisions",…
 ```
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="unused")
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key=ALICE_TOKEN)   # sent as Authorization: Bearer …
 response = client.chat.completions.create(model="jevtools", messages=messages, tools=TOOLS,
                                           extra_body={"jevtools": {"context": {"tz": "Europe/Zurich"}}})
 ```
+
+**Who can reach the proxy.** It spends your Jev key, so it guards its front door:
+
+- **Bearer tokens.** `JEVTOOLS_SERVE_TOKENS` holds `name:token,name:token` or a JSON object
+  `{"name": "token" | ["token", …]}`; `[serve.auth] tokens_env` names another variable. Tokens are never read from
+  the TOML, so the config can be committed. With tokens set, every path but `/healthz` needs
+  `Authorization: Bearer <token>` (a missing or wrong one is a 401 `invalid_api_key`), and `/healthz` without one
+  says only `{"status": "ok"}`. The token's name is the principal: a pending card belongs to the client that
+  raised it, and another client echoing the same conversation, its `x_jev` or its `pending_id` gets a fresh turn.
+  Without tokens, any value works as the SDK's `api_key`.
+- **Host check.** A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` (any port), the bind host or a
+  name in `[serve] allowed_hosts` is a 400 `invalid_host`, which stops DNS rebinding from a web page.
+  An app you serve yourself (`create_app` under your own uvicorn or gunicorn, e.g. workers sharing a `store`) has
+  no bind host and no bind refusal: list its names in `allowed_hosts` and configure tokens yourself.
+- **Bind refusal.** With a non-loopback `--host` (`0.0.0.0`, a LAN address) and no tokens, `jevtools serve` refuses
+  to start, unless `--insecure-no-auth` (or `[serve] insecure_no_auth = true`) says so; it then logs a warning.
+- **Limits** (`[serve.limits]`): body 2 MiB (413 `request_too_large`, enforced while reading), 1,000 messages,
+  1,024 tools, 16 request-supplied sources and 10,000 rows across all of them (413; `paths` and `synonyms` count
+  as rows), 32 requests in flight per process (then a 429
+  `server_busy` with `Retry-After: 1`, which OpenAI SDKs retry), and uvicorn's `limit_concurrency` = 256.
 
 `jevtools.toml` configures the backend, default context, sources (JSON/CSV registries, file indexes,
 `module:function` providers), an optional `text_llm`, `filler` and `escalator`, and a `fallback_llm` that receives
@@ -472,7 +493,7 @@ run here**, because the build environment has no R. The proxy speaks Chat Comple
 `chat_openai()` targets the Responses API, use its Chat Completions–compatible constructor instead.
 
 ```r
-Sys.setenv(OPENAI_API_KEY = "unused")    # the proxy holds the Jev key
+Sys.setenv(OPENAI_API_KEY = alice_token) # a JEVTOOLS_SERVE_TOKENS token; the proxy holds the Jev key
 chat <- ellmer::chat_openai(base_url = "http://127.0.0.1:8787/v1", model = "jevtools")
 chat$register_tool(send_email_tool)      # ellmer::tool(...) as today
 chat$chat("Email Anna that I'll be 10 minutes late")
@@ -618,7 +639,7 @@ open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain tra
 | `jevtools explain TRACE [--policy F]` | a readable account of a decision: bindings, alternatives, sentinels, factors, thresholds, rounds |
 | `jevtools verify TRACE [--catalog F --sources F --context F --policy F]` | replay a trace without the model; exit 1 on any failed check |
 | `jevtools probe [--backend auto] [--no-smoke]` | 19 live requests (16 with `--no-smoke`; more when a rejected size is halved; plus `GET /v1/models` on TypeSafe), of up to 400 questions and 8,000-character fields, that measure undocumented wire limits and cache them for the validator |
-| `jevtools serve --config jevtools.toml [--host H --port P]` | the OpenAI-compatible proxy (extra `serve`) |
+| `jevtools serve --config jevtools.toml [--host H --port P] [--insecure-no-auth]` | the OpenAI-compatible proxy (extra `serve`) |
 | `jevtools eval DATASET [--backend B] [--replays N] [--out report.json]` | run a labelled dataset and report the SPEC §11.2 metrics |
 | `jevtools tune REPORT [--out DIR] [--alpha tier=x] [--method cp\|crc] [--calibrate]` | tune thresholds, fit isotonic calibrators, certify the critical tier |
 | `jevtools tune --feedback LOG [--check 0.2] [--out DIR] [--alpha tier=x]` | tune on labelled confirm cards and check the result on the newest ones before switching |

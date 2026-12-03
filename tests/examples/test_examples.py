@@ -300,14 +300,22 @@ class _StubOpenAI:
     """The part of ``openai.OpenAI`` the proxy client uses (when the SDK is not installed)."""
 
     def __init__(self, *, base_url: str, api_key: str, http_client: Any) -> None:
-        self.base_url, self.http = base_url.rstrip("/"), http_client
+        self.base_url, self.http, self.api_key = base_url.rstrip("/"), http_client, api_key
         self.chat = self
         self.completions = self
 
     def create(self, *, extra_body: Mapping[str, Any] | None = None, **body: Any) -> Any:
-        response = self.http.post(f"{self.base_url}/chat/completions", json={**body, **(extra_body or {})})
+        response = self.http.post(f"{self.base_url}/chat/completions", json={**body, **(extra_body or {})},
+                                  headers={"Authorization": f"Bearer {self.api_key}"})  # fmt: skip
         response.raise_for_status()
         return type("Response", (), {"choices": [_Choice(c) for c in response.json()["choices"]]})()
+
+
+def _openai_or_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    if importlib.util.find_spec("openai") is None:  # without the SDK, a stub of the part client.py uses
+        stub = ModuleType("openai")
+        stub.OpenAI = _StubOpenAI  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "openai", stub)
 
 
 def test_proxy_config_and_client(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -316,20 +324,40 @@ def test_proxy_config_and_client(monkeypatch: pytest.MonkeyPatch, capsys: pytest
 
     from jevtools.serve.app import create_app
 
-    if importlib.util.find_spec("openai") is None:  # without the SDK, a stub of the part client.py uses
-        stub = ModuleType("openai")
-        stub.OpenAI = _StubOpenAI  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "openai", stub)
+    monkeypatch.delenv("JEVTOOLS_SERVE_TOKENS", raising=False)
+    _openai_or_stub(monkeypatch)
     backend = ScriptedBackend(_proxy_script, model=scenario.SCENARIO_MODEL)
     app = create_app(EXAMPLES / "proxy" / "jevtools.toml", backend=backend)
     assert [s.name for s in app.state.jevtools.sources] == ["contacts", "accounts", "files"]
     client = load_file(EXAMPLES / "proxy" / "client.py", "examples_proxy_client")
-    with TestClient(app) as http:
+    with TestClient(app, base_url="http://localhost") as http:  # a Host on the allow-list
         assert http.get("/v1/models").json()["data"][0]["id"] == "jevtools"
-        email, weather = client.main(["--base-url", "http://testserver/v1"], http_client=http)
+        email, weather = client.main(["--base-url", "http://localhost/v1"], http_client=http)
     assert email[-1]["tool_calls"][0]["function"]["name"] == "send_email"
     assert json.loads(email[-1]["tool_calls"][0]["function"]["arguments"])["to"] == "anna.keller@acme.com"
     assert len(backend.requests) == 3  # the "1" reply to the card was a click: no Jev call
     assert [m["role"] for m in weather] == ["user", "assistant", "tool", "assistant"]
     assert weather[-1]["x_jev"]["outcome"] == "done"
     assert "x_jev.outcome = confirm" in capsys.readouterr().out
+
+
+def test_proxy_client_sends_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With bearer tokens on the proxy, ``client.py --api-key`` (or ``JEVTOOLS_API_KEY``) gets through; no token is
+    refused before any Jev call."""
+    pytest.importorskip("starlette")
+    from starlette.testclient import TestClient
+
+    from jevtools.serve.app import create_app
+
+    _openai_or_stub(monkeypatch)
+    token = "alice-example-token-0123456789"
+    backend = ScriptedBackend(_proxy_script, model=scenario.SCENARIO_MODEL)
+    app = create_app(EXAMPLES / "proxy" / "jevtools.toml", backend=backend, tokens={"alice": token})
+    client = load_file(EXAMPLES / "proxy" / "client.py", "examples_proxy_client_auth")
+    with TestClient(app, base_url="http://localhost") as http:
+        monkeypatch.delenv("JEVTOOLS_API_KEY", raising=False)
+        with pytest.raises(Exception, match="401|invalid_api_key"):
+            client.main(["--base-url", "http://localhost/v1"], http_client=http)
+        assert backend.requests == []
+        email, _ = client.main(["--base-url", "http://localhost/v1", "--api-key", token], http_client=http)
+    assert email[-1]["tool_calls"][0]["function"]["name"] == "send_email"

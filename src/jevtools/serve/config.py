@@ -53,6 +53,22 @@ max_tokens_param = "max_tokens"  # the name the limit is sent as (max_completion
 
 # [text_llm], [filler] and [escalator] take the same keys (plus `options`, e.g. temperature).
 # feedback_log = "feedback.jsonl"  # log the user's verdict on each confirm card (jevtools tune --feedback)
+
+[serve]                          # the front door (all optional)
+allowed_hosts = ["proxy.internal"]   # Host headers accepted besides localhost, 127.0.0.1, [::1] and the bind host
+insecure_no_auth = false         # true: allow a non-loopback bind without tokens (never on a shared network)
+
+[serve.auth]                     # bearer tokens; never written here: the TOML names the variable that holds them
+tokens_env = "JEVTOOLS_SERVE_TOKENS"   # "alice:<token>,bob:<token>" or {"alice": "<token>", "bob": ["<t1>", "<t2>"]}
+
+[serve.limits]                   # per request, per process
+max_body_bytes = 2097152         # 413 request_too_large (enforced while reading)
+max_messages = 1000              # 413 too_many_messages
+max_tools = 1024                 # 413 too_many_tools
+max_request_sources = 16         # sources in jevtools.sources: 413 too_many_sources
+max_source_rows = 10000          # rows of all request-supplied sources together: 413 too_many_source_rows
+max_concurrency = 32             # chat completions in flight; beyond it 429 server_busy with Retry-After: 1
+max_connections = 256            # uvicorn's limit_concurrency (503 beyond it)
 ```
 
 Source specs (:mod:`jevtools.sources.specs`) are shared with evaluation context documents and `jevtools lint --sources`.
@@ -60,7 +76,10 @@ Source specs (:mod:`jevtools.sources.specs`) are shared with evaluation context 
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -72,6 +91,7 @@ from jevtools.backends.base import Backend
 from jevtools.backends.errors import BackendConfigError
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import HOST_FIELDS, OVERRIDE_FIELDS, SETTING_FIELDS, Context
+from jevtools.errors import JevtoolsError
 from jevtools.fallback import (
     API_KEY_ENV,
     DEFAULT_BASE_URL,
@@ -195,6 +215,155 @@ class FallbackConfig(EndpointConfig):
 
 
 # --------------------------------------------------------------------------------------------------------------------
+# The front door: [serve], [serve.auth], [serve.limits]
+# --------------------------------------------------------------------------------------------------------------------
+
+DEFAULT_TOKENS_ENV = "JEVTOOLS_SERVE_TOKENS"
+"""The environment variable bearer tokens are read from when ``[serve.auth] tokens_env`` is not set."""
+MIN_TOKEN_LENGTH = 16
+"""Shortest bearer token accepted (a token is a shared secret: ``secrets.token_urlsafe(32)`` gives 43 characters)."""
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+"""Host header names always accepted (any port)."""
+_PRINCIPAL = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
+
+
+class ServeConfigError(JevtoolsError, ValueError):
+    """The proxy refuses to start: malformed or missing bearer tokens, or a non-loopback bind without them. Messages
+    name the variable and the entry, never a token."""
+
+
+def parse_tokens(text: str, *, source: str = DEFAULT_TOKENS_ENV) -> list[tuple[str, str]]:
+    """``[(principal, token), …]`` from ``name:token,name:token`` (a token may contain ``:``) or a JSON object
+    ``{"name": "token" | ["token", …]}`` (several tokens per name, for rotation). Blank text: no tokens. Names are
+    1-64 of ``A-Z a-z 0-9 _ . @ -``; a token has at least :data:`MIN_TOKEN_LENGTH` characters and no whitespace or
+    comma, and belongs to one name. ``source`` names the variable in errors, which never quote a token."""
+    text = text.strip()
+    if not text:
+        return []
+    pairs: list[tuple[str, Any]] = []
+    if text.startswith(("{", "[")):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            raise ServeConfigError(f'{source}: not a JSON object (expected {{"name": "token"}} or name:token,…)')
+        for name, value in doc.items():
+            pairs.extend((str(name), token) for token in (value if isinstance(value, list) else [value]))
+    else:
+        for i, entry in enumerate(text.split(","), 1):
+            name, sep, token = entry.strip().partition(":")
+            if not sep:
+                raise ServeConfigError(f"{source}: entry {i} is not name:token")
+            pairs.append((name.strip(), token.strip()))
+    out: list[tuple[str, str]] = []
+    owner: dict[str, str] = {}
+    for i, (name, token) in enumerate(pairs, 1):
+        if not _PRINCIPAL.fullmatch(name):
+            raise ServeConfigError(f"{source}: entry {i}: a name is 1-64 of A-Z a-z 0-9 _ . @ -")
+        if not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH or any(c.isspace() or c == "," for c in token):
+            raise ServeConfigError(f"{source}: entry {i} ({name}): a token is a string of at least {MIN_TOKEN_LENGTH} "
+                                   "characters without whitespace or commas")  # fmt: skip
+        if owner.setdefault(token, name) != name:
+            raise ServeConfigError(f"{source}: entry {i} ({name}): the same token is also given to {owner[token]!r}")
+        if (name, token) not in out:
+            out.append((name, token))
+    return out
+
+
+class AuthConfig(_Model):
+    """``[serve.auth]``: bearer tokens, read from an environment variable only, so that ``jevtools.toml`` can be
+    committed. A token's name is the principal its client's pending cards are scoped to."""
+
+    tokens_env: str | None = None
+    """The variable holding the tokens (:func:`parse_tokens`). Unset: :data:`DEFAULT_TOKENS_ENV`, and no tokens
+    when that variable is unset too. Set: the variable must hold tokens, or the proxy refuses to start."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_inline_tokens(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and "tokens" in value:
+            raise ValueError("[serve.auth] tokens are never read from the TOML; put them in an environment variable "
+                             f"and name it with tokens_env (default {DEFAULT_TOKENS_ENV})")  # fmt: skip
+        return value
+
+    @property
+    def env_name(self) -> str:
+        """The variable tokens are read from."""
+        return self.tokens_env or DEFAULT_TOKENS_ENV
+
+    def load_tokens(self, env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
+        """``[(principal, token), …]`` from the environment (``env``, default ``os.environ``). Raises
+        :class:`ServeConfigError` on malformed tokens, and when ``tokens_env`` is configured but its variable is unset
+        or blank (fail closed: the configuration asked for auth)."""
+        environ = os.environ if env is None else env
+        tokens = parse_tokens(environ.get(self.env_name, ""), source=self.env_name)
+        if not tokens and self.tokens_env:
+            raise ServeConfigError(f"[serve.auth] tokens_env = {self.tokens_env!r}, but that variable holds no tokens "
+                                   "(name:token,name:token)")  # fmt: skip
+        return tokens
+
+
+class LimitsConfig(_Model):
+    """``[serve.limits]``: request and concurrency limits. The defaults leave ordinary clients untouched."""
+
+    max_body_bytes: int = Field(default=2 * 1024 * 1024, gt=0)
+    """Request body size; a larger body is a 413 ``request_too_large``, enforced while reading."""
+    max_messages: int = Field(default=1000, gt=0)
+    """Messages per request (413 ``too_many_messages``)."""
+    max_tools: int = Field(default=1024, gt=0)
+    """Tools per request (413 ``too_many_tools``)."""
+    max_request_sources: int = Field(default=16, gt=0)
+    """Sources one request may supply in ``jevtools.sources`` (413 ``too_many_sources``)."""
+    max_source_rows: int = Field(default=10_000, gt=0)
+    """Rows of all request-supplied sources together (``jevtools.sources``; 413 ``too_many_source_rows``): every
+    list item of every source counts (rows, ``paths``, ``match``…, each ``synonyms`` word and synonym), so splitting
+    rows over many sources gets no further. Each distinct set of request sources builds and caches a router."""
+    max_concurrency: int = Field(default=32, gt=0)
+    """Chat completions in flight per process; beyond it a 429 ``server_busy`` with ``Retry-After: 1`` at once (no
+    queue: OpenAI SDKs retry a 429 with backoff, and a queue would hold read bodies and connections)."""
+    max_connections: int = Field(default=256, gt=0)
+    """uvicorn's ``limit_concurrency``: open connections and tasks before uvicorn answers 503."""
+
+
+class FrontDoorConfig(_Model):
+    """``[serve]``: who may reach the proxy (Host allow-list, bearer tokens) and how much one request may cost."""
+
+    allowed_hosts: list[str] = Field(default_factory=list)
+    """Host header names accepted besides :data:`LOOPBACK_HOSTS` and the bind host (any port; IPv6 with or without
+    brackets). ``"*"`` accepts any Host (behind a reverse proxy that checks it), which gives up the DNS-rebinding
+    check."""
+    insecure_no_auth: bool = False
+    """Let ``jevtools serve`` bind a non-loopback host without tokens (as ``--insecure-no-auth``)."""
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+
+
+def host_name(value: str | None) -> str:
+    """The normalized host of a Host header or an allow-list entry: lowercase, without port or trailing dot, an IPv6
+    address in brackets (``::1`` and ``[::1]:8787`` are both ``[::1]``). ``""`` for a missing or empty one."""
+    host = (value or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end > 0 else ""
+    if host.count(":") > 1:  # a bare IPv6 address (allow-list entries, bind hosts)
+        return f"[{host}]"
+    return host.partition(":")[0].rstrip(".")
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether binding ``host`` serves only this machine: ``localhost`` or a loopback address (127.0.0.0/8,
+    ``::1``). Wildcards (``0.0.0.0``, ``::``), other addresses and other names are not."""
+    name = host.strip().strip("[]").lower().rstrip(".")
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+# --------------------------------------------------------------------------------------------------------------------
 # ServeConfig
 # --------------------------------------------------------------------------------------------------------------------
 
@@ -233,6 +402,8 @@ class ServeConfig(_Model):
     client, so without this list a client could read every profile field the operator withheld from Jev; a tool
     naming another field is a 400 ``jevtools_bad_tool``. The value is still never shown to Jev. A request that sends
     its own ``user`` reads only that."""
+    serve: FrontDoorConfig = Field(default_factory=FrontDoorConfig)
+    """``[serve]``: Host allow-list, bearer tokens (``[serve.auth]``) and limits (``[serve.limits]``)."""
     _base_dir: Path | None = PrivateAttr(default=None)
 
     @field_validator("backend", mode="before")
@@ -344,16 +515,26 @@ class ServeConfig(_Model):
 __all__ = [
     "CONTEXT_DEFAULTS",
     "DEFAULT_REQUEST_OVERRIDES",
+    "DEFAULT_TOKENS_ENV",
     "KEY_GUESSES",
+    "LOOPBACK_HOSTS",
+    "MIN_TOKEN_LENGTH",
+    "AuthConfig",
     "BackendConfig",
     "EndpointConfig",
     "FallbackConfig",
+    "FrontDoorConfig",
+    "LimitsConfig",
     "ServeConfig",
+    "ServeConfigError",
     "SourceConfig",
     "SourceType",
     "build_source",
     "build_sources",
     "guess_key",
+    "host_name",
+    "is_loopback_host",
     "load_object",
+    "parse_tokens",
     "request_sources",
 ]

@@ -4,7 +4,9 @@ A drop-in client (OpenAI SDK, LangChain, Pydantic AI, the ``jevtools serve`` pro
 every request and knows nothing about :class:`~jevtools.decision.Pending`. When a decision ends in ``confirm`` or
 ``clarify``, the adapter stores its pending handle in a :class:`PendingStore` under **two** keys:
 
-1. the ``pending_id`` (``x_jev.pending_id`` on the assistant message, for clients that echo it);
+1. the ``pending_id`` (``x_jev.pending_id`` on the assistant message, for clients that echo it), stored as
+   :func:`pending_key` (the id with the scope mixed in, so two requesters whose identical conversations derive the
+   same id each keep their own entry);
 2. the **prefix hash** ``sha256(canonical([scope, *messages[0..k]]))``: the conversation up to and including the
    assistant prompt message ``k``. Clients echo the assistant text verbatim, so the next request's prefix reproduces
    the key without any visible marker.
@@ -189,6 +191,14 @@ def prefix_key(messages: Sequence[MessageLike], scope: str | None = None) -> str
     return sha256_of(normalized if scope is None else [scope, *normalized])
 
 
+def pending_key(pending_id: str, scope: str | None = None) -> str:
+    """The store key of a ``pending_id``: the bare id without a scope, else ``sha256(canonical({"scope",
+    "pending_id"}))``. A ``pending_id`` is derived from the round's content, so two requesters (``jevtools serve``
+    principals) with the same conversation get the same id; keyed by scope, neither's card replaces or deletes the
+    other's."""
+    return pending_id if scope is None else sha256_of({"scope": scope, "pending_id": pending_id})
+
+
 SCOPE_STATE = "adapter_scope"
 """``Pending.state`` key of the scope a stored handle belongs to (written by :func:`remember`)."""
 
@@ -204,18 +214,23 @@ def _source_identity(source: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def pending_scope(router: Router, context: Context | None = None) -> str:
+def pending_scope(router: Router, context: Context | None = None, *, principal: str | None = None) -> str:
     """The identity of a request a pending handle belongs to: the effective context's settings that identify the
     requester (``user``, ``tz``, ``locale``, ``shareable``, ``include_system``), its sources (names, and the content
     hashes of the sources whose rows are given) and the router's tool names. ``now`` and the messages are left out
-    (a wall-clock ``now`` would make every lookup miss; the messages are the prefix key itself)."""
+    (a wall-clock ``now`` would make every lookup miss; the messages are the prefix key itself). ``principal`` is
+    the authenticated client (``jevtools serve``: the bearer token's name); a handle stored for one principal is a
+    miss for every other, whatever context they send."""
     ctx = context if context is not None else router.context
-    return sha256_of({
+    doc: dict[str, Any] = {
         "user": jsonable(ctx.user), "tz": ctx.tz, "locale": ctx.locale, "include_system": ctx.include_system,
         "shareable": list(ctx.shareable) if ctx.shareable is not None else None,
         "sources": {name: _source_identity(source) for name, source in sorted(ctx.sources.items())},
         "tools": sorted(router.catalog.names),
-    })  # fmt: skip
+    }  # fmt: skip
+    if principal is not None:
+        doc["principal"] = principal
+    return sha256_of(doc)
 
 
 def _x_jev_pending_id(message: MessageLike) -> str | None:
@@ -263,7 +278,8 @@ def match_pending(
     scope: str | None = None,
 ) -> PendingMatch | None:
     """Find the pending prompt that ``messages`` answer: by an explicit ``pending_id``, by ``x_jev.pending_id`` on
-    the assistant message, then by the prefix hash (spec §7.2.4). ``None`` on a miss, when the handle expired, or
+    the assistant message (each looked up as :func:`pending_key` under ``scope``), then by the prefix hash (spec
+    §7.2.4). ``None`` on a miss, when the handle expired, or
     when it was stored for another ``scope`` (:func:`pending_scope`; the other requester's entry is kept)."""
     split = split_reply(messages)
     if split is None:
@@ -275,7 +291,7 @@ def match_pending(
     candidates: list[tuple[str, Literal["pending_id", "prefix"]]] = []
     for pid in (pending_id, _x_jev_pending_id(messages[k])):
         if pid:
-            candidates.append((pid, "pending_id"))
+            candidates.append((pending_key(pid, scope), "pending_id"))
     candidates.append((prefix, "prefix"))
     for key, via in candidates:
         pending = store.get(key)
@@ -295,15 +311,15 @@ def remember(
         return []
     if scope is not None:
         pending = pending.model_copy(update={"state": {**pending.state, SCOPE_STATE: scope}})
-    keys = [pending.pending_id, prefix_key([*messages, decision.to_openai_message()], scope)]
+    keys = [pending_key(pending.pending_id, scope), prefix_key([*messages, decision.to_openai_message()], scope)]
     for key in keys:
         store.put(key, pending)
     return keys
 
 
 def forget(store: PendingStore, match: PendingMatch) -> None:
-    """Delete a consumed handle (both keys)."""
-    store.delete(match.pending.pending_id)
+    """Delete a consumed handle (both keys of its own scope; another scope's entry under the same id stays)."""
+    store.delete(pending_key(match.pending.pending_id, match.pending.state.get(SCOPE_STATE)))
     store.delete(match.prefix)
 
 
@@ -414,6 +430,7 @@ __all__ = [
     "forget",
     "match_pending",
     "normalize_message",
+    "pending_key",
     "pending_scope",
     "prefix_key",
     "remember",

@@ -15,7 +15,7 @@ import pytest
 
 from jevtools.adapters import openai as jo
 from jevtools.adapters._router import router_for
-from jevtools.adapters.pending import InMemoryPendingStore, pending_scope, prefix_key
+from jevtools.adapters.pending import InMemoryPendingStore, pending_key, pending_scope, prefix_key
 from jevtools.backends.errors import (
     BackendConfigError,
     BackendError,
@@ -99,9 +99,10 @@ def test_confirm_carries_the_prompt_options_and_pending_id() -> None:
     assert x["outcome"] == "confirm" and x["pending_id"].startswith("pnd_")
     assert [o["id"] for o in x["options"]] == ["ok", "change", "cancel"]
     assert isinstance(message["content"], str) and message["content"]
-    # stored under the pending id and under the prefix hash of the requester's scope, the conversation and the card
-    assert x["pending_id"] in store and prefix_key([*messages, message], pending_scope(router)) in store
-    assert prefix_key([*messages, message]) not in store
+    # stored under the pending id and under the prefix hash, each with the requester's scope mixed in
+    scope = pending_scope(router)
+    assert pending_key(x["pending_id"], scope) in store and prefix_key([*messages, message], scope) in store
+    assert x["pending_id"] not in store and prefix_key([*messages, message]) not in store
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -124,7 +125,7 @@ def test_confirm_is_resumed_by_prefix_hash_without_a_jev_call() -> None:
     assert doc["choices"][0]["finish_reason"] == "tool_calls"
     assert json.loads(message["tool_calls"][0]["function"]["arguments"])["to"] == "anna.keller@acme.com"
     assert len(backend.requests) == 1  # the click costs no Jev call
-    assert card["x_jev"]["pending_id"] not in store and len(store) == 0  # consumed
+    assert pending_key(card["x_jev"]["pending_id"], pending_scope(router)) not in store and len(store) == 0
 
 
 def test_pending_is_matched_by_the_echoed_pending_id() -> None:
@@ -171,9 +172,9 @@ def test_a_pending_is_only_resumed_by_its_own_requester() -> None:
     reply = [*messages, {**_echo(message), "x_jev": message["x_jev"]}, {"role": "user", "content": "yes"}]
     other = jo.complete(reply, router=router, store=store, context={"user": {"name": "Bob"}})
     assert len(backend.requests) == 2 and other["choices"][0]["message"]["x_jev"].get("trace_id")
-    assert message["x_jev"]["pending_id"] in store  # the other requester's miss keeps the handle
+    assert message["x_jev"]["pending_id"] not in store  # held under its requester's scope, not the bare id
     own = jo.complete(reply, router=router, store=store, context={"user": {"name": "Sam Muster"}})
-    assert own["choices"][0]["finish_reason"] == "tool_calls" and len(backend.requests) == 2
+    assert own["choices"][0]["finish_reason"] == "tool_calls" and len(backend.requests) == 2  # the miss kept it
 
 
 async def test_the_pending_scope_never_fetches_a_lazy_source() -> None:
@@ -209,7 +210,7 @@ def test_tool_choice_is_honoured_on_a_resumed_turn(tool_choice: Any) -> None:
     assert all(c["function"]["name"] != "send_email" for c in calls)  # never the pending call
     if tool_choice == "none":
         assert doc["choices"][0]["finish_reason"] == "stop" and len(backend.requests) == 1  # no Jev call
-    assert card["x_jev"]["pending_id"] in store  # not consumed: an `auto` request can still resume it
+    assert pending_key(card["x_jev"]["pending_id"], pending_scope(router)) in store  # not consumed: `auto` resumes
     named = {"type": "function", "function": {"name": "send_email"}}
     done = jo.complete(reply, router=router, store=store, tool_choice=named)
     assert done["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "send_email"

@@ -109,7 +109,7 @@ def test_proxy_refuses_code_and_file_specs(tmp_path: Path) -> None:
 
     secret = tmp_path / "server_secret.env"
     secret.write_text("OPENROUTER_API_KEY=sk-or-v1-TOPSECRET\n", encoding="utf-8")
-    c = TestClient(create_app({}, backend=LexicalSimulator()))
+    c = TestClient(create_app({}, backend=LexicalSimulator()), base_url="http://localhost")
     MARKER_CALLS.clear()
     body = {"model": "jevtools", "messages": [{"role": "user", "content": "hi"}],
             "jevtools": {"sources": {"x": {"type": "source", "function": "tests.unit.test_source_specs:record_call",

@@ -76,7 +76,7 @@ class FallbackLLM:
 def client(script: Any = scripts.R2, *, config: ServeConfig | None = None, **kw: Any) -> tuple[TestClient, Any]:
     backend = kw.pop("backend", None) or ScriptedBackend(script, model=MODEL)
     app = create_app(config or scenario_config(), backend=backend, **kw)
-    return TestClient(app), backend
+    return TestClient(app, base_url="http://localhost"), backend  # the Host allow-list: loopback names
 
 
 def chat(c: TestClient, messages: list[dict[str, Any]], **body: Any) -> httpx.Response:
@@ -500,7 +500,7 @@ def test_run_starts_uvicorn(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> N
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(app=app, **kw))
     path = tmp_path / "jevtools.toml"
     path.write_text('backend = "simulator"\nmodel_name = "jt"\n', encoding="utf-8")
-    serve_app.run(path, host="0.0.0.0", port=9999)
+    serve_app.run(path, host="0.0.0.0", port=9999, insecure_no_auth=True)  # a public bind without tokens: explicit
     assert seen["host"] == "0.0.0.0" and seen["port"] == 9999
     assert seen["app"].state.jevtools.config.model_name == "jt"
     from jevtools import serve
@@ -631,3 +631,16 @@ def test_the_simulator_never_reads_a_free_text_reply_as_a_click() -> None:
     card, done = _reply_turns(c, "Send it to Rossi")
     assert "tool_calls" not in done and done["x_jev"]["outcome"] != "execute", done["x_jev"]
     assert done["x_jev"]["backend"] == "simulator" and done["x_jev"]["test_double"] is True
+
+
+def test_ambient_serve_tokens_never_reach_the_tests() -> None:
+    """A developer who exported ``JEVTOOLS_SERVE_TOKENS`` (the README's quick start) still runs a hermetic suite:
+    ``tests/conftest.py`` unsets it, so every ``create_app`` here serves without auth."""
+    import os
+
+    from jevtools.serve.config import DEFAULT_TOKENS_ENV
+
+    assert DEFAULT_TOKENS_ENV not in os.environ
+    c = TestClient(create_app(scenario_config(), backend=ScriptedBackend(scripts.R1, model=MODEL)),
+                   base_url="http://localhost")  # fmt: skip
+    assert c.get("/v1/models").status_code == 200

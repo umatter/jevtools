@@ -2,7 +2,11 @@
 
     pip install openai
     jevtools serve --config examples/proxy/jevtools.toml        # in another terminal
-    python examples/proxy/client.py [--base-url http://127.0.0.1:8787/v1]
+    python examples/proxy/client.py [--base-url http://127.0.0.1:8787/v1] [--api-key TOKEN]
+
+With bearer tokens configured on the proxy (``JEVTOOLS_SERVE_TOKENS="alice:<token>"``), pass one of them as
+``--api-key`` or in ``JEVTOOLS_API_KEY``: the SDK sends it as ``Authorization: Bearer <token>``. Without tokens any
+value works.
 
 Two conversations:
 
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -71,8 +76,13 @@ def main(argv: Sequence[str] | None = None, *, http_client: Any = None) -> list[
     """Run both conversations; ``http_client`` (an ``httpx.Client``) replaces the network, e.g. in tests."""
     parser = argparse.ArgumentParser(description="An OpenAI SDK client of jevtools serve.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8787/v1")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("JEVTOOLS_API_KEY", "no-token-configured"),
+        help="a bearer token of the proxy (JEVTOOLS_SERVE_TOKENS); default: $JEVTOOLS_API_KEY",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    client = OpenAI(base_url=args.base_url, api_key="not-used-by-the-proxy", http_client=http_client)
+    client = OpenAI(base_url=args.base_url, api_key=args.api_key, http_client=http_client)
 
     print('1) "Email Anna that I\'ll be 10 minutes late"')
     email: list[dict[str, Any]] = [

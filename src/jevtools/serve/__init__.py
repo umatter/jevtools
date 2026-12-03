@@ -4,6 +4,12 @@
 extra (``starlette``, ``uvicorn``) and are imported on first use. Pending CONFIRM/CLARIFY handles live in a
 :class:`PendingStore` (the protocol the adapters use too, :mod:`jevtools.adapters.pending`); pass your own
 (e.g. Redis-backed) to ``create_app(store=…)`` to share it across workers.
+
+Serving ``create_app`` with your own uvicorn or gunicorn skips what :func:`run` does at startup: it does not refuse a
+non-loopback bind without tokens, and the Host allow-list holds only ``localhost``, ``127.0.0.1`` and ``[::1]``. Set
+``[serve] allowed_hosts`` (or pass ``bind_host``) to the names your clients use, else every other Host is a 400
+``invalid_host`` (logged once), and set bearer tokens (``JEVTOOLS_SERVE_TOKENS`` or ``[serve.auth] tokens_env``)
+whenever the app is reachable from another machine.
 """
 
 from __future__ import annotations

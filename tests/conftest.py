@@ -20,6 +20,13 @@ def _isolated_limits_cache(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: py
     monkeypatch.setenv("JEVTOOLS_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "jevtools-cache"))
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_serve_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``create_app`` reads bearer tokens from ``JEVTOOLS_SERVE_TOKENS``; a developer who exported it (the README's
+    quick start) must not turn auth on in every proxy test. Tests that want tokens set the variable themselves."""
+    monkeypatch.delenv("JEVTOOLS_SERVE_TOKENS", raising=False)
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Skip ``@pytest.mark.live`` tests unless a Jev API key is configured."""
     if os.environ.get("TYPESAFE_API_KEY") or os.environ.get("OPENROUTER_API_KEY"):

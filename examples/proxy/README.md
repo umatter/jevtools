@@ -18,6 +18,7 @@ generated from `jevtools.demo` by `examples/fixtures/regenerate.py`.
 ```bash
 pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.1.0"   # not on PyPI; in a checkout: uv pip install -e ".[serve]"
 export OPENROUTER_API_KEY=...        # or TYPESAFE_API_KEY=...
+export JEVTOOLS_SERVE_TOKENS="alice:$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787
 ```
 
@@ -30,6 +31,28 @@ jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 878
 
 Relative paths resolve against the TOML file.
 
+**Who can reach it.** The proxy spends your Jev key, so it checks every request before any Jev call:
+
+- **Bearer tokens** live in an environment variable, never in the TOML: `JEVTOOLS_SERVE_TOKENS` holds
+  `name:token,name:token` or a JSON object `{"alice": "<token>", "bob": ["<old>", "<new>"]}` (several tokens per
+  name for rotation; tokens are at least 16 characters). `[serve.auth] tokens_env = "OTHER_VAR"` reads another
+  variable, and then it must be set. With tokens, every path but `/healthz` needs `Authorization: Bearer <token>`;
+  an OpenAI SDK sends its `api_key` that way. A missing or wrong token is a 401 `invalid_api_key`. The token's name
+  is the principal: a pending card belongs to the client that raised it, and another client that echoes the same
+  conversation, its `x_jev` or its `pending_id` gets a fresh turn instead.
+- **Host check.** Only `localhost`, `127.0.0.1`, `[::1]` (any port), the bind host and the names in
+  `[serve] allowed_hosts` are answered; any other `Host` is a 400 `invalid_host`. A web page that rebinds its own
+  domain to 127.0.0.1 therefore cannot reach the proxy. Behind a reverse proxy that checks Host, `allowed_hosts =
+  ["*"]` turns the check off.
+- **Binding beyond loopback.** `--host 0.0.0.0` (or any non-loopback address) without tokens refuses to start.
+  `--insecure-no-auth` (or `[serve] insecure_no_auth = true`) starts it anyway and logs a warning. When
+  binding `0.0.0.0`, list the names clients use in `allowed_hosts`. Serving `create_app` with your own uvicorn or
+  gunicorn skips both startup checks: set `allowed_hosts` and tokens yourself (the first refused Host is logged).
+- **Limits** (`[serve.limits]`, defaults in `jevtools.toml`): a body over 2 MiB is a 413 `request_too_large`
+  (refused while reading); more than 1,000 messages, 1,024 tools, 16 request-supplied sources or 10,000 rows across
+  those sources (every list item counts: rows, `paths`, `synonyms`) is a 413; more than 32 requests in flight is a 429 `server_busy` with `Retry-After: 1` (no queue: OpenAI SDKs retry a
+  429 with backoff); uvicorn's `limit_concurrency` is 256 connections.
+
 **Without a key**, the example config fails at startup (`allow_offline = false`). To try the plumbing offline, ask
 for the `LexicalSimulator` explicitly:
 
@@ -41,15 +64,17 @@ The simulator is a lexical test double, not a model: its answers are never evide
 it cannot send an email or move money by itself, the proxy never executes a non-read call on a test double. Such a
 call comes back as a confirm card (rule `P9.<tier>.test_double`), and only the user's click runs it: choosing an
 option, or a short reply such as "yes" or "send" that names one. Free text the test double reads as a confirmation,
-or as a change, brings back a card and runs nothing. Reads still execute. Every answer's `x_jev` carries `backend` and `test_double`, and `/healthz` reports both plus `dev`, so a
-client can tell what answered. `--dev` (or `dev = true` in the TOML) lets a test double execute non-read calls; use
+or as a change, brings back a card and runs nothing. Reads still execute. Every answer's `x_jev` carries `backend` and `test_double`, and `/healthz` reports both plus `dev` (with
+tokens configured, only to a request that sends a valid one), so a client can tell what answered. `--dev` (or `dev = true` in the TOML) lets a test double execute non-read calls; use
 it for development only.
 
 Check the proxy is up:
 
 ```bash
-curl -s http://127.0.0.1:8787/healthz     # {"status":"ok","backend":"openrouter_decisions",...}
-curl -s http://127.0.0.1:8787/v1/models   # lists "jevtools"
+TOKEN=${JEVTOOLS_SERVE_TOKENS#alice:}
+curl -s http://127.0.0.1:8787/healthz     # {"status":"ok"}: liveness only without a token
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/healthz     # {"status":"ok","backend":...}
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/models   # lists "jevtools"
 ```
 
 ## 2. Python: the OpenAI SDK
@@ -58,14 +83,14 @@ curl -s http://127.0.0.1:8787/v1/models   # lists "jevtools"
 
 ```bash
 pip install openai
-python examples/proxy/client.py --base-url http://127.0.0.1:8787/v1
+python examples/proxy/client.py --base-url http://127.0.0.1:8787/v1 --api-key "$TOKEN"   # or JEVTOOLS_API_KEY
 ```
 
 ```python
 from openai import OpenAI
 
-# the proxy holds the Jev key; TOOLS are plain OpenAI function tools
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="unused")
+# the proxy holds the Jev key; api_key is one of its bearer tokens; TOOLS are plain OpenAI function tools
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key=TOKEN)
 response = client.chat.completions.create(
     model="jevtools",
     messages=[{"role": "user", "content": "Email Anna that I'll be 10 minutes late"}],
@@ -81,7 +106,8 @@ message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idemp
 - **Cards and menus.** Show `content` and the `x_jev.options` to the user. Echo the assistant message back
   unchanged and append the user's answer as a normal user message. The answer can be an option number, an option
   text, or `ok`, `yes` or `cancel`. The proxy keeps the pending card server-side for 15 minutes. It finds the card
-  again by hashing the conversation prefix, so the client needs no extra state. A click costs no Jev call. Free
+  again by hashing the conversation prefix, so the client needs no extra state. The card is found only for the
+  same token (and the same user, sources and tools). A click costs no Jev call. Free
   text costs one Jev round.
 - **Tool results.** Append a normal `{"role": "tool", "tool_call_id": ..., "content": ...}` message. The proxy
   treats it as an observation, so the next completion can take the next step or stop with `x_jev.outcome = "done"`.
@@ -126,6 +152,7 @@ message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idemp
 ellmer can use the proxy as it is, with its existing tool registration:
 
 ```r
+Sys.setenv(OPENAI_API_KEY = token)      # one of the proxy's bearer tokens
 chat <- ellmer::chat_openai(base_url = "http://127.0.0.1:8787/v1", model = "jevtools")
 chat$register_tool(send_email_tool)     # ellmer::tool(...) as today
 chat$chat("Email Anna that I'll be 10 minutes late")
@@ -146,6 +173,6 @@ A native R package using the same protocol is planned (spec §7.3).
 
 ## 4. Other clients
 
-Any OpenAI-compatible SDK works the same way: point its base URL at `http://127.0.0.1:8787/v1` and use the model
-`jevtools`. With `stream: true`, the proxy sends two server-sent events: one with the whole message, then one with
+Any OpenAI-compatible SDK works the same way: point its base URL at `http://127.0.0.1:8787/v1`, use the model
+`jevtools` and pass a bearer token as the API key. With `stream: true`, the proxy sends two server-sent events: one with the whole message, then one with
 the finish reason. Errors follow the OpenAI error format. A tool call is never produced on an error path.
