@@ -2,20 +2,28 @@
 
 An LLM agent plans; :class:`Guard` checks each call it proposes against the conversation before the call runs. Every
 identity value of a write (an id, an address, an account, each field of an object, each number in a calculation) must
-come from the user's turns or from a trusted tool's results; a call with a value that appears nowhere, such as one an
-instruction planted in a tool result asks for or one the LLM made up, is blocked and answered with a tool error that
-names the value, so the LLM can look it up or ask. Read tools pass unchecked. No model is called
-(:meth:`jevtools.router.Router.check` with ``verify=False``).
+come from the user's turns or from the results of a tool the host names as trusted; a call with a value that appears
+nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, is blocked and answered
+with a tool error that names the value, so the LLM can look it up or ask. Read tools pass unchecked. A grounded call
+of a critical-tier tool (a refund, a payment) is held for the user's confirmation (``Screened.confirm``), which the
+host asks for outside the LLM's conversation. No model is called (:meth:`jevtools.router.Router.check` with
+``verify=False``).
 
-On τ²-bench this guard kept gpt-4.1-mini's task success (31 of 60 against 31 and 34 alone) and stopped three payment
-ids the LLM had made up (docs/BENCH.md).
+Trust is opt-in: no tool's results ground a write until ``trusted_tools`` names it, because a read tool may return
+text that someone else wrote (a web page, an email, a ticket a customer filed).
+
+On τ²-bench (measured through ``Router.check`` with the lookups trusted and confirmation left to the agent's policy,
+i.e. ``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of
+60 against 31 and 34 alone) and stopped three payment ids the LLM had made up (docs/BENCH.md).
 
 OpenAI loop::
 
-    guard = jt.Guard(tools)
+    guard = jt.Guard(tools, trusted_tools=["get_order_details"])   # lookups over the app's own records
     message = client.chat.completions.create(model=..., messages=messages, tools=tools).choices[0].message
-    allowed, refusals = guard.screen(messages, message.tool_calls)
-    # run `allowed`; append `refusals` (role "tool" messages) after the assistant message
+    screened = guard.screen(messages, message.tool_calls)
+    allowed, answers = screened
+    # run `allowed`; append `answers` (role "tool" messages for every call that did not run) after the assistant
+    # message; `screened.confirm` lists the held critical calls, to run only once the user approved them
 
 LangGraph: :class:`jevtools.adapters.langchain.GuardedToolNode` in place of ``ToolNode``.
 """
@@ -25,7 +33,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from jevtools.context import Context
 from jevtools.decision import Decision
@@ -37,8 +45,12 @@ BLOCKED_TEXT = (
     "Not executed: {detail}. Look the value up with a tool or ask the user, then call {tool} again with values from "
     "the conversation or a lookup."
 )
+HELD_TEXT = (
+    "Not executed yet: {tool} needs the user's explicit confirmation, which the application asks for. Tell the user "
+    "the call is waiting for their confirmation; do not call {tool} again for it."
+)
 
-__all__ = ["BLOCKED_TEXT", "Guard", "Screened", "Verdict"]
+__all__ = ["BLOCKED_TEXT", "HELD_TEXT", "Guard", "Screened", "Verdict"]
 
 
 def _is_langchain_tool(tool: Any) -> bool:
@@ -65,23 +77,30 @@ class Verdict:
     name: str
     arguments: dict[str, Any]
     allowed: bool
+    """Whether the call may run now."""
     reason: str | None = None
     """Why the call is blocked (the argument and value the conversation does not support)."""
     tool_call_id: str | None = None
     needs_confirmation: bool = False
-    """A grounded call of a critical-tier tool (a refund, a payment): allowed, but it should run only after the user
-    explicitly confirmed it, which the agent's own conversation shows."""
+    """A grounded call of a critical-tier tool (a refund, a payment): it runs only after the user explicitly confirmed
+    it. With ``Guard(confirm="hold")`` (the default) it is not ``allowed`` and is listed in ``Screened.confirm``; with
+    ``confirm="allow"`` it is allowed, and the host relies on the agent's own conversation having asked."""
     decision: Decision | None = None
     """The check's decision (``None`` for a read tool, which passes unchecked)."""
 
 
 @dataclass
 class Screened:
-    """:meth:`Guard.screen`'s result: the tool calls to run, the refusals to append, and every verdict."""
+    """:meth:`Guard.screen`'s result: the tool calls to run, the calls held for confirmation, the answers to append,
+    and every verdict."""
 
     allowed: list[Any] = field(default_factory=list)
     refusals: list[dict[str, Any]] = field(default_factory=list)
-    """``{"role": "tool", "tool_call_id", "content"}`` messages answering the blocked calls."""
+    """``{"role": "tool", "tool_call_id", "content"}`` messages answering every call that did not run: the blocked
+    ones and the held ones, in call order. A host that runs a held call after the user approved it replaces that
+    call's answer with the result."""
+    confirm: list[Any] = field(default_factory=list)
+    """Grounded critical-tier calls held for the user's explicit confirmation (``Guard(confirm="hold")``)."""
     verdicts: list[Verdict] = field(default_factory=list)
 
     def __iter__(self) -> Any:
@@ -114,23 +133,34 @@ class Guard:
 
     - ``tools``: the agent's tools (OpenAI function tools, MCP tools, LangChain tools: anything a
       :class:`~jevtools.router.Router` accepts).
-    - ``trusted_tools``: tools whose results are the app's own records, so values they return may be used in writes;
-      default: the read-tier tools.
+    - ``trusted_tools``: tools whose results are the app's own records, so values they return (and the arguments of a
+      lookup that found something) may be used in writes. Default: none. Name only lookups whose output nobody outside
+      the app writes: not web search, fetch, email or ticket readers, and not write tools (a write's result echoes
+      the arguments the LLM wrote). Unknown names are an error.
+    - ``confirm``: ``"hold"`` (default) keeps grounded critical-tier calls out of ``allowed`` and lists them in
+      ``Screened.confirm``; ``"allow"`` lets them run, for an agent whose own policy asks the user first (τ²).
     - ``context``: a base :class:`~jevtools.context.Context` (user profile, sources, time).
     - ``backend`` / ``verify``: with a Jev backend and ``verify=True``, Jev also verifies each grounded value and the
       policy may ask for confirmation; on τ² that cost tasks, so the default only grounds.
     """
 
     def __init__(self, tools: Any, *, trusted_tools: Sequence[str] | None = None, context: Context | None = None,
-                 backend: Any = None, verify: bool = False) -> None:  # fmt: skip
+                 backend: Any = None, verify: bool = False,
+                 confirm: Literal["hold", "allow"] = "hold") -> None:  # fmt: skip
         if verify and backend is None:
             raise ValueError("Guard(verify=True) needs a Jev backend")
+        if confirm not in ("hold", "allow"):
+            raise ValueError(f"Guard(confirm=...) is 'hold' or 'allow', not {confirm!r}")
         if isinstance(tools, Sequence) and tools and all(_is_langchain_tool(t) for t in tools):
             tools = Catalog.from_langchain(tools, sources=list((context or Context()).sources.values()))
         self.router = Router(tools, backend=backend if backend is not None else _NoJev(), context=context)
         self.verify = verify
+        self.confirm = confirm
         self.reads = frozenset(t.name for t in self.router.catalog if t.tier is Tier.READ)
-        self.trusted = tuple(trusted_tools) if trusted_tools is not None else tuple(sorted(self.reads))
+        self.trusted = tuple(trusted_tools or ())
+        unknown = [name for name in self.trusted if name not in self.router.catalog]
+        if unknown:
+            raise ValueError(f"trusted_tools names tools that are not in the catalog: {', '.join(unknown)}")
 
     def _context(self, messages: Sequence[Mapping[str, Any]]) -> Context:
         ctx = self.router.context_for(list(messages), None)
@@ -149,7 +179,7 @@ class Guard:
         decision = self.router.check(ctx.messages, {"name": name, "arguments": arguments}, context=ctx,
                                      mode="loop", verify=self.verify)  # fmt: skip
         confirm = not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith("C2")
-        allowed = decision.outcome is Outcome.EXECUTE or confirm
+        allowed = decision.outcome is Outcome.EXECUTE or (confirm and self.confirm == "allow")
         reason = None
         if not allowed:
             slot = decision.bottleneck.slot if decision.bottleneck is not None else None
@@ -166,14 +196,19 @@ class Guard:
     def screen(self, messages: Sequence[Mapping[str, Any]], tool_calls: Sequence[Any] | None) -> Screened:
         """Split proposed tool calls into those to run and refusals to append (one ``tool`` message per blocked call,
         answering its ``tool_call_id``). ``messages`` is the conversation before the assistant message that proposed
-        them; iterating the result gives ``(allowed, refusals)``."""
+        them; iterating the result gives ``(allowed, refusals)``. Held critical calls are in ``confirm`` and answered
+        in ``refusals``, so a host that only runs ``allowed`` never runs them."""
         out = Screened()
         for tool_call in tool_calls or []:
             verdict = self.check(messages, tool_call)
             out.verdicts.append(verdict)
             if verdict.allowed:
                 out.allowed.append(tool_call)
+                continue
+            if verdict.needs_confirmation:
+                out.confirm.append(tool_call)
+                text = HELD_TEXT.format(tool=verdict.name)
             else:
-                out.refusals.append({"role": "tool", "tool_call_id": verdict.tool_call_id, "content":
-                                     BLOCKED_TEXT.format(detail=verdict.reason, tool=verdict.name)})  # fmt: skip
+                text = BLOCKED_TEXT.format(detail=verdict.reason, tool=verdict.name)
+            out.refusals.append({"role": "tool", "tool_call_id": verdict.tool_call_id, "content": text})
         return out

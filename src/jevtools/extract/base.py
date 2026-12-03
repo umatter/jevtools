@@ -217,7 +217,7 @@ def source_texts(ctx: Context) -> list[SourceText]:
     for observation in ctx.all_observations():
         for path, text in _leaves(jsonable(observation.content), "$"):
             ref = f"obs:{observation.step}" + ("" if path == "$" else f":{path}")
-            vouched = observation.tool in trusted and trusted_leaf(path, text)
+            vouched = observation.tool in trusted and observation.vouches and trusted_leaf(path, text)
             channel = Channel.REGISTRY if vouched else Channel.TOOL_OUTPUT
             texts.append(SourceText(ref, text, channel, tuple(tokenize(text))))
     return texts

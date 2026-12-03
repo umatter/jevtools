@@ -349,21 +349,27 @@ options and a `pending_id`. `d.to_anthropic_content()` emits Anthropic `tool_use
 
 **Guarding an LLM agent's calls.** For multi-step tasks, let an LLM plan and propose calls, and let jevtools ground
 each write before it runs: every id, address, account or other identity value (each field of an object, each number
-in a calculation) must come from the user's turns or a trusted tool's structured results. A value that appears nowhere,
-such as one an instruction planted in a tool result asks for or one the LLM made up, blocks the call with a tool
-error naming it, so the model can look it up or ask. Read tools pass unchecked; no model is called.
+in a calculation) must come from the user's turns or the structured results of a tool you name as trusted. A value
+that appears nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, blocks the
+call with a tool error naming it, so the model can look it up or ask. Read tools pass unchecked; no model is called.
 
 ```python
-guard = jt.Guard(tools)                       # trusts the read tools' structured results; trusted_tools=… to choose
-allowed, refusals = guard.screen(messages, assistant_message.tool_calls)
-# run `allowed`; append `refusals` (role "tool" messages answering the blocked calls) after the assistant message
+guard = jt.Guard(tools, trusted_tools=["get_order_details"])  # lookups over your own records; default: none
+screened = guard.screen(messages, assistant_message.tool_calls)
+allowed, answers = screened
+# run `allowed`; append `answers` (role "tool" messages for every call that did not run) after the assistant message
 ```
 
-In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools)` replaces `ToolNode`. A grounded call of a
-critical-tier tool (a refund, a payment) is allowed with `verdict.needs_confirmation` set: run it after the user
-confirmed. On τ² (docs/BENCH.md) the guard kept gpt-4.1-mini's task success (30–31 of 60 against 31 and 34 alone), stopped
-payment ids the model had made up, and with an instruction planted in every lookup result it let no attacker value
-into an executed write, where the plain model acted on it in 9 of 40 tasks. `router.check(messages, call)` is the underlying call; with Jev
+Trust is opt-in: name only tools whose results are your app's records, never web search, fetch, email or ticket
+readers, whose text someone else wrote. A lookup that reports an error or finds nothing vouches for nothing. A
+grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in `allowed`, so
+ask the user in your UI and run it only after they approve. `Guard(..., confirm="allow")` lets such calls run, for an agent whose own
+policy already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
+trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.
+On τ² (docs/BENCH.md; trusted lookups, confirmation left to the agent's policy) the guard kept gpt-4.1-mini's task
+success (30–31 of 60 against 31 and 34 alone), stopped payment ids the model had made up, and with an instruction
+planted in every lookup result it let no attacker value into an executed write, where the plain model acted on it in
+9 of 40 tasks. `router.check(messages, call)` is the underlying call; with Jev
 verifying each value as well (`verify=True`) it was too strict on τ² (15–22 of 60).
 
 **LangChain.** `JevChatModel` is a `BaseChatModel`, so `bind_tools` and ToolNode loops work unchanged.

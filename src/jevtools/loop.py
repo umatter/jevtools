@@ -1162,7 +1162,8 @@ class Agent:
             if observation.status == "ok":
                 self.entities.pin_call(call, tool, decision=decision, turn=run.turn, step=observation.step)
             self.entities.add_observation(observation, turn=run.turn,
-                                          trusted=observation.tool in self._context(run).trusted_tools)  # fmt: skip
+                                          trusted=observation.tool in self._context(run).trusted_tools
+                                          and observation.vouches)  # fmt: skip
             content_key = sha256_of({"tool": observation.tool, "status": observation.status,
                                      "content": jsonable(observation.content)})  # fmt: skip
             run.stale = run.stale + 1 if content_key in run.contents else 0

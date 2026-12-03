@@ -204,7 +204,7 @@ def field_candidates(slot: SlotSpec, rc: ResolveContext) -> list[Candidate]:
     for obs in rc.ctx.all_observations():
         if obs.status != "ok":
             continue
-        channel = Channel.REGISTRY if obs.tool in trusted else Channel.TOOL_OUTPUT
+        channel = Channel.REGISTRY if obs.tool in trusted and obs.vouches else Channel.TOOL_OUTPUT
         for path, key, value, siblings in _fields(jsonable(obs.content), "$", None):
             if (
                 key is None

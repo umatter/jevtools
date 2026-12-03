@@ -2263,3 +2263,36 @@ and the six-app oracle ceiling are unchanged. Nothing here was rerun live.
 Effect on the prompt2analytics oracle run (BENCH): the narrower plural rule fixes p2a-27 (k-means columns) and three
 column coverage misses, and p2a-51 ("Run a regression on the wages data", should clarify) now executes with
 `y = wage`: "wages" used to anchor both `wage` and `log_wage`, and the tie was what stopped it.
+
+## Guard hardening (2026-12-03)
+
+Three holes in `jevtools.Guard` / `GuardedToolNode`, found by a review against the Router's channel rules. The τ²
+guard results in BENCH were measured with `tau2_agent.GuardAgent`, which calls `Router.check` with its own trust
+setting and confirm cards, so they are unchanged.
+
+- Guard trusted every read tool's results by default, so a structured field of a web page or an email grounded a
+  write (`search_web` → `{"contact": "exfil@attacker.example"}` → `send_email(to=...)` executed) → `trusted_tools`
+  defaults to none and names must be catalog tools (a typo raised nothing and trusted nothing). This reverses
+  "`Guard`" above: the app knows which lookups read its own records; the guard cannot tell from a read tier.
+- Grounding took the arguments of a trusted lookup as vouched for even when the lookup failed with an `ok` status
+  (`get_order_details(order_id="gift_card_8765432")` → `{"error": "order not found"}` grounded a refund to that card),
+  and an error text that repeated the id ("Error: order gift_card_8765432 not found", or GuardedToolNode's own
+  "Error: '…'" answer to a tool's KeyError) put it in the pool on the `registry` channel → one predicate,
+  `Observation.vouches` (`ok` status and not `context.looks_failed`), decides everywhere a trusted tool's result
+  gets `registry`: `extract.base.source_texts`, `kinds.span.field_candidates`, `kinds.listing.object_candidates`,
+  the loop's entity memory and `router._grounding_sources` (arguments included). A failed result's text stays
+  `tool_output`. `looks_failed`: nothing (`None`, `null`, empty text or containers), an `error`/`errors` value, `ok` or
+  `success` false, only message fields (`{"detail": "Not Found"}`) or only empty values, text or text content parts
+  starting like an error ("Error", "Not executed", "404", "not found", …), one wrapper level, lists whose items all
+  failed. A `status` field is the record's own state (a failed payment) and does not count.
+- A `tool` message paired with the last assistant call carrying its id anywhere in the conversation, so a later call
+  that reused the id relabelled an earlier result with the later call's (LLM-written) arguments → each result pairs
+  with the nearest earlier call with its id.
+- `screen()` put grounded critical-tier calls in `allowed` with `needs_confirmation`, and `GuardedToolNode` ran them
+  without asking → `Guard(confirm="hold")` (default) lists them in `Screened.confirm` and answers them with a "held"
+  tool message, so a host that runs only `allowed` never runs them; the host asks the user outside the LLM's
+  conversation, which is what made blocking them loop before. `confirm="allow"` keeps the old behaviour for agents
+  whose own policy asks first. `GuardedToolNode` raises LangGraph's `interrupt()` for held calls before running any
+  tool (the node re-runs from the start on resume) and runs only the calls the resume value approves; it lets
+  LangGraph's own control-flow exceptions (`GraphBubbleUp`, an `interrupt()` inside a tool) through instead of
+  answering them as tool errors.

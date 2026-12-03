@@ -113,6 +113,13 @@ class Observation(BaseModel):
     """Short progress summary (``"1,412 words"``); defaults to a word count for text."""
     call_id: str | None = None
 
+    @property
+    def vouches(self) -> bool:
+        """Whether this result can vouch for values when its tool is trusted: an ``ok`` result that holds data,
+        not one that reports a failure or found nothing (:func:`looks_failed`). A failed lookup vouches neither for
+        its fields nor for the arguments the LLM wrote for it; its text stays ``tool_output``."""
+        return self.status == "ok" and not looks_failed(self.content)
+
     def preview_text(self) -> str:
         """The preview shown to Jev."""
         if self.preview is not None:
@@ -313,10 +320,11 @@ class Context(BaseModel):
         """Declared observations followed by observations parsed from ``role: tool`` messages (drop-in loops),
         whose previews are the chunks BM25 ranks highest against the request (§6.2, as for ingested results)."""
         observations = list(self.observations)
-        calls = _tool_calls_by_id(self.messages)
+        calls: dict[str, tuple[str, dict[str, Any]]] = {}
         step = max((o.step for o in observations), default=0)
         request = self.request
         for turn in self.messages:
+            calls.update(_tool_calls_by_id([turn]))  # a result pairs with the nearest earlier call with its id
             if turn.role != "tool":
                 continue
             step += 1
@@ -432,6 +440,46 @@ def _structured(content: Any) -> Any:
         except ValueError:
             return content
     return content
+
+
+_FAILED_PREFIXES = ("error", "failed", "failure", "exception", "not found", "no such", "unknown", "not executed",
+                    "invalid", "404", "sorry")  # fmt: skip
+_MESSAGE_KEYS = frozenset({"message", "detail", "msg", "code", "error_code"})
+
+
+def looks_failed(content: Any) -> bool:
+    """Whether a tool result reports a failure or found nothing, although its message carried no error status:
+    nothing (``None``, ``null``, empty text or containers); an ``error``/``errors`` field with a value; ``ok`` or
+    ``success`` false; only message fields (``{"detail": "Not Found"}``) or only empty values (``{"order": null}``);
+    text, or text content parts, that start like an error ("Error: …", "Not executed: …", "404 …"). One wrapper level
+    (``{"result": {...}}``) and lists whose items all failed are looked through. A ``status`` field is the record's
+    own state (a failed payment) and says nothing about the lookup."""
+    content = _structured(content)
+    if content is None:
+        return True
+    if isinstance(content, str):
+        text = content.strip().strip("\"'").strip().lower()
+        return text in ("", "null", "none") or text.startswith(_FAILED_PREFIXES)
+    if isinstance(content, Mapping):
+        if not content:
+            return True
+        keys = {str(k).lower(): v for k, v in content.items()}
+        if any(keys.get(k) not in (None, "", [], {}, False) for k in ("error", "errors")):
+            return True
+        if any(keys.get(k) is False for k in ("ok", "success")):
+            return True
+        if set(keys) <= _MESSAGE_KEYS or all(v in (None, "", [], {}) for v in keys.values()):
+            return True
+        (only,) = content.values() if len(content) == 1 else (None,)
+        return isinstance(only, Mapping) and looks_failed(only)
+    if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
+        if not content:
+            return True
+        parts = [p for p in content if isinstance(p, Mapping) and p.get("type") == "text"]
+        if parts and len(parts) == len(content):
+            return looks_failed(" ".join(str(p.get("text", "")) for p in parts))
+        return all(isinstance(item, Mapping) and looks_failed(item) for item in content)
+    return False
 
 
 def is_loop(ctx: Context, mode: str = "turn") -> bool:

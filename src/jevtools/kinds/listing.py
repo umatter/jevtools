@@ -167,7 +167,7 @@ def object_candidates(item: SlotSpec, rc: ResolveContext) -> list[Candidate]:
     for obs in rc.ctx.all_observations():
         if obs.status != "ok":
             continue
-        channel = Channel.REGISTRY if obs.tool in trusted else Channel.TOOL_OUTPUT
+        channel = Channel.REGISTRY if obs.tool in trusted and obs.vouches else Channel.TOOL_OUTPUT
         for path, obj in _objects(jsonable(obs.content), "$"):
             if not all(obj.get(k) not in (None, "") for k in required):
                 continue

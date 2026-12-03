@@ -335,12 +335,24 @@ def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt:
     return {"messages": [HumanMessage(content=_reply_text(answer, prompt.get("options") or []))]}
 
 
-def _langgraph_interrupt() -> Callable[[Any], Any]:
+def _langgraph_interrupt(caller: str = "confirm_node") -> Callable[[Any], Any]:
     try:
         from langgraph.types import interrupt  # type: ignore[import-not-found, unused-ignore]
     except ModuleNotFoundError as exc:
-        raise ImportError("confirm_node needs LangGraph: pip install langgraph") from exc
+        raise ImportError(
+            f"{caller} needs LangGraph to ask the user (pip install langgraph), or pass interrupt="
+        ) from exc
     return interrupt  # type: ignore[no-any-return, unused-ignore]
+
+
+def _graph_control_flow() -> tuple[type[BaseException], ...]:
+    """LangGraph's control-flow exceptions (``interrupt()`` inside a tool, ``Command`` to a parent graph), which a node
+    must let through rather than turn into an error ``ToolMessage``."""
+    try:
+        from langgraph.errors import GraphBubbleUp  # type: ignore[import-not-found, unused-ignore]
+    except ModuleNotFoundError:
+        return ()
+    return (GraphBubbleUp,)
 
 
 class GuardedToolNode:
@@ -348,14 +360,41 @@ class GuardedToolNode:
     :class:`~jevtools.guard.Guard` grounds, and answers each other one with an error ``ToolMessage`` naming the value
     the conversation does not support, so the model can look it up or ask. Read tools pass unchecked. No model call.
 
-    ``GuardedToolNode(tools)`` trusts the read tools' results; pass ``guard=Guard(tools, trusted_tools=...)`` to
-    choose. It returns ``{"messages": [ToolMessage, ...]}``, one per tool call, as ``ToolNode`` does."""
+    No tool's results are trusted unless ``trusted_tools`` names it (or pass your own ``guard=Guard(...)``).
 
-    def __init__(self, tools: Sequence[BaseTool], *, guard: Any = None) -> None:
+    Grounded critical-tier calls (a refund, a payment) are held: before any tool runs, the node calls LangGraph's
+    ``interrupt()`` with ``{"kind": "jevtools_guard", "outcome": "confirm", "calls": [{"id", "name", "args"}, ...]}``.
+    Resume with ``Command(resume=...)``: ``True`` or ``{"approve": True}`` runs them all; ``{"approve": ["<id>", ...]}``
+    or a bare list of ids runs the listed ones; anything else declines (each declined call is answered with an error
+    ``ToolMessage``). Without LangGraph installed, pass ``interrupt``, a callable that takes that request and returns
+    the answer (tests, other runtimes). It returns ``{"messages": [ToolMessage, ...]}``, one
+    per tool call, as ``ToolNode`` does."""
+
+    def __init__(self, tools: Sequence[BaseTool], *, guard: Any = None, trusted_tools: Sequence[str] | None = None,
+                 interrupt: Callable[[Any], Any] | None = None) -> None:  # fmt: skip
         from jevtools.guard import Guard
 
+        if guard is not None and trusted_tools is not None:
+            raise ValueError("pass trusted_tools to your Guard, not to GuardedToolNode")
         self.tools = {t.name: t for t in tools}
-        self.guard = guard if guard is not None else Guard(list(tools))
+        self.guard = guard if guard is not None else Guard(list(tools), trusted_tools=trusted_tools)
+        self.interrupt = interrupt
+
+    def _approved(self, held: Sequence[Mapping[str, Any]]) -> set[str]:
+        """Ask the user (``interrupt``) about the held calls; the ids they approved. Runs before any tool does,
+        because LangGraph re-runs the node from the start when it resumes."""
+        if not held:
+            return set()
+        ask = self.interrupt if self.interrupt is not None else _langgraph_interrupt("GuardedToolNode")
+        calls = [{"id": c["id"], "name": c["name"], "args": dict(c.get("args") or {})} for c in held]
+        answer = ask({"kind": "jevtools_guard", "outcome": "confirm", "calls": calls})
+        ids = {str(c["id"]) for c in held}
+        approve = answer.get("approve") if isinstance(answer, Mapping) else answer
+        if approve is True:
+            return ids
+        if isinstance(approve, Sequence) and not isinstance(approve, str):
+            return ids & {str(i) for i in approve}
+        return set()
 
     def __call__(self, state: Any, config: RunnableConfig | None = None) -> dict[str, list[ToolMessage]]:
         messages = _messages(state)
@@ -364,8 +403,11 @@ class GuardedToolNode:
         if not calls:
             return {"messages": []}
         screened = self.guard.screen(to_openai_messages(messages[:-1]), calls)
+        approved = self._approved(screened.confirm)
+        runs = [*screened.allowed, *(c for c in screened.confirm if str(c["id"]) in approved)]
+        control_flow = _graph_control_flow()
         out: list[ToolMessage] = []
-        for call in screened.allowed:
+        for call in runs:
             tool = self.tools.get(call["name"])
             try:
                 if tool is None:
@@ -373,12 +415,19 @@ class GuardedToolNode:
                 result = tool.invoke(call.get("args") or {}, config=config)
                 content = result if isinstance(result, str) else json.dumps(result, default=str)
                 out.append(ToolMessage(content=content, tool_call_id=call["id"], name=call["name"]))
+            except control_flow:
+                raise  # an interrupt() inside the tool pauses the graph, as with ToolNode
             except Exception as exc:  # noqa: BLE001 - a failing tool answers its call, as ToolNode does
                 out.append(ToolMessage(content=f"Error: {exc}", tool_call_id=call["id"], name=call["name"],
                                        status="error"))  # fmt: skip
         for refusal, verdict in zip(screened.refusals, [v for v in screened.verdicts if not v.allowed], strict=True):
-            out.append(ToolMessage(content=refusal["content"], tool_call_id=refusal["tool_call_id"],
-                                   name=verdict.name, status="error"))  # fmt: skip
+            content = refusal["content"]
+            if verdict.needs_confirmation:
+                if str(refusal["tool_call_id"]) in approved:
+                    continue  # it ran: its result answers it
+                content = f"Not executed: the user did not confirm {verdict.name}."
+            out.append(ToolMessage(content=content, tool_call_id=refusal["tool_call_id"], name=verdict.name,
+                                   status="error"))  # fmt: skip
         order = {call["id"]: i for i, call in enumerate(calls)}
         return {"messages": sorted(out, key=lambda m: order.get(m.tool_call_id, len(order)))}
 
