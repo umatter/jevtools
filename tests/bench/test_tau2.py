@@ -35,6 +35,19 @@ def test_inline_refs_and_matching() -> None:
     assert not tau2.matches(gold, {"name": "u", "arguments": gold["arguments"]}) and not tau2.matches(gold, None)
 
 
+def test_side_effect_free_tools_are_declared_read(tmp_path: Path) -> None:
+    # calculate and think change nothing, but their names fall to the fail-safe critical tier (confirm-only).
+    calculate = {"type": "function", "function": {"name": "calculate", "description": "Calculate an expression.",
+                 "parameters": {"type": "object", "required": ["expression"], "properties": {
+                     "expression": {"type": "string"}}}}}  # fmt: skip
+    think = deepcopy(calculate)
+    think["function"]["name"] = "think"
+    (tmp_path / "retail_tools.json").write_text(json.dumps([calculate, think, RETURN]), encoding="utf-8")
+    tiers = {t.name: t.tier.value for t in Catalog.from_openai(tau2.load_tools(tmp_path, "retail"))}
+    assert tiers == {"calculate": "read", "think": "read", "return_delivered_order_items": "critical"}
+    assert tau2.declare_risks([deepcopy(calculate)])[0]["function"]["x-jev"] == {"risk": "read"}
+
+
 def test_build_cases_from_a_published_conversation(tmp_path: Path) -> None:
     sim = {"task_id": "7", "trial": 0, "reward_info": {"reward": 1.0}, "messages": [
         {"role": "assistant", "content": "Hi! How can I help?"},
@@ -202,7 +215,9 @@ def test_check_grounds_a_list_argument_element_by_element() -> None:
                   trusted_tools=("get_order_details",))  # fmt: skip
 
     def check(item_ids: list[str]) -> jt.Decision:
-        backend = ScriptedBackend({"*.verify.*": 0.95, "*.authorized": 0.95})
+        # A return refunds money and its verb is not in the table: critical (fail-safe default). Its MIN_L_J
+        # composition gives C = 0.80 at 0.95 answers, inside the hysteresis band of the 0.80 confirm threshold.
+        backend = ScriptedBackend({"*.verify.*": 0.99, "*.authorized": 0.99})
         call = {"name": RETURN["function"]["name"], "arguments": {
             "order_id": "#W6390527", "item_ids": item_ids, "payment_method_id": "paypal_7644869"}}  # fmt: skip
         return Router([RETURN], backend=backend).check(messages, call, context=ctx, mode="loop")

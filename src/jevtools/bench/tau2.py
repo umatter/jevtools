@@ -82,9 +82,27 @@ EXPORT_TOOLS = (
 include the tool schemas."""
 
 
+SIDE_EFFECT_FREE = ("calculate", "think")
+"""τ² tools that change nothing (a calculator, a scratchpad). Their names are not in the verb table, so they would fall
+to the fail-safe critical tier (confirm-only); the bench declares them ``x-jev.risk: read``, as it does BFCL's."""
+
+
+def declare_risks(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``tools`` (OpenAI function tools, changed in place) with :data:`SIDE_EFFECT_FREE` declared read-tier unless
+    they declare a risk themselves."""
+    for tool in tools:
+        function = tool.get("function", tool)
+        if function.get("name") in SIDE_EFFECT_FREE:
+            xjev = function.setdefault("x-jev", {})
+            xjev.setdefault("risk", "read")
+    return tools
+
+
 def load_tools(data_dir: str | Path, domain: str) -> list[dict[str, Any]]:
-    """The domain's tools (``{domain}_tools.json`` exported from a τ² install) with ``$ref``s inlined."""
-    return [inline_refs(t) for t in json.loads((Path(data_dir) / f"{domain}_tools.json").read_text(encoding="utf-8"))]
+    """The domain's tools (``{domain}_tools.json`` exported from a τ² install) with ``$ref``s inlined and the
+    side-effect-free ones declared read (:func:`declare_risks`)."""
+    path = Path(data_dir) / f"{domain}_tools.json"
+    return declare_risks([inline_refs(t) for t in json.loads(path.read_text(encoding="utf-8"))])
 
 
 def _content(text: Any) -> Any:
@@ -286,5 +304,5 @@ def load_cases(path: str | Path) -> list[Tau2Case]:
     return [Tau2Case(**json.loads(line)) for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
 
 
-__all__ = ["DOMAINS", "EXPORT_TOOLS", "Tau2Case", "Tau2Record", "Tau2Report", "build_cases", "inline_refs",
-           "load_cases", "load_tools", "matches", "run_tau2", "save_cases"]  # fmt: skip
+__all__ = ["DOMAINS", "EXPORT_TOOLS", "SIDE_EFFECT_FREE", "Tau2Case", "Tau2Record", "Tau2Report", "build_cases",
+           "declare_risks", "inline_refs", "load_cases", "load_tools", "matches", "run_tau2", "save_cases"]  # fmt: skip

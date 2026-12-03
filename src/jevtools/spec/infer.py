@@ -760,25 +760,27 @@ def record_children(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def with_channels(slot: SlotSpec, tier: Tier) -> SlotSpec:
+def with_channels(slot: SlotSpec, tier: Tier, *, text_tier: Tier | None = None) -> SlotSpec:
     """Fill the allow-list of ``slot`` and its nested specs.
 
-    Declared ``x-jev.channels`` win; otherwise the tier × stakes default of §3.4.2 applies.
+    Declared ``x-jev.channels`` win; otherwise the tier × stakes default of §3.4.2 applies. ``text_tier``, when
+    given, replaces ``tier`` for content and cosmetic slots that are not quantities (a tool critical only by the
+    fail-safe default keeps the external tier's allow-lists there, §3.3.2 rule 5).
     """
     declared = slot.xjev.channels
+    quantity = slot.is_quantity or (slot.item is not None and slot.item.is_quantity)
+    own = text_tier if text_tier is not None and slot.stakes != "identity" and not quantity else tier
     channels = (
         tuple(Channel(c) for c in declared)
         if declared is not None
-        else default_allow_list(
-            tier, slot.stakes, quantity=slot.is_quantity or (slot.item is not None and slot.item.is_quantity)
-        )
+        else default_allow_list(own, slot.stakes, quantity=quantity)
     )
     return slot.model_copy(
         update={
             "channels": channels,
-            "item": with_channels(slot.item, tier) if slot.item is not None else None,
-            "children": tuple(with_channels(c, tier) for c in slot.children),
-            "branches": tuple(with_channels(b, tier) for b in slot.branches),
+            "item": with_channels(slot.item, tier, text_tier=text_tier) if slot.item is not None else None,
+            "children": tuple(with_channels(c, tier, text_tier=text_tier) for c in slot.children),
+            "branches": tuple(with_channels(b, tier, text_tier=text_tier) for b in slot.branches),
         }
     )
 
@@ -802,6 +804,18 @@ VERB_TIERS: dict[str, Tier] = {
         ("create", "add", "update", "set", "book", "schedule", "save", "write", "rename", "move"), Tier.WRITE
     ),
 }
+CRITICAL_CUES: frozenset[str] = frozenset(v for v, t in VERB_TIERS.items() if t is Tier.CRITICAL) | frozenset(
+    {
+        # money moving
+        "payment", "payments", "payout", "payouts", "refunds", "transfers", "charge", "charges", "trade", "trades",
+        "sell", "withdraw", "withdrawal", "withdrawals", "deposit", "deposits", "checkout", "money", "fund", "funds",
+        # destructive
+        "purge", "wipe", "erase", "terminate", "truncate", "cancel",
+    }
+)  # fmt: skip
+"""Name tokens that make a tool critical wherever they stand, unless a read verb leads (§3.3.2): the critical verbs
+of :data:`VERB_TIERS` plus money and destructive words that are not leading verbs of the table. ``order`` and
+``invoice`` are not cues: ``update_order_status`` and ``create_invoice`` move no money."""
 PEOPLE_TAGS = frozenset({"email", "person"})
 
 
@@ -844,6 +858,12 @@ HANDOFF_OBJECTS = frozenset(
 """A ``transfer`` of one of these hands the conversation to a person (external), not money (critical)."""
 
 
+CONNECTORS = frozenset({"and", "or", "then"})
+"""Words that join verbs in a compound name (``get_or_create_…``, ``fetch_and_delete_…``): the verb after one counts
+as well as the leading one (§3.3.2)."""
+FAIL_SAFE_REASON = "fail-safe default (declare x-jev.risk)"
+
+
 def infer_tier(
     name: str,
     *,
@@ -852,7 +872,8 @@ def infer_tier(
     slots: Sequence[SlotSpec] = (),
     sources: Sequence[Any] = (),
 ) -> tuple[Tier, str]:
-    """Risk tier and the reason (§3.3.2): x-jev.risk > explicit MCP hints > verb (+ invitee rule) > external."""
+    """Risk tier and the reason (§3.3.2): x-jev.risk > readOnlyHint/destructiveHint > the name (verb, critical cue,
+    invitee rule, else critical: fail-safe, confirm-only until certified), raised to external by openWorldHint."""
     if risk is not None:
         return Tier(risk), "x-jev.risk"
     hints = explicit_annotations(annotations)
@@ -860,21 +881,49 @@ def infer_tier(
         return Tier.READ, "annotation readOnlyHint"
     if hints.get("destructiveHint"):
         return Tier.CRITICAL, "annotation destructiveHint"
-    if hints.get("openWorldHint"):
-        return Tier.EXTERNAL, "annotation openWorldHint"
-    verb = tool_verb(name)
-    tier = VERB_TIERS.get(verb)
-    if verb == "transfer" and HANDOFF_OBJECTS & set(name_tokens(name)):
+    tier, reason = _name_tier(name, slots, sources)
+    if hints.get("openWorldHint") and tier < Tier.EXTERNAL:
+        return Tier.EXTERNAL, "annotation openWorldHint"  # a floor: it never lowers what the name says
+    return tier, reason
+
+
+def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any]) -> tuple[Tier, str]:
+    """Rules 3-5 of §3.3.2: the tier a tool's name gives it."""
+    tokens = name_tokens(name)
+    handoff = bool(HANDOFF_OBJECTS & set(tokens))
+
+    def verb_tier(word: str) -> Tier | None:
+        return Tier.EXTERNAL if word == "transfer" and handoff else VERB_TIERS.get(word)
+
+    verb = tokens[0] if tokens else ""
+    tier = verb_tier(verb)
+    joined = [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] in CONNECTORS]
+    if tier is not None:  # a compound name does what its strongest verb does
+        for word in joined:
+            other = verb_tier(word)
+            if other is not None and other > tier:
+                verb, tier = word, other
+    cues = [t for t in tokens if t in CRITICAL_CUES and not (t == "transfer" and handoff)]
+    if tier is Tier.CRITICAL:
+        return tier, f"verb '{verb}'"
+    if tier is Tier.READ and not set(joined) & set(cues):
+        return tier, f"verb '{verb}'"  # reading a payment moves nothing
+    if cues:
+        return Tier.CRITICAL, f"name token '{cues[0]}'"
+    if verb == "transfer" and handoff:
         return Tier.EXTERNAL, "verb 'transfer' + handoff object"
     if tier is Tier.WRITE and any(_over_people(slot, sources) for slot in slots):
         return Tier.EXTERNAL, f"verb '{verb}' + invitee rule"
     if tier is not None:
         return tier, f"verb '{verb}'"
-    return Tier.EXTERNAL, "fail-safe default (declare x-jev.risk)"
+    return Tier.CRITICAL, FAIL_SAFE_REASON
 
 
 __all__ = [
     "SourceInfo",
+    "CONNECTORS",
+    "CRITICAL_CUES",
+    "FAIL_SAFE_REASON",
     "VERB_TIERS",
     "auto_packs",
     "default_intent",

@@ -184,8 +184,8 @@ class JevChatModel(BaseChatModel):
 
         ``with_structured_output`` binds its schema here with ``ls_structured_output_format``: that schema is an
         output tool (returning the result has no side effect), declared ``risk: read`` like Pydantic AI's output
-        tools unless it declares a risk itself; otherwise its name falls to the fail-safe external tier, whose
-        ``authorized`` gate and confirm band turn a confident extraction into a prompt and the parser's ``None``.
+        tools unless it declares a risk itself; otherwise its name falls to the fail-safe critical tier, whose
+        ``authorized`` gate and confirm-only band turn a confident extraction into a prompt and the parser's ``None``.
         """
         converted = [convert_to_openai_tool(t) for t in tools]
         if kwargs.get("ls_structured_output_format") is not None:

@@ -6,14 +6,16 @@ come from the user's turns or from the results of a tool the host names as trust
 nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, is blocked and answered
 with a tool error that names the value, so the LLM can look it up or ask. Read tools pass unchecked. A grounded call
 of a critical-tier tool (a refund, a payment) is held for the user's confirmation (``Screened.confirm``), which the
-host asks for outside the LLM's conversation. No model is called (:meth:`jevtools.router.Router.check` with
-``verify=False``).
+host asks for outside the LLM's conversation; so is a call of a tool whose name has no verb the tier table knows
+(critical by the fail-safe default, §3.3.2: declare ``x-jev.risk``). No model is called
+(:meth:`jevtools.router.Router.check` with ``verify=False``).
 
 Trust is opt-in: no tool's results ground a write until ``trusted_tools`` names it, because a read tool may return
 text that someone else wrote (a web page, an email, a ticket a customer filed).
 
-On τ²-bench (measured through ``Router.check`` with the lookups trusted and confirmation left to the agent's policy,
-i.e. ``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of
+On τ²-bench (measured before 2026-12-03, when undeclared tools with an unknown verb became confirm-only, through
+``Router.check`` with the lookups trusted and confirmation left to the agent's policy, i.e.
+``trusted_tools=[<the lookups>]``, ``confirm="allow"``) this guard kept gpt-4.1-mini's task success (31 of
 60 against 31 and 34 alone) and stopped three payment ids the LLM had made up (docs/BENCH.md).
 
 OpenAI loop::
@@ -35,6 +37,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from jevtools.candidates import Channel
 from jevtools.context import Context
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
@@ -185,7 +188,13 @@ class Guard:
             slot = decision.bottleneck.slot if decision.bottleneck is not None else None
             if slot is not None and decision.rule.startswith("C1"):
                 value = json.dumps(arguments.get(slot), default=str) if slot in arguments else "(missing)"
-                reason = f"the value {value} for '{slot}' was neither given by the user nor returned by a lookup"
+                spec = self.router.catalog.get(name).slot(slot)
+                if slot in arguments and spec.stakes != "identity" and Channel.TOOL_OUTPUT not in spec.channels:
+                    # text the tier takes only from the user (a critical tool's): a lookup may well have returned it
+                    reason = (f"the value {value} for '{slot}' did not come from the user, and {name} accepts "
+                              f"'{slot}' only as the user gave it")  # fmt: skip
+                else:
+                    reason = f"the value {value} for '{slot}' was neither given by the user nor returned by a lookup"
             elif decision.outcome is Outcome.CONFIRM:
                 reason = "the call needs the user's confirmation first"
             else:

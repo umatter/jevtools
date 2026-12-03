@@ -448,8 +448,8 @@ extraction could close. `in_text: false` marks a value that needs reformatting, 
 selection alone cannot produce.
 
 **Risk tier.** BFCL functions are side-effect free test fixtures, but most of their names (`calculate_…`,
-`find_…`) fall through jevtools' verb table to the fail-safe `external` tier. That tier asks for authorization and
-confirms more. The bench therefore gives every BFCL tool `x-jev.risk = "read"` by default; `--risk infer` keeps the
+`math.…`) fall through jevtools' verb table to the fail-safe tier: `external` until 2026-12-03, which asks for
+authorization and confirms more, and `critical` since, which never executes. The bench therefore gives every BFCL tool `x-jev.risk = "read"` by default; `--risk infer` keeps the
 inferred tier.
 
 **Not covered.**

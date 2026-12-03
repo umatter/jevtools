@@ -181,11 +181,148 @@ def test_channels_follow_tier_and_declarations() -> None:
         ("post-message", {}, Tier.EXTERNAL, "verb 'post'"),
         ("refund_order", {}, Tier.CRITICAL, "verb 'refund'"),
         ("create_note", {}, Tier.WRITE, "verb 'create'"),
-        ("frobnicate", {}, Tier.EXTERNAL, "fail-safe default (declare x-jev.risk)"),
+        ("frobnicate", {}, Tier.CRITICAL, "fail-safe default (declare x-jev.risk)"),
     ],
 )
 def test_tier_rules(name: str, kwargs: dict[str, Any], tier: Tier, reason: str) -> None:
     assert infer_tier(name, **kwargs) == (tier, reason)
+
+
+@pytest.mark.parametrize(
+    ("name", "tier", "reason"),
+    [
+        # Money moves under verbs the table does not know: the cue anywhere in the name makes them critical.
+        ("issue_refund", Tier.CRITICAL, "name token 'refund'"),
+        ("process_payment", Tier.CRITICAL, "name token 'payment'"),
+        ("charge_card", Tier.CRITICAL, "name token 'charge'"),
+        ("execute_trade", Tier.CRITICAL, "name token 'trade'"),
+        ("approve_payment", Tier.CRITICAL, "name token 'payment'"),
+        ("processPayment", Tier.CRITICAL, "name token 'payment'"),
+        ("withdraw_cash", Tier.CRITICAL, "name token 'withdraw'"),
+        ("make_deposit", Tier.CRITICAL, "name token 'deposit'"),
+        # A write or external verb does not lower a money or destructive cue.
+        ("create_payment", Tier.CRITICAL, "name token 'payment'"),
+        ("send_money", Tier.CRITICAL, "name token 'money'"),
+        ("schedule_transfer", Tier.CRITICAL, "name token 'transfer'"),
+        # Destructive cues.
+        ("purge_cache", Tier.CRITICAL, "name token 'purge'"),
+        ("wipe_disk", Tier.CRITICAL, "name token 'wipe'"),
+        ("terminate_instance", Tier.CRITICAL, "name token 'terminate'"),
+        ("cancel_subscription", Tier.CRITICAL, "name token 'cancel'"),
+        ("bulk_delete", Tier.CRITICAL, "name token 'delete'"),
+        # A read verb wins: reading a payment moves nothing. 'order' is no cue.
+        ("get_payment", Tier.READ, "verb 'get'"),
+        ("list_refunds", Tier.READ, "verb 'list'"),
+        ("get_order", Tier.READ, "verb 'get'"),
+        ("update_order_status", Tier.WRITE, "verb 'update'"),
+        # A handoff is not money, wherever 'transfer' stands.
+        ("transfer_to_human_agents", Tier.EXTERNAL, "verb 'transfer' + handoff object"),
+        ("request_transfer_to_agent", Tier.CRITICAL, "fail-safe default (declare x-jev.risk)"),
+        ("send_transfer_to_support", Tier.EXTERNAL, "verb 'send'"),
+    ],
+)
+def test_name_cues_raise_to_critical(name: str, tier: Tier, reason: str) -> None:
+    assert infer_tier(name) == (tier, reason)
+
+
+def test_unknown_verbs_never_fall_to_an_auto_executing_tier() -> None:
+    # The fail-safe default is confirm-only (critical: execute "never" until certified, §3.8.3, §11.4).
+    from jevtools.policy import Policy
+
+    for name in ("frobnicate", "comment_issue", "approve_request", "issue_credit", "place_order"):
+        tier, _ = infer_tier(name)
+        assert tier is Tier.CRITICAL, name
+    assert Policy().tiers.critical.execute == "never"
+
+
+@pytest.mark.parametrize(
+    ("name", "tier", "reason"),
+    [
+        # A money word next to a handoff object is still money: only the handoff 'transfer' itself is exempt.
+        ("transfer_funds_to_agent", Tier.CRITICAL, "name token 'funds'"),
+        ("transfer_money_to_support", Tier.CRITICAL, "name token 'money'"),
+        ("transfer_payment_to_agent", Tier.CRITICAL, "name token 'payment'"),
+        ("transfer_to_agent", Tier.EXTERNAL, "verb 'transfer' + handoff object"),
+        ("transfer_call", Tier.EXTERNAL, "verb 'transfer' + handoff object"),
+    ],
+)
+def test_a_money_word_outranks_a_handoff(name: str, tier: Tier, reason: str) -> None:
+    assert infer_tier(name) == (tier, reason)
+
+
+WRITE_HINTS = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}
+
+
+@pytest.mark.parametrize(
+    ("name", "annotations", "tier", "reason"),
+    [
+        # openWorldHint raises a tool to external at least; it never lowers what the name says.
+        ("refund_payment", {"openWorldHint": True}, Tier.CRITICAL, "verb 'refund'"),
+        ("issue_refund", WRITE_HINTS, Tier.CRITICAL, "name token 'refund'"),
+        ("transfer_funds", WRITE_HINTS, Tier.CRITICAL, "verb 'transfer'"),
+        ("create_refund", WRITE_HINTS, Tier.CRITICAL, "name token 'refund'"),
+        ("pay_bill", WRITE_HINTS, Tier.CRITICAL, "verb 'pay'"),
+        ("process_payment", {"openWorldHint": True}, Tier.CRITICAL, "name token 'payment'"),
+        ("frobnicate", {"openWorldHint": True}, Tier.CRITICAL, "fail-safe default (declare x-jev.risk)"),
+        ("get_x", {"openWorldHint": True}, Tier.EXTERNAL, "annotation openWorldHint"),
+        ("create_note", WRITE_HINTS, Tier.EXTERNAL, "annotation openWorldHint"),
+        ("send_email", {"openWorldHint": True}, Tier.EXTERNAL, "verb 'send'"),
+        ("get_x", {"openWorldHint": False}, Tier.READ, "verb 'get'"),
+    ],
+)
+def test_open_world_hint_is_a_floor(name: str, annotations: dict[str, Any], tier: Tier, reason: str) -> None:
+    assert infer_tier(name, annotations=annotations) == (tier, reason)
+
+
+@pytest.mark.parametrize(
+    ("name", "tier", "reason"),
+    [
+        # A compound name does what its strongest joined verb does; a read verb leading does not exempt it.
+        ("get_or_create_payment", Tier.CRITICAL, "name token 'payment'"),
+        ("find_or_create_charge", Tier.CRITICAL, "name token 'charge'"),
+        ("fetch_and_delete_messages", Tier.CRITICAL, "verb 'delete'"),
+        ("read_and_purge_queue", Tier.CRITICAL, "name token 'purge'"),
+        ("get_or_create_user", Tier.WRITE, "verb 'create'"),
+        ("search_and_send_report", Tier.EXTERNAL, "verb 'send'"),
+        ("update_and_delete_rows", Tier.CRITICAL, "verb 'delete'"),
+        # Still reads: nothing joined writes, and a money noun that is not joined is what is read.
+        ("search_or_list_users", Tier.READ, "verb 'search'"),
+        ("get_payment_and_order", Tier.READ, "verb 'get'"),
+    ],
+)
+def test_compound_names_take_their_strongest_verb(name: str, tier: Tier, reason: str) -> None:
+    assert infer_tier(name) == (tier, reason)
+
+
+def test_cue_does_not_override_declarations() -> None:
+    assert infer_tier("process_payment", risk="write") == (Tier.WRITE, "x-jev.risk")
+    assert infer_tier("process_payment", annotations={"readOnlyHint": True}) == (
+        Tier.READ, "annotation readOnlyHint")  # fmt: skip
+
+
+def _channels_of(tool: dict[str, Any]) -> dict[str, list[str]]:
+    from jevtools.spec.catalog import Catalog
+
+    (spec,) = list(Catalog.from_openai([tool]))
+    return {slot.name: [c.value for c in slot.channels] for slot in spec.slots}
+
+
+def _tool(name: str, **props: Any) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "description": "A tool.", "parameters": {
+        "type": "object", "required": list(props), "properties": props}}}  # fmt: skip
+
+
+def test_the_fail_safe_tier_keeps_external_channels_for_text() -> None:
+    # Unknown risk is held for confirmation, but its text slots are not narrowed to the critical allow-list: a
+    # comment quoting a trusted lookup's result, or one the LLM wrote, is a value the user then confirms.
+    channels = _channels_of(_tool("comment_issue", issue_number={"type": "integer"}, body={"type": "string"}))
+    assert "tool_output" in channels["body"] and "generated" in channels["body"]
+    assert "tool_output" not in channels["issue_number"]  # identity: still the critical allow-list
+    amount = _channels_of(_tool("frobnicate", amount={"type": "number"}, note={"type": "string"}))
+    assert amount["amount"] == ["user", "registry"] and "tool_output" in amount["note"]
+    # A tool critical by its name (a cue or a critical verb) keeps the critical allow-list everywhere.
+    paid = _channels_of(_tool("process_payment", account_id={"type": "string"}, memo={"type": "string"}))
+    assert paid["memo"] == ["user", "registry", "author"]
 
 
 def test_invitee_rule() -> None:

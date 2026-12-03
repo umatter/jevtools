@@ -24,7 +24,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from jevtools.bench.tau2 import NOW, READ_PREFIXES
+from jevtools.bench.tau2 import NOW, READ_PREFIXES, declare_risks
 from jevtools.context import Context, Observation
 from jevtools.fallback import OpenAICompatibleTextLLM
 from jevtools.policy import Outcome
@@ -65,7 +65,7 @@ def agent_class() -> Any:
         def __init__(self, tools: Sequence[Any], domain_policy: str, *, backend: Any, llm: str,
                      trust: str = "reads", escalator: Any = None) -> None:  # fmt: skip
             super().__init__(tools=tools, domain_policy=domain_policy)
-            self.openai_tools = [deepcopy(t.openai_schema) for t in tools]
+            self.openai_tools = declare_risks([deepcopy(t.openai_schema) for t in tools])
             names = [t["function"]["name"] for t in self.openai_tools]
             self.trusted = tuple(n for n in names if n.startswith(READ_PREFIXES)) if trust == "reads" else ()
             self.router = Router(deepcopy(self.openai_tools), backend=backend, escalator=escalator)
@@ -214,7 +214,7 @@ def guard_agent_class() -> Any:
                      llm_args: dict[str, Any] | None = None, verify: bool = True) -> None:  # fmt: skip
             super().__init__(tools=list(tools), domain_policy=domain_policy, llm=llm, llm_args=llm_args or {})
             self.verify = verify
-            schemas = [deepcopy(t.openai_schema) for t in tools]
+            schemas = declare_risks([deepcopy(t.openai_schema) for t in tools])
             names = [s["function"]["name"] for s in schemas]
             self.reads = {n for n in names if n.startswith(READ_PREFIXES)}
             self.trusted = tuple(self.reads) if trust == "reads" else ()

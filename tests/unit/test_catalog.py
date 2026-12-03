@@ -103,7 +103,10 @@ def test_layer_precedence_inline_over_meta_over_sidecar(tmp_path: Path) -> None:
 def test_mcp_explicit_annotations_only() -> None:
     implicit = {"name": "wipe_disk", "inputSchema": {"type": "object"}}
     explicit = {"name": "wipe_disk", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": True}}
-    assert Catalog.from_mcp([implicit])["wipe_disk"].tier_reason == "fail-safe default (declare x-jev.risk)"
+    assert Catalog.from_mcp([implicit])["wipe_disk"].tier_reason == "name token 'wipe'"  # implicit hints ignored
+    unknown = {"name": "frobnicate", "inputSchema": {"type": "object"}}
+    assert Catalog.from_mcp([unknown])["frobnicate"].tier_reason == "fail-safe default (declare x-jev.risk)"
+    assert Catalog.from_mcp([unknown])["frobnicate"].tier.value == "critical"
     assert Catalog.from_mcp([explicit])["wipe_disk"].tier.value == "critical"
 
 

@@ -38,11 +38,11 @@ def test_explicit_annotations_set_the_tier(catalog: Catalog) -> None:
 
 def test_absent_or_null_annotations_fall_back_to_the_verb(catalog: Catalog) -> None:
     comment = catalog.get("comment_issue")
-    assert comment.annotations == {} and comment.tier is Tier.EXTERNAL  # fail-safe default ('comment' is no verb)
+    assert comment.annotations == {} and comment.tier is Tier.CRITICAL  # fail-safe default ('comment' is no verb)
     assert comment.tier_reason == "fail-safe default (declare x-jev.risk)" and comment.idempotent is False
     sync = catalog.get("sync_mirror")
     assert "readOnlyHint" not in sync.annotations and "destructiveHint" not in sync.annotations
-    assert sync.title == "Sync" and sync.tier is Tier.EXTERNAL
+    assert sync.title == "Sync" and sync.tier is Tier.CRITICAL  # null hints are not explicit: fail-safe default
     assert catalog.get("list_issues").title == "List issues"
 
 

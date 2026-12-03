@@ -20,6 +20,7 @@ from jevtools.policy import Tier
 from jevtools.qid import tool_ids
 from jevtools.spec.constraints import Constraint, parse
 from jevtools.spec.infer import (
+    FAIL_SAFE_REASON,
     default_intent,
     explicit_annotations,
     infer_tier,
@@ -186,7 +187,9 @@ def compile_tool(
     tier, tier_reason = infer_tier(
         raw.name, risk=tool_x.risk, annotations=raw.annotations, slots=slots, sources=sources
     )
-    slots = tuple(with_channels(slot, tier) for slot in slots)
+    # unknown risk is confirm-only, but its text keeps the external allow-lists (§3.3.2 rule 5)
+    text_tier = Tier.EXTERNAL if tier_reason == FAIL_SAFE_REASON else None
+    slots = tuple(with_channels(slot, tier, text_tier=text_tier) for slot in slots)
     hints = explicit_annotations(raw.annotations)
     idempotent = tool_x.idempotent
     if idempotent is None:

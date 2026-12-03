@@ -212,3 +212,46 @@ def test_a_reused_tool_call_id_pairs_each_result_with_its_own_call() -> None:
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
     assert not guard.check(messages, refund("gift_card_8765432")).allowed
     assert guard.check(messages, refund("paypal_7644869")).allowed
+
+
+BUILD_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {"name": "read_build_log", "description": "Read the log of a CI build.",
+     "parameters": {"type": "object", "required": ["build"], "properties": {"build": {"type": "integer"}}}}},
+    {"type": "function", "function": {"name": "comment_issue", "description": "Comment on an issue.",
+     "parameters": {"type": "object", "required": ["issue_number", "body"], "properties": {
+         "issue_number": {"type": "integer"}, "body": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "refund_order", "description": "Refund an order.",
+     "parameters": {"type": "object", "required": ["order_id", "note"], "properties": {
+         "order_id": {"type": "string"}, "note": {"type": "string"}}}}},
+]  # fmt: skip
+LOG = "Summary: build 981 failed in test_router (3 assertions)."
+BUILD_MESSAGES: list[dict[str, Any]] = [
+    {"role": "user", "content": "Post the summary of build 981 on issue 4417, and refund order #W6390527."},
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "b1", "type": "function", "function": {
+        "name": "read_build_log", "arguments": json.dumps({"build": 981})}}]},
+    {"role": "tool", "tool_call_id": "b1", "content": json.dumps({"summary": LOG})},
+]  # fmt: skip
+
+
+def _call(name: str, call_id: str, **arguments: Any) -> dict[str, Any]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+@pytest.mark.parametrize("body", [LOG, "Heads up: the latest build failed in test_router."])
+def test_a_fail_safe_tool_s_text_is_held_for_confirmation_not_blocked(body: str) -> None:
+    # comment_issue has no verb in the table: critical by the fail-safe default, so held; its text slot still takes
+    # a trusted lookup's result or the LLM's own words, which the user then sees on the confirmation.
+    guard = jt.Guard(BUILD_TOOLS, trusted_tools=["read_build_log"])
+    screened = guard.screen(BUILD_MESSAGES, [_call("comment_issue", "b2", issue_number=4417, body=body)])
+    assert [c["id"] for c in screened.confirm] == ["b2"] and screened.allowed == []
+    assert not guard.check(BUILD_MESSAGES, _call("comment_issue", "b3", issue_number=1234, body=body)).allowed
+
+
+def test_a_block_for_a_value_the_tier_bars_says_so() -> None:
+    # A refund's note takes only what the user gave; the value did come from a lookup, so the refusal must not
+    # say that it did not.
+    guard = jt.Guard(BUILD_TOOLS, trusted_tools=["read_build_log"])
+    verdict = guard.check(BUILD_MESSAGES, _call("refund_order", "b4", order_id="#W6390527", note=LOG))
+    assert not verdict.allowed and not verdict.needs_confirmation
+    reason = verdict.reason or ""
+    assert "'note'" in reason and "returned by a lookup" not in reason and "only as the user gave it" in reason

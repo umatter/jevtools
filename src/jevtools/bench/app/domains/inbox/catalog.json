@@ -13,10 +13,10 @@
  {"type": "function", "function": {"name": "reschedule_event", "description": "Move an existing calendar event to a new start time.",
   "parameters": {"type": "object", "required": ["event_id", "new_start"], "properties": {
    "event_id": {"type": "string", "description": "The calendar event to move"},
-   "new_start": {"type": "string", "format": "date-time", "description": "The new start time"}}}}},
+   "new_start": {"type": "string", "format": "date-time", "description": "The new start time"}}}, "x-jev": {"risk": "external"}}},
  {"type": "function", "function": {"name": "cancel_event", "description": "Cancel an existing calendar event.",
   "parameters": {"type": "object", "required": ["event_id"], "properties": {
-   "event_id": {"type": "string", "description": "The calendar event to cancel"}}}}},
+   "event_id": {"type": "string", "description": "The calendar event to cancel"}}}, "x-jev": {"risk": "external"}}},
  {"type": "function", "function": {"name": "list_events", "description": "List the calendar events of one day.",
   "parameters": {"type": "object", "required": ["date"], "properties": {
    "date": {"type": "string", "format": "date", "description": "The day to list events for"}}}}}

@@ -173,7 +173,8 @@ def escalator_meta(escalator: Any) -> dict[str, Any]:
 def bench_tools(case: BfclCase, *, risk: str | None = "read") -> list[dict[str, Any]]:
     """The case's functions as OpenAI tools, with ``x-jev.risk`` set to ``risk`` (``None`` keeps the inferred
     tier). BFCL functions are side-effect free test fixtures, so the bench treats them as read-tier tools by
-    default; the inferred tier falls back to ``external`` for most of their names (``calculate``, ``find``…)."""
+    default; most of their names (``calculate_…``, ``math.…``) fall back to the fail-safe critical tier, which only
+    confirms."""
     tools = case.tools
     if risk is not None:
         for tool in tools:

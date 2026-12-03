@@ -112,13 +112,14 @@ def test_the_interrupt_comes_before_any_tool_runs() -> None:
 def test_a_tool_s_own_interrupt_pauses_the_graph() -> None:
     errors = pytest.importorskip("langgraph.errors")
 
+    # 'notify' is an external verb: the call is checked, grounded and run (an unknown verb would be held instead)
     @tool
-    def ask_manager(order_id: str) -> str:
-        """Get the details of an order from the manager."""
+    def notify_manager(order_id: str) -> str:
+        """Ask the manager about an order."""
         raise errors.GraphInterrupt(())
 
-    node = GuardedToolNode([ask_manager])
-    call = {"name": "ask_manager", "args": {"order_id": "#W6390527"}, "id": "m1"}
+    node = GuardedToolNode([notify_manager])
+    call = {"name": "notify_manager", "args": {"order_id": "#W6390527"}, "id": "m1"}
     with pytest.raises(errors.GraphBubbleUp):
         node({"messages": [HumanMessage("Ask about #W6390527."), AIMessage("", tool_calls=[call])]})
 

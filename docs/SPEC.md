@@ -297,7 +297,7 @@ Here `from_account` and `to_account` resolve to the `accounts` registry by tag m
    |---|---|
    | `readOnlyHint: true` | read |
    | `destructiveHint: true` | critical |
-   | `openWorldHint: true` | external |
+   | `openWorldHint: true` | external at least: rules 3–5 still apply, and a higher tier they give wins |
 
 3. **Verb in the tool name** (the first `_`/`-`/camel token):
 
@@ -309,8 +309,12 @@ Here `from_account` and `to_account` resolve to the `accounts` registry by tag m
    | transfer + agent, human, support, operator, representative, call, chat or conversation in the name (a handoff) | external |
    | create, add, update, set, book, schedule, save, write, rename, move | write |
 
+   In a compound name, a verb right after `and`, `or` or `then` counts too, and the higher tier wins (`get_or_create_user` is write, `fetch_and_delete_messages` critical).
+
+   Unless the verb is a read verb, a money or destructive word anywhere in the name makes the tool `critical`: the critical verbs above, or payment, payout, charge, trade, sell, withdraw, withdrawal, deposit, checkout, money, fund, purge, wipe, erase, terminate, truncate, cancel, and the plural nouns (`process_payment`, `create_payment`, `cancel_subscription`). A read verb does not exempt a name in which such a word follows `and`, `or` or `then` (`read_and_purge_queue`). A handoff `transfer` is not one, but another such word next to it is (`transfer_funds_to_agent`).
+
 4. **Invitee rule.** A `write`-tier tool that has a `ref` or `list[ref]` slot over people (a source that provides `email` or `person`, or `format: email`) is raised to `external`, because it notifies them. Example: `create_event` with attendees.
-5. **Otherwise `external`** (fail-safe). Lint warns: "declare x-jev.risk".
+5. **Otherwise `critical`** (fail-safe: confirm-only, never executed until certified). Its content and cosmetic slots that are not quantities keep the `external` allow-lists of §3.4.2. Lint warns: "declare x-jev.risk".
 
 ### 3.4 Candidates, channels and labels
 

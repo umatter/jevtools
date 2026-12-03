@@ -2296,3 +2296,92 @@ setting and confirm cards, so they are unchanged.
   tool (the node re-runs from the start on resume) and runs only the calls the resume value approves; it lets
   LangGraph's own control-flow exceptions (`GraphBubbleUp`, an `interrupt()` inside a tool) through instead of
   answering them as tool errors.
+
+## Remaining safety and usability fixes (2026-12-03)
+
+- §3.3.2 fail-safe tier: a tool whose name's first token is not in the verb table fell to `external`, which executes
+  at C ≥ 0.80 although C is not calibrated. `issue_refund`, `process_payment`, `charge_card`, `execute_trade` and
+  `approve_payment` all landed there; only `jevtools lint` warned. With the oracle (a perfect judge), an undeclared
+  copy of the banking app's `pay_bill` renamed `process_payment` or `remit_bill` executed "Pay the Swisscom bill,
+  89.90 from checking" (`tests/bench/test_app.py::test_an_undeclared_payment_tool_is_never_executed`). → Two changes,
+  and SPEC §3.3.2 is amended where it prescribed the old rule (a sentence under rule 3, and rule 5):
+  - **Critical words in the name.** Unless the leading verb is a read verb (reading a payment moves nothing), any
+    name token in `infer.CRITICAL_CUES` makes the tool `critical`, reason `name token '<word>'`. The set is the
+    critical row of `VERB_TIERS` (reused, not copied) plus money words (payment, payout, charge, trade, sell,
+    withdraw, withdrawal, deposit, checkout, money, fund, the plural nouns) and destructive ones (purge, wipe, erase,
+    terminate, truncate, cancel). A cue also outranks a write or external verb, so `create_payment`, `send_money`
+    and `schedule_transfer` are critical; it is checked before the invitee rule. The handoff exception holds for the
+    word `transfer` wherever it stands. Not cues: `order` (`get_order`, `update_order_status`, `set_sort_order`) and
+    `invoice` (`create_invoice` bills, it moves no money; `pay_invoice` is critical by `pay`). An unknown verb with
+    `order` (`place_order`) is critical by the fail-safe default anyway.
+  - **The fail-safe default is `critical`**, not `external`: confirm-only (`execute = "never"`, `auto_execute`
+    honoured only once certified, §11.4), the reason string unchanged (`fail-safe default (declare x-jev.risk)`), so
+    lint still warns. Neither SPEC nor this file gave a reason for `external` beyond "fail-safe"; `external` is the
+    only fallback that guarantees nothing, since its execute band is open. The cost is more confirmations and the
+    critical probes (`rev` Choice, `present` gate, MIN_L_J) for undeclared tools, and in `Guard` every such call
+    is held (below); declaring `x-jev.risk` removes it, and the BFCL/When2Call benches, the τ² bench's `calculate`
+    and `think` (below) and the LangChain/Pydantic AI output tools declare `read`.
+- Tier changes across the bundled catalogs (old vs new `infer_tier`, every tool compiled with its context's sources):
+  the six app domains, the p2a catalog (all 270 declare `x-jev.risk`), the §13 demo world and every golden catalog are
+  unchanged except inbox `cancel_event` and `reschedule_event`, both fail-safe `external` before (critical by
+  `cancel` and by the default after). The inbox app now declares both `x-jev.risk: external` (an event change notifies
+  its attendees; nothing is paid), as `jevtools lint` asked, so every recorded inbox result stays comparable. Oracle,
+  before → after: `jevtools bench app` 99% → 99% (inbox 95%, the kept miss inbox-17); `--heldout` 100% → 100% (284);
+  `--p2a` 83% → 83%, 4 wrong executions → 4 (no tier moved). Without the declaration the inbox ceiling was the same,
+  with those cases confirmed instead of executed. Golden fixtures are unchanged. Names that move only under
+  `--risk infer`: the 28 fail-safe BFCL/When2Call fixture names in `tests/bench/data` (`calculate_…`, `math.…`,
+  `spotify.play`…). The τ² bench infers tiers; of its retail and airline tool names (not vendored here), `return_…`,
+  `exchange_…`, `modify_…` (refunds or charges) become critical (fail-safe) and `cancel_…`
+  critical by `cancel`, while `transfer_to_human_agents` stays external and `update_reservation_…` stays write. A
+  live τ² run therefore confirms where it used to execute; its numbers before this date are not comparable.
+  `tests/bench/test_tau2.py::test_check_grounds_a_list_argument_element_by_element` now scripts 0.99 answers, since
+  MIN_L_J at 0.95 sits inside the hysteresis band of the 0.80 critical confirm threshold.
+- §3.3.2, a money word next to a handoff: `transfer_funds_to_agent`, `transfer_money_to_support` and
+  `transfer_payment_to_agent` returned `external` ("verb 'transfer' + handoff object") before the cue scan ran, so
+  the banking `pay_bill` renamed either of the first two executed under the oracle (`P9.external.execute`), against
+  the amended rule that only the handoff `transfer` itself is exempt. → The cue scan runs first and skips only the
+  word `transfer` when a handoff object is present; the handoff gives `external` only when no other cue matches.
+  `transfer_to_agent` and `transfer_call` stay external (`tests/unit/test_infer.py::test_a_money_word_outranks_a_handoff`,
+  `tests/bench/test_app.py::test_an_undeclared_payment_tool_is_never_executed`). SPEC §3.3.2's cue sentence says so.
+- §3.3.2 rule 2, `openWorldHint: true` decided the tier outright, so it lowered what the name says:
+  `refund_payment`, `issue_refund`, `create_refund` and `pay_bill` with the annotation set MCP servers commonly emit
+  for write tools (`readOnlyHint: false, destructiveHint: false, openWorldHint: true`) came out `external` and
+  executed at C ≥ 0.80, and an unknown verb with the hint skipped the new critical fallback. The precedence predates
+  the fail-safe change. → `openWorldHint` is a floor: the tier is the name's (rules 3-5: verb, cue, invitee rule,
+  fail-safe default), raised to `external` when lower, reason `annotation openWorldHint` only when the hint raised it.
+  `readOnlyHint` and `destructiveHint` still decide outright (an explicit declaration). SPEC §3.3.2's annotation
+  table is amended; `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`. No bundled catalog carries the hint
+  except the MCP test fixture's `list_issues` (also `readOnlyHint`); p2a's 270 raw tools carry no annotations.
+- §3.3.2, compound names: a leading read verb exempted the whole name, so `get_or_create_payment`,
+  `find_or_create_charge`, `fetch_and_delete_messages` and `read_and_purge_queue` were `read` (execute at 0.60,
+  idempotent, passed unchecked by `Guard`). → A verb right after `and`, `or` or `then` (`infer.CONNECTORS`) counts
+  too and the higher tier wins (`get_or_create_user` is write, `search_and_send_report` external,
+  `fetch_and_delete_messages` critical by `delete`); and a read verb no longer exempts a name in which a cue follows
+  a connector (`read_and_purge_queue` is critical by `purge`). A money noun the read verb is not joined to is still
+  what is read (`get_payment_and_order` stays read). `update_and_delete_rows`' reason is now `verb 'delete'`. SPEC
+  §3.3.2 gains one sentence; `tests/unit/test_infer.py::test_compound_names_take_their_strongest_verb`.
+- §3.3.2 rule 5 / §3.4.2, the fail-safe tier narrowed text channels: with the default `critical`, every undeclared
+  unknown-verb tool also took the critical allow-list on its content and cosmetic slots (user, registry, author).
+  `Guard` then blocked a `comment_issue` body that quoted a trusted `read_build_log` result, or that the LLM wrote,
+  with a false message ("neither given by the user nor returned by a lookup"); `Router.check(verify=False)` went
+  `C2.check.grounded` → `C1.check.ungrounded`, and `decide` went clarify → `P3.safety.refuse`. The cost was more than
+  "more confirmations". → Unknown risk keeps the critical thresholds (confirm-only) but not the critical text
+  allow-lists: a tool whose tier is the fail-safe default (`infer.FAIL_SAFE_REASON`) gets the `external` allow-lists
+  on content and cosmetic slots that are not quantities (`with_channels(..., text_tier=Tier.EXTERNAL)`); identity
+  and quantity slots keep the critical ones, and a tool critical by its verb, a cue or a declaration keeps them
+  everywhere. This is the pre-fail-safe channel behaviour for those slots; the text is shown on the confirmation the
+  user must give anyway. SPEC §3.3.2 rule 5 says so. `Guard` holds such a call (`screened.confirm`) instead of
+  blocking it, and a block for a text slot whose tier bars lookups now says that the tool accepts the slot "only as
+  the user gave it" rather than claiming no lookup returned it (`tests/unit/test_guard.py`). Across the bundled
+  catalogs (old vs new compile, tier, reason and every slot's channels) the only change is the MCP fixture's
+  `comment_issue.body`; golden fixtures and the oracle benches are unchanged (app 99%, heldout 100% of 284, p2a 83%
+  with 4 wrong executions, before and after).
+- Guard and τ² costs of the fail-safe tier: an undeclared `calculate` or `tavily_search_results_json` is held for
+  confirmation in `Guard` and becomes a LangGraph `interrupt()` in `GuardedToolNode`. That is the fail-safe working
+  as intended (nothing says they are side-effect free) and is now said in README's Guard section and `guard.py`. The
+  τ² bench declares its side-effect-free `calculate` and `think` `x-jev.risk: read` (`bench.tau2.declare_risks`,
+  applied by `load_tools` and both τ² agents), as the BFCL bench declares its fixtures; the guard's τ² figures in
+  README and `guard.py` (31 of 60) are marked as measured before this change. `tests/adapters/test_guard_langchain.py::
+  test_a_tool_s_own_interrupt_pauses_the_graph` named its tool `ask_manager` (unknown verb, so now held before it
+  ran); it is `notify_manager` (external, as `ask_manager` was), so it still tests that the tool's own interrupt
+  propagates. The branch is rebased on main (7f24373), whose dev extra installs `langgraph`.
