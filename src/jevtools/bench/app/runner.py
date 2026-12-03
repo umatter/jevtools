@@ -34,6 +34,7 @@ from jevtools.eval.harness import evaluate_case, router_factory_for
 from jevtools.eval.report import EvalRecord
 from jevtools.plan import compile_round
 from jevtools.policy import Policy
+from jevtools.spec.catalog import Catalog
 
 DOMAINS = ("inbox", "crm", "banking", "workspace", "helpdesk", "research")
 """The bundled domains, in report order."""
@@ -65,11 +66,27 @@ def merged_catalog() -> list[dict[str, Any]]:
 
 
 def with_catalog(cases: Iterable[tuple[str, EvalCase]], tools: Sequence[dict[str, Any]]) -> list[tuple[str, EvalCase]]:
-    """The cases with ``tools`` as their catalog (their context, data and gold unchanged)."""
+    """The cases with ``tools`` as their catalog (their context, data and gold unchanged). A source that ``tools``
+    declare and a case's context does not register (another app's ``reps``) is registered *empty*, with no rows and
+    no ``provides``: the foreign tool's slot keeps an empty pool, as it had before the Router refused unregistered
+    sources, and the experiment stays the one measured in docs/BENCH.md."""
+    declared = {name for _, _, name in Catalog.from_openai([dict(t) for t in tools]).unregistered_sources(())}
     out = []
     for domain, case in cases:
         copy = case.model_copy(update={"catalog": [dict(t) for t in tools]})
         copy._base_dir = case._base_dir
+        doc = case.context_doc() or {}
+        specs = [dict(spec) for spec in doc.get("sources") or []]
+        missing = sorted(declared - {spec.get("name") for spec in specs})
+        if missing:
+            # an inline context document: relative source paths are made absolute against the context file's folder
+            folder = case.resolve(case.context).parent if isinstance(case.context, str) else case._base_dir
+            for spec in specs:
+                if isinstance(spec.get("path"), str) and folder is not None:
+                    spec["path"] = str(folder / spec["path"])
+            stand_ins = [{"name": name, "type": "registry", "rows": [], "key": "id"} for name in missing]
+            copy = copy.model_copy(update={"context": {**doc, "sources": specs + stand_ins}})
+            copy._base_dir = case._base_dir
         out.append((domain, copy))
     return out
 

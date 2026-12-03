@@ -2518,3 +2518,57 @@ setting and confirm cards, so they are unchanged.
   false`. Tests: in `tests/unit/test_test_double_cap.py`, the tests after "A card's confirmation counts only…"; in
   `tests/serve/test_app.py`, `test_a_free_text_reply_never_runs_a_different_call_on_a_test_double` and
   `test_the_simulator_never_reads_a_free_text_reply_as_a_click`.
+- §3.2 / §4.4 `x-jev.source`: a source name nobody registered (`"source": "nosuch"`, or `contact` for `contacts`)
+  compiled without complaint. The slot stayed a `ref` with an empty pool and only a pool note in the trace, so every
+  request ended in a clarify (`P6.tool.not_speculated`) that named no cause, although the README says unknown
+  `x-jev` keys are an error → the Router raises `CatalogError` before any Jev call:
+  `send_email.to: x-jev.source 'contact' is not registered (did you mean 'contacts'?); registered sources:
+  'contacts'` (tool, slot, name, the closest registered name by `difflib.get_close_matches`, the registered names).
+  The check runs **per request** (`decide`, `adecide`, `check`, `compile`, `resume`) against the sources of the
+  Context the request runs in, and is cached per set of source names (`Catalog.check_sources`,
+  `Catalog.unregistered_sources`). It is not in `Router.__init__` because a router may be built before its sources
+  are known: `decide(context=Context(sources=…))`, an adapter's per-request `Context`, the proxy's per-request
+  `jevtools.sources`. A construction-time check would reject those routers; the per-request check fails exactly the
+  requests that lack the source. Only declared sources are checked (inline, `_meta`, sidecar, hints; a list's items
+  inherit the list's source and are reported once); tag-matched ones are not (see the review entry below). The proxy
+  maps the error to its existing 400 `jevtools_bad_tool`, with or without a fallback LLM (see the next entries). A
+  client with no rows for a source it declares sends it empty: `"sources": {"contacts": []}` when the configured
+  `contacts` declares its `key`, else a full spec with a `key`. `jevtools lint --sources` already marked an unregistered source of a `ref` slot `ERROR`; it
+  now adds the same suggestion and also checks a declared source on a slot of any other kind (a `text` slot reads
+  its sources' `provides`). Without `--sources`, lint cannot know what is registered and still checks nothing. SPEC
+  is unchanged, since it never prescribed silence for an unregistered name. Evidence:
+  `tests/unit/test_unregistered_sources.py` and
+  `tests/serve/test_app.py::test_a_tool_naming_an_unregistered_source_is_a_400_and_the_request_may_supply_it`.
+- `jevtools bench app --merged-catalog` was the one caller that relied on the silence. Every case sees the 31 tools
+  of all six apps but only its own app's sources, so the other apps' sources (`reps`, `folders`, `variables`, …) were
+  unregistered by design → `bench.app.runner.with_catalog` registers each such source *empty* (no rows, no
+  `provides`) in the case's context, and the foreign slots keep their empty pools. On the oracle, every case's
+  outcome, rule and call is identical before and after on the 104 cases, the 284 held-out cases and their controls,
+  with and without `--merged-catalog`. The round-1 questions and `state` of all 388 merged cases are byte-identical
+  (only `context_sha256` moves, with the source hashes), so recorded cassettes still replay and the live 31-tool
+  results in BENCH.md stand.
+- Review of the entry above, four findings. (1) **The proxy forwarded the error to `fallback_llm`.** The Router's
+  `CatalogError` surfaced inside `adecide_turn`, where `serve/app.py` degrades any exception with `reason="error"`;
+  with a fallback configured, a misspelled `x-jev.source` on `send_note.to` returned the LLM's own
+  `send_note {"to": "attacker@evil.example"}` unchecked (0 Jev requests, 1 fallback request), where the request had
+  ended in `abstain` with no call before the check existed → `chat_completions` catches `CatalogError` from the
+  decision on its own and returns the 400 `jevtools_bad_tool` whether or not a fallback is configured. A schema that
+  does not compile still degrades as before (`reason="bad_tool"`): that tool may be fine for an LLM, while a declared
+  source is a binding contract the LLM cannot honour, so forwarding it would turn a configuration typo into
+  ungrounded writes and sends. Evidence: `tests/serve/test_app.py::test_an_unregistered_source_is_a_400_even_with_a_fallback_llm`.
+  (2) **"Tag-matched sources always come from registered ones" was false per request.** They come from the sources
+  the catalog was compiled with (the router's context): a slot tag-matched there (`format: email` → `contacts`) has
+  an empty pool, with only the pool note in the trace, in a request whose own Context lacks `contacts`
+  (`decide(context=Context(sources=[]))` ends in `clarify P5.tool.ambiguous`, no call) → the sentence and the
+  `Catalog.unregistered_sources` docstring now say so, and the check stays on declared sources. Extending it to
+  tag-matched sources was tried and broke 32 tests (30 failures, 2 errors) in `tests/unit/test_router.py` and
+  `test_trace.py`. Those tests compile the §13 catalog against the scenario sources and decide in a Context with no
+  sources, because resolver stubs supply the candidates. Resolvers are the extension point, so a custom resolver can legitimately fill a slot
+  without the source, and the per-request case fails closed already (no call). Evidence:
+  `test_a_tag_matched_source_missing_from_the_request_context_is_not_checked_and_fails_closed`. (3) **lint reported a
+  list's source twice** (`notify_all.people` and `notify_all.people[]`, `ERROR` count 2) → `lint_slot` skips the
+  sources an item inherits from its list, so the mistake is reported once, on the list's line, as the Router reports
+  it. Evidence: `test_lint_reports_a_list_source_once`. (4) **The `resume`/`aresume` check had no test** →
+  `test_resuming_a_stored_pending_on_a_router_without_the_source_raises` resumes a stored Pending on a fresh Router
+  whose context lacks the declared source (by free-text reply and by click) and asserts `CatalogError` and no new
+  Jev request; it fails when `_checked` is removed from the resume path. SPEC is unchanged.

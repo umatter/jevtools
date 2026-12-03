@@ -7,6 +7,7 @@ allow-lists (§3.4.2), and assigns sanitized tool ids (§3.5.2).
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -221,6 +222,13 @@ def compile_tool(
     )
 
 
+def unregistered_note(source: str, registered: Iterable[str]) -> str:
+    """``source 'contact' is not registered (did you mean 'contacts'?)``: the suggestion is the closest registered
+    name (:func:`difflib.get_close_matches`), left out when none is close."""
+    close = difflib.get_close_matches(source, sorted(registered), n=1)
+    return f"source {source!r} is not registered" + (f" (did you mean {close[0]!r}?)" if close else "")
+
+
 class Catalog:
     """An ordered set of compiled tools. Build with ``from_openai``/``from_mcp``/``from_callables``/
     ``from_pydantic``/``from_langchain``/``from_any``; rebuild against new sources with :meth:`with_sources`."""
@@ -402,6 +410,37 @@ class Catalog:
             for t in self.tools
         ]
 
+    def unregistered_sources(self, registered: Iterable[str]) -> list[tuple[str, str, str]]:
+        """``(tool, slot key, source name)`` of every source a slot *declares* (``x-jev.source``, inline, in
+        ``_meta``, a sidecar or hints) that is not among ``registered``, once per tool and source name (a list
+        slot's items inherit its source). Tag-matched sources are left out: they were matched against the sources
+        the catalog was compiled with, and a request whose Context lacks one is not checked (custom or stub resolvers
+        may supply that slot's candidates without the source)."""
+        names = set(registered)
+        out: list[tuple[str, str, str]] = []
+        for tool in self.tools:
+            seen: set[str] = set()
+            for slot in tool.walk():
+                if slot.xjev.source is None:
+                    continue
+                for name in slot.source_names:
+                    if name not in names and name not in seen:
+                        seen.add(name)
+                        out.append((tool.name, slot.key, name))
+        return out
+
+    def check_sources(self, registered: Iterable[str]) -> None:
+        """Raise :class:`~jevtools.errors.CatalogError` when a slot declares a source that is not registered: the
+        slot would stay a ``ref`` with an empty pool, and every request would end in a clarify that names no cause.
+        The message names each tool, slot and source, with the closest registered name as a suggestion."""
+        names = sorted(set(registered))
+        missing = self.unregistered_sources(names)
+        if not missing:
+            return
+        parts = [f"{tool}.{key}: x-jev.{unregistered_note(source, names)}" for tool, key, source in missing]
+        known = ", ".join(repr(n) for n in names) or "none"
+        raise CatalogError("; ".join(parts) + f"; registered sources: {known}")
+
     @property
     def sha256(self) -> str:
         """``catalog_sha256``."""
@@ -428,4 +467,13 @@ def to_raw(tool: Any) -> RawTool:
     raise CatalogError(f"cannot turn {type(tool).__name__} into a tool")
 
 
-__all__ = ["Catalog", "SidecarLike", "ToolLike", "collect_inline", "compile_tool", "strip_xjev", "to_raw"]
+__all__ = [
+    "Catalog",
+    "SidecarLike",
+    "ToolLike",
+    "collect_inline",
+    "compile_tool",
+    "strip_xjev",
+    "to_raw",
+    "unregistered_note",
+]

@@ -42,7 +42,7 @@ import importlib
 import json
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -53,7 +53,7 @@ from jevtools.errors import CatalogError, JevtoolsError
 from jevtools.policy import Policy, Tier
 from jevtools.sources.specs import build_sources as _build_sources
 from jevtools.sources.specs import source_specs
-from jevtools.spec.catalog import Catalog, collect_inline, to_raw
+from jevtools.spec.catalog import Catalog, collect_inline, to_raw, unregistered_note
 from jevtools.spec.infer import VERB_TIERS, tool_verb
 from jevtools.spec.ingest import RawTool, mcp_tools
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -321,17 +321,18 @@ def describe_slot(slot: SlotSpec, sources: Mapping[str, Mapping[str, Any]], poli
 
 def lint_slot(
     tool: ToolSpec, slot: SlotSpec, *, sources: Mapping[str, Mapping[str, Any]], checked_sources: bool,
-    filler: bool, policy: Policy, depth: int,
+    filler: bool, policy: Policy, depth: int, inherited: Collection[str] = (),
 ) -> Line:  # fmt: skip
-    """One slot line with its status (OK, WEAK, WARN, ERROR) and note."""
+    """One slot line with its status (OK, WEAK, WARN, ERROR) and note. ``inherited``: the sources the enclosing
+    list declares, reported on the list's line and not again on its items' (once, as the Router reports them)."""
     notes: list[tuple[str, str]] = []
+    if slot.kind == "ref" and not slot.source_names:
+        notes.append(("ERROR", "ref slot without a source: declare x-jev.source"))
+    if checked_sources and (slot.kind == "ref" or slot.xjev.source is not None):
+        # a declared source of any kind of slot (text and lists read their sources too); the Router raises on it
+        missing = [n for n in slot.source_names if n not in sources and n not in inherited]
+        notes += [("ERROR", unregistered_note(n, sources)) for n in missing]
     if slot.kind == "ref":
-        if not slot.source_names:
-            notes.append(("ERROR", "ref slot without a source: declare x-jev.source"))
-        elif checked_sources:
-            missing = [n for n in slot.source_names if n not in sources]
-            if missing:
-                notes.append(("ERROR", f"source {', '.join(repr(n) for n in missing)} is not registered"))
         k = slot.k or policy.pools.ref_k
         if k > K_DILUTION:
             notes.append(("WARN", f"k={k} > {K_DILUTION}: the shortlist dilutes the Choice"))
@@ -419,9 +420,12 @@ def lint(
     lines += errors
     for tool in compiled:
         lines.append(lint_tool(tool))
+        # a list's items inherit the sources the list declares: those are reported on the list's line only
+        by_list = {id(s.item): s.source_names for s in tool.walk() if s.item is not None and s.xjev.source is not None}
         for slot, depth in _walk(tool.slots):
             lines.append(lint_slot(tool, slot, sources=sources, checked_sources=source_specs is not None or bool(specs),
-                                   filler=filler, policy=policy, depth=depth))  # fmt: skip
+                                   filler=filler, policy=policy, depth=depth,
+                                   inherited=by_list.get(id(slot), ())))  # fmt: skip
     pairs = [(a, b, jaccard(a.description, b.description)) for i, a in enumerate(compiled) for b in compiled[i + 1 :]]
     flagged = [p for p in pairs if p[2] >= OVERLAP_WARN]
     shown = flagged or sorted(pairs, key=lambda p: -p[2])[:1]

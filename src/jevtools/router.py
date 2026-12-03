@@ -323,6 +323,8 @@ class Router:
         self._live: dict[str, _Live] = {}
         self._cards: dict[str, Decision] = {}
         """Confirm cards awaiting the user's verdict, by pending id (only with ``feedback``)."""
+        self._sources_ok: set[frozenset[str]] = set()
+        """Source-name sets the catalog's declared sources were checked against (:meth:`_checked`)."""
 
     # -- identity -----------------------------------------------------------------------------------------------
 
@@ -347,6 +349,17 @@ class Router:
         """``context`` (or the router's) with the conversation replaced by ``messages``."""
         return (context or self.context).with_messages(messages)
 
+    def _checked(self, ctx: Context) -> Context:
+        """``ctx``, once every source a slot declares is registered in it; else
+        :class:`~jevtools.errors.CatalogError` naming the tool, the slot, the source and the closest registered name.
+        Checked per request, not at construction: a router may be built before its sources are known (a whole
+        Context passed to ``decide``, the proxy's per-request sources)."""
+        names = frozenset(ctx.sources)
+        if names not in self._sources_ok:
+            self.catalog.check_sources(names)
+            self._sources_ok.add(names)
+        return ctx
+
     def compile(
         self,
         messages: str | Sequence[Message | Turn],
@@ -356,7 +369,7 @@ class Router:
         tool_choice: ToolChoice = "auto",
     ) -> Ballot:
         """The round-1 Ballot, without any network call (tests, lint, explain)."""
-        ctx = self.context_for(messages, context)
+        ctx = self._checked(self.context_for(messages, context))
         return compile_round(self.catalog, ctx, self.policy, mode=mode, tool_choice=tool_choice,
                              limits=self.round_limits(), has_filler=self.filler is not None).ballot  # fmt: skip
 
@@ -371,7 +384,7 @@ class Router:
     ) -> Decision:
         """Decide the next action for ``messages`` (``parallel_tool_calls`` is accepted; multi-intent segmentation
         is not part of this version, so one call is decided)."""
-        session = _Session(ctx=self.context_for(messages, context), mode=mode, tool_choice=tool_choice)
+        session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=tool_choice)
         return self._drive(self._flow(session))
 
     async def adecide(
@@ -384,7 +397,7 @@ class Router:
         mode: Mode = "turn",
     ) -> Decision:
         """Async :meth:`decide` (split calls run concurrently with ``asyncio.gather``)."""
-        session = _Session(ctx=self.context_for(messages, context), mode=mode, tool_choice=tool_choice)
+        session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=tool_choice)
         return await self._adrive(self._flow(session))
 
     def check(
@@ -419,7 +432,7 @@ class Router:
         if proposed is None or proposed.name not in self.catalog:
             raise ValueError(f"not a call of a known tool: {call!r}")
         named: ToolChoice = {"type": "function", "function": {"name": proposed.name}}
-        session = _Session(ctx=self.context_for(messages, context), mode=mode, tool_choice=named)
+        session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=named)
         return self._drive(self._check_flow(session, proposed, verify=verify))
 
     def _check_flow(self, s: _Session, proposed: ProposedCall, *, verify: bool = True) -> Flow:
@@ -1075,7 +1088,7 @@ class Router:
         # Without an explicit context, a live handle resumes in the context of the decision that raised it (never
         # the router default, which may belong to someone else).
         base = context if context is not None else live.session.ctx if live is not None else self.context
-        ctx = base.with_messages(messages)
+        ctx = self._checked(base.with_messages(messages))
         if selection is None and reply is not None:
             selection = parse_short_reply(reply, handle.state.get("options", []))
         self._log_card(handle, selection)

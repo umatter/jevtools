@@ -226,7 +226,9 @@ count toward the tier.
 
 Every key is optional. They can live inline (`function["x-jev"]` or on a property), in MCP `_meta["x-jev"]`, in a
 sidecar file (`jevtools.json`/`.yaml`), or in `jt.hints(...)`, so third-party schemas stay untouched. Unknown keys
-are an error. Adapters call `jt.strip_xjev(tool)` before a schema reaches any LLM provider.
+are an error. So is a `source` that the request's context does not register: `decide` raises `CatalogError` with the
+tool, the slot and the closest registered name. Adapters call `jt.strip_xjev(tool)` before a schema reaches any LLM
+provider.
 
 ```python
 catalog = jt.Catalog.from_openai(

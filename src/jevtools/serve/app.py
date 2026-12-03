@@ -19,7 +19,8 @@ GET  /healthz
 - **Graceful degradation**: with ``fallback_llm`` configured, a request jevtools cannot serve — a bad tool schema,
   Jev failure (P0), or a decision the policy would escalate while no escalator is configured (``UNSUPPORTED``, a
   diffuse tool or slot) — is forwarded unchanged to it with ``x-jev`` stripped; the answer is marked
-  ``x_jev.outcome = "fallback"``.
+  ``x_jev.outcome = "fallback"``. A tool that reads a source nobody registered is never forwarded: it is a 400
+  ``jevtools_bad_tool`` with or without a fallback (the LLM cannot honour the source it names).
 - **Error mapping** without a fallback (§7.2.4, :func:`jevtools.adapters.openai.error_response`): bad tool 400
   ``jevtools_bad_tool``; messages that do not parse 400 ``invalid_messages``; an unsupported ``tool_choice`` 400
   ``jevtools_bad_tool_choice``; a non-object ``jevtools.context`` 400 ``jevtools_bad_context``; Jev 400/422 → 502
@@ -69,6 +70,7 @@ from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import parse_messages
 from jevtools.decision import Decision
+from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
@@ -326,6 +328,10 @@ async def chat_completions(request: Request) -> Response:
             parallel_tool_calls=bool(body.get("parallel_tool_calls")), store=state.store,
             pending_id=extras.get("pending_id"),
         )  # fmt: skip
+    except CatalogError as exc:
+        # A source a tool reads is not registered (Router.check_sources). Never forwarded: the fallback LLM cannot
+        # honour the declared source, and its tool call would come back unchecked where jevtools made none.
+        return _error_json(error_response(exc))
     except Exception as exc:  # noqa: BLE001 - mapped to an OpenAI error (or forwarded)
         return await _degrade(state, body, error_response(exc), reason="error", stream=stream)
     finally:

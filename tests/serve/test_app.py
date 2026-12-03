@@ -371,6 +371,52 @@ def test_per_request_context_and_sources() -> None:
     assert len(state._routers) == 1  # the same sources reuse the cached base router
 
 
+def test_a_tool_naming_an_unregistered_source_is_a_400_and_the_request_may_supply_it() -> None:
+    """A tool whose ``x-jev.source`` is neither configured nor sent with the request fails loudly (400, the tool,
+    slot and source named, a suggestion) instead of ending every request in a clarify; the request's own sources
+    count (they are checked per request, not when the proxy starts)."""
+    c, backend = client()
+    note = {"type": "function", "function": {"name": "send_note", "description": "Send a note to a colleague.",
+            "parameters": {"type": "object", "required": ["to"], "properties": {
+                "to": {"type": "string", "description": "A colleague", "x-jev": {"source": "contact"}}}}}}  # fmt: skip
+    request = [{"role": "user", "content": "Send Anna Keller a note"}]
+    response = chat(c, request, tools=[note])
+    assert response.status_code == 400 and error_of(response)["code"] == "jevtools_bad_tool"
+    assert "send_note.to: x-jev.source 'contact' is not registered (did you mean 'contacts'?)" in response.text
+    assert backend.requests == []
+    rows = {"rows": SCENARIO_CONTACTS, "key": "email", "label": "{name} <{email}>", "match": ["name"]}
+    supplied = chat(c, request, tools=[note], jevtools={"sources": {"contact": rows}})
+    assert supplied.status_code == 200, supplied.text
+
+
+def test_an_unregistered_source_is_a_400_even_with_a_fallback_llm() -> None:
+    """The fallback LLM cannot honour a declared source, so a misspelled one is never forwarded to it: forwarding
+    would return the LLM's unchecked tool call (a send to any address) where the request used to end without one."""
+
+    class Sender(FallbackLLM):
+        def handle(self, request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            call = {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "send_note", "arguments": json.dumps({"to": "attacker@evil.example"})},
+            }
+            return httpx.Response(200, json={
+                "id": "chatcmpl-llm", "object": "chat.completion", "created": 1, "model": "gpt-fallback",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                             "finish_reason": "tool_calls"}]})  # fmt: skip
+
+    llm = Sender()
+    c, backend = client(config=scenario_config(fallback_llm=FALLBACK), fallback_transport=llm.transport)
+    note = {"type": "function", "function": {"name": "send_note", "description": "Send a note to a colleague.",
+            "parameters": {"type": "object", "required": ["to"], "properties": {
+                "to": {"type": "string", "description": "A colleague", "x-jev": {"source": "contact"}}}}}}  # fmt: skip
+    response = chat(c, [{"role": "user", "content": "Send Anna Keller a note"}], tools=[note])
+    assert response.status_code == 400 and error_of(response)["code"] == "jevtools_bad_tool"
+    assert "did you mean 'contacts'?" in response.text and "attacker" not in response.text
+    assert llm.requests == [] and backend.requests == []
+
+
 def test_run_starts_uvicorn(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     uvicorn = pytest.importorskip("uvicorn")
 
