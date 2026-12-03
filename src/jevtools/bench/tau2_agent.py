@@ -204,11 +204,36 @@ _YES = frozenset({"yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "confir
 _BUT = re.compile(r"\b(?:no|not|don['’]?t|wait|but|however|instead|change|cancel|actually|stop)\b|n['’]t\b")
 
 
-def approves(reply: str) -> bool:
+_STOP_TOKEN = "###stop###"
+"""τ²'s simulated customer ends the conversation with this token; it is not the word ``stop``."""
+_ID_LIKE = re.compile(r"#?[a-z0-9_.@+-]*\d[a-z0-9_.@+-]*|[a-z0-9_.+-]+@[a-z0-9.-]+|#[a-z0-9_-]+")
+
+
+def _values(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        return {s for v in value.values() for s in _values(v)}
+    if isinstance(value, (list, tuple)):
+        return {s for v in value for s in _values(v)}
+    return {str(value).lower()} if value is not None else set()
+
+
+def approves(reply: str, tool: str | None = None, arguments: dict[str, Any] | None = None) -> bool:
     """Whether the customer's reply to a held call's card approves it as shown: it opens with a yes (``Yes, please go
-    ahead.``, ``Sure, book it.``) and asks for nothing else (no ``but``, ``not``, ``instead``, ``cancel``)."""
-    words = re.findall(r"[a-z]+", reply.lower())
-    return bool(words) and words[0] in _YES and _BUT.search(reply.lower()) is None
+    ahead.``, ``Sure, book it.``) and asks for nothing else (no ``but``, ``not``, ``instead``, ``cancel``).
+
+    A word of the held tool's own name names the action shown, not a change of mind: ``Yes, please cancel order
+    #W5199551`` approves ``cancel_pending_order``. Given the held call's ``arguments``, a reply that names an id, a
+    number or an address the card did not show (``Yes, cancel HATXYZ``) approves nothing."""
+    text = reply.lower().replace(_STOP_TOKEN, " ")
+    words = re.findall(r"[a-z]+", text)
+    own = set(tool.lower().split("_")) if tool else set()
+    if not (words and words[0] in _YES and all(m.group() in own for m in _BUT.finditer(text))):
+        return False
+    if arguments is None:
+        return True
+    shown = _values(arguments)
+    named = {m.group().strip(".-") for m in _ID_LIKE.finditer(text)} - {""}
+    return all(n in shown or n.lstrip("#") in {s.lstrip("#") for s in shown} for n in named)
 
 
 BLOCKED = (
@@ -285,7 +310,7 @@ def guard_agent_class() -> Any:
                 state.messages.append(message)
             if self.held is not None and isinstance(message, UserMessage):
                 held, self.held, self.pending = self.held, None, None
-                if approves(str(message.content)):
+                if approves(str(message.content), tool=held.name, arguments=dict(held.arguments)):
                     out = AssistantMessage(role="assistant", content=None, tool_calls=[
                         ToolCall(id=held.id, name=held.name, arguments=dict(held.arguments))])  # fmt: skip
                     state.messages.append(out)

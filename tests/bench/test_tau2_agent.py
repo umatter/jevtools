@@ -174,6 +174,49 @@ def test_approves(reply: str, approved: bool) -> None:
     assert tau2_agent.approves(reply) is approved
 
 
+CANCEL_ARGS = {"reservation_id": "ZFA04Y"}
+
+
+@pytest.mark.parametrize(("reply", "tool", "arguments", "approved"), [
+    ("Yes, please cancel reservation ZFA04Y.", "cancel_reservation", CANCEL_ARGS, True),
+    ("Yes, please cancel order #W5199551.", "cancel_pending_order", {"order_id": "#W5199551", "reason": "x"}, True),
+    ("Yes, cancel the reservation. ###STOP###", "cancel_reservation", CANCEL_ARGS, True),
+    ("Yes, cancel HATXYZ1 please.", "cancel_reservation", CANCEL_ARGS, False),  # another id than the card's
+    ("Yes, change it to bob@x.com", "change_user_email", {"email": "alice@x.com"}, False),
+    ("Yes, please change the address as shown.", "modify_user_address", None, False),  # 'change' is not its own
+    ("Yes, but cancel the other order instead.", "cancel_pending_order", None, False),
+    ("Yes, cancel it.", "book_reservation", None, False),  # 'cancel' is not the held action
+    ("Actually, cancel it.", "cancel_pending_order", None, False),
+    ("Yes. ###STOP###", None, None, True),  # τ²'s end-of-conversation token is not the word 'stop'
+    ("Yes, stop the order.", None, None, False),
+    ("Yes, book it for $696.", "book_reservation", {"payment_methods": [{"amount": 696}]}, True),
+    ("Yes, book it for $969.", "book_reservation", {"payment_methods": [{"amount": 696}]}, False),
+])  # fmt: skip
+def test_approves_the_held_action_by_its_own_words_and_only_with_the_card_s_values(
+    reply: str, tool: str | None, arguments: dict[str, Any] | None, approved: bool
+) -> None:
+    """ "Yes, please cancel order #W5199551" approved nothing: every cancel_* call is critical, so it is held, and the
+    approval check read its own verb as a change of mind (τ² rerun 2026-12-03, airline: 1 of 22 held replies). The
+    exemption alone let "Yes, cancel HATXYZ" approve a card for ZFA04Y, so an id the card did not show refuses."""
+    assert tau2_agent.approves(reply, tool=tool, arguments=arguments) is approved
+
+
+CANCEL = _fn("cancel_reservation", "Cancel the whole reservation.", {"reservation_id": {"type": "string"}})
+
+
+def test_a_held_cancel_runs_when_the_customer_says_cancel(guard_agent: Any) -> None:
+    agent = _agent(guard_agent, verify=False)
+    agent = type(agent)([Tool(t) for t in [*TOOLS, CANCEL]], "policy", backend=ScriptedBackend({}), llm="stand-in",
+                        verify=False)  # fmt: skip
+    cancel = ToolCall("x1", "cancel_reservation", CANCEL_ARGS)
+    PROPOSALS.append(AssistantMessage(tool_calls=[cancel]))
+    state = State(messages=[UserMessage(content="Please cancel my reservation ZFA04Y, I am mia_li_3668.")])
+    card, _ = agent.generate_next_message(state.messages.pop(), state)
+    assert card.content and not card.tool_calls and agent.checks[-1]["rule"].startswith("C2")
+    other, _ = agent.generate_next_message(UserMessage(content="Yes, cancel HATXYZ1 instead of that."), state)
+    assert not (other.tool_calls and other.tool_calls[0].name == "cancel_reservation")
+
+
 def test_a_declined_card_goes_back_to_the_llm(guard_agent: Any) -> None:
     agent = _agent(guard_agent, verify=False)
     booking = ToolCall("b1", "book_reservation", {
