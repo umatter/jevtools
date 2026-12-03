@@ -41,14 +41,13 @@ from jevtools.candidates import (
 )
 from jevtools.canonical import canonical_str
 from jevtools.context import Context, Mode, build_state, is_loop
-from jevtools.kinds.base import ResolveContext, get_resolver, resolve_default
+from jevtools.kinds.base import ResolveContext, get_resolver, resolve_default, secret_user_fields
 from jevtools.policy import Policy, Tier
 from jevtools.prompts import Binding, render_call
 from jevtools.qid import TOOL_QID
 from jevtools.sources.retrieval import BM25
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.constraints import ConstraintContext
-from jevtools.spec.infer import SECRET_NAMES
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.validate import Limits, preflight
 
@@ -635,20 +634,6 @@ class _Builder:
         if self.loop or is_loop(self.rc.ctx, self.rc.mode):
             questions.append(done_after_question(tool))
         return questions
-
-
-def secret_user_fields(catalog: Catalog | None, ctx: Context) -> frozenset[str]:
-    """Profile fields never sent to Jev (§3.5.1, §14 "secrets are never sent"), shareable or not: every top-level
-    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, and every field whose name is a
-    secret name (``password``, ``token``, ``api_key``…, the §3.3.1 row-1 names)."""
-    fields = {key for key in ctx.user if key.lower() in SECRET_NAMES}
-    for tool in catalog or ():
-        for top in tool.slots:
-            for slot in top.walk():
-                head, _, rest = (slot.default_from or "").partition(".")
-                if slot.kind == "secret" and head == "user" and rest:
-                    fields.add(rest.split(".", 1)[0])
-    return frozenset(fields)
 
 
 def sibling_source(tool: ToolSpec, slot: SlotSpec) -> tuple[str, str] | None:

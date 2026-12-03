@@ -237,7 +237,7 @@ class TemporalResolver(ChoiceResolver):
             return []
         if mode != "factorized":
             return super().questions(tool, slot, pool, rc)
-        default = resolve_default(tool, slot, rc.ctx)
+        default = resolve_default(tool, slot, rc.ctx, rc.catalog)
         out: list[BallotQuestion] = []
         for part, noun in (("date", "the date"), ("time", "the time of day")):
             part_slot = slot.model_copy(update={"noun": f"{noun} of {slot.noun}", "ask": None})
@@ -326,7 +326,7 @@ class TemporalResolver(ChoiceResolver):
     ) -> None:
         """A slot default applies only when *both* parts are not stated (joint ``NOT_STATED`` mass); a date stated
         without a time (or the reverse) is incomplete, never combined with a piece of the default (⊥missing)."""
-        default = resolve_default(tool, slot, rc.ctx)
+        default = resolve_default(tool, slot, rc.ctx, rc.catalog)
         if default is None or default.omit:
             return
         (rd, dq), (rt, tq) = date_part, time_part
@@ -397,7 +397,9 @@ class TemporalResolver(ChoiceResolver):
         minimum = tool.slot(slot.range["min"])
         question = rc.question(slot_qid(tool.id, minimum.qpath))
         if question is None:
-            return unasked_result(slot, resolve_default(tool, slot, rc.ctx)).with_(normalizer=self.normalizer)
+            return unasked_result(slot, resolve_default(tool, slot, rc.ctx, rc.catalog)).with_(
+                normalizer=self.normalizer
+            )
         result = decode_choice(minimum, question, answers.get(question.qid), out_of_pool=rc.policy.shapes.out_of_pool)
         return _component(result, "max", rc.policy.shapes.out_of_pool).with_(path=slot.path, normalizer=self.normalizer)
 

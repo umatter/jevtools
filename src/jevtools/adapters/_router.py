@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from jevtools.canonical import jsonable, sha256_of
-from jevtools.context import SETTING_FIELDS, Context
+from jevtools.context import HOST_FIELDS, OVERRIDE_FIELDS, Context
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog, to_raw
 from jevtools.spec.ingest import RawTool
@@ -26,8 +26,21 @@ _LOCK = threading.Lock()
 MAX_DERIVED = 64
 """Derived routers kept per base router (oldest dropped first)."""
 
-CONTEXT_FIELDS = (*SETTING_FIELDS, "observations")
-"""Context fields a request may override (``extra_body.jevtools.context``, ``configurable.jev_context``…)."""
+CONTEXT_FIELDS = OVERRIDE_FIELDS
+"""Context fields a request may override (``extra_body.jevtools.context``, ``configurable.jev_context``…); a host
+may allow fewer (:func:`merge_context` ``allowed``). ``shareable`` only ever narrows."""
+
+
+class ContextOverrideError(ValueError):
+    """A context override names fields its host does not let a request set (``jevtools serve``:
+    ``request_overrides``). ``fields`` are the refused names, ``allowed`` what the host allows."""
+
+    def __init__(self, fields: Sequence[str], allowed: Sequence[str]) -> None:
+        self.fields = tuple(fields)
+        self.allowed = tuple(allowed)
+        super().__init__(f"context field(s) {list(self.fields)} may not be set by a request here; allowed: "
+                         f"{', '.join(self.allowed) or 'none'}")  # fmt: skip
+
 
 OUTPUT_TOOL_XJEV: dict[str, Any] = {"risk": "read"}
 """Tool-level ``x-jev`` of output tools (Pydantic AI ``final_result``, a LangChain ``with_structured_output``
@@ -101,31 +114,69 @@ def derive_router(router: Router, catalog: Catalog) -> Router:
     )
 
 
-def merge_context(base: Context | None, override: Context | Mapping[str, Any] | None) -> Context | None:
-    """``override`` applied over ``base``: a :class:`Context` replaces it; a mapping updates the fields in
-    :data:`CONTEXT_FIELDS` (validated through ``Context``). Messages and sources always stay the base's (the
-    conversation comes from the request; sources are registered in host code)."""
+def merge_context(
+    base: Context | None,
+    override: Context | Mapping[str, Any] | None,
+    *,
+    allowed: Collection[str] | None = None,
+) -> Context | None:
+    """``override`` applied over ``base``: a :class:`Context` (host code) replaces it; a mapping (a request) updates
+    the fields in :data:`CONTEXT_FIELDS` (validated through ``Context``), only those in ``allowed`` when it is given
+    (others raise :class:`ContextOverrideError`). Messages, sources and ``trusted_tools`` always stay the base's (the
+    conversation comes from the request; sources and trust are host configuration,
+    :data:`~jevtools.context.HOST_FIELDS`).
+
+    A mapping only *narrows* ``shareable`` (:func:`narrow_shareable`): ``None`` keeps the base's, a list keeps the
+    fields the base already shares, so no request can send a profile field the host withheld. Secret fields stay out
+    of the Jev state whatever ``shareable`` says (:func:`~jevtools.plan.secret_user_fields`).
+    """
     if override is None:
         return base
     if isinstance(override, Context):
         return override
     if not isinstance(override, Mapping):
         raise TypeError(f"a context override must be an object, not {type(override).__name__}")
-    fields = {k: v for k, v in override.items() if k in CONTEXT_FIELDS}
+    names = CONTEXT_FIELDS if allowed is None else tuple(f for f in CONTEXT_FIELDS if f in allowed)
     unknown = sorted(set(override) - set(CONTEXT_FIELDS))
     if unknown:
-        raise ValueError(f"unsupported context field(s) {unknown}; allowed: {', '.join(CONTEXT_FIELDS)}")
-    parsed = Context.model_validate(fields)
-    update = {k: getattr(parsed, k) for k in fields}
-    return (base or Context()).model_copy(update=update)
+        host = [f for f in unknown if f in HOST_FIELDS]
+        note = f"; {', '.join(host)} {'is' if len(host) == 1 else 'are'} set by the host, never by a request"
+        raise ValueError(f"unsupported context field(s) {unknown}{note if host else ''}; allowed: "
+                         f"{', '.join(names) or 'none'}")  # fmt: skip
+    refused = [f for f in CONTEXT_FIELDS if f in override and f not in names]
+    if refused:
+        raise ContextOverrideError(refused, names)
+    parsed = Context.model_validate(dict(override))
+    update = {k: getattr(parsed, k) for k in override}
+    base = base or Context()
+    if "shareable" in update:
+        update["shareable"] = narrow_shareable(base.shareable, update["shareable"])
+    merged = base.model_copy(update=update)
+    if "now" in update or "tz" in update:
+        try:  # a ``now`` that does not convert to the zone (year 9999 at -23:59 into Europe/Zurich) fails here
+            merged.current_time()
+        except (OverflowError, ValueError, KeyError) as exc:
+            raise ValueError(f"now {merged.now} does not convert to tz {merged.timezone_name!r}: {exc}") from None
+    return merged
+
+
+def narrow_shareable(base: Sequence[str] | None, requested: Sequence[str] | None) -> tuple[str, ...] | None:
+    """The ``shareable`` an override leaves: ``base`` when it asks for nothing (``None`` means "no change", not
+    "every field"), else the requested fields that ``base`` shares (``base`` ``None`` shares every field but
+    secrets), in the request's order without duplicates."""
+    if requested is None:
+        return tuple(base) if base is not None else None
+    return tuple(f for f in dict.fromkeys(requested) if base is None or f in base)
 
 
 __all__ = [
     "CONTEXT_FIELDS",
     "MAX_DERIVED",
     "OUTPUT_TOOL_XJEV",
+    "ContextOverrideError",
     "as_output_tool",
     "derive_router",
     "merge_context",
+    "narrow_shareable",
     "router_for",
 ]

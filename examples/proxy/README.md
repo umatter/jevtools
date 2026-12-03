@@ -86,7 +86,18 @@ message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idemp
 - **Tool results.** Append a normal `{"role": "tool", "tool_call_id": ..., "content": ...}` message. The proxy
   treats it as an observation, so the next completion can take the next step or stop with `x_jev.outcome = "done"`.
 - **Per-request context.** Use `extra_body={"jevtools": {...}}` for per-request settings:
-  - `context` overrides `now`, `tz`, `locale` or `user`;
+  - `context` overrides `now`, `tz`, `locale` or `user`, and may narrow `shareable` (never widen it: `null` keeps
+    the configured list, and fields outside it stay withheld). These are the fields the default
+    `request_overrides` in `jevtools.toml` allows; `include_system` and `observations` need the operator to list
+    them. Such a field left out of `request_overrides` is a 400 that names it (`jevtools_context_not_allowed`). An
+    unknown field (a typo such as `timezone`), a `tz` that is no time zone, a `now` that does not convert to it, and
+    `trusted_tools` or `sources` inside `context` are a 400 `jevtools_bad_context`: trust and registries are the
+    operator's configuration;
+  - a tool in the request may bind a `[context].user` field through `x-jev.default_from: "user.<field>"` only if
+    Jev sees that field (it is shareable and not a secret) or the operator lists it in `request_user_fields`;
+    otherwise the request is a 400 `jevtools_bad_tool` naming the field, because the call (and with it the value)
+    comes back to the client. A listed field is bound into the call but never shown to Jev. A request that sends
+    its own `user` reads only that;
   - `sources` sends rows for this request only, for example `{"contacts": [...]}`;
   - `conversation_id` and `pending_id` identify the conversation and a pending card.
 

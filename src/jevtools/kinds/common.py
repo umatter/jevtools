@@ -286,7 +286,7 @@ class ChoiceResolver(ABC):
 
     def questions(self, tool: ToolSpec, slot: SlotSpec, pool: Pool, rc: ResolveContext) -> list[BallotQuestion]:
         """The slot Choice, or the coverage probe when the pool is empty and the slot has a default."""
-        default = resolve_default(tool, slot, rc.ctx)
+        default = resolve_default(tool, slot, rc.ctx, rc.catalog)
         if pool.candidates:
             return [slot_question(tool, slot, pool.candidates, default)]
         if default is not None and not default.omit:
@@ -301,7 +301,7 @@ class ChoiceResolver(ABC):
         question = next((q for q in questions if q.family in ("slot", "probe")), None)
         normalizer = self.normalizer_for(slot)
         if question is None:
-            return unasked_result(slot, resolve_default(tool, slot, rc.ctx)).with_(normalizer=normalizer)
+            return unasked_result(slot, resolve_default(tool, slot, rc.ctx, rc.catalog)).with_(normalizer=normalizer)
         attrs = {c.label: c.attrs for c in pool.candidates}
         result = decode_choice(
             slot, question, answers.get(question.qid), out_of_pool=rc.policy.shapes.out_of_pool, attrs=attrs

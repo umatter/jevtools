@@ -6,6 +6,11 @@
 
 model_name = "jevtools"          # what clients send as `model` (GET /v1/models lists it)
 pending_ttl_s = 900              # CONFIRM/CLARIFY cards stay resumable for 15 minutes
+# request_overrides = ["now", "tz", "locale", "user", "shareable"]
+#                                # the default: [context] fields a request's extra_body may set (others are a 400;
+#                                # include_system and observations are opt-in). `shareable` only ever narrows.
+# request_user_fields = []       # the default: request tools bind (default_from: user.<field>) only the profile
+#                                # fields Jev sees; list others here (e.g. "home_city" with shareable = ["name"])
 
 [backend]
 type = "auto"                    # TYPESAFE_API_KEY → TypeSafe; else OPENROUTER_API_KEY → OpenRouter Decisions
@@ -13,7 +18,9 @@ allow_offline = false            # no key: fail at startup. To try the plumbing 
                                  # JEVTOOLS_BACKEND=simulator: the LexicalSimulator, a test double that is NOT Jev.
                                  # Its non-read calls come back as confirm cards unless `--dev` (dev = true).
 
-[context]                        # defaults of every request; a request may override them via extra_body
+[context]                        # defaults of every request; a request may override those in request_overrides
+                                 # via extra_body. Add `shareable = ["name"]` to keep other profile fields from Jev
+                                 # (and from request tools, unless request_user_fields lists them).
 tz = "Europe/Zurich"
 locale = "en-CH"
 user = {name = "Sam Muster", home_city = "Zurich"}

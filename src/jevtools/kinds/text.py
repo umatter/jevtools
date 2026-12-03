@@ -44,7 +44,14 @@ from jevtools.extract.base import Mention, Mentions
 from jevtools.extract.catalogs import template_pack
 from jevtools.extract.text import perspective_variant
 from jevtools.extract.tokens import words
-from jevtools.kinds.base import Alternative, ResolveContext, SlotResult, ValueEntry, register_resolver
+from jevtools.kinds.base import (
+    Alternative,
+    ResolveContext,
+    SlotResult,
+    ValueEntry,
+    register_resolver,
+    secret_user_fields,
+)
 from jevtools.kinds.common import finalize_pool, mention_prov
 from jevtools.kinds.normalize import normalize_query, normalize_text, normalize_title
 from jevtools.prompts import join_and
@@ -191,8 +198,6 @@ def _request_inputs(inputs: TemplateInputs, tool: ToolSpec, rc: ResolveContext, 
 def _profile_inputs(inputs: TemplateInputs, rc: ResolveContext) -> None:
     """``{user.<field>}`` from the shareable profile, plus ``{user.first_name}`` derived from ``name``. Secret fields
     are left out, as in the state (§14: secrets are never sent), because template text becomes accept-Noul text."""
-    from jevtools.plan import secret_user_fields  # local: plan imports the resolvers
-
     profile = rc.ctx.user_state(exclude=secret_user_fields(rc.catalog, rc.ctx))
     for key, value in profile.items():
         if isinstance(value, str) and value:

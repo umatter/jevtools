@@ -172,6 +172,10 @@ def _last_tool_return(messages: Sequence[ModelMessage], *, latest_only: bool) ->
 class JevModel(Model):
     """A pydantic-ai ``Model`` whose tool calls are elected by Jev through a :class:`~jevtools.router.Router`.
 
+    ``context`` is a :class:`~jevtools.context.Context` (replaces the router's) or a mapping of fields laid over the
+    router's context (:func:`~jevtools.adapters._router.merge_context`); a mapping only narrows ``shareable``
+    (``None`` keeps the router's list), so pass a ``Context`` to share more.
+
     ``text_model`` (another pydantic-ai ``Model``) answers abstain handoffs; it sees the request without function
     tools, so it can only answer with text (or an output tool). Without it, a finished loop (``done``, or ``NO_TOOL``
     right after a tool result) answers with the last tool result as its receipt, and other abstains with

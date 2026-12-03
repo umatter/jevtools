@@ -40,7 +40,7 @@ class FlagResolver:
         return finalize_pool(tool, slot, rc, members, self.kind, closed=True, order=False)
 
     def questions(self, tool: ToolSpec, slot: SlotSpec, pool: Pool, rc: ResolveContext) -> list[BallotQuestion]:
-        default = resolve_default(tool, slot, rc.ctx)
+        default = resolve_default(tool, slot, rc.ctx, rc.catalog)
         ask = templates.slot_instructions(tool.intent, templates.slot_ask(slot.noun, slot.ask, kind="flag"))
         common = {"tool": tool.name, "path": slot.path, "kind": slot.kind, "stakes": slot.stakes}
         if default is not None and not default.omit:

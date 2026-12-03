@@ -152,7 +152,7 @@ def hierarchy_stage(
     )
     if not pool.candidates:
         return pool, []
-    default = resolve_default(tool, slot, rc.ctx)
+    default = resolve_default(tool, slot, rc.ctx, rc.catalog)
     question = slot_question(tool, slot, pool.candidates, default, meta={"widen": HIERARCHY, "groups": groups})
     return pool, [question]
 

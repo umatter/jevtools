@@ -9,8 +9,15 @@ GET  /healthz
 
 - **Per-request context**: ``extra_body={"jevtools": {"context": {...}, "sources": {"contacts": [...rows]},
   "conversation_id": "…", "pending_id": "…"}}`` (the OpenAI SDK merges ``extra_body`` into the JSON body).
-  ``context`` overrides ``now``/``tz``/``locale``/``user``/``shareable``/``include_system``; ``sources`` adds
-  registries for this request (rows of a configured source reuse its settings).
+  ``context`` overrides the fields the operator's ``request_overrides`` lists (default ``now``/``tz``/``locale``/
+  ``user``/``shareable``; ``include_system`` and ``observations`` on request). A known override field the list
+  leaves out is a 400 ``jevtools_context_not_allowed``; an unknown field, a host field (``trusted_tools``,
+  ``sources``, ``messages``, ``entities``, ``clock``), a ``tz`` that is no time zone or a ``now`` that does not
+  convert to it is a 400 ``jevtools_bad_context``. ``shareable`` only narrows the configured list (``null`` keeps
+  it), so a request never sends a profile field the operator withheld. A request's tools bind
+  (``default_from: user.<field>``) only the ``[context].user`` fields Jev sees or ``request_user_fields`` lists
+  (else a 400 ``jevtools_bad_tool``), and Jev is never shown a withheld one. ``sources`` adds registries for this
+  request (rows of a configured source reuse its settings).
 - **Pending CONFIRM/CLARIFY** live server-side in a :class:`~jevtools.adapters.pending.PendingStore` (in memory by
   default, TTL 15 min), keyed by ``x_jev.pending_id`` and by the prefix hash of the conversation up to the prompt.
   The next request resumes it (a click — ``yes``, an option number or text — costs no Jev call; free text runs a
@@ -25,7 +32,8 @@ GET  /healthz
   compile, messages that do not parse, a bad ``tool_choice``).
 - **Error mapping** without a fallback (§7.2.4, :func:`jevtools.adapters.openai.error_response`): bad tool 400
   ``jevtools_bad_tool``; messages that do not parse 400 ``invalid_messages``; an unsupported ``tool_choice`` 400
-  ``jevtools_bad_tool_choice``; a non-object ``jevtools.context`` 400 ``jevtools_bad_context``; Jev 400/422 → 502
+  ``jevtools_bad_tool_choice``; a non-object or invalid ``jevtools.context`` 400 ``jevtools_bad_context``; a known
+  context field outside ``request_overrides`` 400 ``jevtools_context_not_allowed``; Jev 400/422 → 502
   ``jev_invalid_request``; 401/403 → 502 ``jev_auth`` (never the key); 429 → 429 with ``Retry-After``; a Jev
   answer that does not decode → 502 ``jev_protocol_error``; 5xx/timeout → 503 ``jev_unavailable``. A tool call is
   never produced on an error path.
@@ -44,7 +52,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
@@ -56,7 +64,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from jevtools._version import SPEC_VERSION, __version__
-from jevtools.adapters._router import merge_context, router_for
+from jevtools.adapters._router import ContextOverrideError, merge_context, router_for
 from jevtools.adapters.openai import (
     ErrorResponse,
     api_error,
@@ -74,6 +82,7 @@ from jevtools.context import parse_messages
 from jevtools.decision import Decision
 from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
+from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
 from jevtools.router import Router
@@ -328,9 +337,16 @@ async def chat_completions(request: Request) -> Response:
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
         return await _degrade(state, body, err, reason="bad_tool", stream=stream)
     try:
-        ctx = merge_context(router.context, extras.get("context"))
+        ctx = merge_context(router.context, extras.get("context"), allowed=state.config.request_overrides)
+    except ContextOverrideError as exc:
+        return _error_json(api_error(400, "invalid_request_error", "jevtools_context_not_allowed",
+                                     f"{exc} (jevtools.toml request_overrides)"))  # fmt: skip
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
+    withheld = _withheld_profile_reads(router, extras.get("context"), state.config.request_user_fields)
+    if withheld is not None:
+        # Never forwarded either: the message is the request's fault, and a fallback would hide it.
+        return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_tool", withheld))
     try:
         router.catalog.check_sources((ctx or router.context).sources)
     except CatalogError as exc:
@@ -410,6 +426,36 @@ def _unregistered_raw_sources(tools: Any, registered: Mapping[str, Any]) -> str 
         return None
     parts = [f"{tool}: x-jev.{unregistered_note(name, names)}" for tool, name in missing]
     return "; ".join(parts) + f"; registered sources: {', '.join(repr(n) for n in names) or 'none'}"
+
+
+def _withheld_profile_reads(router: Router, override: Any, readable: Collection[str]) -> str | None:
+    """The ``jevtools_bad_tool`` message for ``[context].user`` fields the request's tools bind through
+    ``default_from: user.<field>`` although the operator withholds them: neither in the Jev state (shareable, not
+    secret) nor in ``request_user_fields``. The call comes back to the client, so binding such a field would hand
+    it the operator's profile. ``None`` when every read is allowed, and always for a request that sends its own
+    ``user`` (its tools then read only that)."""
+    if isinstance(override, Mapping) and "user" in override:
+        return None
+    base = router.context
+    allowed = set(base.user_state(exclude=secret_user_fields(router.catalog, base))) | set(readable)
+    refused: dict[str, list[str]] = {}
+    for tool in router.catalog:
+        if "user" in tool.slot_names:  # ``user.<attr>`` names a sibling slot there (resolve_default)
+            continue
+        for top in tool.slots:
+            for slot in top.walk():
+                head, _, rest = (slot.default_from or "").partition(".")
+                if head != "user":
+                    continue
+                field = rest.split(".", 1)[0]
+                if field and field in base.user and field not in allowed:
+                    refused.setdefault(tool.name, []).append(field)
+                elif not field and any(k not in allowed for k in base.user):
+                    refused.setdefault(tool.name, []).append("user")  # the whole profile
+    if not refused:
+        return None
+    parts = [f"{name}: default_from reads profile field(s) {sorted(set(fields))}" for name, fields in refused.items()]
+    return f"{'; '.join(parts)}, which the operator withholds from requests (jevtools.toml request_user_fields)"
 
 
 def _bad_input(router: Router, body: Mapping[str, Any]) -> ErrorResponse | None:

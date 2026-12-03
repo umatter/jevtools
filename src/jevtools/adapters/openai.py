@@ -171,7 +171,8 @@ def complete(
     ``router`` is the host's router (``tools`` may name a subset or add tools, see
     :func:`~jevtools.adapters._router.router_for`); without one, a router is built from ``tools``, ``backend``
     (default :func:`jevtools.backends.auto`), ``context`` and ``router_kw`` (``policy``, ``filler``…). ``context``
-    may be a mapping of fields (``now``, ``tz``, ``user``…) laid over the router's context. Pending prompts are
+    may be a mapping of fields (``now``, ``tz``, ``user``…) laid over the router's context; a mapping only narrows
+    ``shareable`` (``None`` keeps the router's list, a ``Context`` replaces it). Pending prompts are
     kept in ``store`` (default: one in-memory store per router) and matched by ``pending_id``, ``x_jev.pending_id``
     or the prefix hash.
     """
@@ -362,7 +363,7 @@ def wrap(
     Async clients are detected from ``chat.completions.create`` being a coroutine function once its decorators are
     unwrapped (the SDK's ``AsyncCompletions.create`` sits under a sync ``functools.wraps`` wrapper), or from the
     completions resource's class name starting with ``Async`` (``is_async`` overrides). Per-request context:
-    ``extra_body={"jevtools": {"context": {...}, "pending_id": "…"}}``.
+    ``extra_body={"jevtools": {"context": {...}, "pending_id": "…"}}`` (a mapping: it only narrows ``shareable``).
     ``stream=True`` yields two chunks (the whole message, then the finish reason).
     """
     completions = client.chat.completions

@@ -123,7 +123,7 @@ class QuantityResolver(ChoiceResolver):
         """Menu values for the clarify of this slot (§4.2.4): its grid, only when the slot is required, has no
         default and nothing was stated (no pool candidate, none blocked by the allow-list); else ``[]`` and the
         clarify stays an open question. The values go to the menu, never into the pool."""
-        if not slot.required or resolve_default(tool, slot, rc.ctx) is not None:
+        if not slot.required or resolve_default(tool, slot, rc.ctx, rc.catalog) is not None:
             return []
         if pool is not None and (pool.candidates or pool.blocked):
             return []

@@ -408,7 +408,7 @@ class ListResolver:
                 out.append(self._count_question(tool, slot, min(len(pool.candidates), rc.policy.pools.count_max)))
         if out:
             return out
-        default = resolve_default(tool, slot, rc.ctx)
+        default = resolve_default(tool, slot, rc.ctx, rc.catalog)
         return [probe_question(tool, slot, default)] if default is not None and not default.omit else []
 
     def _item_question(self, tool: ToolSpec, slot: SlotSpec, candidate: Candidate, i: int) -> BallotQuestion:
@@ -494,7 +494,9 @@ class ListResolver:
     ) -> SlotResult:
         questions = rc.slot_questions(tool, slot) or self.questions(tool, slot, pool, rc)
         if not questions:
-            return unasked_result(slot, resolve_default(tool, slot, rc.ctx)).with_(normalizer=self.normalizer)
+            return unasked_result(slot, resolve_default(tool, slot, rc.ctx, rc.catalog)).with_(
+                normalizer=self.normalizer
+            )
         if questions[0].family == "probe":
             return decode_choice(
                 slot, questions[0], answers.get(questions[0].qid), out_of_pool=rc.policy.shapes.out_of_pool

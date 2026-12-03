@@ -41,7 +41,7 @@ def leaf_viability(tool: ToolSpec, slot: SlotSpec, pool: Pool, rc: ResolveContex
         return nested.split(":", 1)[0]
     if pool.evidence_backed or pool.closed or not slot.required:
         return "ok"
-    if resolve_default(tool, slot, rc.ctx) is not None:
+    if resolve_default(tool, slot, rc.ctx, rc.catalog) is not None:
         return "ok"
     return "channel_blocked" if pool.channel_blocked else "empty"
 

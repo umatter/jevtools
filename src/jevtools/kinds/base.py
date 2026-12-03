@@ -32,7 +32,7 @@ Additive extensions (kinds agent; the original contract is unchanged):
 from __future__ import annotations
 
 import importlib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -52,6 +52,7 @@ from jevtools.candidates import (
 )
 from jevtools.context import Context, build_state
 from jevtools.policy import Policy
+from jevtools.spec.infer import SECRET_NAMES
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.validate import Limits
 from jevtools.wire import Answer, ChoiceAnswer
@@ -395,9 +396,31 @@ class DefaultInfo:
     """A ``null`` default on an optional slot: omitting the argument is equivalent."""
 
 
-def resolve_default(tool: ToolSpec, slot: SlotSpec, ctx: Context) -> DefaultInfo | None:
+def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> frozenset[str]:
+    """Profile fields never sent to Jev (§3.5.1, §14 "secrets are never sent"), shareable or not: every top-level
+    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, and every field whose name is a
+    secret name (``password``, ``token``, ``api_key``…, the §3.3.1 row-1 names)."""
+    fields = {key for key in ctx.user if key.lower() in SECRET_NAMES}
+    for tool in catalog or ():
+        for top in tool.slots:
+            for slot in top.walk():
+                head, _, rest = (slot.default_from or "").partition(".")
+                if slot.kind == "secret" and head == "user" and rest:
+                    fields.add(rest.split(".", 1)[0])
+    return frozenset(fields)
+
+
+def resolve_default(
+    tool: ToolSpec, slot: SlotSpec, ctx: Context, catalog: Iterable[ToolSpec] | None = None
+) -> DefaultInfo | None:
     """The slot's default: ``default_from`` (a sibling slot path → late-bound; else a context path), else the schema
-    ``default``. A context path that does not resolve falls back to the schema default."""
+    ``default``. A context path that does not resolve falls back to the schema default.
+
+    A ``user.<field>`` default binds the field's value, but its display (the ``{default}`` of the ``NOT_STATED``
+    text Jev reads) shows the value only when the Jev state would carry the field: shareable and not secret
+    (:func:`secret_user_fields` over ``catalog``, ``tool`` alone when it is not given). Otherwise it names the field
+    by its gloss (``the user's home``), so a tool, including one a proxy client wrote, cannot send a withheld or
+    secret profile field to Jev."""
     if slot.default_from:
         head, _, attr = slot.default_from.partition(".")
         if head in tool.slot_names:
@@ -409,7 +432,13 @@ def resolve_default(tool: ToolSpec, slot: SlotSpec, ctx: Context) -> DefaultInfo
         except KeyError:
             value = None
         else:
-            shown = templates.default_display(display_value(value), gloss=templates.context_gloss(slot.default_from))
+            gloss = templates.context_gloss(slot.default_from)
+            if head == "user":
+                top = attr.split(".", 1)[0]
+                shared = ctx.user_state(exclude=secret_user_fields(catalog if catalog is not None else (tool,), ctx))
+                if not top or top not in shared:
+                    return DefaultInfo(display=gloss or "the user's profile", value=value, channel=Channel.REGISTRY)
+            shown = templates.default_display(display_value(value), gloss=gloss)
             return DefaultInfo(display=shown, value=value, channel=Channel.REGISTRY)
     if slot.has_default:
         if slot.default is None and not slot.required:
@@ -689,6 +718,7 @@ __all__ = [
     "probe_question",
     "register_resolver",
     "resolve_default",
+    "secret_user_fields",
     "slot_question",
     "slot_sentinels",
     "unasked_result",

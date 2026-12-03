@@ -457,7 +457,7 @@ Text inside `{}` is substituted; backticks are literal. Substitutions:
 | `{intent}` | `x-jev.intent` (inferred from the description) |
 | `{noun}` | `x-jev.noun` |
 | `{ask}` | `x-jev.ask`, or `Which option is {noun}?`. Temporal kinds append `` `now` is the current date and time.`` |
-| `{default}` | display form of the default, plus a gloss when it comes from context (`Zurich, the user's home city`) |
+| `{default}` | display form of the default, plus a gloss when it comes from context (`Zurich, the user's home city`); a `user` field that `state.user` would not carry (not shareable, or secret) shows only its gloss (`the user's home city`) |
 
 ```text
 T_TOOL        The user wrote `request`; earlier turns are in `history`. Which ONE action should the assistant take next

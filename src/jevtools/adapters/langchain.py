@@ -12,7 +12,8 @@
   the router (or resume a pending prompt, matched by the ``pending_id`` in the previous ``AIMessage``'s
   ``response_metadata["jev"]`` or by the prefix hash) and return an ``AIMessage`` with ``tool_calls`` on execute,
   else the templated prompt or handoff text, and ``response_metadata={"jev": <native decision document>}``.
-- A per-call context: ``config={"configurable": {"jev_context": Context | {field: value}}}``.
+- A per-call context: ``config={"configurable": {"jev_context": Context | {field: value}}}`` (a mapping only
+  narrows ``shareable``).
 - ``text_llm``: another chat model that answers abstain handoffs (``NO_TOOL``) with text.
 - :func:`confirm_node`: a LangGraph node mapping CONFIRM/CLARIFY to ``interrupt()`` (``langgraph`` imported lazily).
 """
@@ -159,7 +160,9 @@ class JevChatModel(BaseChatModel):
 
     router: Router
     context: Any = None
-    """A :class:`~jevtools.context.Context` or a mapping of context fields laid over the router's context."""
+    """A :class:`~jevtools.context.Context` (replaces the router's context) or a mapping of context fields laid over
+    it (:func:`~jevtools.adapters._router.merge_context`): a mapping only narrows ``shareable`` (``None`` keeps the
+    router's list), so pass a ``Context`` to share more."""
     text_llm: Any = None
     """A LangChain chat model (anything with ``invoke``/``ainvoke``) that answers abstain handoffs with text."""
     store: Any = Field(default_factory=InMemoryPendingStore)

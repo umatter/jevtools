@@ -544,7 +544,9 @@ class RefResolver(ChoiceResolver):
             tool, slot, pool, rc
         )
         if not questions:
-            return unasked_result(slot, resolve_default(tool, slot, rc.ctx)).with_(normalizer=self.normalizer)
+            return unasked_result(slot, resolve_default(tool, slot, rc.ctx, rc.catalog)).with_(
+                normalizer=self.normalizer
+            )
         items: list[tuple[Candidate, float, Any]] = []
         for question in questions:
             answer = answers.get(question.qid)

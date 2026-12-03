@@ -6,6 +6,10 @@ policy = "policy.toml"           # optional; Appendix B defaults otherwise (path
 calibrators = "policy.calibrators.json"   # optional, written by `jevtools tune`
 pending_ttl_s = 900              # CONFIRM/CLARIFY handles live 15 minutes
 dev = false                      # true: a test-double backend may execute non-read calls (never in production)
+request_overrides = ["now", "tz", "locale", "user", "shareable"]   # the default: context fields a request may set
+                                 # (also: include_system, observations); `shareable` only narrows [context]'s
+request_user_fields = []         # the default: [context].user fields a request's tools may bind (default_from) beyond
+                                 # those Jev sees (shareable, not secret); never shown to Jev
 
 [backend]                        # or: backend = "auto"
 type = "auto"                    # auto | typesafe | openrouter_systemone | openrouter_decisions | simulator
@@ -13,7 +17,8 @@ type = "auto"                    # auto | typesafe | openrouter_systemone | open
 model = "~typesafe/jev-latest"   # optional
 allow_offline = false            # auto only: fall back to the LexicalSimulator (a test double, never Jev)
 
-[context]                        # defaults of every request (a request may override them)
+[context]                        # defaults of every request (a request may override those in request_overrides)
+shareable = ["name", "home_city"]  # optional: the profile fields sent to Jev (default: all but secrets)
 tz = "Europe/Zurich"
 locale = "en-CH"
 user = {name = "Sam Muster", home_city = "Zurich"}
@@ -63,7 +68,7 @@ from jevtools._compat import load_toml
 from jevtools.backends.base import Backend
 from jevtools.backends.errors import BackendConfigError
 from jevtools.confidence import IsotonicCalibrator
-from jevtools.context import SETTING_FIELDS, Context
+from jevtools.context import HOST_FIELDS, OVERRIDE_FIELDS, SETTING_FIELDS, Context
 from jevtools.fallback import (
     API_KEY_ENV,
     DEFAULT_BASE_URL,
@@ -86,6 +91,11 @@ from jevtools.sources.specs import (
 
 CONTEXT_DEFAULTS = SETTING_FIELDS
 """Context fields ``[context]`` may set for every request."""
+
+DEFAULT_REQUEST_OVERRIDES: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable")
+"""Context fields a request's ``jevtools.context`` may set unless ``request_overrides`` says otherwise: what clients
+document sending (the clock, zone, locale and the user they act for) plus ``shareable``, which only narrows
+``[context]``'s. ``include_system`` (sends the request's system prompt to Jev) and ``observations`` are opt-in."""
 
 
 class _Model(BaseModel):
@@ -185,12 +195,34 @@ class ServeConfig(_Model):
     """Development mode. Off (the default), a backend that is an offline test double (the LexicalSimulator, a
     ScriptedBackend: :func:`~jevtools.backends.base.is_test_double`) never executes a non-read call: the call comes
     back as a confirm card (rule ``P9.<tier>.test_double``). ``dev = true`` or ``jevtools serve --dev`` lifts that."""
+    request_overrides: list[str] = Field(default_factory=lambda: list(DEFAULT_REQUEST_OVERRIDES))
+    """Context fields a request's ``jevtools.context`` may set (:data:`DEFAULT_REQUEST_OVERRIDES`; any of
+    ``now, tz, locale, user, shareable, include_system, observations``). A request naming another field is a 400
+    ``jevtools_context_not_allowed``. ``shareable`` only narrows ``[context]``'s; ``trusted_tools``, ``sources`` and
+    the other host fields can never be listed."""
+    request_user_fields: list[str] = Field(default_factory=list)
+    """``[context].user`` fields a tool from a request may bind through ``default_from: user.<field>`` (a derived or
+    secret slot, or a default) besides those Jev sees (``shareable`` and not secret). The call comes back to the
+    client, so without this list a client could read every profile field the operator withheld from Jev; a tool
+    naming another field is a 400 ``jevtools_bad_tool``. The value is still never shown to Jev. A request that sends
+    its own ``user`` reads only that."""
     _base_dir: Path | None = PrivateAttr(default=None)
 
     @field_validator("backend", mode="before")
     @classmethod
     def _backend(cls, value: Any) -> Any:
         return {"type": value} if isinstance(value, str) else value
+
+    @field_validator("request_overrides")
+    @classmethod
+    def _request_overrides(cls, value: list[str]) -> list[str]:
+        unknown = [f for f in value if f not in OVERRIDE_FIELDS]
+        if unknown:
+            host = [f for f in unknown if f in HOST_FIELDS]
+            note = f" ({', '.join(host)}: host configuration, never set by a request)" if host else ""
+            raise ValueError(f"unsupported request_overrides field(s) {unknown}{note}; allowed: "
+                             f"{', '.join(OVERRIDE_FIELDS)}")  # fmt: skip
+        return list(dict.fromkeys(value))
 
     @field_validator("context")
     @classmethod
@@ -276,6 +308,7 @@ class ServeConfig(_Model):
 
 __all__ = [
     "CONTEXT_DEFAULTS",
+    "DEFAULT_REQUEST_OVERRIDES",
     "KEY_GUESSES",
     "BackendConfig",
     "EndpointConfig",

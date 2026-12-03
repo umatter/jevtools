@@ -28,6 +28,15 @@ SETTING_FIELDS: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable", "
 """The context *settings* a host document may give (``jevtools.toml`` ``[context]``, an evaluation context file,
 a per-request override); messages, sources, observations and entities travel separately."""
 
+OVERRIDE_FIELDS: tuple[str, ...] = (*SETTING_FIELDS, "observations")
+"""The context fields a per-request override may name at all (:func:`jevtools.adapters._router.merge_context`);
+a host may allow fewer (``jevtools serve``: ``request_overrides``)."""
+
+HOST_FIELDS: tuple[str, ...] = ("messages", "sources", "trusted_tools", "entities", "clock")
+"""Context fields only host code sets, never a request override: the conversation is the request's own, sources
+are registered by the host, and ``trusted_tools`` grants trust (a request naming a tool trusted would move its
+output from the ``tool_output`` channel into ``registry``, §3.4.2)."""
+
 Message = Mapping[str, Any]
 """An OpenAI-style chat message: ``{"role", "content", "tool_calls"?, "tool_call_id"?, "name"?}``."""
 
@@ -194,7 +203,12 @@ def _zone_name(zone: tzinfo, dt: datetime) -> str:
         return key
     if zone is timezone.utc:
         return "UTC"
-    return dt.tzname() or "UTC"
+    name = dt.tzname() or "UTC"
+    try:
+        zone_of(name)
+    except (KeyError, ValueError):  # an abbreviation or a bare "+02:00" (pydantic's TzInfo): name the offset
+        return _offset(dt)
+    return name
 
 
 class Context(BaseModel):
@@ -229,6 +243,16 @@ class Context(BaseModel):
     entities: Any = None
     include_system: bool = False
     clock: Clock | None = None
+
+    @field_validator("tz")
+    @classmethod
+    def _check_tz(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                zone_of(value)
+            except (KeyError, ValueError):  # ZoneInfoNotFoundError is a KeyError; a malformed key a ValueError
+                raise ValueError(f"tz {value!r} is not an IANA time zone or UTC±HH:MM") from None
+        return value
 
     @field_validator("messages", mode="before")
     @classmethod
@@ -512,6 +536,8 @@ def build_state(ctx: Context, mode: str = "turn", *, secret_fields: Collection[s
 
 
 __all__ = [
+    "HOST_FIELDS",
+    "OVERRIDE_FIELDS",
     "SETTING_FIELDS",
     "Clock",
     "Context",

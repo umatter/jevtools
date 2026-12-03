@@ -137,10 +137,11 @@ src/jevtools/
     pydantic_ai.py       JevModel (§7.2.5)
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4)
-    _router.py           per-request router derivation and context overrides
+    _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev
-    config.py            ServeConfig from jevtools.toml
+    config.py            ServeConfig from jevtools.toml (request_overrides: context fields a request may set;
+                         request_user_fields: withheld profile fields a request's tools may bind)
   eval/
     dataset.py           EvalCase JSONL (§11.1)
     harness.py report.py metrics.py stats.py   run cases, score decisions, ECE/Brier/risk-coverage, exact statistics
