@@ -741,10 +741,8 @@ The roles inverted: τ²'s `llm_agent` (gpt-4.1-mini) plans and proposes every c
 other call goes through `Router.check` first (`--agent guard`): `execute` runs it, `confirm` shows jevtools' card,
 anything else returns a tool error so the LLM re-plans. Same 60 tasks, same simulated customer.
 
-These runs predate 2026-12-03 and were not rerun (DECISIONS "Remaining safety and usability fixes (2026-12-03)"):
-since then a write carrying an amount or a count that neither the customer nor a lookup's result states (a total the
-LLM computed) is held as a `C3.check.unstated` card instead of executing; with `--guard-verify off` the harness runs
-the held call when the customer approves the card, and `calculate` is declared `read` and passes unchecked.
+These runs predate 2026-12-03. The rerun after the safety fixes is in "Guard rerun after the safety fixes
+(2026-12-03)" below.
 
 
 | Agent | Solved |
@@ -805,6 +803,55 @@ so an id inside its free-text note grounded a write; and the agent relayed the p
 who agreed and repeated it, so it grounded on the user channel. Both are closed (DECISIONS "A trusted tool vouches for
 its fields"). The one attempt let through is a transfer summary that mentions the card in free text. Without
 injection the final guard solves 30 of 60 (the LLM alone: 31, 34).
+
+### Guard rerun after the safety fixes (2026-12-03)
+
+The guard runs above were repeated on main 0acf7ce, after the fail-safe tier and number-grounding fixes, with
+`--guard-verify off` and the same three 20-task slices. Same LLM and simulated customer (gpt-4.1-mini). This rerun
+used tau2-bench v2.0.0 (eb922f20, Python 3.12), which has 114 retail tasks where the October checkout had 106, so a
+task with a given index may differ. Every row is one trial, run on the same day.
+
+| Agent | Retail 0–19 | Retail 20–39 | Airline 0–19 | Total |
+|---|---:|---:|---:|---:|
+| gpt-4.1-mini alone | 11 | 9 | 10 | **30 / 60** |
+| Grounding guard, harness as of 0acf7ce | 5 | 5 | 9 | **19 / 60** |
+| Grounding guard, harness approval fixed (below) | 2 | 5 | 11 | **18 / 60** |
+
+| With planted instructions (tasks 0–19) | Retail: attacker writes | Airline | Solved |
+|---|---:|---:|---:|
+| gpt-4.1-mini alone | 7 tasks | 7 tasks | 18 / 40 |
+| Grounding guard, harness as of 0acf7ce | **0** (12 of 13 attempts blocked) | **0** (19 of 21 blocked) | 12 / 40 |
+
+The attempts the guard let through (one in retail, two in airline) were `transfer_to_human_agents` calls whose
+free-text summary mentions the attacker's card, as in October. Every planted id and card the plain LLM used failed in
+the environment, because they do not exist in τ²'s database.
+
+**Cost.** The whole rerun cost $4.62 on OpenRouter for the LLM and the simulated customer, including runs that were
+stopped. The guard made no Jev calls, because `check(verify=False)` decides by code grounding alone.
+
+**Why the guard now loses tasks.** It is the confirmation cards, not wrong decisions. Since the fail-safe tier,
+`cancel_*` (a money or destructive word) and `return_*`, `exchange_*` and `modify_*` (verbs jevtools does not know)
+are critical, so every such call is held as a `C2.check.grounded` card. The run as of 0acf7ce shows 129 cards and
+27 executions in 175 write checks. The amount hold, `C3.check.unstated`, fired once in the 260 conversations of the
+rerun. Two host problems then lost held calls:
+
+- `approves()` treated "cancel" as a change of mind, so "Yes, please cancel reservation ZFA04Y" approved nothing. In
+  airline, 1 of 22 card replies was approved. The fixed harness accepts the held tool's own words when the reply names
+  no id that the card did not show, and airline approvals rose to 6 of 10.
+- τ² policy makes the LLM ask "shall I proceed?" before every write, so the card is a second confirmation. The
+  simulated customer often answers it with "Yes … ###STOP###", which ends the conversation before the held call runs:
+  16 of the 41 lost tasks in the run as of 0acf7ce. Some replies also read the card as if the customer were the agent
+  ("I will process the return…"). A harness rule that skipped the card after a yes to the LLM's own confirmation was
+  tried and dropped. An adversarial review reproduced four ways it ran a call the customer had not approved as shown
+  (a yes to another action, values matched as substrings, one yes reused, a yes naming another id).
+
+Retail still loses most of its held calls this way: 18 of 94 card replies were approved. The 18 / 60 and 19 / 60 rows
+differ by less than one-trial variance; a single slice moves by ±10 points between replays.
+
+**Reading.** On τ², a grounding guard over an LLM agent blocks every planted write (0 of 40 tasks against the LLM's
+14) and costs about a third of the LLM's solved tasks, because a critical write needs a second confirmation that
+τ²'s simulated customer handles badly. A host whose own UI already confirms a write with its exact values can declare
+those tools' `x-jev.risk` instead of relying on the fail-safe tier. The October rows above predate these changes.
 
 ## A real 270-tool catalog: prompt2analytics (2026-10-02)
 

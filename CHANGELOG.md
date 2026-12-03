@@ -24,6 +24,17 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   nothing the card did not show. `jt.verify` accepts genuine `C3.check.unstated` cards and free-text confirmations.
 - The proxy checks declared sources before every fallback path, so an unregistered `x-jev.source` is never forwarded
   to `fallback_llm`; fallback answers' `x_jev` carry `backend: "fallback_llm"`.
+- `jevtools serve` has a front door: bearer tokens whose names scope pending cards per client (by prefix and by
+  `pending_id`, which is stored per principal), a Host allow-list against DNS rebinding, and `[serve.limits]` on body
+  size, messages, tools, request sources and their rows, and requests in flight. Request-source routers are built off
+  the event loop; a deeply nested body is a 400, not a 500. The breaking parts are listed below.
+- `fallback_llm` no longer relays calls to write or critical tools by default, never relays an upstream error body
+  (502 `fallback_upstream_error`, 504 `fallback_timeout`), and a malformed request or upstream answer is no longer a
+  500.
+- A proxy request can no longer widen the operator's `shareable` (`{"shareable": null}` brought back withheld fields),
+  name a host field such as `trusted_tools`, or read a withheld profile field through a request tool's
+  `default_from: user.<field>` (400 `jevtools_bad_tool`). Jev is never shown a withheld or secret profile field as a
+  context default.
 
 ### Breaking
 
@@ -33,11 +44,33 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   chunks of the request, and counts every finding in its summary.
 - Tools that relied on the `external` fail-safe now confirm; declare `x-jev.risk` (`read` for side-effect-free
   tools such as a calculator).
+- Proxy auth: with tokens set (`JEVTOOLS_SERVE_TOKENS` or `[serve.auth] tokens_env`; never in the TOML), every path
+  but `/healthz` needs `Authorization: Bearer <token>` (else 401 `invalid_api_key`), and an unauthenticated
+  `/healthz` reports only `{"status": "ok"}`.
+- Host allow-list: `jevtools serve` and `create_app` answer a Host other than loopback names, the bind host and
+  `[serve] allowed_hosts` with a 400 `invalid_host` (`"*"` disables the check).
+- Bind refusal: `jevtools serve` refuses to start on a non-loopback `--host` without tokens unless
+  `--insecure-no-auth` / `insecure_no_auth = true`.
+- Request limits: `[serve.limits]` answers oversized requests with a 413 and requests beyond the in-flight limit with
+  a 429 `server_busy`; `max_source_rows` bounds the list items of all request sources together.
+- `[fallback_llm]` requires `model` (startup error otherwise; the caller's model is never forwarded) and by default
+  (`tools = "read"`) forwards only read-tier tools and drops returned calls to any other (`tools = "all"` restores
+  the old behaviour); only allow-listed request parameters are forwarded, with one token limit capped at
+  `max_tokens` (default 1024).
+- `request_overrides`: a proxy request's `jevtools.context` may set only the listed fields (default `now`, `tz`,
+  `locale`, `user`, `shareable`; `include_system` and `observations` need operator opt-in), else a 400
+  `jevtools_context_not_allowed`. A mapping context, from a request or host code, only narrows `shareable`. Request
+  tools may bind only profile fields Jev sees unless `request_user_fields` lists them.
 
 ### Added
 
 - `jevtools.lint(tools_or_catalog, context=None)`: the lint report as structured findings.
 - `jevtools.serve.run(..., on_ready=...)`; `jevtools serve` reports a missing backend as one line, exit 1.
+- Proxy config: `[serve.auth] tokens_env`, `[serve] allowed_hosts` and `insecure_no_auth`, `[serve.limits]`
+  (including `max_request_sources`, default 16), `[fallback_llm] tools`, `max_tokens` and `max_tokens_param`,
+  `request_overrides` and `request_user_fields`; `jevtools serve --insecure-no-auth`.
+- `FallbackConfig` exported from `jevtools.serve`; a plain `EndpointConfig` passed as `fallback_llm` is revalidated
+  as one.
 
 ### Changed
 
@@ -45,6 +78,19 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The `dev` extra installs `langgraph`, so the GuardedToolNode interrupt tests run in CI.
 - CI uses actions/checkout, actions/upload-artifact and astral-sh/setup-uv v7 (Node 24).
 - The README's install commands pin the `v0.1.0` tag.
+
+### Fixed
+
+- A free-text reply read as CANCEL ends a decide or check card as the `cancel` click does (abstain,
+  `P1.tool.no_tool`), so the resume round's own `tool` answer can no longer re-elect and execute the write. Cancelled
+  cards (click or reply) leave traces that `jt.verify` accepts and a tampered one fails; cancel-click traces now
+  record the `NO_TOOL` pick and the policy input. Golden bytes are unchanged.
+- A bad `tz` or `now` context override is a 400 `jevtools_bad_context` instead of a 500 or a forward to the
+  fallback; a `now` with only an offset and no `tz` is accepted (the zone is named `UTC+02:00`).
+- The workspace bench domain declares `rename_file.new_name` a span and lints clean; oracle tables are unchanged.
+- τ² guard harness: `approves()` accepts the held tool's own words ("Yes, please cancel reservation ZFA04Y" for
+  `cancel_reservation`) and ignores `###STOP###`, and approves nothing when the reply names an id, number or address
+  the card did not show. docs/BENCH.md has the guard rerun after the safety fixes.
 
 ## [0.1.0] - 2026-12-03
 

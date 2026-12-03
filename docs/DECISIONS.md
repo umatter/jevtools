@@ -142,9 +142,11 @@ behaviour and records it here. Format: `§section: issue → decision`.
   `cancelled`); a pending not held in memory, or expired, is safely re-compiled. (Amended: Review fixes, "§3.8.5
   confirmations are tied to the confirmed call", "a click keeps the value's origin", "short replies", "Resume on a
   router serving another tool list".)
-- §3.8.5 free text: `CANCEL ≥ 0.5` in the reply Choice decodes as `NO_TOOL`; an option `≥ 0.5` binds its value with
-  `p = P(reply)` (or confirms / picks the tool). A passthrough slot is bound verbatim after decoding (its questions
-  are still asked in the resume round). (Amended: a confirmation holds only for the confirmed call — Review fixes.)
+- §3.8.5 free text: `CANCEL ≥ 0.5` in the reply Choice ends the card as the `cancel` click does (abstain,
+  `P1.tool.no_tool`, reason `cancelled`); an option `≥ 0.5` binds its value with `p = P(reply)` (or confirms / picks
+  the tool). A passthrough slot is bound verbatim after decoding (its questions are still asked in the resume round).
+  (Amended: a confirmation holds only for the confirmed call — Review fixes; a reply read as CANCEL is terminal —
+  "§3.8.5/§3.9 a reply read as CANCEL" in "Check cards and the rest of the router".)
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -551,7 +553,8 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   (dict with attribute access and `model_dump()`).
   `stream=True` yields two synthetic `chat.completion.chunk`s (the whole message, then finish reason + usage).
   `extra_body={"jevtools": {"context": {...}, "pending_id": ...}}`; context overrides are limited to
-  `now, tz, locale, user, shareable, include_system, observations` (per-request `sources` rows are the proxy's job).
+  `now, tz, locale, user, shareable, include_system, observations`; a mapping only narrows `shareable` (amended:
+  "§7.2.4 request context overrides") (per-request `sources` rows are the proxy's job).
 - §7.2.2: `tool_choice` goes to the router unchanged; `parallel_tool_calls` is accepted and ignored (DECISIONS.md).
   (Amended for resumed turns: Review fixes, "§7.2.2 `tool_choice` on a resumed turn".)
 - §7.2.4 error mapping (`error_response(exc)`, `decision_error(decision)`); rows the table does not list: 404 →
@@ -729,7 +732,9 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - Forwarding drops `jevtools`, `stream`, `stream_options`; strips `x_jev`/`x-jev` from messages and `x-jev` from tool
   schemas (`strip_xjev`); replaces `model` when `fallback_llm.model` is set; merges `fallback_llm.options`. An
   upstream non-2xx is passed through with its status; a transport failure returns the mapped Jev error (or
-  502 `fallback_unavailable`). Answers get `message.x_jev = {"outcome": "fallback", "reason", "backend": "fallback_llm", "test_double": false}`: the backend fields every proxy answer carries (see the test-double entry). `fallback_llm` is the config section's name and no Jev backend uses it, so a forwarded answer can never be mistaken for a Jev decision or a test double (`serve.app.FALLBACK_BACKEND`). Evidence: `tests/serve/test_app.py::test_a_fallback_answer_carries_the_backend_fields_of_the_fallback_llm`.
+  502 `fallback_unavailable`). (Amended: which tools, parameters and model are forwarded, which calls come back, and
+  the upstream errors — "§7.2.4 graceful degradation, `fallback_llm` is limited" in "Proxy hardening and request
+  limits".) Answers get `message.x_jev = {"outcome": "fallback", "reason", "backend": "fallback_llm", "test_double": false}`: the backend fields every proxy answer carries (see the test-double entry). `fallback_llm` is the config section's name and no Jev backend uses it, so a forwarded answer can never be mistaken for a Jev decision or a test double (`serve.app.FALLBACK_BACKEND`). Evidence: `tests/serve/test_app.py::test_a_fallback_answer_carries_the_backend_fields_of_the_fallback_llm`.
 - Extra 400 codes: `invalid_json`, `missing_messages`, `jevtools_bad_extra`, `jevtools_bad_context`,
   `jevtools_bad_sources`; any exception while compiling request tools is `jevtools_bad_tool`. Review fixes add
   `invalid_messages` and `jevtools_bad_tool_choice` ("§7.2.4 proxy error mapping").
@@ -2497,8 +2502,10 @@ setting and confirm cards, so they are unchanged.
   decide as before (golden fixtures and the oracle benches unchanged). `jt.verify` accepts a stored
   `P9.<tier>.test_double` confirm when re-evaluating the policy input gives an execute. (2) Every answer the proxy
   produces carries `x_jev.backend` and `x_jev.test_double` (streamed answers too), and `/healthz` reports
-  `test_double` and `dev`. (3) The example config sets `allow_offline = false`: without a key it fails at startup, and
-  `JEVTOOLS_BACKEND=simulator` asks for the simulator explicitly. The spec does not prescribe the example's
+  `test_double` and `dev` (when bearer tokens are set, an unauthenticated `/healthz` returns only `{"status": "ok"}`:
+  "§7.2.4 serve front door" in "Proxy hardening and request limits"). (3) The example config sets
+  `allow_offline = false`: without a key it fails at startup, and `JEVTOOLS_BACKEND=simulator` asks for the simulator
+  explicitly. The spec does not prescribe the example's
   `allow_offline` or the shape of `x_jev` beyond its listed fields, so SPEC.md is unchanged. Tests:
   `tests/unit/test_test_double_cap.py`; in `tests/serve/test_app.py`, the tests after "test-double backends" (a
   near-certain scripted `send_email` comes back as a card without `dev` and executes with it or on a real backend);
@@ -2612,10 +2619,12 @@ setting and confirm cards, so they are unchanged.
     ERROR case. `tests/unit/test_cli.py` covers both changes. Catalogs that lint without their sources now fail:
     the §13 scenario, every golden case's catalog and the six app-bench domains (2–5 errors each, all
     identity-span lines; no other line changed, checked against the old CLI). Linted with `jt.lint` against their
-    own `context.json` sources, the golden cases and five domains have no ERROR; workspace keeps one,
-    `rename_file.new_name`, a new name the user dictates, so its candidates are rightly chunks of the request.
-    Declaring `x-jev.kind: span` there records that choice; the bench data is left as generated (lint does not
-    run in the bench).
+    own `context.json` sources, the golden cases and five domains have no ERROR; workspace had one,
+    `rename_file.new_name` (a name the user dictates, so taking it from the request is correct). The domain's
+    catalog (hand-authored; `_generate` writes only `data/`) now declares `x-jev.kind: span` there, which compiles
+    to the same pool. `jevtools lint catalog.json --sources context.json` reports 0 errors (main: 1). The `bench
+    app` (104 cases) and `--heldout` (284 cases) oracle tables are byte-identical. Evidence:
+    tests/bench/test_app.py::test_every_bundled_domain_lints_without_errors_against_its_own_sources.
   - There was no library call → `jt.lint(tools_or_catalog, context=None, *, sidecar, source_specs, filler, policy)`
     returns a `LintReport` (lines with `Finding`s, `counts`, `ok`, `render()`, `summary()`). A `Catalog` is linted as
     compiled (as the Router uses it); tool lists compile against the context's sources. With a context, a ref slot
@@ -2691,3 +2700,193 @@ setting and confirm cards, so they are unchanged.
   made the user's (`prov.user`) are compared like proposed ones. A card that asked nothing (`check(verify=False)`)
   must have bound the proposed arguments with p = 1. A reply below 0.5, a changed binding, and a dropped or claimed
   `card_rounds` all fail.
+- §3.8.5/§3.9 a reply read as CANCEL, and the trace of a cancelled card: a reply read as `CANCEL` (p ≥ 0.5) was a soft
+  pick of `NO_TOOL` at `max(p, P(NO_TOOL))`, and the resume round's own `tool` answer could outvote it. With the write
+  re-elected at 0.98 and `authorized` at 0.99, a decide card executed the write after the user said cancel (CANCEL
+  0.5–0.7) or clarified P5 (0.8+). A check card capped it at a confirm. verify replayed the same soft pick and passed
+  the trace; a cancel click recorded no pick and no policy input, so nothing in its trace was checked → the reply now
+  ends the card as the click does: abstain, `P1.tool.no_tool`, reason `cancelled`, with the policy input recorded and
+  no policy loop, re-plan or escalation. `decode.with_cancel` sets `NO_TOOL` to `max(p, P(NO_TOOL))` and scales every
+  other label down proportionally (never up) into the remaining mass, so `NO_TOOL` is the argmax (first on a tie). A
+  cancel click applies the same function at p = 1 and records `tool` {chosen: NO_TOOL, p: 1} plus the policy input
+  (both were null before), on which verify replays P1. verify replays a reply's CANCEL with `with_cancel` from the
+  stored reply answer alone (never from the trace's tool claim). A genuine cancel trace (click or reply, decide or
+  check card) therefore verifies. A trace that claims another tool, a different P(CANCEL), or a cancel for a reply
+  that did not cancel fails `redecode`, and an edited outcome or policy input fails `policy`. Golden bytes are
+  unchanged. Evidence: tests/unit/test_check_interplay.py::test_a_cancelled_card_leaves_a_trace_that_verifies (decide,
+  check and C3 cards × click and reply), ::test_a_cancel_trace_cannot_be_turned_into_another_decision (the same six),
+  ::test_a_reply_read_as_cancel_ends_the_card_whatever_the_round_elects;
+  tests/unit/test_decode.py::test_a_cancel_makes_no_tool_the_argmax_whatever_the_tool_answer.
+
+## Proxy hardening and request limits (2026-12-03)
+
+Three hardening changes to `jevtools serve` (the front door, the `fallback_llm` pass-through and what a request may
+override) and a fix to the τ² guard harness.
+
+**Front door.**
+
+- §7.2.4 serve front door: `jevtools serve` had no inbound authentication (README used `api_key="unused"`), no Host
+  check (a DNS-rebinding page could drive a loopback proxy), no warning or refusal on `--host 0.0.0.0`, an unbounded
+  body read, and no concurrency bound. Any client could also resume another client's pending card by echoing its
+  prefix or `pending_id` → added bearer tokens from an environment variable only (`JEVTOOLS_SERVE_TOKENS` or
+  `[serve.auth] tokens_env`; `name:token,…` or a JSON object; never in the TOML), compared in constant time, required
+  on every path but `/healthz` (401 `invalid_api_key`, no detail; without a token `/healthz` reports only `{"status":
+  "ok"}`). The token's name is the principal mixed into `pending_scope`, so another principal misses by prefix, by
+  `x_jev` and by `pending_id`. Added a Host allow-list (loopback names, the bind host, `[serve] allowed_hosts`, `"*"`
+  to disable; otherwise 400 `invalid_host`). A non-loopback bind without tokens refuses to start unless
+  `--insecure-no-auth` / `insecure_no_auth = true`, which warns. Added `[serve.limits]`: body 413 enforced while
+  reading; messages, tools and request-source rows 413; requests in flight 429 `server_busy` without a queue (SDKs
+  retry 429); uvicorn `limit_concurrency`. Evidence:
+  tests/serve/test_frontdoor.py::test_another_principal_never_resumes_a_pending_card,
+  ::test_missing_or_bad_token_is_a_401_on_every_v1_route,
+  ::test_a_good_token_is_served_and_healthz_says_little_without_one, ::test_tokens_never_come_from_the_toml,
+  ::test_tokens_are_read_from_the_named_environment_variable,
+  ::test_the_bearer_token_is_never_forwarded_to_the_fallback_llm, ::test_a_host_outside_the_allow_list_is_rejected,
+  ::test_allowed_hosts_and_the_bind_host_extend_the_list, ::test_cli_refuses_a_public_bind_without_tokens,
+  ::test_cli_insecure_no_auth_binds_and_warns, ::test_the_body_limit_is_a_413,
+  ::test_the_body_is_capped_while_reading, ::test_request_size_limits_are_413,
+  ::test_a_saturated_proxy_answers_429_and_recovers, ::test_concurrent_decisions_beyond_the_limit_are_429,
+  ::test_run_passes_the_connection_limit_to_uvicorn;
+  tests/examples/test_examples.py::test_proxy_client_sends_its_token.
+- §7.2.4 request-source limits: `max_source_rows` was checked per source and counted only `rows`. 50 sources of 100
+  rows, or 100,000 `paths` in a files spec, got through it, and each distinct payload built and cached a large Router
+  on the event loop → `[serve.limits] max_source_rows` now bounds every list item of all request-supplied sources
+  together: rows, paths, match/provides/attrs/list_fields, and each synonyms word and synonym. The new
+  `max_request_sources` (default 16) returns 413 `too_many_sources`. A router for request sources is built in a worker
+  thread inside the concurrency gate. Evidence:
+  tests/serve/test_frontdoor.py::test_request_source_rows_are_counted_across_every_source_and_list,
+  ::test_the_number_of_request_sources_is_limited,
+  ::test_building_a_request_sources_router_never_blocks_the_event_loop.
+- §7.2.4 pending-store keys: the `pending_id` entry was stored under the bare id. The id is derived from content, so
+  two principals with the same conversation shared one entry: the second card replaced the first, and resuming one
+  deleted the other's → the id is stored under `pending_key(id, scope) = sha256_of({scope, pending_id})`, or the bare
+  id when there is no scope, just as `prefix_key` already includes the scope. `forget()` deletes only the caller's
+  entry. A custom `PendingStore` sees different opaque keys and needs no change. SPEC §7.2.4 still lists
+  `x_jev.pending_id` as the lookup handle, which stays true; only the store key derivation changed. Evidence:
+  tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card,
+  ::test_pending_ids_are_stored_under_the_scope, and the updated pending tests in tests/adapters/test_openai.py.
+- §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
+  plain-text 500 → 400 `invalid_json`. Evidence:
+  tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.
+- §7.2.4 Host allow-list for self-served apps: `create_app` under the caller's own server accepts only loopback names
+  and has no bind refusal → this is documented, and the first refused Host is logged once and names `[serve]
+  allowed_hosts`. A repeated Host header is a 400 and a repeated Authorization header a 401. Evidence:
+  tests/serve/test_frontdoor.py::test_the_first_refused_host_is_logged_once_naming_allowed_hosts,
+  ::test_a_repeated_host_header_is_rejected, ::test_a_repeated_authorization_header_is_a_401.
+- Tests: an exported `JEVTOOLS_SERVE_TOKENS` turned auth on in every `create_app` test (44 failures) →
+  tests/conftest.py unsets it for every test. Evidence:
+  tests/serve/test_app.py::test_ambient_serve_tokens_never_reach_the_tests.
+
+**`fallback_llm`.**
+
+- §7.2.4 graceful degradation, `fallback_llm` is limited: the pass-through forwarded every tool and relayed every
+  returned call, on the operator's key with the caller's `model`, `n`, `max_tokens` and any other field; upstream
+  error bodies were relayed as they were, and malformed input or answers gave a 500. One bogus `x-jev` key made a
+  request `bad_tool`, and the upstream's `send_money` call came back as `tool_calls` → only read-tier tools are
+  forwarded by default (`[fallback_llm] tools = "read"`; `"all"` is the old behaviour as an explicit opt-in, warned
+  about at startup). Each tool is compiled on its own: one that does not compile has no known tier and is not
+  forwarded, nor is a tool whose name fails `^[a-zA-Z0-9_-]{1,64}$`, whose schema is not an object, or whose name
+  appears twice. A returned call to a tool that was not forwarded, a non-function call, a call whose name is not a
+  string, a call whose arguments are not a string or object, and the legacy `function_call` are dropped and listed in
+  `x_jev.dropped_calls`; a message left with no call and no text gets a fixed template. Dropped calls are not turned
+  into confirm cards: their arguments are LLM-written with no candidate or channel behind them, so a card would let a
+  click run unelected identity and amount values. `model` is required (a config error otherwise) and the caller's is
+  ignored. Caller parameters pass an allow-list (`temperature`, `top_p`, `stop` with 1-4 strings, `seed`, presence and
+  frequency penalties, each finite and type-checked; `tool_choice` only when auto/none/required or naming a forwarded
+  tool; `parallel_tool_calls`); everything else is dropped. Exactly one token limit is sent: the minimum of the cap
+  `[fallback_llm] max_tokens` (default 1024) and the caller's `max_tokens` and `max_completion_tokens`, under the name
+  `max_tokens_param` gives (`"max_tokens"` or `"max_completion_tokens"`). An upstream non-2xx or a body that is not a
+  strict-JSON chat completion is a 502 `fallback_upstream_error` (status named, body never relayed); a timeout is a
+  504 `fallback_timeout`; an unreachable endpoint names only the exception type. A request JSON cannot encode (a NaN
+  in a message) is not sent: it returns jevtools' own error, or a 400 `fallback_bad_request`. The relayed answer is
+  rebuilt from typed known fields only. Evidence:
+  tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call,
+  ::test_only_read_tier_tools_are_forwarded_by_default, ::test_mixed_calls_keep_the_forwarded_ones_and_the_text,
+  ::test_duplicate_tool_names_are_never_forwarded, ::test_tools_all_forwards_every_valid_tool_and_relays_its_calls,
+  ::test_tools_all_is_announced_at_startup, ::test_streaming_fallback_never_streams_a_dropped_call,
+  ::test_the_legacy_function_call_field_is_never_relayed, ::test_the_callers_model_is_ignored,
+  ::test_a_fallback_llm_without_a_model_fails_at_startup, ::test_the_cli_reports_a_fallback_llm_without_a_model,
+  ::test_only_allow_listed_parameters_are_forwarded, ::test_parameters_of_the_wrong_type_are_dropped,
+  ::test_max_tokens_is_clamped_to_the_configured_cap, ::test_the_token_cap_is_sent_under_the_configured_parameter,
+  ::test_tool_choice_is_forwarded_only_for_forwarded_tools, ::test_tool_choice_none_is_forwarded_with_forwarded_tools,
+  ::test_without_forwarded_tools_no_tool_parameter_is_sent,
+  ::test_an_upstream_error_is_a_generic_502_without_its_body,
+  ::test_an_upstream_answer_that_is_not_a_chat_completion_is_a_502, ::test_an_upstream_timeout_is_a_504,
+  ::test_an_unreachable_upstream_without_a_jevtools_error_is_a_generic_502,
+  ::test_an_upstream_body_json_cannot_hold_is_a_502, ::test_a_non_finite_parameter_is_dropped_not_a_500,
+  ::test_a_non_finite_number_in_a_message_returns_jevtools_own_error_not_a_500,
+  ::test_an_upstream_call_whose_name_is_not_a_string_is_dropped,
+  ::test_only_known_top_level_fields_of_the_answer_are_relayed_with_their_types,
+  ::test_a_malformed_call_to_a_forwarded_tool_is_dropped, ::test_invalid_tool_names_and_schemas_are_never_forwarded,
+  ::test_a_64_char_name_and_a_tool_without_parameters_are_forwarded,
+  ::test_an_endpoint_config_instance_is_still_accepted_as_fallback_llm.
+
+**Request context overrides.**
+
+- §7.2.4 request context overrides: a request's `jevtools.context` could widen the operator's `shareable`
+  (`{"shareable": null}` brought back withheld fields such as salary and home), and it could name any override field →
+  a mapping override only narrows `shareable` (`merge_context` → `narrow_shareable`): the result is the intersection
+  with the base list, kept in the request's order, and `null` means "no change", not "every field". Secrets stay out
+  of the Jev state whatever the list says. The proxy adds `request_overrides` (top-level in `jevtools.toml`), the
+  context fields a request may set (default `now, tz, locale, user, shareable`, the fields documented clients send;
+  `include_system` and `observations` are opt-in). A known override field outside the list is a 400
+  `jevtools_context_not_allowed` naming the field (`merge_context(..., allowed=)` raises `ContextOverrideError`). An
+  unknown field or a host field (`HOST_FIELDS`: `trusted_tools`, `sources`, `messages`, `entities`, `clock`) is a 400
+  `jevtools_bad_context`, "set by the host, never by a request". `request_overrides` cannot list `trusted_tools`, so a
+  request can never move tool output into `registry` (§3.4.2; it could not before either, but only because the field
+  was unknown). Host code that wants to widen passes a `Context`, which still replaces the base. Evidence:
+  tests/adapters/test_context_overrides.py::test_a_request_may_only_narrow_shareable,
+  ::test_salary_and_home_stay_private_after_a_shareable_null_override,
+  ::test_narrowing_an_unrestricted_operator_takes_the_request_list,
+  ::test_secrets_stay_secret_whatever_a_request_shares, ::test_a_request_cannot_grant_trust,
+  ::test_a_context_object_from_host_code_still_replaces, ::test_the_allow_list_refuses_fields_by_name;
+  tests/serve/test_request_overrides.py::test_a_request_cannot_widen_the_operators_shareable,
+  ::test_a_request_may_narrow_shareable_to_nothing, ::test_a_request_cannot_name_trusted_tools,
+  ::test_fields_outside_the_allow_list_are_a_400_naming_them, ::test_the_documented_client_fields_pass_by_default,
+  ::test_an_operator_can_refuse_every_override, ::test_request_overrides_config.
+- §3.5.4 `{default}` of a context default: a `default_from: user.<field>` slot put the field's value into the
+  NOT_STATED text sent to Jev whatever `shareable` said, secrets included (a password, or a field a secret slot reads)
+  → the value is shown only when `state.user` would carry the field (shareable and not secret over the catalog).
+  Otherwise only the gloss is shown ("the user's home"). The value is still bound. Evidence:
+  tests/serve/test_request_overrides.py::test_a_request_tool_cannot_send_withheld_profile_fields_through_default_from,
+  ::test_a_shareable_profile_field_is_still_shown_as_its_default;
+  tests/adapters/test_context_overrides.py::test_a_context_default_shows_only_a_field_jev_may_see,
+  ::test_a_secret_profile_field_is_never_shown_as_a_default.
+- §7.2.4 profile reads by request tools: in the proxy the client writes the tools, so a derived, secret or defaulted
+  slot with `default_from: user.<field>` handed every `[context].user` field back to the client in the call's
+  arguments → a request tool may bind only the fields Jev sees under the operator's `[context]`, or those the new
+  `request_user_fields` (default `[]`) lists. Otherwise the request is a 400 `jevtools_bad_tool` naming tool and field
+  (never values, nor the readable fields), and is never forwarded to `fallback_llm`, like the unregistered-source
+  check. The readable set comes from the operator's base context, not the request-narrowed one, so `{"shareable": []}`
+  does not break §13 `get_weather.city <- user.home_city`. A request that sends its own `user` reads only that, so it
+  is exempt. Evidence:
+  tests/serve/test_request_overrides.py::test_a_request_tool_cannot_read_profile_fields_the_operator_withheld,
+  ::test_the_operator_can_let_request_tools_read_withheld_fields,
+  ::test_a_request_tool_may_read_shared_fields_and_the_requests_own_user.
+- §3.1 `Context.tz` / `now`: a bad `tz` override ("Not/AZone", "../../etc/passwd", "") or a `now` that does not
+  convert to the zone (year 9999 at -23:59) passed `merge_context` and failed inside the decision, as a 500
+  `jevtools_internal` or a forward to the fallback. A string `now` that carries only an offset and has no `tz` also
+  failed (pydantic's `TzInfo` is named "+02:00") → `Context` validates `tz` (an IANA name or `UTC±HH:MM`), a zone
+  without a usable name is named by its offset (`UTC+02:00`), and `merge_context` checks that an overridden `now`/`tz`
+  converts. The proxy answers 400 `jevtools_bad_context`. Evidence:
+  tests/serve/test_request_overrides.py::test_a_bad_tz_or_now_override_is_a_400,
+  ::test_a_now_with_only_an_offset_and_no_tz_is_served;
+  tests/adapters/test_context_overrides.py::test_a_bad_tz_or_now_override_raises_a_value_error,
+  ::test_context_checks_tz_and_names_a_bare_offset.
+
+**τ² guard harness.**
+
+- τ² harness (`bench/tau2_agent.py`, the guard's host; no spec section): `approves()` read the held tool's own verb as
+  a change of mind, so "Yes, please cancel reservation ZFA04Y" approved nothing on a held `cancel_reservation` card
+  (every `cancel_*` is critical since the fail-safe tier, so it is always held; airline rerun: 1 of 22 card replies
+  approved), and τ²'s end-of-conversation token `###STOP###` counted as the word "stop" → a word of the held tool's
+  own name (`cancel` for `cancel_*`) names the action shown, not a change of mind, and `###STOP###` is ignored. Given
+  the held call's arguments, a reply that names an id, a number or an address the card did not show ("Yes, cancel
+  HATXYZ1" on a card for ZFA04Y, "$969" on a card for 696) approves nothing; the exemption alone would have let it. A
+  rule that ran the held call when the customer had already said yes to the LLM's own "shall I proceed?" was tried and
+  dropped: an adversarial review reproduced four ways it ran a call the customer had not approved as shown (a yes to
+  another action, values matched as substrings, one yes reused, a yes naming another id). Harness code only;
+  `Router.check`, `Router.resume` and the library are unchanged. Results: BENCH, "Guard rerun after the safety fixes
+  (2026-12-03)". Evidence:
+  tests/bench/test_tau2_agent.py::test_approves_the_held_action_by_its_own_words_and_only_with_the_card_s_values,
+  ::test_a_held_cancel_runs_when_the_customer_says_cancel.
