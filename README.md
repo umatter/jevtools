@@ -723,4 +723,6 @@ These are condensed from SPEC §14.
   live smoke suite in `tests/live` (SPEC §10.7) is skipped without a key. `python -m pytest -m live` runs it against
   every HTTP backend whose key is set: the conformance probe, R1–R7 and a cassette round trip, asserting only the
   invariants (I1–I5, schema-valid calls, no unconfirmed critical call), never probabilities.
-- **License.** None has been chosen yet: there is no `LICENSE` file, and the package metadata declares none.
+- **License.** [Apache License 2.0](LICENSE). The vendored benchmark samples keep their own licenses (Apache-2.0,
+  CC BY 4.0, MIT OR Apache-2.0), named in their `NOTICE` files and summarized in [NOTICE](NOTICE). jevtools is an
+  independent project, not affiliated with or endorsed by TypeSafe or OpenRouter; "Jev" names TypeSafe's model.

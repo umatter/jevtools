@@ -1,14 +1,21 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "jevtools"
 version = "0.1.0"
 description = "Tool calling for TypeSafe's Jev: every argument value is elected from code-built candidate pools."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "tests/bench/data/NOTICE", "tests/bench/data/when2call/NOTICE", "src/jevtools/bench/app/external/p2a/NOTICE"]
+authors = [{ name = "Ulrich Matter" }]
 requires-python = ">=3.10"
 keywords = ["jev", "typesafe", "tool-calling", "agents", "llm", "calibration"]
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -30,6 +37,12 @@ yaml = ["pyyaml"]
 jsonschema = ["jsonschema>=4"]
 all = ["jevtools[serve,langchain,pydantic-ai,mcp,yaml,jsonschema]"]
 dev = ["pytest", "pytest-asyncio", "ruff", "mypy", "openai"]
+
+[project.urls]
+Homepage = "https://github.com/umatter/jevtools"
+Repository = "https://github.com/umatter/jevtools"
+Issues = "https://github.com/umatter/jevtools/issues"
+Changelog = "https://github.com/umatter/jevtools/blob/main/CHANGELOG.md"
 
 [project.scripts]
 jevtools = "jevtools.cli:main"
