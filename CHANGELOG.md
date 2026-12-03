@@ -20,6 +20,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   or oracle backends) unless `[serve] dev = true` / `--dev`: it sends a confirm card (`P9.<tier>.test_double`).
   `x_jev` names the backend and says whether it is a test double. The example proxy config no longer allows an
   offline fallback.
+- A free-text "yes" to a `Router.check` card binds exactly the values the card showed; any other reply executes
+  nothing the card did not show. `jt.verify` accepts genuine `C3.check.unstated` cards and free-text confirmations.
+- The proxy checks declared sources before every fallback path, so an unregistered `x-jev.source` is never forwarded
+  to `fallback_llm`; fallback answers' `x_jev` carry `backend: "fallback_llm"`.
 
 ### Breaking
 
@@ -33,6 +37,7 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 ### Added
 
 - `jevtools.lint(tools_or_catalog, context=None)`: the lint report as structured findings.
+- `jevtools.serve.run(..., on_ready=...)`; `jevtools serve` reports a missing backend as one line, exit 1.
 
 ### Changed
 

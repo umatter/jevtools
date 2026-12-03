@@ -729,7 +729,7 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - Forwarding drops `jevtools`, `stream`, `stream_options`; strips `x_jev`/`x-jev` from messages and `x-jev` from tool
   schemas (`strip_xjev`); replaces `model` when `fallback_llm.model` is set; merges `fallback_llm.options`. An
   upstream non-2xx is passed through with its status; a transport failure returns the mapped Jev error (or
-  502 `fallback_unavailable`). Answers get `message.x_jev = {"outcome": "fallback", "reason"}`.
+  502 `fallback_unavailable`). Answers get `message.x_jev = {"outcome": "fallback", "reason", "backend": "fallback_llm", "test_double": false}`: the backend fields every proxy answer carries (see the test-double entry). `fallback_llm` is the config section's name and no Jev backend uses it, so a forwarded answer can never be mistaken for a Jev decision or a test double (`serve.app.FALLBACK_BACKEND`). Evidence: `tests/serve/test_app.py::test_a_fallback_answer_carries_the_backend_fields_of_the_fallback_llm`.
 - Extra 400 codes: `invalid_json`, `missing_messages`, `jevtools_bad_extra`, `jevtools_bad_context`,
   `jevtools_bad_sources`; any exception while compiling request tools is `jevtools_bad_tool`. Review fixes add
   `invalid_messages` and `jevtools_bad_tool_choice` ("§7.2.4 proxy error mapping").
@@ -2557,7 +2557,7 @@ setting and confirm cards, so they are unchanged.
   `send_note {"to": "attacker@evil.example"}` unchecked (0 Jev requests, 1 fallback request), where the request had
   ended in `abstain` with no call before the check existed → `chat_completions` catches `CatalogError` from the
   decision on its own and returns the 400 `jevtools_bad_tool` whether or not a fallback is configured. A schema that
-  does not compile still degrades as before (`reason="bad_tool"`): that tool may be fine for an LLM, while a declared
+  does not compile degrades as before (`reason="bad_tool"`) when every declared source is registered: that tool may be fine for an LLM, while a declared
   source is a binding contract the LLM cannot honour, so forwarding it would turn a configuration typo into
   ungrounded writes and sends. Evidence: `tests/serve/test_app.py::test_an_unregistered_source_is_a_400_even_with_a_fallback_llm`.
   (2) **"Tag-matched sources always come from registered ones" was false per request.** They come from the sources
@@ -2576,6 +2576,26 @@ setting and confirm cards, so they are unchanged.
   `test_resuming_a_stored_pending_on_a_router_without_the_source_raises` resumes a stored Pending on a fresh Router
   whose context lacks the declared source (by free-text reply and by click) and asserts `CatalogError` and no new
   Jev request; it fails when `_checked` is removed from the resume path. SPEC is unchanged.
+- Second review of the unregistered-source entry: **the 400 came only after other degrade paths had already run** → it
+  now comes first. A request whose tool named an unregistered source was still forwarded to `fallback_llm` whenever
+  the same request also hit an earlier degrade path: another tool that does not compile (`reason="bad_tool"`),
+  messages that do not parse, or a `tool_choice` naming a missing tool (`reason="bad_request"`). The proxy relayed the
+  LLM's unchecked call. → `chat_completions` checks declared sources before every degrade path: once `router_for`
+  succeeds, the compiled catalog (`catalog.check_sources`) against the request's effective context (configured
+  sources, the request's `jevtools.sources` and its context); when the tools do not compile, the declared sources read
+  from the raw `tools` JSON (`_declared_sources`: inline `x-jev` at any depth, MCP `_meta["x-jev"]` and its
+  `properties`, source objects by `source_spec_name`). Either way the response is a 400 `jevtools_bad_tool` naming
+  every unregistered source, and nothing is forwarded. A bad tool next to registered sources still degrades with
+  `reason="bad_tool"`. Evidence:
+  `tests/serve/test_app.py::test_an_unregistered_source_is_a_400_before_any_other_degrade_path`,
+  `test_an_unregistered_source_in_raw_tools_is_found_in_mcp_meta_and_nested_schemas`,
+  `test_a_bad_tool_beside_registered_sources_still_degrades`. SPEC is unchanged.
+- CLI (§7.2.4 serve): `jevtools serve --config examples/proxy/jevtools.toml` with no API key printed its URL and then
+  a raw `BackendConfigError` traceback (a `BackendError` is a `RuntimeError`, which `cli.main` does not catch) →
+  `jevtools.serve.run` takes a keyword-only `on_ready` callback, called after the app and its backend are built and
+  before uvicorn starts; the CLI prints the URL there and reports a `BackendError` as one stderr line, `jevtools
+  serve: <Type>: <message>`, exit 1, as `jevtools probe` does. Test:
+  `tests/unit/test_cli.py::test_serve_without_a_key_fails_cleanly_before_announcing_a_url`.
 - §7.5 lint hid the riskiest problem and exited 0 → three changes, in a new module `jevtools/linting.py` (the CLI
   keeps its output and calls it):
   - The summary counted lines by their worst status, so a WARN on a line hid its WEAK: a slot with a generic-span
@@ -2628,3 +2648,46 @@ setting and confirm cards, so they are unchanged.
     recipient or an account. That entry carries a pointer here.
   - SPEC still prescribed the old verdict in two places → §3.3.1 row 18 and the §4.5 "Static lint" row now name
     the ERROR case as the §7.5 bullet does (text only, no code block touched).
+
+## Check cards and the rest of the router (2026-12-03)
+
+- §3.8.5, §6.4: a free-text reply to a `Router.check` card re-decided the call. The drafted number is `generated`, and
+  the identity allow-list dropped it from the resume round, so a plain "Yes, please go ahead." to a
+  `C3.check.unstated` card showing `total_baggages 3` either asked again or executed a number the card never showed:
+  the `4` the extractor read from the code `4WQ150` (in the user's turn, the card's own text and the trusted lookup's
+  `reservations`). → Check cards record `pending.state["checked"]`. When Jev reads a free-text reply as the card's
+  confirm option (p ≥ 0.5), the card's values are bound exactly as the `ok` click binds them, never re-decided: the
+  unstated slots become the user's and the call runs as `P9.<tier>.confirmed`. The reply round stays in the trace. It
+  counts as the backend's reading, not a click, so the test-double cap still applies. Any other reply, and an expired
+  or recompiled check card or the TOCTOU re-plan after its confirmation, runs nothing the card did not show: a
+  would-be execute is shown as a new card (`P9.<tier>.capped`, cap `check_reply`), and `jt.verify` accepts that cap.
+  Those rounds do not offer numbers read inside a code, a time, an ordinal or a date (`_standalone`), whatever the
+  channel. Tests: `tests/unit/test_check_interplay.py` (free text).
+- §7 test-double cap: `Router(test_double_cap=True)` capped `Router.check(verify=False)`, which asks Jev nothing. With
+  no policy input, the cap also took the tier as external, so reads were capped and every capped call was labelled
+  `P9.external.test_double`. → The cap applies only when a Jev answer was evaluated (a policy input), so
+  `verify=False` decides on grounding alone whatever the backend, as it would on a live one. The cap's rule and read
+  exemption use the tool's own tier.
+- §3.9: `jt.verify` failed every verified `C3.check.unstated` card: policy (`P3.safety.refuse != C3.check.unstated`),
+  channels (`generated not allowed`) and redecode. Redecode failed on every verified `Router.check` trace when given a
+  catalog, because proposed values are bound by code and are not decoded from a Choice. → The trace outcome records
+  the held slots (`outcome.unstated`, written only for C3, so stored traces and golden bytes are unchanged). `verify`
+  replays the hold exactly: held slots carry `generated`, they are the only channel violations (checked with the
+  catalog; without one the policy check is skipped, not passed), the policy re-evaluated without that violation
+  executes or confirms, and the caps (`unstated`), bottleneck and reason are as recorded. A proposed binding
+  (`prov.proposed`, a slot asked only `verify` Nouls) is re-decoded as the call's argument at the product of its
+  `verify` answers. A tampered hold, channel, value, p or outcome still fails.
+- `Router.check` grounding: an unstated top-level quantity was held (`C3`) below 1000 but blocked
+  (`C1.check.ungrounded`) from 1000 up. The quantity test read the leaf key, which is empty for a top-level scalar, so
+  `amount = 2033.5` was blocked while `payment.amount = 250000` was held. → The slot name stands in for an empty leaf
+  key, so a top-level `amount`/`total`/`quantity` of any size is the proposer's own number (`C3`, held), like a nested
+  one. A long unstated number in a non-quantity slot (an id, `ticket_number`) is still ungrounded (`C1`).
+- §3.9 trace of a check card confirmed by a free-text reply: the reply round read the yes, but the bound values are
+  the card's, which the card's rounds decided, and the trace stored only the reply round, so `jt.verify` re-decoded
+  the bindings from a round that never decided them and rejected every such trace (C2, C3 and test-double cards) ->
+  the trace records the card's rounds before the reply's and counts them in `outcome.card_rounds` (`Decision.rounds`,
+  ids and usage stay the reply decision's). Given `card_rounds`, verify requires the reply round to read the reply as
+  the card's `ok` option with p >= 0.5, then re-decodes the bindings from the card's rounds. Held values that the yes
+  made the user's (`prov.user`) are compared like proposed ones. A card that asked nothing (`check(verify=False)`)
+  must have bound the proposed arguments with p = 1. A reply below 0.5, a changed binding, and a dropped or claimed
+  `card_rounds` all fail.
