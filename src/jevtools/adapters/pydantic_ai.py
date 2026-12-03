@@ -311,8 +311,13 @@ class _ReplayedResponse(StreamedResponse):
                 for event in _events(self._parts_manager.handle_text_delta(vendor_part_id=index, content=part.content)):
                     yield event
             elif isinstance(part, ToolCallPart):
+                # pydantic-ai 2 also types args as its own TypedDicts (ToolSearchArgs, ...); the parts manager takes a
+                # str or a plain dict, which a jevtools call always is
+                args: str | dict[str, Any] | None = (
+                    part.args if part.args is None or isinstance(part.args, str) else part.args_as_dict()
+                )
                 for event in _events(self._parts_manager.handle_tool_call_part(
-                        vendor_part_id=index, tool_name=part.tool_name, args=part.args,
+                        vendor_part_id=index, tool_name=part.tool_name, args=args,
                         tool_call_id=part.tool_call_id)):  # fmt: skip
                     yield event
 

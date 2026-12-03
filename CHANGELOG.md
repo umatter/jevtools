@@ -7,6 +7,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Changed
+
+- pydantic-ai 2.x is supported (`pydantic-ai-slim>=1.0.13,<3`).
+- The `dev` extra installs `langgraph`, so the GuardedToolNode interrupt tests run in CI.
+- CI uses actions/checkout, actions/upload-artifact and astral-sh/setup-uv v7 (Node 24).
+- The README's install commands pin the `v0.1.0` tag.
+
 ## [0.1.0] - 2026-12-03
 
 Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.

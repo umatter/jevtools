@@ -115,12 +115,13 @@ The normative protocol is [docs/SPEC.md](docs/SPEC.md): §3.3 inference, §4 the
 ## Quickstart
 
 ```bash
-pip install "jevtools @ git+https://github.com/umatter/jevtools"          # or: uv add "jevtools @ git+…"
-pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
+pip install "jevtools @ git+https://github.com/umatter/jevtools@v0.1.0"          # or: uv add "jevtools @ git+…"
+pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools@v0.1.0" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
 ```
 
 You need Python ≥ 3.10. The only hard dependencies are `pydantic>=2.6` and `httpx>=0.27`, and the package is not
-on PyPI yet. To work on a checkout, run `uv venv && uv pip install -e ".[all,dev]"`.
+on PyPI yet. To work on a checkout, run `uv venv --python 3.11 && uv pip install -e ".[all,dev]"` (the golden
+fixtures are generated on 3.11; see CLAUDE.md).
 
 **Ten lines, offline.** This runs without a key on the `LexicalSimulator`, an offline lexical test double.
 
@@ -428,7 +429,7 @@ their usual `messages` and `tools`; the proxy holds the Jev key, the sources and
 cards are keyed by a hash of the conversation prefix, so stateless clients work.
 
 ```bash
-pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools"
+pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.1.0"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787
 curl -s http://127.0.0.1:8787/healthz    # {"status":"ok",…,"backend":"openrouter_decisions",…}
 ```
