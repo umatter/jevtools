@@ -81,6 +81,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Fixed
 
+- `jt.verify` checks a trace's own claims against each other (outcome, call, idempotency key, policy input), so a
+  cancelled card's trace rewritten into an execute fails; `verify(trace, card=...)` (CLI `jevtools verify --card`)
+  ties a card click to its card's trace; a trace with a nested object slot verifies without a context.
+- Proxy: a request with a tool that does not compile gets its context and withheld-profile 400s instead of going to
+  the fallback LLM; a derived or secret slot never reads the profile through a sibling slot named `user`; request
+  observations count against `max_messages`; a non-object `jevtools.sources` is a 400; a schema nested past the
+  recursion limit is never a 500.
 - A free-text reply read as CANCEL ends a decide or check card as the `cancel` click does (abstain,
   `P1.tool.no_tool`), so the resume round's own `tool` answer can no longer re-elect and execute the write. Cancelled
   cards (click or reply) leave traces that `jt.verify` accepts and a tampered one fails; cancel-click traces now

@@ -1524,7 +1524,7 @@ jevtools serve --config jevtools.toml --host 127.0.0.1 --port 8787
   | Body not `application/json` | 415 | `invalid_request_error`, `unsupported_media_type` | never |
   | Body larger than `[serve.limits] max_body_bytes` (enforced while reading) | 413 | `invalid_request_error`, `request_too_large` | never |
   | Body not JSON; `messages` missing or empty; `jevtools` not an object | 400 | `invalid_request_error`, `invalid_json` / `missing_messages` / `jevtools_bad_extra` | never |
-  | Over `[serve.limits]`: messages, tools, request sources, their rows together | 413 | `invalid_request_error`, `too_many_messages` / `too_many_tools` / `too_many_sources` / `too_many_source_rows` | never |
+  | Over `[serve.limits]`: messages, request observations (counted with the messages), tools, request sources, their rows together | 413 | `invalid_request_error`, `too_many_messages` / `too_many_observations` / `too_many_tools` / `too_many_sources` / `too_many_source_rows` | never |
   | More than `max_concurrency` chat completions in flight | 429 | `rate_limit_error`, `server_busy`, with `Retry-After: 1` | never |
   | Request-supplied sources that do not build | 400 | `invalid_request_error`, `jevtools_bad_sources` | never |
   | A tool names an unregistered `x-jev.source` | 400 | `invalid_request_error`, `jevtools_bad_tool` | never |

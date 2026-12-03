@@ -2718,6 +2718,30 @@ setting and confirm cards, so they are unchanged.
   check and C3 cards × click and reply), ::test_a_cancel_trace_cannot_be_turned_into_another_decision (the same six),
   ::test_a_reply_read_as_cancel_ends_the_card_whatever_the_round_elects;
   tests/unit/test_decode.py::test_a_cancel_makes_no_tool_the_argmax_whatever_the_tool_answer.
+- §3.9 verify: a trace's own claims were never checked against each other. The policy replayed the recorded
+  policy_input against the recorded outcome, and re-decoding saw only tool and bindings, so a cancel trace that took
+  over an executed decision's outcome, policy_input, call and idempotency key still verified. → verify adds a
+  `decision` check. An execute needs a call of tool.chosen and that call's idempotency key (idempotency_key(trace_id,
+  name, arguments)); any other outcome carries no key. The call's arguments are the bound values. policy_input must
+  name the trace's tool at its probabilities (chosen p, alternatives ≥ 0.01, call_map), list the bindings as its slots
+  with their factors (= binding p), channels and bottoms, and carry the composition's C, the authorized gate and the
+  catalog tier. trace.factors must equal the bindings' p. The hashes are no signatures, so verify can only promise
+  that a trace agrees with itself, and now it does check that.
+- §3.9 verify, executes with no rounds: an execute with no rounds was reported `redecode: SKIP (needs a catalog and
+  stored rounds)`, the same as a trace that only lacked a catalog. → `C2.check.grounded` (check(verify=False), no
+  policy input) must bind proposed values at p = 1 and is SKIP, with the detail "re-run check to re-check its
+  grounding". A click on a card (resumed_from) is SKIP with the detail "a click on pnd_… has no rounds of its own:
+  unverifiable without its card's trace (card=)". `verify(trace, card=card_trace)` (CLI `jevtools verify --card F`)
+  ties the click to its card: the card's pending id is resumed_from, the card's outcome is confirm or clarify, the
+  tool is the same, each binding is the card's value or one the user clicked (prov.user, channel user, p = 1), and the
+  card's trace itself verifies. Any other execute with no rounds fails redecode. Known limit: a click's trace does not
+  record which option was clicked, so a cancel click rewritten wholesale into the ok click of the same card cannot be
+  told apart from a genuine one, even with card=.
+- §4.2.10 record/union decode without pools: verify without a context decodes from an empty pool, and RecordResolver
+  read pool.meta['children'], so verify(trace, catalog=…) raised KeyError on any trace that speculated a nested
+  object. → a composite slot whose pool lacks its leaf pools decodes each leaf from an empty pool. A union branch with
+  no recorded viability counts as viable, because the stored Ballot asked only about viable branches. A stored Ballot
+  decodes on its own, record and union slots included.
 
 ## Proxy hardening and request limits (2026-12-03)
 
@@ -2891,3 +2915,42 @@ override) and a fix to the τ² guard harness.
   (2026-12-03)". Evidence:
   tests/bench/test_tau2_agent.py::test_approves_the_held_action_by_its_own_words_and_only_with_the_card_s_values,
   ::test_a_held_cancel_runs_when_the_customer_says_cancel.
+
+**Interactions found after merging.** A review of the merged proxy changes together found these:
+
+- §7.2.4 proxy, fallback ordering: a tool that does not compile sent the request to fallback_llm (reason bad_tool)
+  before the context override or the withheld-profile guard ran. So a context field outside request_overrides, a host
+  field (trusted_tools), a bad tz/now, a non-object context, or a tool reading a withheld `user.<field>` came back as
+  a 200 fallback answer, or as a generic jevtools_bad_tool without a fallback. → The context override is merged and
+  validated against the base router's context before the tools are compiled; derived routers share that context. For
+  tools that do not compile, the raw JSON is scanned for `x-jev` `default_from: user.<field>` at any depth, as is
+  already done for declared sources. Request faults are therefore answered with their own 400
+  (jevtools_context_not_allowed, jevtools_bad_context, jevtools_bad_tool) and are never forwarded. The raw scan fails
+  closed: it ignores the sibling-slot rule, treats fields read by raw `kind: secret` blocks as unshared, and is
+  skipped only when the request sends its own `user`.
+- §3.5.1 / proxy request_user_fields, sibling `user` slot: the withheld-read guard skipped every tool with a slot
+  named `user`, because `user.<attr>` names that sibling in resolve_default. DerivedResolver did not apply that rule:
+  it read `user.<attr>` from the operator's profile, so a withheld field (an SSN) came back in the call. →
+  DerivedResolver (derived and secret) never reads a context path whose head names a slot of the tool, matching
+  resolve_default. Such a slot falls back to its schema default, else omit (derived) or missing (a required secret).
+  The guard now skips only non-derived, non-secret slots of such a tool and always checks derived and secret reads. A
+  derived slot `user.<withheld>` next to a `user` slot is refused even though it no longer reads the profile: fail
+  closed.
+- §7.2.4 proxy [serve.limits] observations: `jevtools.context.observations`, an opt-in request override, had no bound,
+  and each observation text cost an uncached zoneinfo scan (about 60 ms) on the event loop. → Request observations
+  count with the messages against max_messages (413 too_many_observations before the gate), and the zone-name set is
+  computed once per process (extract.temporal.zone_names). Moving the CPU-bound compile off the event loop remains the
+  known gap already listed.
+- §7.2.4 proxy [serve.limits] request sources: a `jevtools.sources` that is not an object (a list of pairs) skipped
+  max_request_sources and max_source_rows and then failed in request_sources as a 500. → It is a 400
+  jevtools_bad_sources before the limits and the gate, and ServeState.base_router raises TypeError for a non-mapping.
+  max_source_rows also counts every list item and mapping entry inside a row's values at any depth; a row's own fields
+  still count as one row. One row with 150,000 aliases no longer passes as 5 items.
+- §7.2.4 proxy fallback forwarding: a bad_tool degrade with a schema nested past the recursion limit raised
+  RecursionError in strip_xjev while building the forwarded tools, which became a 500. → A tool whose schema cannot be
+  copied is not forwarded. As a backstop, any exception from forward other than the mapped ones is logged and returns
+  jevtools' own error, or a 400 fallback_bad_request, never a 500.
+- §7.2.4 proxy front door: the 401 invalid_api_key text "a valid bearer token is required (Authorization: Bearer
+  <token>)" went through api_error's redaction, which masks the word after every "bearer", and arrived garbled. → The
+  text is now "a valid token is required in the Authorization header (scheme Bearer)", which no redaction rule
+  touches. Every error message is still redacted.
