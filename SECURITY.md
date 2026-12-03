@@ -32,6 +32,14 @@ reporter unless you prefer otherwise.
 - A critical-tier call executed without confirmation while the tier is uncertified.
 - `jevtools serve`: request data that changes another client's pending cards, widens the operator's configuration,
   or leaks secrets, keys or other users' data.
+- `jevtools serve`'s front door: a request that gets past the bearer-token check while tokens are configured or past
+  the `Host` allow-list (DNS rebinding), a token or its value in a log or an error body, or a non-loopback bind
+  without tokens and without `--insecure-no-auth`.
+- `jevtools serve` with tokens: another principal resuming, confirming or clicking a pending card it did not raise, by
+  conversation prefix, `x_jev` or `pending_id`.
+- `fallback_llm` with `tools = "read"` (the default): a write or critical tool sent to the fallback LLM, a call to
+  one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
+  reaching it.
 - Secrets (API keys, profile fields outside `shareable`) sent to a backend or written to traces, cassettes or logs.
 
 ## Out of scope
@@ -45,12 +53,20 @@ reporter unless you prefer otherwise.
 
 These are documented gaps rather than vulnerabilities, and are on the roadmap:
 
-- `jevtools serve` has no inbound authentication. It binds to `127.0.0.1` by default; do not expose it on another
-  interface without an authenticating reverse proxy in front of it.
+- `jevtools serve` authenticates clients with bearer tokens it reads from the environment (`JEVTOOLS_SERVE_TOKENS`,
+  or the variable `[serve.auth] tokens_env` names; never from the TOML): a missing or wrong token is a 401
+  `invalid_api_key`, a `Host` it does not know a 400 `invalid_host`, and it refuses to bind a non-loopback interface
+  without tokens unless `--insecure-no-auth` says so. Two gaps remain. An app you run yourself (`create_app` under
+  your own uvicorn or gunicorn) has no bind check: configure its tokens and `[serve] allowed_hosts` yourself. And
+  without tokens there is no principal, so any client that sends the same conversation, context and tools, or
+  echoes a card's `pending_id`, can resume another client's pending card.
 - Tier inference reads only a tool's name. A name with no verb jevtools knows is `critical` by the fail-safe default
   (confirm-only until certified), and a money or destructive word in it makes the tool critical too; but a tool that
   moves money under a harmless name (`update_reservation`, which can charge a fee) is inferred from its verb. Declare
   `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the inferred ones.
 - An MCP tool's `readOnlyHint` is honoured before its verb (docs/SPEC.md §3.3.2), so only connect MCP servers you
   trust to annotate their tools honestly.
-- With `fallback_llm` configured, calls jevtools cannot bind are relayed from an LLM, which writes their arguments.
+- With `fallback_llm` configured, a request jevtools cannot serve is answered by an LLM that writes its calls'
+  arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
+  above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
+  and critical tools too, and their calls then reach the client unchecked.

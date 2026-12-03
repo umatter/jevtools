@@ -1512,16 +1512,39 @@ jevtools serve --config jevtools.toml --host 127.0.0.1 --port 8787
   2. `sha256(canonical(messages[0..k]))`, the prefix up to and including the assistant prompt message k. Clients echo the assistant text verbatim, so the next request's prefix reproduces the key without any visible marker.
 
   On a miss (expiry, restart) the proxy simply compiles a fresh turn. The history then contains the card and the reply as `user`-channel evidence, so the result is still correct at the cost of one round. The entity store is kept under the same `conversation_id` or prefix key.
-- **Graceful degradation.** If `fallback_llm` is configured, any request that jevtools cannot serve is forwarded to it, with x-jev stripped. This covers Jev failure (P0), `escalate` with no escalator, and compile errors in tools. The response is marked `x_jev.outcome = "fallback"`. Adopting jevtools therefore never makes the agent worse than today for read-only tools; write and critical tools reach the fallback LLM only with `[fallback_llm] tools = "all"`. A tool that names an unregistered `x-jev.source` is never forwarded: it is a 400 `jevtools_bad_tool` (DECISIONS, "Remaining safety and usability fixes"). The fallback LLM's calls are not elected, so the forward is limited: only read-tier tools are sent (`[fallback_llm] tools = "read"`, the default; `"all"` is an explicit opt-in) and a returned call to a tool that was not sent is dropped; tools whose name or schema is invalid are never sent; the model is the configuration's (required), and only an allow-listed set of request parameters is forwarded, with `max_tokens` capped. An upstream error is a 502 `fallback_upstream_error` that does not relay the upstream body; a timeout is a 504 `fallback_timeout`.
-- **Error mapping** (when there is no fallback):
+- **Graceful degradation.** If `fallback_llm` is configured, any request that jevtools cannot serve is forwarded to it, with x-jev stripped. This covers Jev failure (P0), `escalate` with no escalator, and compile errors in tools. The response is marked `x_jev.outcome = "fallback"`. Adopting jevtools therefore never makes the agent worse than today for read-only tools; write and critical tools reach the fallback LLM only with `[fallback_llm] tools = "all"`. A request whose error is its own is never forwarded, with or without a fallback, because the fallback LLM could not honour it or would hide the error (DECISIONS, "§7.2.4 requests that are never forwarded"): what the front door and the body checks reject (400 `invalid_host`, 401 `invalid_api_key`, 415 `unsupported_media_type`, 400 `invalid_json`, `missing_messages` or `jevtools_bad_extra`, the `[serve.limits]` 413s and 429 `server_busy`); request-supplied sources that do not build (400 `jevtools_bad_sources`); a tool that names an unregistered `x-jev.source` (400 `jevtools_bad_tool`; DECISIONS, "Remaining safety and usability fixes"); a `jevtools.context` field outside `request_overrides` (400 `jevtools_context_not_allowed`) or an invalid context (400 `jevtools_bad_context`); and a tool whose `default_from` reads a `[context].user` field the operator withholds from Jev and does not list in `request_user_fields` (400 `jevtools_bad_tool`). The fallback LLM's calls are not elected, so the forward is limited: only read-tier tools are sent (`[fallback_llm] tools = "read"`, the default; `"all"` is an explicit opt-in) and a returned call to a tool that was not sent is dropped; tools whose name or schema is invalid are never sent; the model is the configuration's (required), and only an allow-listed set of request parameters is forwarded, with `max_tokens` capped. An upstream error is a 502 `fallback_upstream_error` that does not relay the upstream body; a timeout is a 504 `fallback_timeout`.
+- **Error mapping.** Every error is an OpenAI error body, `{"error": {"type": …, "code": …, "message": …}}`. A row
+  marked *never* in the last column is the answer with or without `fallback_llm`; with a fallback configured, the
+  others are forwarded instead (Graceful degradation above).
 
-  | Condition | HTTP | OpenAI error body |
-  |---|---|---|
-  | Bad tool schema / compile error | 400 | `{"error": {"type": "invalid_request_error", "code": "jevtools_bad_tool", "message": …}}` |
-  | Jev 400/422 after isolation | 502 | `upstream_error`, code `jev_invalid_request` |
-  | Jev 401/403 | 502 | code `jev_auth` (never leaks the key) |
-  | Jev 429 after retries | 429 | `Retry-After` passed through |
-  | Jev 5xx/timeout after retries | 503 | code `jev_unavailable` |
+  | Condition | HTTP | `type`, `code` | Forwarded |
+  |---|---|---|---|
+  | `Host` not `localhost`, `127.0.0.1`, `[::1]`, the bind host or in `[serve] allowed_hosts` | 400 | `invalid_request_error`, `invalid_host` | never |
+  | Tokens configured, and the bearer token is missing or wrong (every path but `/healthz`) | 401 | `invalid_request_error`, `invalid_api_key` | never |
+  | Body not `application/json` | 415 | `invalid_request_error`, `unsupported_media_type` | never |
+  | Body larger than `[serve.limits] max_body_bytes` (enforced while reading) | 413 | `invalid_request_error`, `request_too_large` | never |
+  | Body not JSON; `messages` missing or empty; `jevtools` not an object | 400 | `invalid_request_error`, `invalid_json` / `missing_messages` / `jevtools_bad_extra` | never |
+  | Over `[serve.limits]`: messages, tools, request sources, their rows together | 413 | `invalid_request_error`, `too_many_messages` / `too_many_tools` / `too_many_sources` / `too_many_source_rows` | never |
+  | More than `max_concurrency` chat completions in flight | 429 | `rate_limit_error`, `server_busy`, with `Retry-After: 1` | never |
+  | Request-supplied sources that do not build | 400 | `invalid_request_error`, `jevtools_bad_sources` | never |
+  | A tool names an unregistered `x-jev.source` | 400 | `invalid_request_error`, `jevtools_bad_tool` | never |
+  | A `jevtools.context` field outside `request_overrides` | 400 | `invalid_request_error`, `jevtools_context_not_allowed` | never |
+  | An invalid `jevtools.context` (unknown or host field, bad `tz` or `now`) | 400 | `invalid_request_error`, `jevtools_bad_context` | never |
+  | A tool's `default_from` reads a withheld `[context].user` field not in `request_user_fields` | 400 | `invalid_request_error`, `jevtools_bad_tool` | never |
+  | Bad tool schema / compile error | 400 | `invalid_request_error`, `jevtools_bad_tool` | yes |
+  | Messages that do not parse | 400 | `invalid_request_error`, `invalid_messages` | yes |
+  | Unsupported `tool_choice` | 400 | `invalid_request_error`, `jevtools_bad_tool_choice` | yes |
+  | Jev 400/422 after isolation, 404 | 502 | `upstream_error`, `jev_invalid_request` | yes |
+  | Jev 401/403, no Jev key configured | 502 | `upstream_error`, `jev_auth` (never leaks the key) | yes |
+  | Jev 429 after retries | 429 | `rate_limit_error`, `jev_rate_limited`, `Retry-After` passed through | yes |
+  | Jev 5xx/timeout after retries | 503 | `upstream_error`, `jev_unavailable` | yes |
+  | Jev answered, but its answers do not decode | 502 | `upstream_error`, `jev_protocol_error` | yes |
+  | Any other exception | 500 | `server_error`, `jevtools_internal` | yes |
+
+  The forward has errors of its own: an upstream non-2xx or a document that is not a chat completion is a 502
+  `upstream_error`, `fallback_upstream_error` (the upstream body is never relayed); a timeout is a 504
+  `fallback_timeout`; an unreachable endpoint returns the row's own error, or a 502 `fallback_unavailable` when there
+  is none; a request JSON cannot encode is not sent and returns the row's own error, or a 400 `fallback_bad_request`.
 
   A tool call is **never** produced on an error path.
 

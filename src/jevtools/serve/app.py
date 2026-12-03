@@ -30,10 +30,14 @@ GET  /healthz
   forwarded is limited (:mod:`jevtools.serve.fallback`): only read-tier tools unless ``[fallback_llm] tools =
   "all"``, a returned call to a tool that was not forwarded is dropped (``x_jev.dropped_calls``), the model is the
   configuration's, caller parameters pass an allow-list (``max_tokens`` capped), and an upstream error is a 502
-  ``fallback_upstream_error`` (a timeout 504 ``fallback_timeout``) that never relays the upstream body. A tool that
-  reads a source nobody registered is never forwarded: it is a 400 ``jevtools_bad_tool`` with or without a fallback
-  (the LLM cannot honour the source it names), checked before every forwarding path (another tool that does not
-  compile, messages that do not parse, a bad ``tool_choice``).
+  ``fallback_upstream_error`` (a timeout 504 ``fallback_timeout``) that never relays the upstream body. A request
+  whose error is its own is never forwarded, with or without a fallback (§7.2.4 error mapping, "never"): what the
+  front door, the body checks and ``[serve.limits]`` reject, request sources that do not build
+  (``jevtools_bad_sources``), a context outside ``request_overrides`` (``jevtools_context_not_allowed``) or invalid
+  (``jevtools_bad_context``), a tool whose ``default_from`` reads a withheld profile field, and a tool that reads a
+  source nobody registered (both 400 ``jevtools_bad_tool``). The LLM cannot honour a source it names, so the source
+  check comes before every forwarding path (another tool that does not compile, messages that do not parse, a bad
+  ``tool_choice``).
 - **Error mapping** without a fallback (§7.2.4, :func:`jevtools.adapters.openai.error_response`): bad tool 400
   ``jevtools_bad_tool``; messages that do not parse 400 ``invalid_messages``; an unsupported ``tool_choice`` 400
   ``jevtools_bad_tool_choice``; a non-object or invalid ``jevtools.context`` 400 ``jevtools_bad_context``; a known

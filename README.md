@@ -474,7 +474,11 @@ response = client.chat.completions.create(model="jevtools", messages=messages, t
 
 `jevtools.toml` configures the backend, default context, sources (JSON/CSV registries, file indexes,
 `module:function` providers), an optional `text_llm`, `filler` and `escalator`, and a `fallback_llm` that receives
-anything jevtools cannot serve, except a tool naming an unregistered `x-jev.source` (always a 400 `jevtools_bad_tool`).
+what jevtools cannot serve (tools that do not compile, Jev failure, a decision it would escalate). A request whose
+error is its own is never forwarded: whatever the front door or the limits above reject, request sources that do not
+build, a tool naming an unregistered `x-jev.source` or binding a withheld profile field (400 `jevtools_bad_tool`), and
+a context the operator does not allow (400 `jevtools_context_not_allowed`) or that is invalid (400
+`jevtools_bad_context`); SPEC §7.2.4 lists every code.
 By default only read-tier tools are forwarded to the fallback LLM, and a call it returns to any other tool is dropped
 (`tools = "all"` opts in to forwarding write and critical tools). Its model comes from the configuration, and only an
 allow-list of request parameters is forwarded. See [examples/proxy/](examples/proxy/README.md). A request's
