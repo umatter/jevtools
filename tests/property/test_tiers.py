@@ -70,11 +70,20 @@ VERB_TIER: dict[str, Tier] = {
 KNOWN_VERBS = frozenset(VERB_TIER)
 MONEY_DESTRUCTIVE = ("payment", "payout", "charge", "trade", "sell", "withdraw", "withdrawal", "deposit", "checkout",
                      "money", "fund", "purge", "wipe", "erase", "terminate", "truncate", "cancel")  # fmt: skip
-PLURAL_NOUNS = ("payments", "payouts", "charges", "trades", "withdrawals", "deposits", "funds", "refunds", "transfers")
-"""Plural nouns of the money words that the code covers ("and the plural nouns", SPEC §3.3.2)."""
-PLURAL_NOUNS_MISSING = ("checkouts", "purchases")
-"""Plurals of listed money nouns (``checkout``; ``purchase``, a critical verb that is a noun like ``refund`` and
-``transfer``, whose plurals are covered) that the code does not treat as cues: see the xfail test."""
+
+
+def _plural(word: str) -> str:
+    """Regular English plural (written here, not imported): ``-es`` after a sibilant, ``-ies`` after consonant + y."""
+    if word.endswith(("s", "x", "z", "ch", "sh")):
+        return word + "es"
+    if word.endswith("y") and word[-2] not in "aeiou":
+        return word[:-1] + "ies"
+    return word + "s"
+
+
+PLURAL_NOUNS = tuple(_plural(w) for w in (*CRITICAL_VERBS, *MONEY_DESTRUCTIVE))
+"""The plural of every listed word ("and the plural nouns", SPEC §3.3.2): ``payments``, ``refunds``, ``checkouts``,
+``purchases`` …; for a verb it is also its third person (``cancels``). DECISIONS "§3.3.2 plural cues"."""
 CUES = (*CRITICAL_VERBS, *MONEY_DESTRUCTIVE, *PLURAL_NOUNS)
 HANDOFF_OBJECTS = ("agent", "agents", "human", "humans", "support", "operator", "operators", "representative",
                    "representatives", "call", "chat", "conversation")  # fmt: skip
@@ -293,14 +302,13 @@ def test_a_compound_name_is_at_least_as_risky_as_its_joined_verb(
         assert spec.tier >= floor, (wire, name, spec.tier_reason)
 
 
-@given(st.sampled_from(PLURAL_NOUNS_MISSING), st.sampled_from(WRITE_VERBS + EXTERNAL_VERBS), word_lists(max_size=2),
+@given(st.sampled_from(PLURAL_NOUNS), st.sampled_from(WRITE_VERBS + EXTERNAL_VERBS), word_lists(max_size=2),
        st.data())  # fmt: skip
-@pytest.mark.xfail(strict=True, reason="property-bug: plural money nouns 'checkouts'/'purchases' are not cues")
 def test_plural_money_nouns_are_cues_too(plural: str, lead: str, rest: list[str], data: st.DataObject) -> None:
-    """SPEC §3.3.2 rule 3 lists, among the words that make a tool critical, "checkout ... and the plural nouns"; the
-    code covers ``refunds`` and ``transfers`` (plurals of critical verbs that are money nouns) and ``payments``,
-    ``deposits`` …, but not ``checkouts`` or ``purchases``: ``create_checkouts`` and ``add_purchases`` infer
-    ``write`` (execute band open at C ≥ the write threshold while C is uncalibrated)."""
+    """SPEC §3.3.2 rule 3 lists, among the words that make a tool critical, "checkout ... and the plural nouns". The
+    code covered ``refunds``, ``payments``, ``deposits`` … but not ``checkouts`` or ``purchases``: ``create_checkouts``
+    and ``add_purchases`` inferred ``write`` (execute band open at C ≥ the write threshold while C is uncalibrated).
+    Now the plural of every listed word is a cue, behind a write or external verb, in any casing and separator."""
     tokens = [lead, *[w for w in rest if w not in CUES and w not in KNOWN_VERBS and w not in CONNECTORS], plural]
     name = data.draw(rendered(tokens))
     assert infer_tier(name)[0] is Tier.CRITICAL, name
@@ -626,43 +634,102 @@ def test_a_known_x_jev_key_is_never_dropped(case: tuple[str, str, str, str, int,
     assert {k: declared.get(k) for k in xjev} == xjev, (location, path, declared)
 
 
+SUBSCHEMA_HOLDERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "additionalProperties": lambda sub: {"type": "object", "additionalProperties": sub},
+    "patternProperties": lambda sub: {"type": "object", "patternProperties": {"^x": sub}},
+    "prefixItems": lambda sub: {"type": "array", "prefixItems": [sub]},
+    "items_list": lambda sub: {"type": "array", "items": [sub]},
+    "additionalItems": lambda sub: {"type": "array", "items": [dict(_STR)], "additionalItems": sub},
+    "contains": lambda sub: {"type": "array", "items": dict(_STR), "contains": sub},
+    "not": lambda sub: {"type": "string", "not": sub},
+    "if": lambda sub: {"type": "string", "if": sub, "then": {"minLength": 1}},
+    "then": lambda sub: {"type": "string", "if": {"minLength": 1}, "then": sub},
+    "else": lambda sub: {"type": "string", "if": {"minLength": 1}, "else": sub},
+    "dependentSchemas": lambda sub: {"type": "object", "dependentSchemas": {"a": sub}},
+    "dependencies": lambda sub: {"type": "object", "dependencies": {"a": sub}},
+    "propertyNames": lambda sub: {"type": "object", "propertyNames": sub},
+    "unevaluatedProperties": lambda sub: {"type": "object", "unevaluatedProperties": sub},
+    "unevaluatedItems": lambda sub: {"type": "array", "unevaluatedItems": sub},
+    "contentSchema": lambda sub: {"type": "string", "contentSchema": sub},
+    "$defs": lambda sub: {"type": "string", "$defs": {"E": sub}},
+    "definitions": lambda sub: {"type": "string", "definitions": {"E": sub}},
+}
+"""Every JSON Schema keyword whose value is (or holds) a sub-schema that is not a ``properties`` entry, a
+schema-valued ``items`` or a union branch, applied to a property ``meta``."""
+
+
 @given(st.sampled_from(sorted(PARAM_KEYS)).flatmap(lambda k: st.just(k + "x")), json_scalars,
-       st.sampled_from(["additionalProperties", "patternProperties", "prefixItems", "items_list"]))  # fmt: skip
-@pytest.mark.xfail(strict=True, reason="property-bug: x-jev in additionalProperties/patternProperties/prefixItems "
-                                       "sub-schemas is stripped without an error")  # fmt: skip
-def test_an_unknown_key_in_any_sub_schema_is_an_error(key: str, value: Any, where: str) -> None:
+       st.sampled_from(sorted(SUBSCHEMA_HOLDERS)), st.booleans())  # fmt: skip
+def test_an_unknown_key_in_any_sub_schema_is_an_error(key: str, value: Any, where: str, nested: bool) -> None:
     """SPEC §3.2: "Unknown `x-jev` keys are an error, raised by `jevtools lint` and at `Catalog` construction", with no
     exception for where in the schema they sit. ``strip_xjev`` removes ``x-jev`` from every sub-schema before the
-    schema is forwarded, but ``collect_inline`` (catalog and lint pre-scan) walks only ``properties``, ``items`` (a
+    schema is forwarded, but ``collect_inline`` (catalog and lint pre-scan) walked only ``properties``, ``items`` (a
     schema) and the combinators, so a typo under ``additionalProperties``, ``patternProperties``, ``prefixItems`` or a
-    tuple ``items`` is stripped silently: the catalog compiles and lint reports nothing."""
-    sub = {"type": "string", "x-jev": {key: value}}
-    holder = {
-        "additionalProperties": {"type": "object", "additionalProperties": sub},
-        "patternProperties": {"type": "object", "patternProperties": {"^x": sub}},
-        "prefixItems": {"type": "array", "prefixItems": [sub]},
-        "items_list": {"type": "array", "items": [sub]},
-    }[where]
+    tuple ``items`` was stripped silently: the catalog compiled and lint reported nothing. For every sub-schema keyword
+    JSON Schema has (directly, or under a ``properties`` entry inside it): ``CatalogError``, and lint names the key."""
+    sub: dict[str, Any] = {"type": "string", "x-jev": {key: value}}
+    if nested:
+        sub = {"type": "object", "properties": {"q": sub}}
+    meta = {**SUBSCHEMA_HOLDERS[where](sub), "description": "Extra"}
     tool = {"type": "function", "function": {"name": "update_note", "description": "Update a note.", "parameters": {
-        "type": "object", "properties": {"meta": {**holder, "description": "Extra"}}}}}  # fmt: skip
+        "type": "object", "properties": {"meta": meta}}}}  # fmt: skip
     with pytest.raises(CatalogError):
         Catalog.from_openai([tool])
+    report = jt.lint([tool])
+    errors = [f for f in report.findings if f.status == "ERROR"]
+    assert not report.ok and any(key in f.message or key in f.name for f in errors), report.render()
 
 
 @given(st.sampled_from(RISKS), st.sampled_from(sorted(TOOL_KEYS - {"risk"})).map(lambda k: k + "x"),
        st.sampled_from(["update_note", "get_note", "send_note"]))  # fmt: skip
-@pytest.mark.xfail(strict=True, reason="property-bug: tool['x-jev'] is ignored whenever function['x-jev'] is set")
 def test_wrapper_x_jev_is_not_dropped_beside_function_x_jev(risk: str, unknown: str, name: str) -> None:
     """README: "Unknown keys are an error"; SPEC §3.3.2 rule 1: a declared risk comes first. ``raw_from_openai`` reads
-    the wrapper's ``tool["x-jev"]`` as tool-level ``x-jev`` (alone it is validated and honoured), but only through
-    ``function.get("x-jev") or tool.get("x-jev")``: once ``function["x-jev"]`` holds any key, every wrapper key is
-    discarded with no error, an unknown one or a declared ``risk`` alike (``risk: critical`` beside
-    ``function["x-jev"] = {"intent": …}`` compiles to the name's tier)."""
+    the wrapper's ``tool["x-jev"]`` as tool-level ``x-jev`` (alone it is validated and honoured), but read it only
+    through ``function.get("x-jev") or tool.get("x-jev")``: once ``function["x-jev"]`` held any key, every wrapper key
+    was discarded with no error, an unknown one or a declared ``risk`` alike (``risk: critical`` beside
+    ``function["x-jev"] = {"intent": …}`` compiled to the name's tier). Now the two are merged: the unknown key is an
+    error, and without it the wrapper's ``risk`` is the tier."""
     tool = {"type": "function", "x-jev": {"risk": risk, unknown: 1},
             "function": {"name": name, "description": "Do it.", "x-jev": {"intent": "do it"},
                          "parameters": {"type": "object", "properties": {"p": _STR}}}}  # fmt: skip
-    with pytest.raises(CatalogError):
+    with pytest.raises(CatalogError, match=unknown):
         Catalog.from_openai([tool])
+    del tool["x-jev"][unknown]
+    (spec,) = list(Catalog.from_openai([tool]))
+    assert (spec.tier.value, spec.tier_reason, spec.intent) == (risk, "x-jev.risk", "do it")
+
+
+NON_OBJECTS = st.one_of(json_scalars, st.lists(st.sampled_from(["source", "risk", "contacts"]), max_size=2),
+                        st.text(max_size=8))  # fmt: skip
+
+
+@st.composite
+def non_object_declarations(draw: st.DrawFn) -> tuple[str, str, str, str, int, Any]:
+    """``(wire, level, location, path, variant, value)``: an ``x-jev`` that is not an object, at one of the places the
+    docs let ``x-jev`` live (``@jt.tool`` takes keyword arguments, so it cannot carry one)."""
+    wire = draw(st.sampled_from(["openai", "mcp"]))
+    level = draw(st.sampled_from(["tool", "param"]))
+    locations = [loc for loc in (TOOL_LOCATIONS if level == "tool" else PARAM_LOCATIONS)[wire] if loc != "decorator"]
+    return (wire, level, draw(st.sampled_from(locations)), draw(st.sampled_from(PARAM_PATHS)),
+            draw(st.integers(0, 1)), draw(NON_OBJECTS))  # fmt: skip
+
+
+@given(non_object_declarations())
+def test_a_non_object_x_jev_is_an_error_wherever_it_is_declared(case: tuple[str, str, str, str, int, Any]) -> None:
+    """SPEC §3.2 (every ``x-jev`` is an object of keys): ``'x-jev': 'contacts'`` on a property, ``['source']``, a root
+    ``'x-jev': 'bogus'`` or ``function['x-jev'] = 'read'`` compiled silently (the value was skipped) or raised a bare
+    ``ValueError``. Wherever it sits, building the catalog raises ``CatalogError`` naming where (a sidecar or
+    ``jt.hints`` entry already raises when it is parsed), and ``jt.lint`` reports an ERROR instead of raising."""
+    wire, level, location, path, variant, value = case
+    if location in ("sidecar", "hints"):
+        with pytest.raises(CatalogError):
+            _with_xjev(wire, level, location, path, variant, value)
+        return
+    tool, sidecar = _with_xjev(wire, level, location, path, variant, value)
+    with pytest.raises(CatalogError, match="must be an object"):
+        Catalog.from_any([tool], sidecar=sidecar)
+    report = jt.lint([tool], sidecar=sidecar)
+    assert not report.ok and any(f.status == "ERROR" for f in report.findings), report.render()
 
 
 # ====================================================================================================================

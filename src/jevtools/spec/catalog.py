@@ -11,7 +11,8 @@ import difflib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
@@ -39,7 +40,7 @@ from jevtools.spec.ingest import (
 from jevtools.spec.models import ITEM, SlotSpec, ToolSpec, path_key
 from jevtools.spec.schema import inline_refs
 from jevtools.spec.sidecar import Sidecar, coerce_sidecar
-from jevtools.spec.xjev import ParamXJev, ToolXJev
+from jevtools.spec.xjev import PARAM_KEYS, TOOL_KEYS, ParamXJev, ToolXJev
 from jevtools.templates import humanize
 
 XJEV = "x-jev"
@@ -59,27 +60,128 @@ def strip_xjev(schema: Any) -> Any:
     return schema
 
 
+Binds = Literal["root", "param", "definition", "none"]
+
+_UNION_KEYWORDS = ("anyOf", "oneOf", "allOf")
+"""Sub-schemas at the same parameter path (a union or intersection of the schema itself)."""
+_DETACHED_SCHEMA = ("additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems", "contains",
+                    "propertyNames", "not", "if", "then", "else", "contentSchema")  # fmt: skip
+"""Keywords whose value is one sub-schema that no parameter is compiled from."""
+_DETACHED_MAPS = ("patternProperties", "dependentSchemas", "dependencies")
+"""Keywords whose value maps names to sub-schemas that no parameter is compiled from (``dependencies`` may also map
+to a list of names, which is no schema)."""
+_DETACHED_LISTS = ("prefixItems",)
+"""Keywords whose value is a list of sub-schemas that no parameter is compiled from (so is a tuple ``items``)."""
+_DEFINITION_MAPS = ("$defs", "definitions")
+"""Definitions: their ``x-jev`` applies wherever a ``$ref`` uses them (refs are inlined before compilation)."""
+
+
+@dataclass(frozen=True)
+class XJevSite:
+    """One ``x-jev`` in a parameters schema: the JSON pointer of the schema that carries it, the parameter path it
+    applies to, what it binds and the declared value (not necessarily an object)."""
+
+    pointer: str
+    path: tuple[str, ...]
+    binds: Binds
+    """``root`` (tool-level keys), ``param`` (the parameter at ``path``), ``definition`` (a ``$defs`` entry, applied
+    through ``$ref``) or ``none`` (a sub-schema no parameter is compiled from)."""
+    value: Any
+
+
+def _pointer_token(name: str) -> str:
+    return str(name).replace("~", "~0").replace("/", "~1")
+
+
+def xjev_sites(
+    schema: Any, path: tuple[str, ...] = (), *, pointer: str = "", binds: Binds | None = None
+) -> Iterator[XJevSite]:
+    """Every ``x-jev`` of a parameters schema, in every sub-schema location JSON Schema has.
+
+    ``properties`` add a path segment, a schema-valued ``items`` adds ``[]``, ``anyOf``/``oneOf``/``allOf`` branches
+    keep the path: those bind parameters. ``$defs``/``definitions`` are definitions. Every other sub-schema
+    (``additionalProperties``, ``patternProperties``, ``prefixItems``, a tuple ``items``, ``not``, ``if``/``then``/
+    ``else``, ``dependentSchemas``, ``contains``, ``propertyNames``, ``unevaluated*``, …) binds none, and nor does
+    anything below it. ``x-jev`` in data (``default``, ``enum``, ``examples``) is not a site.
+    """
+    if not isinstance(schema, Mapping):
+        return
+    mode: Binds = binds or "param"
+    if XJEV in schema:
+        here: Binds = mode
+        if mode == "param" and not path:
+            here = "root" if not pointer else "none"  # a root union branch binds no parameter
+        yield XJevSite(pointer, path, here, schema[XJEV])
+    detached: Binds = "none"
+    properties = schema.get("properties")
+    if isinstance(properties, Mapping):
+        for name, sub in properties.items():
+            yield from xjev_sites(sub, (*path, str(name)), pointer=f"{pointer}/properties/{_pointer_token(name)}",
+                                  binds=mode)  # fmt: skip
+    items = schema.get("items")
+    if isinstance(items, Mapping):
+        yield from xjev_sites(items, (*path, ITEM), pointer=f"{pointer}/items", binds=mode)
+    elif isinstance(items, list):
+        for i, sub in enumerate(items):
+            yield from xjev_sites(sub, path, pointer=f"{pointer}/items/{i}", binds=detached)
+    for keyword in _UNION_KEYWORDS:
+        branches = schema.get(keyword)
+        for i, sub in enumerate(branches if isinstance(branches, list) else ()):
+            yield from xjev_sites(sub, path, pointer=f"{pointer}/{keyword}/{i}", binds=mode)
+    for keyword in _DETACHED_SCHEMA:
+        yield from xjev_sites(schema.get(keyword), path, pointer=f"{pointer}/{keyword}", binds=detached)
+    for keyword in (*_DETACHED_MAPS, *_DEFINITION_MAPS):
+        entries = schema.get(keyword)
+        inner: Binds = "definition" if keyword in _DEFINITION_MAPS and mode != "none" else detached
+        for name, sub in entries.items() if isinstance(entries, Mapping) else ():
+            yield from xjev_sites(sub, path, pointer=f"{pointer}/{keyword}/{_pointer_token(name)}", binds=inner)
+    for keyword in _DETACHED_LISTS:
+        entries = schema.get(keyword)
+        for i, sub in enumerate(entries if isinstance(entries, list) else ()):
+            yield from xjev_sites(sub, path, pointer=f"{pointer}/{keyword}/{i}", binds=detached)
+
+
+def xjev_problems(schema: Any, *, prefix: str = "parameters") -> list[str]:
+    """What is wrong with the ``x-jev`` of a parameters schema, one message per site, in schema order: an ``x-jev``
+    that is not an object; unknown keys in a definition or a sub-schema that binds no parameter; and any ``x-jev`` in
+    such a sub-schema, which would otherwise be stripped without effect (SPEC §3.2). Unknown keys at the root and on
+    parameters are left to validation, which names the parameter."""
+    problems: list[str] = []
+    for site in xjev_sites(schema):
+        where = prefix + site.pointer
+        if not isinstance(site.value, Mapping):
+            problems.append(f"x-jev at {where} must be an object of x-jev keys, not {_type_name(site.value)}")
+        elif site.binds == "definition":
+            bad = sorted(set(site.value) - PARAM_KEYS - TOOL_KEYS)
+            if bad:
+                problems.append(f"x-jev at {where}: unknown key(s) {bad}")
+        elif site.binds == "none":
+            bad = sorted(set(site.value) - PARAM_KEYS)
+            unknown = f": unknown key(s) {bad}, and it" if bad else ""
+            problems.append(f"x-jev at {where}{unknown} binds no parameter (jevtools reads x-jev on properties, "
+                            "schema-valued items and anyOf/oneOf/allOf branches)")  # fmt: skip
+    return problems
+
+
+def _type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    return {bool: "a boolean", str: "a string", list: "an array", int: "a number", float: "a number"}.get(
+        type(value), type(value).__name__
+    )
+
+
 def collect_inline(schema: Any, path: tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
     """Inline ``x-jev`` of every property, keyed by path key (``to``, ``attendees[]``, ``payment.iban``).
 
-    Union branches do not add a path segment; list items add ``[]``. The root's own ``x-jev`` is not included.
+    Union branches do not add a path segment; list items add ``[]``. The root's own ``x-jev`` is not included, and
+    neither are definitions, sub-schemas that bind no parameter or an ``x-jev`` that is not an object (see
+    :func:`xjev_problems`, which reports them).
     """
     found: dict[str, dict[str, Any]] = {}
-    if not isinstance(schema, Mapping):
-        return found
-    if path and isinstance(schema.get(XJEV), Mapping):
-        found.setdefault(path_key(path), {}).update(schema[XJEV])
-    for name, sub in (schema.get("properties") or {}).items():
-        for key, value in collect_inline(sub, (*path, name)).items():
-            found.setdefault(key, {}).update(value)
-    items = schema.get("items")
-    if isinstance(items, Mapping):
-        for key, value in collect_inline(items, (*path, ITEM)).items():
-            found.setdefault(key, {}).update(value)
-    for combinator in ("anyOf", "oneOf", "allOf"):
-        for branch in schema.get(combinator) or ():
-            for key, value in collect_inline(branch, path).items():
-                found.setdefault(key, {}).update(value)
+    for site in xjev_sites(schema, path):
+        if site.binds == "param" and isinstance(site.value, Mapping):
+            found.setdefault(path_key(site.path), {}).update(site.value)
     return found
 
 
@@ -159,6 +261,9 @@ def compile_tool(
     all_names: Sequence[str] = (),
 ) -> ToolSpec:
     """Compile one :class:`RawTool` into a :class:`ToolSpec` (see the module docstring for the steps)."""
+    problems = xjev_problems(raw.parameters, prefix="inputSchema" if raw.origin == "mcp" else "parameters")
+    if problems:
+        raise CatalogError(f"{raw.name}: " + "; ".join(problems))
     try:
         inlined = inline_refs(raw.parameters)
     except (KeyError, ValueError) as exc:
@@ -471,9 +576,12 @@ __all__ = [
     "Catalog",
     "SidecarLike",
     "ToolLike",
+    "XJevSite",
     "collect_inline",
     "compile_tool",
     "strip_xjev",
     "to_raw",
     "unregistered_note",
+    "xjev_problems",
+    "xjev_sites",
 ]

@@ -19,6 +19,8 @@ from pydantic.fields import FieldInfo
 from jevtools.errors import CatalogError
 from jevtools.templates import humanize
 
+XJEV = "x-jev"
+
 SKIPPED_PARAMS = frozenset({"self", "cls", "idempotency_key"})
 """Callable parameters that are never slots (``idempotency_key`` is passed by the executor, §6.5)."""
 
@@ -27,8 +29,9 @@ SKIPPED_PARAMS = frozenset({"self", "cls", "idempotency_key"})
 class RawTool:
     """A tool definition before ``x-jev`` merging and inference.
 
-    ``parameters`` may contain inline ``x-jev`` anywhere. ``tool_xjev`` holds inline tool-level keys
-    (``function["x-jev"]`` or ``@jt.tool(**keys)``), ``meta_xjev`` the MCP ``_meta["x-jev"]`` (tool keys plus
+    ``parameters`` may contain inline ``x-jev`` on its root, properties, items and union branches (anywhere else is
+    an error at compilation). ``tool_xjev`` holds inline tool-level keys (``function["x-jev"]`` merged with the
+    wrapper's ``tool["x-jev"]``, or ``@jt.tool(**keys)``), ``meta_xjev`` the MCP ``_meta["x-jev"]`` (tool keys plus
     ``properties``). ``markers_are_inline`` marks property ``x-jev`` that came from ``Annotated`` markers, which rank
     below sidecars (§3.2 precedence).
     """
@@ -56,20 +59,39 @@ def _object_schema(schema: Any, where: str) -> dict[str, Any]:
     return dict(schema)
 
 
+def _xjev_object(holder: Mapping[str, Any], name: str, where: str) -> dict[str, Any]:
+    """``holder["x-jev"]`` as a dict (``{}`` when absent); anything but an object is a :class:`CatalogError`."""
+    if XJEV not in holder:
+        return {}
+    value = holder[XJEV]
+    if not isinstance(value, Mapping):
+        kind = type(value).__name__
+        raise CatalogError(f"{name}: {where} must be an object of x-jev keys, not {kind}: {value!r:.80}")
+    return dict(value)
+
+
 def raw_from_openai(tool: Mapping[str, Any]) -> RawTool:
     """An OpenAI function tool ``{"type": "function", "function": {name, description, parameters, …}}``.
 
-    The bare ``function`` object is accepted too; ``strict`` is ignored.
+    The bare ``function`` object is accepted too; ``strict`` is ignored. Tool-level ``x-jev`` may sit on the function
+    (``function["x-jev"]``) or on the wrapper (``tool["x-jev"]``): both are the inline layer and are merged, and a key
+    declared in both with different values is a :class:`CatalogError` (DECISIONS "§3.2 x-jev locations").
     """
     function = tool.get("function", tool) if isinstance(tool, Mapping) else None
     if not isinstance(function, Mapping) or not isinstance(function.get("name"), str):
         raise CatalogError(f"not an OpenAI function tool: {tool!r:.200}")
     name = function["name"]
+    own = _xjev_object(function, name, "function['x-jev']")
+    wrapper = _xjev_object(tool, name, "tool['x-jev']") if function is not tool else {}
+    conflicts = sorted(k for k in own.keys() & wrapper.keys() if own[k] != wrapper[k])
+    if conflicts:
+        raise CatalogError(f"{name}: x-jev key(s) {conflicts} declared with different values in tool['x-jev'] and "
+                           "function['x-jev']: declare each key once")  # fmt: skip
     return RawTool(
         name=name,
         description=function.get("description") or "",
         parameters=_object_schema(function.get("parameters"), name),
-        tool_xjev=dict(function.get("x-jev") or tool.get("x-jev") or {}),
+        tool_xjev={**wrapper, **own},
         origin="openai",
         definition=tool,
     )
@@ -86,8 +108,21 @@ def raw_from_mcp(tool: Any) -> RawTool:
     data = _dump(tool)
     if not isinstance(data, Mapping) or not isinstance(data.get("name"), str):
         raise CatalogError(f"not an MCP tool: {tool!r:.200}")
+    name = data["name"]
+    if XJEV in data:
+        raise CatalogError(f"{name}: an MCP tool declares x-jev in _meta['x-jev'], not beside its name")
     annotations = {k: v for k, v in (data.get("annotations") or {}).items() if v is not None}
     meta = data.get("_meta") or data.get("meta") or {}
+    if not isinstance(meta, Mapping):
+        raise CatalogError(f"{name}: _meta must be an object, not {type(meta).__name__}")
+    meta_xjev = _xjev_object(meta, name, "_meta['x-jev']")
+    if "properties" in meta_xjev:
+        properties = meta_xjev["properties"]
+        if not isinstance(properties, Mapping):
+            raise CatalogError(f"{name}: _meta['x-jev']['properties'] must be an object keyed by parameter, not "
+                               f"{type(properties).__name__}")  # fmt: skip
+        for key in properties:
+            _xjev_object({XJEV: properties[key]}, name, f"_meta['x-jev']['properties'][{str(key)!r}]")
     return RawTool(
         name=data["name"],
         description=data.get("description") or "",
@@ -95,7 +130,7 @@ def raw_from_mcp(tool: Any) -> RawTool:
         title=data.get("title") or annotations.get("title"),
         output_schema=data.get("outputSchema"),
         annotations=annotations,
-        meta_xjev=dict(meta.get("x-jev") or {}),
+        meta_xjev=meta_xjev,
         origin="mcp",
         definition=tool,
     )
@@ -227,7 +262,8 @@ def raw_from_pydantic(model: type[BaseModel], *, name: str | None = None, descri
     if doc == inspect.getdoc(BaseModel):
         doc = ""
     summary = parse_docstring(doc)[0]
-    root_xjev = schema.pop("x-jev", {})
+    root_xjev = _xjev_object(schema, name or model.__name__, "the model's x-jev (json_schema_extra)")
+    schema.pop(XJEV, None)
     schema.pop("description", None)
     return RawTool(
         name=name or _snake(model.__name__),
