@@ -548,12 +548,17 @@ class Router:
         held = PolicyResult(outcome=Outcome.CONFIRM, rule=RULE_CHECK_UNSTATED, bottleneck=unstated[0],
                             shape="out_of_pool", ask="confirm", reason="unstated") if hold else None  # fmt: skip
         s.unstated = tuple(unstated) if hold else ()
+        critical = tool.tier >= Tier.CRITICAL
+        grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
+                                ask="confirm" if critical else None, reason="grounded")  # fmt: skip
         if not verify:
-            critical = tool.tier >= Tier.CRITICAL
-            grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
-                                    ask="confirm" if critical else None, reason="grounded")  # fmt: skip
             return (yield from self._finish(s, state, held or grounded, None))
         state, result, inp = yield from self._policy_loop(s, state)
+        if not s.rounds and held is None and result.outcome is Outcome.EXECUTE:
+            # nothing was asked (a read tool with no identity argument to verify): Jev decided nothing, so the
+            # execute is the grounded check's own (C2.check.grounded, no policy input), as with verify=False
+            s.notes.append("check: nothing to verify; the call is grounded")
+            return (yield from self._finish(s, state, grounded, None))
         if held is not None and inp is not None:
             result = self._hold_unstated(tool, state, result, inp, held, s.unstated)
         return (yield from self._finish(s, state, result, inp))

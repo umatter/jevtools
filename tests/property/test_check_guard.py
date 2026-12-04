@@ -998,3 +998,48 @@ def test_check_returns_on_a_tool_with_an_ordinal_slot(low: int, high: int, value
     with deadline(3, "Router.check on a tool with an ordinal slot"):
         decision = router.check(messages, {"name": "update_ticket", "arguments": arguments}, verify=verify)
     assert decision.rule
+
+
+OMITTABLE = {
+    "rating": {"type": "integer", "minimum": 1, "maximum": 5, "description": "The rating"},
+    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "default": "celsius", "description": "The unit"},
+    "notify": {"type": "boolean", "default": True, "description": "Whether to notify the reporter"},
+    "folder": {"type": "string", "description": "The folder"},
+    "color": {"type": "string", "description": "The note color", "x-jev": {"default_from": "folder.color"}},
+}
+
+
+@given(st.sampled_from(["read", "write"]), st.booleans(), st.booleans(),
+       st.lists(st.sampled_from(sorted(OMITTABLE)), unique=True))  # fmt: skip
+def test_a_check_that_omits_optional_arguments_runs_the_proposed_call_and_verifies(
+    risk: str, with_id: bool, verify: bool, optional: list[str]
+) -> None:
+    """DECISIONS "Checking a proposed call" (an argument the proposed call leaves out is bound as unasked: its
+    declared default, else omitted when optional, else missing) and SPEC §3.9: a grounded call that leaves out only
+    optional arguments is not blocked by them, the call is the proposed one plus declared defaults, and the trace of
+    an execute verifies with the catalog alone.
+
+    Found two gaps (review of the "omitted argument" fix): an optional ``color`` with ``default_from: folder.color``,
+    ``folder`` left out too, was ``⊥missing``, so the grounded call was refused (``C2.check.grounded`` clarify;
+    ``P7.slot.shape`` verified); and ``check(verify=True)`` on a read tool that asks Jev nothing (no ``authorized``,
+    no identity argument proposed) executed under ``P9.read.execute`` with no rounds, a trace ``verify`` rejects.
+    Minimal: ``risk="read"``, ``with_id=False``, ``verify=True``, ``optional=[]``."""
+    properties: dict[str, Any] = {"ticket_id": {"type": "string", "description": "The ticket id"}}
+    properties.update({name: OMITTABLE[name] for name in optional})
+    tool = {"type": "function", "function": {"name": "update_ticket", "description": "Update a ticket.",
+            "x-jev": {"risk": risk}, "parameters": {"type": "object", "required": ["ticket_id"] if with_id else [],
+                                                    "properties": properties}}}  # fmt: skip
+    arguments = {"ticket_id": "T-AB"} if with_id else {}
+    messages = [{"role": "user", "content": "Update ticket T-AB."}]
+    plan = S.AnswerPlan(default=(S.Move("real", p=0.99),))
+    router = jt.Router([tool], backend=S.AdversarialBackend(plan))
+    with deadline(3, "Router.check with omitted optional arguments"):
+        decision = router.check(messages, {"name": "update_ticket", "arguments": arguments}, verify=verify)
+    expected = {**arguments, **{n: OMITTABLE[n]["default"] for n in optional if "default" in OMITTABLE[n]}}
+    assert decision.outcome in ((Outcome.EXECUTE,) if risk == "read" else (Outcome.EXECUTE, Outcome.CONFIRM)), (
+        decision.rule)  # fmt: skip
+    assert decision.call is not None and decision.call.arguments == expected
+    if decision.outcome is Outcome.EXECUTE:
+        report = jt.verify(decision.trace, catalog=router.catalog)
+        assert report.ok, [(c.name, c.detail) for c in report.failures]
+    event(f"{risk} verify={verify}: {decision.rule}")

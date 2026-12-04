@@ -814,9 +814,9 @@ def test_an_isolated_slot_trace_verifies(world: S.World, plan: S.AnswerPlan) -> 
 def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 (``jt.verify(trace, *, catalog=None, context=None, …)``) and DECISIONS §4.2.10 ("A stored Ballot
     decodes on its own"): with only the catalog, verify returns, and passes, on the trace of a decision that
-    speculated an ordinal (Score) slot. Re-decoding without a context has no pools, so the Score's levels come from the
-    stored question's ``meta["values"]`` (``kinds/ordinal.py`` ``stored_levels``). It used to hang: the empty pool
-    decoded to a ``value=None`` that was no bottom, and ``decode.late_bind`` retried it forever (one tool
+    speculated an ordinal (Score) slot. Re-decoding without a context has no pools, so the Score's levels are the
+    slot's own pool, checked against the stored question (``kinds/ordinal.py`` ``stored_levels``). It used to hang:
+    the empty pool decoded to a ``value=None`` that was no bottom, and ``decode.late_bind`` retried it forever (one tool
     ``rate_order(rating: integer 1..5, required)``, any answers). ``verify(click_trace, card=…)`` verifies the card
     without a context too, and a resume round's trace re-decodes the same way: :func:`test_every_trace_verifies`
     covers those, now on catalogs with ordinal slots."""
@@ -825,6 +825,65 @@ def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan
         with bounded("verify(trace, catalog=…)"):
             report = verify(d.trace, catalog=world.catalog)
         assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+def _drop_score_level(doc: dict[str, Any], name: str, drop: int) -> Any:
+    """Forge ``doc`` as a careful forger would: drop level ``drop`` from every stored Score question about slot
+    ``name`` (Ballot and request criteria), recompute the hashes, and rebind the slot and the call to the value Jev's
+    elected index now points at. Returns that value (``None``: nothing to forge)."""
+    from jevtools.ballot import Ballot
+
+    shifted: Any = None
+    for rnd in doc["rounds"]:
+        ballot = rnd.get("ballot")
+        questions = [q for q in (ballot or {}).get("questions", []) if q.get("primitive") == "score"
+                     and q.get("path") == [name]]  # fmt: skip
+        if not questions:
+            continue
+        for q in questions:
+            values = q["meta"]["values"]
+            index = [value_key(v) for v in values].index(value_key(doc["bindings"][name]["value"]))
+            if drop > index or index + 1 >= len(values):
+                return None
+            q["levels"] = [lv for i, lv in enumerate(q["levels"]) if i != drop]
+            q["meta"]["values"] = [v for i, v in enumerate(values) if i != drop]
+            shifted = q["meta"]["values"][index]
+            for call in rnd["calls"]:
+                wire = (call.get("request") or {}).get("questions", {}).get(q["qid"])
+                if wire is not None:
+                    wire["criteria"] = [c for i, c in enumerate(wire["criteria"]) if i != drop]
+                    call["request_sha256"] = sha256_of(call["request"])
+        digest = Ballot.from_doc({k: v for k, v in ballot.items() if k != "ballot_sha256"}).sha256
+        if doc.get("ballot_sha256") == rnd.get("ballot_sha256"):
+            doc["ballot_sha256"] = digest
+        ballot["ballot_sha256"] = rnd["ballot_sha256"] = digest
+    if shifted is None:
+        return None
+    doc["bindings"][name].update({"value": shifted, "label": str(shifted)})
+    doc["call"]["arguments"][name] = shifted
+    doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    return shifted
+
+
+@given(S.worlds(stated=True, tools=WITH_ORDINAL_TOOLS), S.cooperative_plans(), st.integers(0, 3))
+def test_a_stored_score_question_cannot_drop_a_level(world: S.World, plan: S.AnswerPlan, drop: int) -> None:
+    """DECISIONS §4.2.10 ("A trace whose stored question reverses or relabels the levels, with its hashes recomputed,
+    therefore fails redecode instead of verifying a value Jev never chose"): a forger who drops a level at or below
+    the elected one from the stored Score question (Ballot and request, hashes recomputed) shifts Jev's index onto the
+    next level, and rebinds the call to it; ``verify(trace, catalog=…)`` without a context must fail.
+
+    Was a bug (it passed): ``kinds.ordinal.stored_levels`` accepted any in-order subset of the catalog's levels as
+    "the subset a pool kept". Minimal: ``update_ticket(ticket_id, rating: integer 1..5)``, Jev's Score
+    ``{1: 0.97}`` (rating 2), the stored levels ``[2, 3, 4, 5]`` → ``rating=3`` verified. The stored levels must now
+    be the ones the resolver's own pool asks (``levels_of`` less the levels a unary constraint drops)."""
+    backend = world.backend(plan)
+    executed = [d for d in world.decide_and_click(backend, clicks=0) if d.outcome is Outcome.EXECUTE and d.trace.rounds]
+    assume(executed and "rating" in (executed[-1].trace.call or {}).get("arguments", {}))
+    doc = json.loads(json.dumps(executed[-1].trace.model_dump(mode="json")))
+    assume(_drop_score_level(doc, "rating", drop) is not None)
+    with bounded("verify(forged ordinal trace)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog)
+    assert not report.ok, "a dropped Score level went unnoticed"
 
 
 @given(S.worlds(),

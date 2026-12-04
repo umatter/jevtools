@@ -16,9 +16,10 @@ import jevtools as jt
 from jevtools.backends.http import HTTPBackend
 from jevtools.backends.scripted import ScriptedBackend
 from jevtools.decision import Decision
+from jevtools.demo.scenario import SCENARIO_MODEL, demo_router
 from jevtools.fallback import FillCandidate, FillRequest, ProposedCall
 from jevtools.policy import Outcome, Policy
-from jevtools.router import Router
+from jevtools.router import RULE_CHECK_GROUNDED, Router
 from jevtools.spec.catalog import Catalog
 from jevtools.trace import Trace, verify
 from jevtools.validate import Limits
@@ -705,6 +706,65 @@ def test_check_binds_the_declared_default_of_an_omitted_argument(verified: bool)
     extra = d.trace.bindings["extra"]
     assert (extra["value"], extra["prov"]) == ("low", {"default": True, "omitted": True})
     assert d.call is not None and d.call.arguments == {"ticket_id": "T-AB", "extra": "low"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+NOTE_TOOL = {"type": "function", "function": {"name": "note", "description": "Write a note.", "x-jev": {"risk": "read"},
+             "parameters": {"type": "object", "required": ["text"], "properties": {
+                 "text": {"type": "string", "description": "The note text"},
+                 "folder": {"type": "string", "description": "The folder"},
+                 "color": {"type": "string", "description": "The note color",
+                           "x-jev": {"default_from": "folder.color"}}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("arguments", [{"text": "buy milk"}, {"text": "buy milk", "folder": "Work"}])
+def test_check_omits_an_optional_argument_whose_sibling_default_does_not_resolve(
+    verified: bool, arguments: dict[str, Any]
+) -> None:
+    """Review of the "omitted argument" fix: an optional argument with ``default_from`` a sibling's attribute, left
+    out of the call, was ``⊥missing`` when the sibling supplied no value (left out too, or a plain ``"Work"`` with no
+    ``color``), so a grounded call was refused (``C2.check.grounded`` / ``P7.slot.shape`` clarify). The proposer left
+    it out and it is optional: it is omitted (``⊥omit``), the call runs as proposed, and its trace verifies."""
+    jt_router = Router([NOTE_TOOL], backend=ScriptedBackend({"note.folder.verify.*": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk in folder Work."}]
+    d = jt_router.check(messages, {"name": "note", "arguments": arguments}, verify=verified)
+    color = d.trace.bindings["color"]
+    assert (color["value"], color["bottom"], color["prov"]) == (None, "⊥omit", {"omitted": True})
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == arguments
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+def test_check_keeps_a_required_argument_whose_sibling_default_does_not_resolve_missing() -> None:
+    """The omission above is for optional arguments only: a required one whose sibling default does not resolve
+    stays ``⊥missing``, so the call is not run."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["required"] = ["text", "color"]
+    jt_router = Router([tool], backend=ScriptedBackend({}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk."}]
+    for verified in (False, True):
+        d = jt_router.check(messages, {"name": "note", "arguments": {"text": "buy milk"}}, verify=verified)
+        assert d.trace.bindings["color"]["bottom"] == "⊥missing"
+        assert d.outcome is not Outcome.EXECUTE and not d.tool_calls, d.rule
+
+
+def test_a_verified_check_that_asks_nothing_is_the_grounded_check() -> None:
+    """Review of the "omitted argument" fix: ``check(verify=True)`` on a read tool whose omitted arguments all have
+    defaults asked Jev nothing (no ``authorized`` for a read, no identity argument to verify), yet executed under the
+    policy's ``P9.read.execute`` with a policy input and no rounds, a trace ``verify`` rejects ("an execute with no
+    rounds that decide it"). With nothing asked, the execute is the grounded check's own (``C2.check.grounded``, no
+    policy input), as with ``verify=False``, and the trace verifies."""
+    backend = ScriptedBackend({"get_weather.authorized": 0.99}, model=SCENARIO_MODEL)
+    jt_router = demo_router(backend)
+    messages = [{"role": "user", "content": "What's the weather like?"}]
+    d = jt_router.check(messages, {"name": "get_weather", "arguments": {}}, verify=True)
+    assert not backend.requests and not d.trace.rounds
+    assert (d.outcome, d.rule) == (Outcome.EXECUTE, RULE_CHECK_GROUNDED)
+    assert d.trace.policy_input is None
+    assert d.call is not None and d.call.arguments == {"city": "Zurich", "unit": "celsius"}
     report = verify(d.trace, catalog=jt_router.catalog)
     assert report.ok, [(c.name, c.detail) for c in report.failures]
 
