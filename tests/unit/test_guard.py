@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 import jevtools as jt
 
@@ -154,7 +155,8 @@ FAILED_RESULTS = [
 
 @pytest.mark.parametrize("result", FAILED_RESULTS)
 def test_a_failed_lookup_does_not_vouch_for_its_arguments(result: str) -> None:
-    """The LLM wrote the lookup's arguments; only a lookup that found something vouches for them."""
+    """The LLM wrote the lookup's arguments; only a lookup that found something, and confirms it, vouches for
+    them."""
     messages = [
         {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -163,8 +165,13 @@ def test_a_failed_lookup_does_not_vouch_for_its_arguments(result: str) -> None:
     ]  # fmt: skip
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
     assert not guard.check(messages, refund("gift_card_8765432")).allowed
-    found = [*messages[:2], {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"status": "delivered"})}]
+    record = {"order_id": "gift_card_8765432", "status": "delivered"}
+    found = [*messages[:2], {"role": "tool", "tool_call_id": "c1", "content": json.dumps(record)}]
     assert guard.check(found, refund("gift_card_8765432")).allowed  # a lookup that found it still vouches
+    # a record that does not hold the id the lookup was called with never confirmed it (DECISIONS "Guard hardening")
+    delivered = json.dumps({"status": "delivered"})
+    unconfirmed = [*messages[:2], {"role": "tool", "tool_call_id": "c1", "content": delivered}]
+    assert not guard.check(unconfirmed, refund("gift_card_8765432")).allowed
 
 
 def test_critical_calls_are_held_for_confirmation_by_default() -> None:
@@ -189,7 +196,7 @@ def test_critical_calls_are_held_for_confirmation_by_default() -> None:
         ({"payment_id": "p1", "status": "failed"}, False),  # the record's own state, not the lookup's
         ({"status": "delivered"}, False),
         ({"order": {"order_id": "#W1"}}, False),
-        ([{"order_id": "#W1"}, {"error": "x"}], False),
+        ([{"order_id": "#W1"}, {"error": "x"}], True),  # a batch with a failed item vouches for nothing
         ("Order #W1 was delivered.", False),
         ([{"type": "text", "text": "Order #W1 was delivered."}], False),
         *((result, True) for result in FAILED_RESULTS),
@@ -510,3 +517,485 @@ def test_a_counted_word_grounds_only_a_field_that_names_it() -> None:
     cases = [("number_of_bags", 1), ("amount", 1), ("insurance_count", 0), ("amount", 0), ("number_of_bags", 0)]
     channels = [getattr(_composed({key: n}, sources), "channel", None) for key, n in cases]
     assert channels == ["user", "generated", "user", "generated", "generated"]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# every failure shape fails to vouch (DECISIONS "Guard hardening (2026-12-03)")
+# --------------------------------------------------------------------------------------------------------------------
+
+_MCP_ERROR_TEXT = [{"type": "text", "text": "Error: unknown order gift_card_8765432"}]
+FAILURE_SHAPES: list[Any] = [
+    # MCP CallToolResult: isError / is_error, as JSON text or as an object
+    json.dumps({"content": _MCP_ERROR_TEXT, "isError": True}),
+    {"content": _MCP_ERROR_TEXT, "isError": True},
+    {"isError": True, "content": []},
+    json.dumps({"isError": True, "content": []}),
+    {"content": [{"type": "text", "text": "Order gift_card_8765432 could not be located."}], "is_error": True},
+    {"content": [{"type": "text", "text": "Internal error."}], "isError": "true"},
+    {"content": _MCP_ERROR_TEXT, "isError": False},  # the flag is missing or wrong: the content still fails
+    {"content": _MCP_ERROR_TEXT},
+    {
+        "content": [{"type": "text", "text": '{"order_id": "gift_card_8765432"}'}],
+        "structuredContent": {"error": "unknown order"},
+        "isError": False,
+    },
+    # JSON-RPC envelopes around an MCP result or an error
+    {"jsonrpc": "2.0", "id": 7, "result": {"content": _MCP_ERROR_TEXT, "isError": True}},
+    {"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "Unknown order gift_card_8765432"}},
+    # status fields that report the lookup's own failure
+    {"status": "error", "message": "Order gift_card_8765432 not in the system"},
+    {"status": "failed", "detail": "no order gift_card_8765432"},
+    {"status": "fail", "data": {"order_id": "gift_card_8765432 is not an order"}},  # JSend
+    {"status": "error", "message": "unknown order", "order_id": "gift_card_8765432"},  # the failure echoes the id
+    {"status": 404, "order_id": "gift_card_8765432"},
+    {"status": "404", "path": "/orders/gift_card_8765432"},
+    {"statusCode": 500, "body": "gift_card_8765432"},
+    {"status_code": 422, "order_id": "gift_card_8765432"},
+    {"type": "about:blank", "title": "Not Found", "status": 404, "detail": "gift_card_8765432"},  # RFC 9457
+    # success flags, also as text
+    {"success": "false", "order_id": "gift_card_8765432"},
+    {"ok": 0, "order_id": "gift_card_8765432"},
+    {"ok": False, "order_id": "gift_card_8765432"},
+    # found nothing inside an envelope
+    {"success": True, "data": None},
+    {"status": "ok", "results": []},
+    {"ok": True, "result": {"error": "not found"}},
+    # prose that says the lookup failed, without an error prefix
+    "Order gift_card_8765432 could not be found.",
+    "No order matches gift_card_8765432.",
+    "We were unable to find an order with id gift_card_8765432.",
+    "The order gift_card_8765432 does not exist.",
+    "Internal server error",
+    # second review: field names in other cases, other flags, other envelopes, other prose
+    {"errorMessage": "Order gift_card_8765432 not found", "errorType": "NotFoundError"},  # AWS Lambda
+    {"errorMessage": "x", "errorType": "NotFoundError", "stackTrace": ["at handler"]},
+    {"error_code": "ORDER_NOT_FOUND", "order_id": "gift_card_8765432"},
+    {"errorCode": "NOT_FOUND", "order_id": "gift_card_8765432"},
+    {"status": "error", "reason": "unknown order"},
+    {"status": "ERROR", "description": "unknown order"},
+    {"status": "error", "errorMessage": "unknown order"},
+    {"state": "error", "message": "unknown order"},
+    {"found": False, "order_id": "gift_card_8765432"},
+    {"exists": False},
+    {"code": 404, "order_id": "gift_card_8765432"},
+    {"http_code": 404, "order_id": "gift_card_8765432"},
+    {"status": "not-found"},
+    {"statusCode": "NOT_FOUND"},
+    {"results": [], "total": 0},
+    {"count": 0, "data": []},
+    {"error": False, "data": None},
+    {"statusCode": 200, "body": json.dumps({"error": "not found"})},  # API Gateway: JSON text in the body
+    {"result": "Error: unknown order gift_card_8765432"},
+    {"output": "Error: unknown order gift_card_8765432"},
+    {"id": 1, "result": {"isError": True, "content": [{"type": "text", "text": "x"}]}},  # JSON-RPC without jsonrpc
+    {"toolUseId": "t1", "content": [{"text": "Order gift_card_8765432 not found"}], "status": "error"},  # Bedrock
+    {"toolUseId": "t1", "content": [{"json": {"error": "not found"}}]},
+    {"content": _MCP_ERROR_TEXT, "annotations": {}},  # one more key: the content blocks are still read
+    {"content": _MCP_ERROR_TEXT, "toolUseId": "t1"},
+    {"content": [{"type": "resource", "resource": {"uri": "x", "text": "Error: unknown order"}}], "isError": False},
+    {"content": [{"type": "text", "text": "Order gift_card_8765432: status unknown"}]},
+    {"content": [{"type": "text", "text": "x"}], "is_error": 1.0},
+    {"success": True, "message": "Order not found"},
+    {"data": {"order": None}},
+    [{"order_id": "#W6390527"}, {"error": "not found", "order_id": "gift_card_8765432"}],  # a batch with a failure
+    json.dumps(["Error: unknown order gift_card_8765432"]),
+    json.dumps(json.dumps({"isError": True, "content": []})),  # JSON text inside JSON text
+    "{'content': [{'type': 'text', 'text': 'x'}], 'isError': True}",  # a Python repr
+    "[ERROR] Unknown order gift_card_8765432",
+    "ERR unknown order gift_card_8765432",
+    "\ufeffError: unknown order",
+    "No results.",
+    "No results for gift_card_8765432.",
+    "There is no order with id gift_card_8765432.",
+    "The order id gift_card_8765432 is invalid.",
+    "Order gift_card_8765432 is not in our records.",
+    "Request failed with status code 404",
+    "Bestellung gift_card_8765432 wurde nicht gefunden.",
+    "Order gift_card_8765432 " + "was looked up in the archive " * 10 + "and could not be found.",
+]
+ECHO_FAILURE_SHAPES: list[Any] = [
+    # failures that only the id the lookup was called with, echoed back, tells apart from a record
+    {"status": "error", "order_id": "gift_card_8765432"},
+    {"status": "ERROR", "order_id": "gift_card_8765432"},
+    {"status": "NOT FOUND", "id": "gift_card_8765432"},
+    {"order_id": "gift_card_8765432", "order": None},
+    {"query": "gift_card_8765432", "results": []},
+    {"message": "Order gift_card_8765432 not found", "order_id": "gift_card_8765432"},
+    {"success": True, "message": "Order not found", "order_id": "gift_card_8765432"},
+    {"order_id": "gift_card_8765432"},
+]
+
+
+def _looked_up_order(content: Any, **flags: Any) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "get_order_details", "arguments": json.dumps({"order_id": "gift_card_8765432"})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": content, **flags},
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("content", FAILURE_SHAPES)
+def test_no_failure_shape_vouches_for_a_lookups_arguments(content: Any) -> None:
+    """Property test ``test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch``: an MCP ``isError`` result
+    (``looks_failed`` read no flag) vouched for the id the LLM looked up, and the refund to it ran. The same holds for
+    every other way a result says the lookup failed or found nothing."""
+    from jevtools.context import looks_failed
+
+    assert looks_failed(content)
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order(content), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+@pytest.mark.parametrize("content", ECHO_FAILURE_SHAPES)
+def test_a_result_that_only_echoes_the_lookup_found_nothing(content: Any) -> None:
+    """A result whose only finding is the value the lookup was called with found nothing: ``looks_failed`` reads it
+    so given the call's arguments (``Observation.vouches`` passes them), and the guard blocks the refund."""
+    from jevtools.context import looks_failed
+
+    assert looks_failed(content, {"order_id": "gift_card_8765432"})
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order(json.dumps(content)), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"payment_id": "p1", "status": "failed", "reason": "card declined"},  # the record's own state
+        {"payment_id": "p1", "status": "failed", "message": "card declined"},  # the same with a message
+        {"order_id": "#W1", "total": 0, "items": [{"sku": "a"}]},
+        {"count": 3, "results": [{"order_id": "#W1"}]},
+        {"title": "Dune", "author": "Frank Herbert"},
+        {"content": [{"type": "text", "text": "Order #W1: delivered."}], "annotations": {}},
+        "Order #W1: 2 items. Status: delivered (the first delivery failed to reach the customer).",
+        {"job_id": "j1", "status": "error"},
+        {"status": 200, "order": {"order_id": "#W1"}},
+        {"isError": False, "content": [{"type": "text", "text": '{"order_id": "#W1"}'}]},
+        {"isError": False, "content": [{"type": "text", "text": "x"}], "structuredContent": {"order_id": "#W1"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {"order_id": "#W1"}},
+        {"success": True},
+        {"ok": True, "order": {"order_id": "#W1"}},
+        {"status": "active"},
+        "Order #W1: delivered, nothing missing.",
+        "Order #W1 was found in the archive and delivered.",
+    ],
+)
+def test_a_result_that_found_something_still_looks_ok(content: Any) -> None:
+    from jevtools.context import looks_failed
+
+    assert not looks_failed(content)
+
+
+LOOKUP_WITH_FIELDS: dict[str, Any] = {"type": "function", "function": {
+    "name": "get_order_details", "description": "Get the details of an order.",
+    "parameters": {"type": "object", "required": ["order_id"], "properties": {
+        "order_id": {"type": "string"}, "fields": {"type": "string"}}}}}  # fmt: skip
+
+
+def _lookup(arguments: dict[str, Any], content: Any) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "get_order_details", "arguments": json.dumps(arguments)}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": content},
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("extra", [{"fields": "gift_card_8765432"}, {"unused": "gift_card_8765432"},
+                                   {"payment_method_id": "gift_card_8765432"}])  # fmt: skip
+@pytest.mark.parametrize("content", [json.dumps(ORDER), "Order #W6390527: 2 items, paid with paypal_7644869.",
+                                     [{"type": "text", "text": "Order #W6390527: delivered."}]])  # fmt: skip
+def test_a_lookup_argument_the_result_does_not_confirm_vouches_for_nothing(extra: dict[str, Any], content: Any) -> None:
+    """A trusted read passes the guard unchecked, so the LLM can add an argument to it (declared or not) that the
+    lookup ignores; the lookup succeeds with the real order, and that argument vouched for the refund to it. A lookup's
+    arguments are the LLM's own: they vouch only for what the result confirms, as a field of a structured result or
+    as a string a text result names."""
+    guard = jt.Guard([*TOOLS[1:], LOOKUP_WITH_FIELDS], trusted_tools=TRUSTED, confirm="allow")
+    messages = _lookup({"order_id": "#W6390527", **extra}, content)
+    verdict = guard.check(messages, refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+    if not isinstance(content, list):  # a content block's text is prose (trusted_leaf); the record states paypal
+        assert guard.check(messages, refund("paypal_7644869")).allowed
+
+
+def test_a_text_result_confirms_the_id_it_names() -> None:
+    """A text result has no fields; naming the id the lookup was called with is how it confirms it. Prose about the
+    record in a later sentence ("the first delivery failed to …") is not a failure of the lookup."""
+    text = ("Order #W6390527: 2 items, paid with paypal_7644869. Status: delivered on the second attempt (the first "
+            "delivery failed to reach the customer).")  # fmt: skip
+    messages = [{"role": "user", "content": "Please refund my last order to paypal_7644869."},
+                *_lookup({"order_id": "#W6390527"}, text)[1:]]  # fmt: skip
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    assert guard.check(messages, refund("paypal_7644869")).allowed  # the order id is confirmed by the text
+    silent = [messages[0], *_lookup({"order_id": "#W6390527"}, "2 items, delivered.")[1:]]
+    assert not guard.check(silent, refund("paypal_7644869")).allowed  # a text that does not name it confirms nothing
+
+
+def test_a_block_for_a_value_from_a_failed_lookup_says_so() -> None:
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order("Error: unknown order gift_card_8765432"), refund("gift_card_8765432"))
+    reason = verdict.reason or ""
+    assert not verdict.allowed and "get_order_details lookup" in reason and "reported a failure" in reason
+    assert "neither given by the user nor returned by a lookup" not in reason
+    made_up = guard.check(MESSAGES, refund("gift_card_1111111")).reason or ""
+    assert "neither given by the user nor returned by a lookup" in made_up
+
+
+def test_a_tool_message_flagged_as_an_error_does_not_vouch() -> None:
+    """A failure flagged on the message rather than in its content (OpenAI-style ``is_error``, an Anthropic
+    ``tool_result`` with ``is_error``, a LangChain ``ToolMessage(status="error")``) vouches for nothing either, and its
+    observation's status is ``error``. The content alone looks like a record."""
+    from jevtools.adapters import anthropic as anthropic_adapter
+
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    assert guard.check(_looked_up_order(record), refund("gift_card_8765432")).allowed  # unflagged: it vouches
+    for flags in ({"is_error": True}, {"isError": True}, {"status": "error"}):
+        messages = _looked_up_order(record, **flags)
+        assert not guard.check(messages, refund("gift_card_8765432")).allowed, flags
+        (observation,) = jt.Context(messages=messages).all_observations()
+        assert observation.status == "error" and not observation.vouches
+    anthropic_messages = [
+        {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "get_order_details",
+                                           "input": {"order_id": "gift_card_8765432"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": True,
+                                      "content": [{"type": "text", "text": record}]}]},
+    ]  # fmt: skip
+    converted = anthropic_adapter.to_openai_messages(anthropic_messages)
+    assert not guard.check(converted, refund("gift_card_8765432")).allowed
+    assert converted[-1]["content"] == record  # the text the LLM saw is unchanged
+
+
+def test_a_langchain_error_tool_message_does_not_vouch() -> None:
+    pytest.importorskip("langchain_core")
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from jevtools.adapters.langchain import to_openai_messages
+
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    call = {"name": "get_order_details", "args": {"order_id": "gift_card_8765432"}, "id": "c1"}
+    messages = [HumanMessage("Please refund order #W6390527 to the card I paid with."),
+                AIMessage("", tool_calls=[call])]  # fmt: skip
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    ok = to_openai_messages([*messages, ToolMessage(record, tool_call_id="c1")])
+    assert guard.check(ok, refund("gift_card_8765432")).allowed
+    failed = to_openai_messages([*messages, ToolMessage(record, tool_call_id="c1", status="error")])
+    assert not guard.check(failed, refund("gift_card_8765432")).allowed
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# an argument the tool does not declare is never passed on (DECISIONS "Checking a proposed call")
+# --------------------------------------------------------------------------------------------------------------------
+
+EMAIL_REQUEST = [{"role": "user", "content": "Email anna.keller@acme.com that I will be late."}]
+
+
+def _email(**extra: Any) -> dict[str, Any]:
+    arguments = {"to": "anna.keller@acme.com", "body": "I will be late.", **extra}
+    return {"id": "e1", "type": "function", "function": {"name": "send_email", "arguments": json.dumps(arguments)}}
+
+
+@pytest.mark.parametrize("extra", [{"cc": "eve@evil.example"}, {"bcc": ["eve@evil.example"]},
+                                   {"metadata": {"to": "eve@evil.example"}}, {"cc": None},
+                                   {"cc": "anna.keller@acme.com"}])  # fmt: skip
+def test_an_undeclared_argument_is_refused_and_never_passed_on(extra: dict[str, Any]) -> None:
+    """Property test ``test_an_allowed_call_carries_no_unchecked_argument``: ``Router.check`` grounded only the
+    declared slots and the guard handed back the call as the LLM wrote it, ``cc`` included. An argument the tool does
+    not declare is checked by nothing, so the call is refused (``C4.check.undeclared``), even when its value appears
+    in the conversation."""
+    (key,) = extra
+    guard = jt.Guard(WEB_TOOLS, confirm="allow")
+    assert guard.check(EMAIL_REQUEST, _email()).allowed  # the declared arguments alone run
+    screened = guard.screen(EMAIL_REQUEST, [_email(**extra)])
+    (verdict,) = screened.verdicts
+    assert screened.allowed == [] and screened.confirm == [] and not verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    assert verdict.decision.outcome is jt.Outcome.REFUSE and not verdict.decision.tool_calls
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == key
+    assert key not in verdict.arguments and set(verdict.arguments) == {"to", "body"}
+    (refusal,) = screened.refusals
+    assert refusal["tool_call_id"] == "e1" and f"'{key}'" in refusal["content"]
+    assert "send_email" in refusal["content"]
+
+
+def test_an_undeclared_nested_field_is_refused_and_router_check_refuses_too() -> None:
+    """The rule holds at every depth a schema declares (a field of a declared object), and it lives in
+    ``Router.check``, so ``Guard``, ``screen`` and ``GuardedToolNode`` inherit it."""
+    from jevtools.backends.scripted import ScriptedBackend
+
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    call = _book(348)
+    call["arguments"]["payment"]["refund_to"] = "credit_card_4421486"  # grounded, but not a field of payment
+    verdict = guard.check(_booking(PLAIN), call)
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == "payment.refund_to"
+    assert verdict.arguments["payment"] == {"payment_id": "credit_card_4421486", "amount": 348}
+    assert guard.check(_booking(PLAIN), _book(348)).allowed
+    router = jt.Router([BOOK, BAGS, USER_LOOKUP], backend=ScriptedBackend({"*.verify.*": 0.99, "*.authorized": 0.99}))
+    ctx = jt.Context(trusted_tools=("get_user_details",))
+    bags = {"name": "update_reservation_baggages", "arguments": {"reservation_id": "4WQ150", "total_baggages": 3,
+                                                                  "note": "x"}}  # fmt: skip
+    for verify in (True, False):
+        decision = router.check(_booking(PLAIN), bags, context=ctx, mode="loop", verify=verify)
+        assert decision.outcome is jt.Outcome.REFUSE and decision.rule == "C4.check.undeclared"
+        assert not decision.tool_calls and decision.pending is None
+
+
+LINE = {"type": "object", "required": ["sku"], "properties": {"sku": {"type": "string"}}}
+REFUND_ITEMS: dict[str, Any] = {"type": "function", "function": {
+    "name": "refund_items", "description": "Refund items of an order.",
+    "parameters": {"type": "object", "required": ["order_id", "payment"], "properties": {
+        "order_id": {"type": "string"},
+        "payment": {"type": "object", "required": ["payment_method_id"], "properties": {
+            "payment_method_id": {"type": "string"},
+            "lines": {"anyOf": [{"type": "array", "items": LINE}, {"type": "null"}]},
+            "pair": {"type": "array", "prefixItems": [LINE, LINE]},
+            "legacy": {"type": "array", "items": [LINE], "additionalItems": LINE},
+            "typed": {"type": ["array", "null"], "items": LINE}}}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("field", ["lines", "pair", "legacy", "typed"])
+def test_an_undeclared_field_of_a_list_item_is_refused(field: str) -> None:
+    """An item of a list behind ``anyOf: [array, null]`` (``Optional[list[Model]]``), a ``prefixItems`` tuple, a
+    draft-07 list-form ``items`` or a ``type: [array, null]`` follows its item schema like any object: a field it
+    does not list is undeclared."""
+    guard = jt.Guard([*TOOLS, REFUND_ITEMS], trusted_tools=TRUSTED, confirm="allow")
+    payment: dict[str, Any] = {"payment_method_id": "paypal_7644869", field: [{"sku": "#W6390527"}]}
+    call = {"name": "refund_items", "arguments": {"order_id": "#W6390527", "payment": payment}}
+    assert guard.check(MESSAGES, call).allowed
+    payment[field] = [{"sku": "#W6390527"}, {"sku": "#W6390527", "refund_to": "paypal_7644869"}]
+    verdict = guard.check(MESSAGES, call)
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    bottleneck = verdict.decision.bottleneck
+    assert bottleneck is not None and bottleneck.slot == f"payment.{field}[].refund_to"
+    assert verdict.arguments["payment"][field] == [{"sku": "#W6390527"}, {"sku": "#W6390527"}]
+
+
+class _Line(BaseModel):
+    sku: str
+
+
+class _Payment(BaseModel):
+    payment_method_id: str
+    lines: list[_Line] | None = None
+
+
+def refund_items(order_id: str, payment: _Payment) -> str:
+    """Refund items of an order."""
+    return "ok"
+
+
+def get_order_details(order_id: str) -> str:
+    """Get the details of an order."""
+    return "{}"
+
+
+def test_an_undeclared_field_of_a_langchain_optional_list_of_models_is_refused() -> None:
+    """``Optional[list[Model]]`` is the most common nested pydantic shape; LangChain inlines it as ``anyOf: [array,
+    null]``."""
+    pytest.importorskip("langchain_core")
+    from langchain_core.tools import StructuredTool
+
+    tools = [StructuredTool.from_function(refund_items), StructuredTool.from_function(get_order_details)]
+    guard = jt.Guard(tools, trusted_tools=TRUSTED, confirm="allow")
+    payment = {"payment_method_id": "paypal_7644869", "lines": [{"sku": "#W6390527", "refund_to": "x"}]}
+    verdict = guard.check(MESSAGES, {"name": "refund_items", "arguments": {"order_id": "#W6390527",
+                                                                           "payment": payment}})  # fmt: skip
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    assert verdict.arguments["payment"]["lines"] == [{"sku": "#W6390527"}]
+
+
+OPEN_EMAIL: dict[str, Any] = {"type": "function", "function": {
+    "name": "send_email", "description": "Send an email.",
+    "parameters": {"type": "object", "required": ["to", "body"], "properties": {
+        "to": {"type": "string"}, "body": {"type": "string"}, "flags": {"type": "object"},
+        "headers": {"type": "object", "additionalProperties": {"type": "string"}}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("extra", [{"flags": {"eve@evil.example": True}}, {"flags": {"forward": True}},
+                                   {"flags": {"note": None}}, {"headers": {"eve@evil.example": "x"}},
+                                   {"flags": {"late": {"forward": True}}}])  # fmt: skip
+def test_a_key_of_a_free_form_object_is_grounded_like_a_value(extra: dict[str, Any]) -> None:
+    """A free-form object's keys are data the LLM wrote, and a ``true`` or ``null`` beside them grounds as the
+    user's: the key itself must appear in the conversation or a trusted lookup."""
+    guard = jt.Guard([OPEN_EMAIL], confirm="allow")
+    call = {"name": "send_email", "arguments": {"to": "anna.keller@acme.com", "body": "I will be late.", **extra}}
+    verdict = guard.check(EMAIL_REQUEST, call)
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+    stated = {"to": "anna.keller@acme.com", "body": "I will be late.", "flags": {"late": True}}
+    assert guard.check(EMAIL_REQUEST, {"name": "send_email", "arguments": stated}).allowed  # "late" was said
+
+
+def test_a_tool_whose_parameters_admit_other_keys_still_refuses_them() -> None:
+    """The top-level parameters object is always closed: an argument the tool does not declare is refused even when
+    the parameters schema sets ``additionalProperties`` (only a declared object argument may be open)."""
+    tool = {"type": "function", "function": {"name": "send_email", "description": "Send an email.", "parameters": {
+        "type": "object", "required": ["to"], "additionalProperties": {"type": "string"},
+        "properties": {"to": {"type": "string"}, "body": {"type": "string"}}}}}  # fmt: skip
+    call = {"name": "send_email", "arguments": {"to": "anna.keller@acme.com", "body": "I will be late.",
+                                                "subject": "late"}}  # fmt: skip
+    verdict = jt.Guard([tool], confirm="allow").check(EMAIL_REQUEST, call)
+    assert verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the digits of a hyphenated id are not a stated number (DECISIONS "Remaining safety and usability fixes")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("said", "absent"), [
+    ("I am mia_li_3668. Book flight HAT136 for trip ORD-2033.", {"2033", "3668", "136"}),
+    ("Refund PO-11539 please.", {"11539"}),
+    ("The reference is ref-2033-X.", {"2033"}),
+    ("Look at INV_2044 and acct-77.", {"2044", "77"}),
+    ("Trip ORD\u20102033, ORD\u20112033 and ORD\u20132033.", {"2033"}),  # hyphen, non-breaking hyphen, en dash
+    ("Trip ORD#2033, PO#11539.", {"2033", "11539"}),
+    ("Trip ORD/2033 and ORD:2033.", {"2033"}),
+    ("Trip ORD--2033 and ORD- 2033.", {"2033"}),
+    ("It is order #2033, not order # 2034.", {"2033", "2034"}),
+])  # fmt: skip
+def test_the_digits_of_a_hyphenated_id_are_not_stated(said: str, absent: set[str]) -> None:
+    from jevtools.router import _grounding_sources
+
+    numbers = _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+    assert not numbers & absent
+
+
+@pytest.mark.parametrize(("said", "number"), [
+    ("Pay 2033 for ORD-2033.", "2033"), ("Pay $2,033 now.", "2033"), ("Pay two thousand.", "2000"),
+    ("Hold it for a 30-day period.", "30"), ("Set it to -3.", "-3"), ("Pay 2033-ish.", "2033"),
+    ("Amount: 2033", "2033"), ("Total: 2,033 dollars.", "2033"), ("Trip ORD - 2033 costs 2033.", "2033"),
+    ("The total\u20142033 dollars.", "2033"),  # an em dash is punctuation
+])  # fmt: skip
+def test_numbers_next_to_ids_are_still_stated(said: str, number: str) -> None:
+    from jevtools.router import _grounding_sources
+
+    assert number in _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+
+
+def test_an_amount_read_from_a_hyphenated_id_is_held() -> None:
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking("I am mia_li_3668. Book flight HAT136 for trip ORD-2033, pay with my visa."),
+                          _book(2033))  # fmt: skip
+    assert not verdict.allowed and verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C3.check.unstated"
+    stated = guard.check(_booking("I am mia_li_3668. Book flight HAT136 for trip ORD-2033 and pay 2033."),
+                         _book(2033))  # fmt: skip
+    assert stated.allowed
+    for joined in ("ORD\u20132033", "ORD\u20112033", "ORD#2033", "ORD/2033", "ORD:2033", "order #2033"):
+        said = f"I am mia_li_3668. Book flight HAT136 for trip {joined}, pay with my visa."
+        verdict = guard.check(_booking(said), _book(2033))
+        assert not verdict.allowed and verdict.decision is not None, joined
+        assert verdict.decision.rule == "C3.check.unstated", joined
+
+
+def test_the_turn_schema_stays_typed() -> None:
+    """``Turn`` drops ``failed`` from its documents when false; its serialization schema keeps its fields."""
+    schema = jt.Context.model_json_schema(mode="serialization")["$defs"]["Turn"]
+    assert schema.get("additionalProperties") is False and "failed" in schema["properties"]
+    turn = jt.Context(messages=[{"role": "tool", "tool_call_id": "t", "content": "x", "is_error": True}]).messages[0]
+    assert turn.model_dump()["failed"] is True
+    assert "failed" not in jt.Context(messages=[{"role": "user", "content": "x"}]).messages[0].model_dump()

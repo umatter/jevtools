@@ -356,7 +356,9 @@ options and a `pending_id`. `d.to_anthropic_content()` emits Anthropic `tool_use
 each write before it runs: every id, address, account or other identity value (each field of an object, each number
 in a calculation) must come from the user's turns or the structured results of a tool you name as trusted. A value
 that appears nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, blocks the
-call with a tool error naming it, so the model can look it up or ask. Read tools pass unchecked; no model is called.
+call with a tool error naming it, so the model can look it up or ask. So does an argument the tool does not declare
+(a `cc` on a `send_email` that takes `to` and `body`), which nothing could check. Read tools pass unchecked; no model
+is called.
 
 ```python
 guard = jt.Guard(tools, trusted_tools=["get_order_details"])  # lookups over your own records; default: none
@@ -366,13 +368,16 @@ allowed, answers = screened
 ```
 
 Trust is opt-in: name only tools whose results are your app's records, never web search, fetch, email or ticket
-readers, whose text someone else wrote. A lookup that reports an error or finds nothing vouches for nothing. A
-grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in `allowed`, so
-ask the user in your UI and run it only after they approve. So is a write carrying an amount or a count that neither
-the user's turns (digits or words: "three bags", "1,000", "1k", "no bags") nor a trusted lookup's result states, such
-as a total the model computed (the digits of an id or a code, "4WQ150" or "mia_li_3668", state no number), and a call
-of any tool whose name has no verb jevtools knows (`calculate`, `comment_issue`): its tier is critical by the
-fail-safe default, though its text arguments may still come from a lookup or the LLM. Declare `x-jev.risk` on such
+readers, whose text someone else wrote. A lookup that reports an error (in its text, an error field or status, an
+MCP `isError` result, or an error flag on the tool message) or finds nothing vouches for nothing, and the arguments
+the model gave a lookup vouch only for what its result confirms (a field of the record, or the id a text result
+names). A grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in
+`allowed`, so ask the user in your UI and run it only after they approve. So is a write carrying an amount or a count
+that neither the user's turns (digits or words: "three bags", "1,000", "1k", "no bags") nor a trusted lookup's result
+states, such as a total the model computed (the digits of an id or a code, "4WQ150", "mia_li_3668", "ORD-2033" or
+"PO#11539", state no number), and a call of any tool whose name has no verb jevtools knows (`calculate`,
+`comment_issue`): its tier is critical by the fail-safe default, though its text arguments may still come from a
+lookup or the LLM. Declare `x-jev.risk` on such
 tools (`read` for a calculator). `Guard(..., confirm="allow")` lets held calls run, for an agent whose own policy
 already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
 trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.

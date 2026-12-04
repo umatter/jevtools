@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
 
 from jevtools.canonical import canonical_str, jsonable, sha256_of
 from jevtools.preview import PREVIEW_CHARS, text_preview
@@ -59,6 +59,18 @@ class Turn(BaseModel):
     """For ``assistant`` messages: OpenAI-shaped tool calls ``{"id", "type", "function": {"name", "arguments"}}``."""
     content: Any = None
     """The raw content (kept for tool results, which may be structured)."""
+    failed: bool = False
+    """For ``tool`` messages: the message itself flags the result as an error (``is_error``/``isError`` true, or
+    ``status: "error"``, as the Anthropic and LangChain adapters carry it). Serialized only when true, so documents of
+    unflagged conversations keep their bytes."""
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        # no return annotation: one would replace the model's typed serialization schema with an untyped object
+        doc: dict[str, Any] = handler(self)
+        if not self.failed:
+            doc.pop("failed", None)
+        return doc
 
     @classmethod
     def from_message(cls, message: Message | Turn) -> Turn:
@@ -76,6 +88,7 @@ class Turn(BaseModel):
             tool_call_id=message.get("tool_call_id"),
             tool_calls=tuple(message.get("tool_calls") or ()),
             content=content,
+            failed=role == "tool" and _flagged_failed(message),
         )
 
     def to_state(self) -> dict[str, str]:
@@ -125,9 +138,10 @@ class Observation(BaseModel):
     @property
     def vouches(self) -> bool:
         """Whether this result can vouch for values when its tool is trusted: an ``ok`` result that holds data,
-        not one that reports a failure or found nothing (:func:`looks_failed`). A failed lookup vouches neither for
-        its fields nor for the arguments the LLM wrote for it; its text stays ``tool_output``."""
-        return self.status == "ok" and not looks_failed(self.content)
+        not one that reports a failure or found nothing (:func:`looks_failed`, given the call's arguments: a value
+        only echoed back is no finding). A failed lookup vouches neither for its fields nor for the arguments the LLM
+        wrote for it; its text stays ``tool_output``."""
+        return self.status == "ok" and not looks_failed(self.content, self.arguments)
 
     def preview_text(self) -> str:
         """The preview shown to Jev."""
@@ -356,10 +370,13 @@ class Context(BaseModel):
             content = turn.content if turn.content is not None else turn.text
             text = content if isinstance(content, str) else canonical_str(jsonable(content))
             content = _structured(content)  # a JSON result keeps its fields: trust is judged per field (trusted_leaf)
+            # an error the message or an MCP result flags is an error observation, as the loop's own (mcp_is_error)
+            flagged = turn.failed or (isinstance(content, Mapping) and _error_flag(content))
             observations.append(
                 Observation(
                     step=step,
                     tool=turn.name or name,
+                    status="error" if flagged else "ok",
                     content=content,
                     preview=text_preview(text, request, PREVIEW_CHARS),
                     arguments=arguments,
@@ -466,44 +483,365 @@ def _structured(content: Any) -> Any:
     return content
 
 
-_FAILED_PREFIXES = ("error", "failed", "failure", "exception", "not found", "no such", "unknown", "not executed",
-                    "invalid", "404", "sorry")  # fmt: skip
-_MESSAGE_KEYS = frozenset({"message", "detail", "msg", "code", "error_code"})
+_FAILED_PREFIX = re.compile(
+    r"(?:err\b|error|errno|failed|failure|fail\b|exception|not found|no such|unknown|not executed|invalid|404\b|sorry|"
+    r"unauthori[sz]ed|forbidden|access denied|permission denied|traceback|request failed|fatal\b|no results?\b|"
+    r"no match(?:es|ing)?\b|no records?\b|nothing (?:was )?found|none found)"
+)
+"""Text that starts like an error or an empty answer ("Error: …", "ERR unknown order", "Not executed: …", "No
+results."), after any quotes, brackets or bullets (``[ERROR] …``)."""
+_HTTP_ERROR_TEXT = re.compile(
+    r"(?:http(?:/[\d.]+)?\s+)?[45]\d\d\b[\s:\-]*(?:bad request|unauthori[sz]ed|forbidden|not found|method not allowed|"
+    r"conflict|gone|unprocessable|too many requests|internal server error|bad gateway|service unavailable|"
+    r"gateway time-?out|error)"
+)
+"""Text that starts with an HTTP error status and its reason (``500 Internal Server Error``, ``HTTP 403 Forbidden``)."""
+_LOOKUP_NOUNS = (r"(?:order|record|user|customer|account|item|entry|entries|result|match|product|reservation|booking|"
+                 r"payment|ticket|document|file|page|data|contact|profile|transaction|invoice|id|code|number|"
+                 r"reference)")  # fmt: skip
+_FAILED_TEXT = re.compile(
+    r"\b(?:not found|no such|(?:does|do|did)(?: not|n['’]t) exist|(?:could|can)(?:not|n['’]t| not) (?:be )?"
+    r"(?:find|found|locate|located|retrieve|retrieved|resolve|resolved)|unable to (?:find|locate|retrieve|resolve|"
+    r"fetch|load|process|complete)|failed to|an? (?:unexpected |internal )?error (?:occurred|has occurred)|"
+    rf"(?:internal|unexpected) (?:server )?error|no (?:matching )?{_LOOKUP_NOUNS}s? (?:(?:was|were) )?"
+    rf"(?:found|match(?:es|ed)?|exists?|with|for|matching|by|under)\b|no results?\b|"
+    rf"there (?:is|are|was|were) no (?:matching )?{_LOOKUP_NOUNS}s?\b|"
+    rf"(?:is|are|was|were) (?:invalid|not valid|not (?:recogni[sz]ed|known))\b|unknown {_LOOKUP_NOUNS}\b|"
+    rf"{_LOOKUP_NOUNS} (?:is )?unknown\b|status unknown\b|not (?:in|on) (?:our|the|your) (?:records?|system|"
+    r"database|files?)\b|request failed|status code [45]\d\d\b|timed out|nicht gefunden|existiert nicht|introuvable|"
+    r"n['’]existe pas|no encontrad[oa]|no existe|non trovat[oa]|non esiste|niet gevonden)"
+)
+"""Phrases that say a lookup failed or found nothing ("Order X could not be found.", "No order matches X.", "There
+is no order with id X.", "Request failed with status code 404", "Bestellung X wurde nicht gefunden."). They count in
+a text's first sentence and in every sentence that names a value the lookup was called with: a record's prose
+elsewhere ("the first delivery failed to reach the customer") says nothing about the lookup."""
+_SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
+_FLAGGED_TEXT = re.compile(r"""['"]?is_?error['"]?\s*[:=]\s*['"]?(?:true|1)\b""")
+"""A serialized error flag in text that is no JSON (a Python ``repr`` of an MCP result)."""
+_LEAD = "\ufeff\u200b \t\r\n\"'`[]()<>*#!•·:-–—"
+"""What a text's first word may sit behind (a byte order mark, quotes, ``[ERROR]``, a bullet)."""
 
 
-def looks_failed(content: Any) -> bool:
-    """Whether a tool result reports a failure or found nothing, although its message carried no error status:
-    nothing (``None``, ``null``, empty text or containers); an ``error``/``errors`` field with a value; ``ok`` or
-    ``success`` false; only message fields (``{"detail": "Not Found"}``) or only empty values (``{"order": null}``);
-    text, or text content parts, that start like an error ("Error: …", "Not executed: …", "404 …"). One wrapper level
-    (``{"result": {...}}``) and lists whose items all failed are looked through. A ``status`` field is the record's
-    own state (a failed payment) and says nothing about the lookup."""
+def _key(name: Any) -> str:
+    """A field name or a status word compared without case or separators (``errorMessage``, ``error_message``,
+    ``NOT_FOUND``, ``not-found``)."""
+    return re.sub(r"[\s_\-]+", "", str(name).lower())
+
+
+_ERROR_KEYS = frozenset({"error", "errors", "err", "errormessage", "errormsg", "errortype", "errorcode",
+                         "errordescription", "errordetail", "errordetails", "errorinfo", "errorname", "exception",
+                         "fault", "faultstring", "faultcode"})  # fmt: skip
+"""Fields whose value, when there is one, reports an error (AWS Lambda's ``errorMessage``/``errorType``, SOAP's
+``faultstring``); ``null``, ``false``, ``0`` or empty is no error."""
+_ERROR_FLAGS = frozenset({"iserror", "haserror", "failed", "isfailed", "isfailure"})
+"""Flags that report an error when true (an MCP ``CallToolResult``'s ``isError``)."""
+_OK_FLAGS = frozenset({"ok", "success", "succeeded", "successful", "issuccess", "found", "isfound", "exists",
+                       "valid", "isvalid"})  # fmt: skip
+"""Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``)."""
+_HTTP_STATUS_KEYS = frozenset({"status", "statuscode", "httpstatus", "httpstatuscode", "httpcode", "responsecode",
+                               "responsestatus"})  # fmt: skip
+"""Fields that hold an HTTP status: a 4xx/5xx there fails, as a number or as digits (a bare ``code`` only as a
+number)."""
+_STATUS_KEYS = _HTTP_STATUS_KEYS | {"state", "outcome"}
+_FAILED_STATUS = frozenset({"error", "errored", "fail", "failed", "failure", "exception", "notfound", "invalid",
+                            "denied", "forbidden", "unauthorized", "unauthorised"})  # fmt: skip
+"""Status words (compared like keys: ``NOT_FOUND``, ``not-found``) that report a failure, unless the record's own
+fields surround them: ``{"payment_id": "p1", "status": "failed"}`` is a failed payment that was found."""
+_OK_STATUS = frozenset({"ok", "success", "succeeded", "successful", "found"})
+_MESSAGE_KEYS = frozenset({"message", "msg", "detail", "code", "statusmessage", "statustext", "reason"}) | _ERROR_KEYS
+"""Fields that explain how a call went (a message, a reason, an error code): a result of only these found
+nothing."""
+_MESSAGE_TEXT_KEYS = ("message", "msg", "detail", "statusmessage", "statustext", "reason", "description", "title")
+"""Fields whose text is read like a text result when nothing but an envelope surrounds them (``{"success": true,
+"message": "Order not found"}``) or beside a failure status (``{"status": "ERROR", "description": "unknown
+order"}``)."""
+_ENVELOPE_KEYS = frozenset({"ok", "success", "succeeded", "successful", "issuccess", "iserror", "haserror",
+                            "jsonrpc", "meta", "requestid", "traceid", "correlationid", "timestamp", "took",
+                            "elapsed", "apiversion", "tooluseid", "toolcallid", "callid", "annotations", "headers",
+                            "multivalueheaders", "isbase64encoded"})  # fmt: skip
+"""Keys around a payload that say how the call went, not what it found."""
+_COUNTER_KEYS = frozenset({"count", "total", "totalcount", "totalresults", "totalhits", "numresults", "resultcount",
+                           "page", "pages", "pagesize", "perpage", "limit", "offset", "next", "nextcursor", "cursor",
+                           "nextpage", "nextpagetoken", "previous", "prev", "hasmore", "hasnext", "query", "q",
+                           "params", "parameters", "filters", "sort"})  # fmt: skip
+"""Keys of a search envelope (counts, paging, the query echoed back): a search whose results are empty found nothing,
+and a count of 0 says so too."""
+_WRAPPER_KEYS = frozenset({"result", "results", "output", "data", "body", "response", "payload", "value", "return",
+                           "returnvalue", "answer"})  # fmt: skip
+"""Keys that may wrap a payload sent as text (an API Gateway ``body`` of JSON text, ``{"result": "Error: …"}``)."""
+_BLOCK_KEYS = frozenset({"type", "text", "json", "resource", "annotations", "meta", "mimetype", "uri", "data",
+                         "document", "image", "name"})  # fmt: skip
+"""Keys of a content block (MCP's typed blocks, Bedrock's ``{"text": …}`` / ``{"json": …}``)."""
+_EMPTY: tuple[Any, ...] = (None, "", [], {})
+_DATA = object()
+"""A content block that carries data other than text or JSON (an image)."""
+_DEPTH = 8
+"""How many wrappers deep a result is looked through."""
+
+
+def _flag_word(value: Any) -> str | None:
+    return _key(value) if isinstance(value, str) else None
+
+
+def _truthy(value: Any) -> bool:
+    """``true``, ``1`` or their text (an error flag)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    return _flag_word(value) in ("true", "1", "yes")
+
+
+def _falsy(value: Any) -> bool:
+    """``false``, ``0`` or their text (a success flag that reports a failure)."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value == 0
+    return _flag_word(value) in ("false", "0", "no")
+
+
+def _http_error(value: Any, *, digits: bool = True) -> bool:
+    """An HTTP error status, as a number or (with ``digits``) as digits (``404``, ``"500"``)."""
+    if isinstance(value, bool):
+        return False
+    if digits and isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    return isinstance(value, int) and 400 <= value <= 599
+
+
+def _carries_error(value: Any) -> bool:
+    """Whether an error field carries an error: not ``null``, ``false``, ``0``, empty or ``"none"``."""
+    if value is None or isinstance(value, bool):
+        return value is True
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return _key(value) not in ("", "none", "null", "false", "0", "ok", "success")
+    return value not in _EMPTY
+
+
+def _error_flag(content: Mapping[str, Any]) -> bool:
+    """``isError``/``is_error`` true (an MCP ``CallToolResult``, :func:`jevtools.loop.mcp_is_error`)."""
+    return any(_truthy(v) for k, v in content.items() if _key(k) == "iserror")
+
+
+def _flagged_failed(message: Message) -> bool:
+    """Whether a ``tool`` message itself flags its result as an error: ``is_error``/``isError`` true or
+    ``status: "error"`` (a LangChain ``ToolMessage``), or a dumped :class:`Turn`'s ``failed``."""
+    return _error_flag(message) or _flag_word(message.get("status")) == "error" or message.get("failed") is True
+
+
+def _echo_norm(value: Any) -> str:
+    return re.sub(r"[^a-z0-9@]+", " ", str(value).lower()).strip()
+
+
+def _echo_texts(arguments: Any) -> frozenset[str]:
+    """The strings and numbers a lookup was called with (normalized like ``router._norm``)."""
+    found: set[str] = set()
+    stack = [arguments]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, Mapping):
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
+        elif value is not None and not isinstance(value, bool) and (text := _echo_norm(value)):
+            found.add(text)
+    return frozenset(found)
+
+
+def _flags_failure(keys: Mapping[str, Any]) -> bool:
+    """An explicit failure flag among normalized keys: an error field with a value, an error flag true, a success
+    flag false, an HTTP error status (a bare ``code`` only as a number)."""
+    for key, value in keys.items():
+        if key in _ERROR_KEYS and _carries_error(value):
+            return True
+        if (key in _ERROR_FLAGS and _truthy(value)) or (key in _OK_FLAGS and _falsy(value)):
+            return True
+        if (key in _HTTP_STATUS_KEYS and _http_error(value)) or (key == "code" and _http_error(value, digits=False)):
+            return True
+    return False
+
+
+def _blocks(content: Any) -> list[Any] | None:
+    """The payloads of a list of content blocks (MCP's typed blocks, Bedrock's ``{"text": …}``/``{"json": …}``):
+    each block's text, its JSON or its embedded resource's text; ``None`` when ``content`` is no such list."""
+    if not isinstance(content, list) or not content:
+        return None
+    out: list[Any] = []
+    for block in content:
+        if not isinstance(block, Mapping) or not block:
+            return None
+        keys = {_key(k): v for k, v in block.items()}
+        if not set(keys) <= _BLOCK_KEYS or not {"type", "text", "json", "resource"} & set(keys):
+            return None
+        resource = keys.get("resource")
+        if "json" in keys:
+            out.append(keys["json"])
+        elif "text" in keys:
+            out.append(str(keys["text"]))
+        elif isinstance(resource, Mapping) and "text" in resource:
+            out.append(str(resource["text"]))
+        else:
+            out.append(_DATA)  # an image or a blob: data, not a failure
+    return out
+
+
+def result_text(content: Any) -> str | None:
+    """A tool result's text, when it is text: a string that is no JSON, or the text blocks of a content-block result
+    (MCP, Bedrock) without ``structuredContent``. ``None`` for a structured result."""
+    content = _structured(content)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Mapping):
+        keys = {_key(k): v for k, v in content.items()}
+        if "structuredcontent" in keys:
+            return None
+        content = keys.get("content")
+    blocks = _blocks(content)
+    if blocks is None or not all(isinstance(b, str) and isinstance(_structured(b), str) for b in blocks):
+        return None
+    return "\n".join(blocks)
+
+
+def _text_failed(text: str, echoes: frozenset[str], depth: int) -> bool:
+    """A text result that reports a failure or found nothing (:data:`_FAILED_PREFIX`, :data:`_HTTP_ERROR_TEXT`,
+    :data:`_FAILED_TEXT`); JSON text is judged by its fields."""
+    candidate = text.strip().lstrip("\ufeff\u200b").strip()
+    parsed = _structured(candidate)
+    if parsed is not candidate:
+        return _failed(parsed, echoes, depth + 1)
+    if candidate[:1] == '"' and candidate[-1:] == '"' and len(candidate) > 1:
+        try:
+            inner = json.loads(candidate)  # JSON text quoted as a JSON string
+        except ValueError:
+            inner = None
+        if isinstance(inner, str) and inner != candidate:
+            return _failed(inner, echoes, depth + 1)
+    lowered = candidate.lower().strip(_LEAD)
+    if lowered in ("", "null", "none", "nil", "undefined", "n/a"):
+        return True
+    if _FAILED_PREFIX.match(lowered) or _HTTP_ERROR_TEXT.match(lowered) or _FLAGGED_TEXT.search(lowered):
+        return True
+    for i, sentence in enumerate(s for s in _SENTENCE.split(lowered) if s.strip()):
+        said = f" {_echo_norm(sentence)} "
+        if (i == 0 or any(f" {echo} " in said for echo in echoes)) and _FAILED_TEXT.search(sentence):
+            return True
+    return False
+
+
+def _failed(content: Any, echoes: frozenset[str], depth: int = 0) -> bool:
+    if depth > _DEPTH:
+        return False
     content = _structured(content)
     if content is None:
         return True
     if isinstance(content, str):
-        text = content.strip().strip("\"'").strip().lower()
-        return text in ("", "null", "none") or text.startswith(_FAILED_PREFIXES)
+        return _text_failed(content, echoes, depth)
     if isinstance(content, Mapping):
-        if not content:
-            return True
-        keys = {str(k).lower(): v for k, v in content.items()}
-        if any(keys.get(k) not in (None, "", [], {}, False) for k in ("error", "errors")):
-            return True
-        if any(keys.get(k) is False for k in ("ok", "success")):
-            return True
-        if set(keys) <= _MESSAGE_KEYS or all(v in (None, "", [], {}) for v in keys.values()):
-            return True
-        (only,) = content.values() if len(content) == 1 else (None,)
-        return isinstance(only, Mapping) and looks_failed(only)
+        return _mapping_failed(content, echoes, depth)
     if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
-        if not content:
+        items = list(content)
+        if not items:
             return True
-        parts = [p for p in content if isinstance(p, Mapping) and p.get("type") == "text"]
-        if parts and len(parts) == len(content):
-            return looks_failed(" ".join(str(p.get("text", "")) for p in parts))
-        return all(isinstance(item, Mapping) and looks_failed(item) for item in content)
+        blocks = _blocks(items)
+        if blocks is not None:  # content blocks: the text read as one, and a block that fails fails the result
+            texts = [b for b in blocks if isinstance(b, str)]
+            if texts and _text_failed("\n".join(texts), echoes, depth + 1):
+                return True
+            return any(_failed(b, echoes, depth + 1) for b in blocks)
+        if any(isinstance(item, Mapping) and _flags_failure({_key(k): v for k, v in item.items()}) for item in items):
+            return True  # an item of a batch reports an error: the batch vouches for nothing
+        return all(isinstance(item, (Mapping, str, list)) and _failed(item, echoes, depth + 1) for item in items)
     return False
+
+
+def _messages_failed(keys: Mapping[str, Any], echoes: frozenset[str], depth: int) -> bool:
+    """Whether a message field's text reads like a failure (:data:`_MESSAGE_TEXT_KEYS`)."""
+    return any(isinstance(keys.get(k), str) and keys[k].strip() and _text_failed(keys[k], echoes, depth + 1)
+               for k in _MESSAGE_TEXT_KEYS)  # fmt: skip
+
+
+def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: int) -> bool:
+    if not content:
+        return True
+    keys: dict[str, Any] = {}
+    for k, v in content.items():
+        keys.setdefault(_key(k), v)
+    if _flags_failure(keys):
+        return True
+    wrapped: set[str] = set()
+    if _blocks(keys.get("content")) is not None:  # an MCP CallToolResult, a Bedrock toolResult: judged by its content
+        structured = keys.get("structuredcontent")
+        if (structured is not None and _failed(structured, echoes, depth + 1)) or _failed(keys["content"], echoes,
+                                                                                            depth + 1):  # fmt: skip
+            return True
+        wrapped = {"content", "structuredcontent"}
+    if "result" in keys and set(keys) <= {"jsonrpc", "id", "result"}:  # a JSON-RPC response (its error: above)
+        return _failed(keys["result"], echoes, depth + 1)
+    failed_status = any(_flag_word(keys.get(k)) in _FAILED_STATUS for k in _STATUS_KEYS)
+    found_status = any(_flag_word(keys.get(k)) in _OK_STATUS or (isinstance(keys.get(k), int) and not isinstance(
+        keys.get(k), bool)) for k in _STATUS_KEYS)  # fmt: skip
+    echoed = False
+    payload: dict[str, Any] = {}
+    for key, value in keys.items():
+        if key in wrapped or key in _ENVELOPE_KEYS or key in _COUNTER_KEYS or key in _MESSAGE_KEYS:
+            continue
+        if key in _STATUS_KEYS and (failed_status or found_status) and not isinstance(value, (Mapping, list)):
+            continue
+        if not isinstance(value, (Mapping, list)) and value is not None and _echo_norm(value) in echoes:
+            echoed = True  # the value the lookup was called with, echoed back: it says nothing was found
+            continue
+        payload[key] = value
+    filled = {k: v for k, v in payload.items() if v not in _EMPTY}
+    if failed_status and (set(filled) <= {"data"} or _messages_failed(keys, echoes, depth)):
+        return True  # a failure status with nothing but an envelope (JSend's data), or a message that says why
+    if not filled:
+        if payload or echoed:
+            return True  # only empty values ({"order": null}, {"results": [], "total": 0}) or the query echoed back
+        if wrapped:
+            return False  # content blocks that read fine
+        if _messages_failed(keys, echoes, depth):
+            return True
+        if any(_falsy(keys[k]) for k in ("count", "total", "totalcount", "totalresults", "numresults") if k in keys):
+            return True
+        return not any(k in _OK_FLAGS or k in _STATUS_KEYS or k in _COUNTER_KEYS for k in keys)  # only a message
+    if len(filled) == 1:
+        ((key, only),) = filled.items()
+        if isinstance(only, (Mapping, list)) or (isinstance(only, str) and key in _WRAPPER_KEYS):
+            return _failed(only, echoes, depth + 1)
+    return False
+
+
+def looks_failed(content: Any, arguments: Any = None) -> bool:
+    """Whether a tool result reports a failure or found nothing (the message may still carry an ``ok`` status).
+    ``arguments`` are the arguments of the call that produced it: a value echoed back is no finding, and failure
+    prose counts in a sentence that names one.
+
+    - nothing: ``None``, ``null``, empty text or containers, only message fields (``{"detail": "Not Found"}``), only
+      empty values (``{"order": null}``, ``{"results": [], "total": 0}``, ``{"count": 0}``) or only the values the
+      lookup was called with (``{"order_id": X, "order": null}``);
+    - an error flag (field names compared without case or separators): ``isError``/``is_error``/``failed`` true; an
+      ``error``, ``errors``, ``errorMessage``, ``errorType``, ``errorCode``, ``exception`` or ``fault`` value; ``ok``,
+      ``success``, ``found``, ``exists`` or ``valid`` false (``false``, ``0`` or their text); an HTTP 4xx/5xx under
+      ``status``/``statusCode``/``http_code`` (``code`` as a number);
+    - a failure status word (``error``, ``failed``, ``NOT_FOUND``, ``not-found``, …) under ``status``, ``statusCode``,
+      ``state`` or ``outcome``, with nothing else but an envelope, JSend's ``data``, the echoed arguments, or a
+      message that reads like a failure;
+    - text that starts like an error behind any quotes, brackets or bullets ("Error: …", "[ERROR] …", "ERR …", "Not
+      executed: …", "No results.", "404 …", "500 Internal Server Error"), carries a serialized ``isError: true``, or
+      says in its first sentence, or in a sentence naming an argument, that the lookup failed or found nothing
+      ("Order X could not be found.", "There is no order with id X.").
+
+    Envelopes are looked through: content blocks (MCP, Bedrock; one failing block fails the result, as does a failing
+    ``structuredContent``), a JSON-RPC response's ``result``, a lone payload beside envelope keys
+    (``{"result": {...}}``, ``{"success": true, "data": [...]}``, a ``body`` or ``result`` of text or JSON text),
+    JSON text inside JSON text.
+    A list fails when every item fails or when any item carries an error flag (a batch with a failed lookup). A
+    ``status`` beside the record's own fields (a failed payment) is the record's state and says nothing about the
+    lookup."""
+    return _failed(content, _echo_texts(arguments) if arguments else frozenset())
 
 
 def is_loop(ctx: Context, mode: str = "turn") -> bool:
