@@ -137,7 +137,8 @@ src/jevtools/
     pydantic_ai.py       JevModel (§7.2.5)
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4); both keys
-                         (pending_key, prefix_key) carry the requester's pending_scope
+                         (pending_key, prefix_key) carry the requester's pending_scope; a reply claims its card
+                         (per-store lock, optional atomic take) and consumes it under every key before resuming
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;

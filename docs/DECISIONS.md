@@ -535,6 +535,11 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   stored under its id and the prefix key of the request plus the assistant message the client will echo.
   (Amended: key and handles are scoped to the requester — Review fixes, "§7.2.4 pending handles are bound to the
   requester's scope".)
+- §7.2.4 matching (amended): "A resumed handle is deleted under both keys" now means every key it was stored under,
+  not only the prefix of the request that resumed it, together with the cards of the same requester reachable from
+  those keys or from the request's (a twin card of the same conversation asked twice). The reply claims the handle
+  and deletes it before the resume runs (Proxy hardening and request limits, "§7.2.4 consumed pending cards" and
+  "§7.2.4 concurrent replies to one card").
 - §7.2.4 stores: `InMemoryPendingStore` expires an entry at `min(pending.expires_at, put + ttl)` (ttl 15 min),
   evicts oldest beyond 10,000 keys, and is thread-safe. Adapters default to one store per router
   (`default_store(router)`); `openai.complete` without a router uses one module-level store (each call builds a
@@ -2790,6 +2795,44 @@ override) and a fix to the τ² guard harness.
   `x_jev.pending_id` as the lookup handle, which stays true; only the store key derivation changed. Evidence:
   tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card,
   ::test_pending_ids_are_stored_under_the_scope, and the updated pending tests in tests/adapters/test_openai.py.
+- §7.2.4 consumed pending cards: `forget()` deleted the `pending_id` key and the prefix key of the request that
+  consumed the card. A card resumed by `pending_id` (explicit or echoed `x_jev`) behind another assistant turn kept
+  the prefix entry `remember()` had written: echoing the card text afterwards executed the same call again with the
+  same idempotency key and no Jev call, and after a cancel a later "yes" executed the cancelled call. The same
+  conversation asked twice (a retry, a double submit; the wall-clock `now` differs) raises two cards with one text
+  and two `pending_id`s under one prefix key, and consuming one left the other: replaying the consuming request, or
+  naming the other card, executed the call again under another idempotency key → `remember()` records in
+  `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`) the two keys it writes and the keys of a card of the same
+  scope it replaces at one of them. `forget()` consumes every entry of the handle's scope reachable from the
+  handle's keys and from the request's own keys (its prefix, the `pending_id` keys it named), and from the keys of
+  each handle found there, transitively. One reply consumes a card and its twins, and a later reply by any route is
+  a fresh turn. An entry of another scope is never deleted (keys are scoped; "§7.2.4 pending-store keys" above
+  still holds). The card is consumed before `Router.resume`/`aresume` runs, so a resume that raises leaves no card
+  and the next reply compiles afresh (the documented miss, one round). Entries written before this change carry no
+  `adapter_keys`; `forget()` then reaches their `pending_id` key and the request's keys only. Evidence:
+  tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again (xfail removed),
+  tests/adapters/test_pending.py::test_a_consumed_card_is_never_resumed_again_by_any_route,
+  ::test_a_cancelled_card_is_never_confirmed_afterwards, ::test_a_conversation_asked_twice_resumes_once,
+  ::test_forget_consumes_the_requesters_entries_the_request_reaches_and_nothing_else,
+  ::test_a_card_replaced_at_one_of_its_keys_is_consumed_with_its_replacement,
+  ::test_the_card_is_gone_from_the_store_before_the_router_resumes_it,
+  tests/serve/test_app.py::test_a_consumed_card_is_never_resumed_again, ::test_a_conversation_asked_twice_resumes_once,
+  tests/serve/test_frontdoor.py::test_a_principals_consumed_card_is_gone_and_the_others_card_stays.
+- §7.2.4 concurrent replies to one card: matching read the card and the delete came later, with no lock between,
+  so threads replying to one card at once through the sync `decide_turn` (`openai.complete`, the Anthropic and
+  LangChain sync adapters in a threaded host) each resumed it: the same call several times, with the same
+  idempotency key and no Jev call → a reply claims its card. Under a lock per store, it matches, then takes the
+  handle out of its `pending_id` key, with the store's optional atomic `take(key)` when it has one
+  (`InMemoryPendingStore.take` is new) and with `get` then `delete` otherwise, and it resumes only if it took the
+  handle. A request that loses the claim compiles a fresh turn. The claim is on the `pending_id` key whichever key
+  matched, so replies by different routes race for one key; a card whose `pending_id` entry was evicted while its
+  prefix entry stayed is therefore a miss. `remember()` and `forget()` take the same lock, and a store that cannot
+  be weakly referenced or hashed shares one process-wide lock. Within one process a card now resumes once, sync or
+  async. Across processes sharing a store, it resumes once only if the store's `take` is atomic (Redis `GETDEL`);
+  `PendingStore` still requires only `get`/`put`/`delete`, and without `take` two workers can still both resume one
+  card. Evidence: tests/adapters/test_pending.py::test_threads_replying_to_one_card_at_once_resume_it_once,
+  ::test_a_reply_that_loses_the_claim_compiles_a_fresh_turn, ::test_a_store_without_take_consumes_the_card_once,
+  ::test_the_async_turn_consumes_the_card_before_resuming.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.

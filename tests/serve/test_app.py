@@ -172,6 +172,42 @@ def test_a_consumed_card_is_never_resumed_again(first: str, second: str, first_r
     assert len(backend.requests) == 2
 
 
+@pytest.mark.parametrize(
+    ("first", "first_reply", "second"),
+    [("x_jev:a", "yes", "x_jev:a"), ("x_jev:a", "cancel", "x_jev:a"), ("prefix", "yes", "x_jev:a"),
+     ("x_jev:b", "yes", "prefix"), ("x_jev:a", "yes", "prefix")],
+)  # fmt: skip
+def test_a_conversation_asked_twice_resumes_once(first: str, first_reply: str, second: str) -> None:
+    """One client asks the same thing twice (a retry, a double submit; the second request carries a later ``now``):
+    two cards with the same text and two ``pending_id``s, the second at the shared prefix key. One reply consumes
+    both. Before the fix, consuming card A by its ``x_jev`` and then sending that request again (an SDK retry)
+    executed B with another idempotency key and no Jev call, and a cancel of A was undone the same way; consuming B
+    by the echoed text left A, and a reply naming A executed it."""
+    store = InMemoryPendingStore()
+    c, backend = client(scripts.R2, store=store)
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    cards = {"a": message(chat(c, history))}
+    cards["b"] = message(chat(c, history, jevtools={"context": {"now": "2026-09-24T14:05:05+02:00"}}))
+    assert cards["a"]["content"] == cards["b"]["content"]
+    assert cards["a"]["x_jev"]["pending_id"] != cards["b"]["x_jev"]["pending_id"]
+    assert len(store) == 3 and len(backend.requests) == 2
+
+    def reply(route: str, text: str) -> dict[str, Any]:
+        kind, _, which = route.partition(":")
+        card = cards[which or "a"]
+        echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
+        if kind == "x_jev":
+            echoed["x_jev"] = card["x_jev"]
+        return message(chat(c, [*history, echoed, {"role": "user", "content": text}]))
+
+    done = reply(first, first_reply)
+    assert done["x_jev"]["outcome"] == ("execute" if first_reply == "yes" else "abstain")
+    assert len(backend.requests) == 2 and len(store) == 0
+    again = reply(second, "yes")
+    assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls"), again
+    assert len(backend.requests) == 3
+
+
 def test_expired_pending_compiles_a_fresh_turn() -> None:
     clock = [datetime.now(timezone.utc)]
     store = InMemoryPendingStore(clock=lambda: clock[0])
