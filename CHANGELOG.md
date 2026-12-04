@@ -7,6 +7,20 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
+  such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
+  ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the
+  catalog's levels in the catalog's order.
+- Late binding always ends: a value that can be neither bound nor discarded makes its slot missing (flag
+  `unbindable`) instead of being retried forever.
+- An unanswered ordinal Score or flag Noul is a missing slot (fail closed), never `None` or `false`. A Score answer
+  whose probabilities sum past 1 (beyond the tolerance a Choice gets) fails closed like a Choice.
+- `Router.check` and `jt.Guard` bind an argument the proposed call leaves out as unasked: omitted when optional,
+  else its declared default. Before, an omitted optional flag ran the call with `false` added, and an omitted
+  optional enum or ordinal blocked a grounded call. A verified check that omits an argument now passes `jt.verify`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Security

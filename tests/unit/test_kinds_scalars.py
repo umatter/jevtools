@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from jevtools.backends.scripted import score_answer
-from jevtools.candidates import NONE_OF_THESE, NOT_STATED, Bottom, Channel
+from jevtools.candidates import NONE_OF_THESE, NOT_STATED, Bottom, Channel, Pool
 from jevtools.context import Observation
 from jevtools.kinds import SlotResult, get_resolver
 from jevtools.kinds.late import LateBindError, derived_attr, late_bind, late_dependencies, make_lookup
@@ -24,6 +24,7 @@ from jevtools.kinds.normalize import (
     normalize_span,
     normalize_text,
 )
+from jevtools.wire import ScoreAnswer
 from tests.kinds_support import choice, custom, decode, noul, resolve, scenario
 
 # -- quantity ----------------------------------------------------------------------------------------------------------
@@ -193,6 +194,89 @@ def test_ordinal_score_exact_and_tolerant() -> None:
     tolerant = decode(tool, tool.slot("priority").model_copy(update={"tolerant": True}), pool, {q.qid: answer}, rc)
     assert tolerant.value == 2 and tolerant.factor == pytest.approx(0.35)  # round(expected level 1.45) = level 1
     assert decode(tool, tool.slot("priority"), pool, {}, rc).shape == "missing"
+
+
+def test_ordinal_without_an_answer_is_a_bottom_and_decodes_from_its_stored_question() -> None:
+    """Regression (property tests, "hang"): an unanswered Score (``Router.check`` asks no slot question) decoded to
+    ``value=None`` that was not a bottom, and an empty pool (``verify`` without a context) decoded to the same, so
+    ``decode.late_bind`` looped forever on a value it could neither validate nor discard. An unanswered Score is
+    ``⊥missing`` (fail closed, like a Choice), and a stored question decodes on its own (DECISIONS §4.2.10)."""
+    props = {"priority": {"type": "integer", "minimum": 1, "maximum": 3}}
+    tool, rc = custom("create_task", props, "an important task")
+    slot = tool.slot("priority")
+    pool, (q,) = resolve(tool, slot, rc)
+    missing = decode(tool, slot, pool, {}, rc)
+    assert missing.is_bottom and missing.value is Bottom.MISSING
+    assert (missing.shape, missing.factor, missing.flags) == ("missing", 0.0, ("no_answer",))
+    answer = score_answer(["1", "2", "3"], {0: 0.1, 1: 0.35, 2: 0.55})
+    with_pool = decode(tool, slot, pool, {q.qid: answer}, rc)
+    empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
+    stored = decode(tool, slot, empty, {q.qid: answer}, rc)
+    assert (stored.value, stored.factor, stored.dist, stored.label, stored.channel) == (
+        with_pool.value, with_pool.factor, with_pool.dist, with_pool.label, with_pool.channel)  # fmt: skip
+    assert stored.entries == with_pool.entries
+    assert decode(tool, slot, empty, {}, rc).value is Bottom.MISSING
+    described = {"size": {"type": "string", "oneOf": [{"const": "s", "title": "small: a pint"},
+                                                      {"const": "m", "title": "medium"}],
+                          "x-jev": {"kind": "ordinal"}}}  # fmt: skip
+    tool, rc = custom("order", described, "a small one")
+    slot = tool.slot("size")
+    pool, (q,) = resolve(tool, slot, rc)
+    answer = score_answer(q.levels, {0: 0.8, 1: 0.2})
+    stored = decode(tool, slot, Pool(tool=tool.name, path=slot.path, kind=slot.kind), {q.qid: answer}, rc)
+    assert stored.entries == decode(tool, slot, pool, {q.qid: answer}, rc).entries and stored.value == "s"
+    rc.questions = {}  # not asked at all: the slot's default, omit when optional, else missing (like a Choice)
+    assert decode(tool, slot, Pool(tool=tool.name, path=slot.path, kind=slot.kind), {}, rc).value is Bottom.OMIT
+
+
+def test_an_unanswered_flag_is_missing_never_false() -> None:
+    """Review of the "hang" fix: an unanswered flag Noul decoded to ``value=False`` (not a bottom) with no values,
+    which ``late_bind`` then failed closed as ``unbindable``; the flag resolver now says so itself: ``⊥missing``,
+    factor 0, flag ``no_answer``, never a ``false`` no one answered."""
+    tool, rc = custom("create_ticket", {"urgent": {"type": "boolean"}}, "create a ticket", required=["urgent"])
+    pool, _ = resolve(tool, tool.slot("urgent"), rc)
+    missing = decode(tool, tool.slot("urgent"), pool, {}, rc)
+    assert missing.value is Bottom.MISSING and missing.is_bottom
+    assert (missing.shape, missing.factor, missing.flags, missing.normalizer) == ("missing", 0.0, ("no_answer",),
+                                                                                  "flag@1")  # fmt: skip
+
+
+def test_a_stored_score_question_cannot_relabel_the_catalog_levels() -> None:
+    """Review of the "hang" fix: decoding without a pool reads the levels from the stored question's
+    ``meta["values"]``; a reversed, foreign or reordered list (a forged trace with recomputed hashes) is not the
+    catalog's levels, so the slot is ``⊥missing`` rather than a value Jev never chose. A subset a pool kept, in the
+    catalog's order, still decodes."""
+    from jevtools.kinds.ordinal import stored_levels
+
+    tool, rc = custom("create_task", {"priority": {"type": "integer", "minimum": 1, "maximum": 5}}, "a task")
+    slot = tool.slot("priority")
+    _, (q,) = resolve(tool, slot, rc)
+    empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
+    answer = score_answer(q.levels, {4: 0.9, 0: 0.1})
+    assert decode(tool, slot, empty, {q.qid: answer}, rc).value == 5
+    assert [c.value for c in stored_levels(slot, q)] == [1, 2, 3, 4, 5]
+    for forged in ([5, 4, 3, 2, 1], [1, 2, 3, 4, 9], [1, 2, 3, 5, 4], [1, 1, 2, 3, 4]):
+        tampered = q.model_copy(update={"meta": {"values": forged}})
+        assert stored_levels(slot, tampered) == []
+        rc.questions = {q.qid: tampered}
+        assert decode(tool, slot, empty, {q.qid: answer}, rc).value is Bottom.MISSING
+    kept = q.model_copy(update={"levels": ["2", "4"], "meta": {"values": [2, 4]}})
+    assert [(c.label, c.value) for c in stored_levels(slot, kept)] == [("2", 2), ("4", 4)]
+
+
+def test_a_score_whose_probabilities_sum_past_one_fails_closed() -> None:
+    """Review of the "hang" fix: a Score answer is a distribution over the levels; one summing past
+    ``1 + SUM_TOLERANCE`` (``{"4": 0.9, "3": 0.9}``) executed at ``p = 0.9`` where a Choice in the same state fails
+    closed. It is ``⊥missing`` (factor 0, ``no_answer``) too; a total within the tolerance still decodes."""
+    tool, rc = custom("create_task", {"priority": {"type": "integer", "minimum": 1, "maximum": 5}}, "a task")
+    slot = tool.slot("priority")
+    pool, (q,) = resolve(tool, slot, rc)
+    raw = ScoreAnswer(score=3.5, confidence=0.5, probabilities={4: 0.9, 3: 0.9})  # as a backend could send it
+    over = decode(tool, slot, pool, {q.qid: raw}, rc)
+    assert over.value is Bottom.MISSING and over.factor == 0.0 and over.flags == ("no_answer",)
+    assert "not a distribution" in over.notes[0]
+    near = decode(tool, slot, pool, {q.qid: raw.model_copy(update={"probabilities": {4: 0.53, 3: 0.5}})}, rc)
+    assert near.value == 5 and near.factor == pytest.approx(0.53)
 
 
 def test_derived_const_and_secret() -> None:
