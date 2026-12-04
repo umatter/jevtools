@@ -40,6 +40,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   binding: a reply-pick trace rewritten to another recipient no longer verifies. A late-bound observation text
   relabelled the user's fails even without a context. A `reply` question outside a resume round, and
   `policy_input.confirmed` without the confirmation that sets it, fail.
+- `jt.verify` no longer trusts a binding's `late` flag: whether a value is late-bound (and so not compared without
+  a context, or recomputed by a click) comes from the stored rounds. A click trace whose other bindings were
+  rewritten and claimed late, or a trace with a rewritten value claimed late, now fails. With the card's context, a
+  click is replayed on the card's re-decode and the values it recomputes are compared. A pick beside a late-bound
+  offer binds only an offered value. Every click is held to its card (not only an execute), the card must
+  re-decode, and the call's arguments must be exactly the bound values.
 
 ### Added
 
@@ -87,6 +93,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   a menu pick that recomputes a late value, of a menu pick for a tool that was not speculated (P6), and of a decision
   whose 422 isolation dropped a bound slot. A click is verified with the context when it is the card's, and a resumed
   trace with its context.
+- `jt.verify` reports a trace whose fields have the wrong shape (a `p` that is no number, `flags` or `prov` of
+  another type, a binding of no slot, an invalid policy input) as a failed `shape` check instead of raising. It
+  verifies a free-text reply that picked a late-bound offer the router could not bind.
 
 ## [0.2.0] - 2026-12-03
 
