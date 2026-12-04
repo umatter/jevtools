@@ -244,8 +244,7 @@ def test_an_unanswered_flag_is_missing_never_false() -> None:
 def test_a_stored_score_question_cannot_relabel_the_catalog_levels() -> None:
     """Review of the "hang" fix: decoding without a pool reads the levels from the stored question's
     ``meta["values"]``; a reversed, foreign or reordered list (a forged trace with recomputed hashes) is not the
-    catalog's levels, so the slot is ``⊥missing`` rather than a value Jev never chose. A subset a pool kept, in the
-    catalog's order, still decodes."""
+    catalog's levels, so the slot is ``⊥missing`` rather than a value Jev never chose."""
     from jevtools.kinds.ordinal import stored_levels
 
     tool, rc = custom("create_task", {"priority": {"type": "integer", "minimum": 1, "maximum": 5}}, "a task")
@@ -254,14 +253,43 @@ def test_a_stored_score_question_cannot_relabel_the_catalog_levels() -> None:
     empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
     answer = score_answer(q.levels, {4: 0.9, 0: 0.1})
     assert decode(tool, slot, empty, {q.qid: answer}, rc).value == 5
-    assert [c.value for c in stored_levels(slot, q)] == [1, 2, 3, 4, 5]
+    assert [c.value for c in stored_levels(tool, slot, q, rc)] == [1, 2, 3, 4, 5]
     for forged in ([5, 4, 3, 2, 1], [1, 2, 3, 4, 9], [1, 2, 3, 5, 4], [1, 1, 2, 3, 4]):
         tampered = q.model_copy(update={"meta": {"values": forged}})
-        assert stored_levels(slot, tampered) == []
+        assert stored_levels(tool, slot, tampered, rc) == []
         rc.questions = {q.qid: tampered}
         assert decode(tool, slot, empty, {q.qid: answer}, rc).value is Bottom.MISSING
-    kept = q.model_copy(update={"levels": ["2", "4"], "meta": {"values": [2, 4]}})
-    assert [(c.label, c.value) for c in stored_levels(slot, kept)] == [("2", 2), ("4", 4)]
+
+
+def test_a_stored_score_question_cannot_drop_levels() -> None:
+    """Review of the "stored levels" fix: the stored levels were accepted as "the subset a pool kept" whenever they
+    were the catalog's levels in the catalog's order. Dropping the lowest level (``[2, 3, 4, 5]``, hashes recomputed)
+    shifts every index, so Jev's index 1, which meant ``2``, decoded as ``3`` and a context-free ``verify`` accepted
+    ``rating=3``. The stored question must now ask exactly the levels the resolver's own pool asks without the round's
+    context: :func:`levels_of` less those a unary constraint drops."""
+    from jevtools.kinds.ordinal import stored_levels
+
+    props = {"priority": {"type": "integer", "minimum": 1, "maximum": 5}}
+    tool, rc = custom("create_task", props, "a task")
+    slot = tool.slot("priority")
+    _, (q,) = resolve(tool, slot, rc)
+    empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
+    answer = score_answer(q.levels, {1: 0.97})  # Jev's index 1 is the level "2"
+    for kept in ([2, 3, 4, 5], [2, 4], [1, 2, 3, 4]):
+        shifted = q.model_copy(update={"levels": [str(v) for v in kept], "meta": {"values": kept}})
+        assert stored_levels(tool, slot, shifted, rc) == []
+        rc.questions = {q.qid: shifted}
+        assert decode(tool, slot, empty, {q.qid: answer}, rc).value is Bottom.MISSING
+    relabelled = q.model_copy(update={"levels": ["1", "2", "3", "4", "5: top"]})
+    assert stored_levels(tool, slot, relabelled, rc) == []
+    # a subset the pool itself keeps (a unary constraint) still decodes on its own
+    tool, rc = custom("create_task", props, "a task", tool_xjev={"constraints": ["priority >= 2"]})
+    slot = tool.slot("priority")
+    _, (q,) = resolve(tool, slot, rc)
+    assert q.meta["values"] == [2, 3, 4, 5]
+    assert [(c.label, c.value) for c in stored_levels(tool, slot, q, rc)] == [("2", 2), ("3", 3), ("4", 4), ("5", 5)]
+    rc.questions = {q.qid: q}
+    assert decode(tool, slot, empty, {q.qid: score_answer(q.levels, {0: 0.97})}, rc).value == 2
 
 
 def test_a_score_whose_probabilities_sum_past_one_fails_closed() -> None:

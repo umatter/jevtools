@@ -888,7 +888,8 @@ def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> To
     ``Router.check`` asks no slot question, so a slot the proposed call leaves out is the proposer's omission, not
     an unanswered question: it is bound the way an unasked slot is, never to a value no one proposed or declared
     (``prov["omitted"]`` marks it for :func:`~jevtools.trace.verify`). A default taken from a sibling slot's row is
-    resolved against that sibling's bound value, else it is ``⊥missing``."""
+    resolved against that sibling's bound value; when it does not resolve, the slot is omitted if optional (the
+    proposer left it out), else ``⊥missing``."""
     names = list(names)
     slots = dict(td.slots)
     for name in names:
@@ -898,6 +899,11 @@ def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> To
     late = {n: src for n in names if (src := sibling_source(td.tool, td.tool.slot(n))) is not None
             and LATE_DEFAULT in slots[n].dist}  # fmt: skip
     slots = _resolve_late(slots, late, rc.policy.shapes.out_of_pool)
+    for name in late:
+        slot = td.tool.slot(name)
+        if not slot.required and slots[name].value is Bottom.MISSING:
+            unresolved = unasked_result(slot, None, note="not proposed; late default unresolved")
+            slots[name] = unresolved.with_(normalizer=slots[name].normalizer)
     for name in names:
         slots[name] = slots[name].with_(prov={**slots[name].prov, "omitted": True})
     return rebuild_tool(td, slots, rc)

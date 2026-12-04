@@ -2153,10 +2153,14 @@ Extends "Documentation and final merge":
   flag became `false`, which ran the call with an argument nobody proposed (bind, don't write). An omitted enum or
   ordinal became `⊥missing`, which refused the call (`C2.check.grounded` clarify, `jt.Guard` "What would you like me
   to do?"). After the late-binding fix above, the flag did the same. An omitted quantity or text was omitted. →
-  Every slot the proposed call leaves out is bound as unasked (`decode.bind_unasked`, which is `unasked_result`):
-  - an omitted optional argument stays omitted (`⊥omit`), whatever its kind;
-  - an argument with a declared default takes that default (`prov.default`), as `decide` binds an unasked slot;
-  - a `default_from` sibling default is resolved against the sibling's bound value, else it is `⊥missing`;
+  Every slot the proposed call leaves out is bound as unasked (`decode.bind_unasked`, which is `unasked_result`),
+  in this order:
+  - an argument with a declared default takes that default (`prov.default`), as `decide` binds an unasked slot, so
+    the call that runs carries it (an optional `notify` with `default: true` runs as `notify=true`);
+  - a `default_from` sibling default is resolved against the sibling's bound value; when it does not resolve (the
+    sibling is left out too, or its value has no such attribute), an optional argument is omitted and a required
+    one is `⊥missing`;
+  - any other optional argument stays omitted (`⊥omit`), whatever its kind;
   - a required argument with no default stays ungrounded (`C1.check.ungrounded`), as before.
   The binding carries `prov.omitted`. `verify` replays the same rule (`trace._with_omitted`), but only on a check
   round, whose questions about the call's tool are `authorized` and `verify` Nouls, and only for a slot no stored
@@ -2165,6 +2169,14 @@ Extends "Documentation and final merge":
   decided binding falsely marked `omitted` still fails redecode. Effect: `jt.Guard` and `Router.check` allow a
   grounded call that leaves out an optional flag, enum or ordinal. The τ² guard numbers in BENCH.md may move; they
   were not rerun (no τ² checkout offline).
+
+- §4.7 check, a verified check that asks nothing: with every omitted argument bound by the rule above, a
+  `check(verify=True)` on a read tool can have no question to ask (a read gets no `authorized`, and no identity
+  argument was proposed to verify). The policy then executed with no answers (`P9.read.execute`, a policy input and
+  no rounds), and `verify` rejects an execute with no rounds unless it is the grounded check's (`C2.check.grounded`,
+  no policy input). → When no Jev round was asked and the policy executes, the decision is the grounded check's
+  own, as with `verify=False`. A policy result other than execute stands. Write-side tools always ask `authorized`,
+  so this never applies to them.
 
 ## What the guard diagnostic changed
 
@@ -2795,13 +2807,18 @@ setting and confirm cards, so they are unchanged.
     it into `⊥missing`/`unbindable` as a side effect. It now returns `⊥missing` (factor 0, `no_answer`) itself and
     never a `false` that nobody answered. Before this, an unanswered flag on `Router.check` ran the call with
     `false` added. The check entry under "Checking a proposed call" covers that case.
-  - **Decoding without a pool.** An empty ordinal pool decodes from the stored question's `meta["values"]` and its
-    levels (`kinds.ordinal.stored_levels`), so a stored Ballot decodes on its own, ordinal slots included. This
-    amends the §4.2.10 entry under "Check cards and the rest of the router". The stored values must be the
-    catalog's levels (`levels_of(slot)`), all of them or the subset a pool kept, in the catalog's order. Otherwise
-    the slot is `⊥missing`. A trace whose stored question reverses or relabels the levels, with its hashes
-    recomputed, therefore fails redecode instead of verifying a value Jev never chose. Choice options still carry
-    their stored values, under the limit that hashes are not signatures.
+  - **Decoding without a pool.** An empty ordinal pool decodes from the stored question
+    (`kinds.ordinal.stored_levels`), so a stored Ballot decodes on its own, ordinal slots included. This amends the
+    §4.2.10 entry under "Check cards and the rest of the router". The resolver rebuilds its own pool for the slot
+    from the catalog and the decode context (`levels_of(slot)`, less the levels a unary constraint drops), and the
+    stored question must ask exactly those levels, values and level texts, in that order. Otherwise the slot is
+    `⊥missing`. A first version accepted any in-order subset of the catalog's levels as "the subset a pool kept",
+    but dropping a level shifts every index after it: with `[2, 3, 4, 5]` stored, Jev's index 1 (which meant `2`)
+    read as `3`, and a context-free `verify` accepted `rating=3`. A trace whose stored question reverses, relabels
+    or drops levels, with its hashes recomputed, therefore fails redecode instead of verifying a value Jev never
+    chose. A round whose pool differed from the rebuilt one (injected values) is `⊥missing` without its context,
+    so its trace verifies only with the context. Choice options still carry their stored values, under the limit
+    that hashes are not signatures.
   - **Score sums.** A Score answer whose in-range probabilities sum past `1 + SUM_TOLERANCE` is not a distribution
     and fails closed (`⊥missing`, `no_answer`), the same as `decode_choice`. It used to execute at the elected
     level's probability.

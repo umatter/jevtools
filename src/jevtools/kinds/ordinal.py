@@ -45,27 +45,23 @@ def levels_of(slot: SlotSpec) -> list[tuple[Any, str | None]]:
     return levels[:MAX_LEVELS]
 
 
-def stored_levels(slot: SlotSpec, question: BallotQuestion) -> list[Candidate]:
-    """The level candidates a stored Score question asked about (its ``meta["values"]``, labels from its levels),
-    for decoding without the round's pool. None (so the slot is ``⊥missing``) unless the question records one value
-    per level and those values are the catalog's levels (:func:`levels_of`) in the catalog's order, all of them or
-    the subset a pool kept: the stored Ballot cannot relabel or reorder the levels Jev's index refers to."""
+def stored_levels(tool: ToolSpec, slot: SlotSpec, question: BallotQuestion, rc: ResolveContext) -> list[Candidate]:
+    """The level candidates a stored Score question asked about, for decoding without the round's pool: the pool
+    :class:`OrdinalResolver` builds for the slot from the catalog and ``rc`` (:func:`levels_of`, less the levels a
+    unary constraint drops), provided the stored question asked exactly those levels, in that order (its
+    ``meta["values"]`` and its level texts). Otherwise none, so the slot is ``⊥missing``. A stored question cannot
+    relabel, reorder or drop the levels Jev's index refers to: dropping one shifts every index after it, so Jev's
+    ``1`` (meaning ``2``) would read as ``3``. A pool that differs from the rebuilt one (a round's injected values)
+    does not decode without its pools (fail closed)."""
+    resolver = OrdinalResolver()
+    pool = resolver.pool(tool, slot, rc)
+    expected = resolver.questions(tool, slot, pool, rc)
     values = question.meta.get("values")
-    levels = question.levels or []
-    if not isinstance(values, list) or len(values) != len(levels):
+    if not expected or not isinstance(values, list) or list(question.levels or []) != list(expected[0].levels or []):
         return []
-    catalog = [value_key(v) for v, _ in levels_of(slot)]
-    order = [catalog.index(k) if k in catalog else -1 for k in map(value_key, values)]
-    if any(i < 0 for i in order) or any(a >= b for a, b in zip(order, order[1:], strict=False)):
+    if [value_key(v) for v in values] != [value_key(c.value) for c in pool.candidates]:
         return []
-    texts = {value_key(v): t for v, t in levels_of(slot)}
-    out = []
-    for i, (value, level) in enumerate(zip(values, levels, strict=True)):
-        text = texts.get(value_key(value))
-        shown = str(level)
-        label = shown.removesuffix(f": {text}") if text and shown.endswith(f": {text}") else shown
-        out.append(Candidate(label=label, value=value, text=text, channel=Channel.AUTHOR, prov={"level": i}))
-    return out
+    return list(pool.candidates)
 
 
 class OrdinalResolver:
@@ -111,7 +107,7 @@ class OrdinalResolver:
                 normalizer=self.normalizer
             )
         # an empty pool (a stored Ballot decoded on its own, DECISIONS §4.2.10): the levels the question asked about
-        candidates = list(pool.candidates) or stored_levels(slot, question)
+        candidates = list(pool.candidates) or stored_levels(tool, slot, question, rc)
         values = [c.value for c in candidates]
         answer = answers.get(qid)
         if not isinstance(answer, ScoreAnswer) or not values:
