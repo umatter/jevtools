@@ -421,7 +421,8 @@ def test_failed_rounds_fail_closed(
     """SECURITY.md In scope: "An `execute` after a missing or failed Jev answer, a backend error …". §3.8.2 P0 / §5.6:
     any call of a round that fails after 422 isolation (a typed backend error, a 422 on a tool-level question, an
     answer the §8.2 shape guards reject, no answers at all) ends the decision in ``P0.backend.fail_closed``:
-    ``escalate`` with an Escalator configured, else ``abstain``, and never a tool call, even when the Escalator then
+    ``escalate`` with an Escalator configured (``abstain`` when the failed round is the gate round of the turn's one
+    escalation, §4.7), else ``abstain``, and never a tool call, even when the Escalator then
     drafts a call to a protected tool. A 422 that names a slot question is isolated (DECISIONS "§5.6 422 isolation":
     the dropped family decodes as a failed answer), so its tool is never the one executed. Holds for every decision
     of a conversation, clicks and free-text replies included."""
@@ -434,7 +435,10 @@ def test_failed_rounds_fail_closed(
         if _fatal(step.exchanges):
             event("failed round")
             assert d.rule == RULE_FAIL_CLOSED, (d.outcome, d.rule)
-            assert d.outcome is (Outcome.ESCALATE if escalator is not None else Outcome.ABSTAIN)
+            if escalator is None:
+                assert d.outcome is Outcome.ABSTAIN
+            else:  # a turn escalates once (Router._can_escalate): the failed round may be the Escalator's §4.7 gate
+                assert d.outcome is Outcome.ESCALATE or (d.outcome is Outcome.ABSTAIN and escalator.calls > 0)
             assert d.tool_calls == []
         for call in d.tool_calls:
             tid = world.catalog[call.name].id
