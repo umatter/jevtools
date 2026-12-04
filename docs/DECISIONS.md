@@ -539,7 +539,8 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   not only the prefix of the request that resumed it, together with the cards of the same requester reachable from
   those keys or from the request's (a twin card of the same conversation asked twice). The reply claims the handle
   and deletes it before the resume runs (Proxy hardening and request limits, "§7.2.4 consumed pending cards" and
-  "§7.2.4 concurrent replies to one card").
+  "§7.2.4 concurrent replies to one card"). A twin whose ask was still deciding when the reply consumed the card is
+  not stored ("§7.2.4 late twins").
 - §7.2.4 stores: `InMemoryPendingStore` expires an entry at `min(pending.expires_at, put + ttl)` (ttl 15 min),
   evicts oldest beyond 10,000 keys, and is thread-safe. Adapters default to one store per router
   (`default_store(router)`); `openai.complete` without a router uses one module-level store (each call builds a
@@ -3079,7 +3080,8 @@ override) and a fix to the τ² guard harness.
   and two `pending_id`s under one prefix key, and consuming one left the other: replaying the consuming request, or
   naming the other card, executed the call again under another idempotency key → `remember()` records in
   `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`) the two keys it writes and the keys of a card of the same
-  scope it replaces at one of them. `forget()` consumes every entry of the handle's scope reachable from the
+  scope it replaces at one of them (amended: "§7.2.4 length of a card's key record", and for a twin that returns
+  after the reply, "§7.2.4 late twins", below). `forget()` consumes every entry of the handle's scope reachable from the
   handle's keys and from the request's own keys (its prefix, the `pending_id` keys it named), and from the keys of
   each handle found there, transitively. One reply consumes a card and its twins, and a later reply by any route is
   a fresh turn. An entry of another scope is never deleted (keys are scoped; "§7.2.4 pending-store keys" above
@@ -3109,6 +3111,29 @@ override) and a fix to the τ² guard harness.
   card. Evidence: tests/adapters/test_pending.py::test_threads_replying_to_one_card_at_once_resume_it_once,
   ::test_a_reply_that_loses_the_claim_compiles_a_fresh_turn, ::test_a_store_without_take_consumes_the_card_once,
   ::test_the_async_turn_consumes_the_card_before_resuming.
+- §7.2.4 late twins: "a reply to either card consumes both" held only when both asks of a conversation asked twice
+  had returned before the reply. `decide_turn`/`adecide_turn` decide outside the store's lock, so a second ask still
+  waiting on Jev when the reply consumed card A stored twin B afterwards with nothing to link to, and a retried reply
+  (or one naming B) executed the call again under another call id and idempotency key with no Jev call; after a
+  cancel, a later "yes" did → consuming a card leaves a consumption mark (`pending.CONSUMED_STATE`, a fresh token,
+  kept at least `PENDING_TTL`) under the `asked_key` of the conversation it answered, which every stored card now
+  records (`pending.ASKED_STATE`). A turn reads the mark before it decides (`ask_mark`) and `remember(..., mark=)`
+  compares it under the lock: if it changed, the card is a late twin and is not stored, so a reply to it compiles a
+  fresh turn (the documented miss, one round). A conversation asked again after the consumption raises a card as
+  before, which resumes once. Marks are never matched, linked or consumed; one entry per consumed conversation.
+  Across processes this holds as far as the shared store orders the mark and the write (`remember` is not atomic
+  there). Evidence: tests/adapters/test_pending.py::test_a_twin_that_lands_after_the_reply_is_never_resumed,
+  ::test_a_conversation_asked_again_after_its_card_was_consumed_resumes_once,
+  tests/serve/test_app.py::test_a_twin_that_lands_after_the_reply_is_never_resumed,
+  tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed.
+- §7.2.4 length of a card's key record: `remember()` copied every key of the card it replaced into the new card's
+  `adapter_keys`, those of that card's own chain included, so a conversation asked N times gave card N about N keys
+  (O(N²) across the store; 300 asks, 45,751 keys) → a card records its own two keys and, for a card of its scope it
+  replaces at one of them, the keys where that card itself still lives (consumption reaches it there and follows its
+  own record), or, if it lives nowhere else, that card's links that still hold a card (taken over). A record has at
+  most four keys, and one reply still consumes the whole chain. Evidence:
+  tests/adapters/test_pending.py::test_a_conversation_asked_many_times_gives_each_card_a_few_keys,
+  ::test_a_card_that_lives_nowhere_else_hands_its_links_to_its_replacement.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.

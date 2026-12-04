@@ -4,6 +4,7 @@ pending CONFIRM resumed by prefix hash and by ``pending_id``, expiry → fresh c
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -28,6 +29,7 @@ from jevtools.serve import app as serve_app  # noqa: E402
 from jevtools.serve.app import create_app  # noqa: E402
 from jevtools.serve.config import ServeConfig  # noqa: E402
 from jevtools.wire import DecisionRequest, DecisionResponse  # noqa: E402
+from tests.adapters.support import cards  # noqa: E402
 from tests.scenario import scripts  # noqa: E402
 from tests.scenario.fixtures import SCENARIO_CONTACTS, scenario_messages, scenario_tools  # noqa: E402
 from tests.serve.support import SCENARIO_CONTEXT, scenario_config  # noqa: E402
@@ -166,7 +168,7 @@ def test_a_consumed_card_is_never_resumed_again(first: str, second: str, first_r
 
     done = reply(first, first_reply)
     assert done["x_jev"]["outcome"] == ("execute" if first_reply == "yes" else "abstain")
-    assert len(backend.requests) == 1 and len(store) == 0
+    assert len(backend.requests) == 1 and cards(store) == 0
     again = reply(second, "yes")
     assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls"), again
     assert len(backend.requests) == 2
@@ -186,15 +188,15 @@ def test_a_conversation_asked_twice_resumes_once(first: str, first_reply: str, s
     store = InMemoryPendingStore()
     c, backend = client(scripts.R2, store=store)
     history = scenario_messages(scripts.R2_REQUEST, history=True)
-    cards = {"a": message(chat(c, history))}
-    cards["b"] = message(chat(c, history, jevtools={"context": {"now": "2026-09-24T14:05:05+02:00"}}))
-    assert cards["a"]["content"] == cards["b"]["content"]
-    assert cards["a"]["x_jev"]["pending_id"] != cards["b"]["x_jev"]["pending_id"]
+    twins = {"a": message(chat(c, history))}
+    twins["b"] = message(chat(c, history, jevtools={"context": {"now": "2026-09-24T14:05:05+02:00"}}))
+    assert twins["a"]["content"] == twins["b"]["content"]
+    assert twins["a"]["x_jev"]["pending_id"] != twins["b"]["x_jev"]["pending_id"]
     assert len(store) == 3 and len(backend.requests) == 2
 
     def reply(route: str, text: str) -> dict[str, Any]:
         kind, _, which = route.partition(":")
-        card = cards[which or "a"]
+        card = twins[which or "a"]
         echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
         if kind == "x_jev":
             echoed["x_jev"] = card["x_jev"]
@@ -202,10 +204,62 @@ def test_a_conversation_asked_twice_resumes_once(first: str, first_reply: str, s
 
     done = reply(first, first_reply)
     assert done["x_jev"]["outcome"] == ("execute" if first_reply == "yes" else "abstain")
-    assert len(backend.requests) == 2 and len(store) == 0
+    assert len(backend.requests) == 2 and cards(store) == 0
     again = reply(second, "yes")
     assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls"), again
     assert len(backend.requests) == 3
+
+
+class Gated(ScriptedBackend):
+    """A scripted backend whose next decision after :meth:`hold` waits until the returned event is set."""
+
+    held: asyncio.Event | None = None
+    entered = 0
+
+    def hold(self) -> asyncio.Event:
+        self.held = asyncio.Event()
+        return self.held
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        self.entered += 1
+        if self.held is not None:
+            event, self.held = self.held, None
+            await event.wait()
+        return await super().adecide(request)
+
+
+@pytest.mark.parametrize("first_reply", ["yes", "cancel"])
+async def test_a_twin_that_lands_after_the_reply_is_never_resumed(first_reply: str) -> None:
+    """A double submit whose second request is still waiting on Jev when the user answers the first card: the
+    reply consumes card A, then the second request returns twin B with the same text. A retry of the reply (an SDK
+    retry after a timeout) is a fresh turn. Before the fix, B was stored with nothing to link to and the retried
+    reply executed ``send_email`` a second time (or after a cancel) under another call id, with no Jev call."""
+    backend = Gated(scripts.R2, model=MODEL)
+    app = create_app(scenario_config(), backend=backend)
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+
+        async def post(messages: list[dict[str, Any]], **body: Any) -> dict[str, Any]:
+            got = await c.post("/v1/chat/completions", json={"model": "jevtools", "messages": messages,
+                                                              "tools": scenario_tools(), **body})  # fmt: skip
+            return message(got)
+
+        card = await post(history)
+        release = backend.hold()
+        twin = asyncio.create_task(post(history, jevtools={"context": {"now": "2026-09-24T14:05:05+02:00"}}))
+        while backend.entered < 2:
+            await asyncio.sleep(0.001)
+        click = [*history, {"role": "assistant", "content": card["content"]}, {"role": "user", "content": first_reply}]
+        done = await post(click)
+        assert done["x_jev"]["outcome"] == ("execute" if first_reply == "yes" else "abstain")
+        release.set()
+        late = await twin
+        assert late["content"] == card["content"] and late["x_jev"]["pending_id"] != card["x_jev"]["pending_id"]
+        calls = len(backend.requests)
+        retried = await post([*click[:-1], {"role": "user", "content": "yes"}])
+        assert retried["x_jev"]["outcome"] != "execute" and not retried.get("tool_calls"), retried
+        assert len(backend.requests) == calls + 1  # a fresh turn
 
 
 def test_expired_pending_compiles_a_fresh_turn() -> None:

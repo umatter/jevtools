@@ -23,7 +23,8 @@ GET  /healthz
   The next request resumes it (a click — ``yes``, an option number or text — costs no Jev call; free text runs a
   resume round). A card resumes once: the reply that resumes it (a click, a cancel, free text) claims it and deletes
   it under both keys before the resume runs, whichever key found it, together with a twin card of the same
-  conversation asked twice. Workers sharing a ``store`` resume a card once only if the store has an atomic ``take``
+  conversation asked twice; a twin whose request was still waiting on Jev then is not stored, so a retried reply is a
+  fresh turn. Workers sharing a ``store`` resume a card once only if the store has an atomic ``take``
   (:class:`~jevtools.adapters.pending.PendingStore`). A miss (expiry, restart, another worker, a consumed card)
   compiles a fresh turn, which is still correct at the cost of one round.
 - **Graceful degradation**: with ``fallback_llm`` configured, a request jevtools cannot serve — a bad tool schema,

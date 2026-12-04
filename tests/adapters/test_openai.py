@@ -33,6 +33,7 @@ from tests.adapters.support import (
     SEARCH_TOOL,
     WEATHER_REQUEST,
     WEATHER_TOOL,
+    cards,
     loop_script,
     tool_options,
     weather_context,
@@ -125,7 +126,7 @@ def test_confirm_is_resumed_by_prefix_hash_without_a_jev_call() -> None:
     assert doc["choices"][0]["finish_reason"] == "tool_calls"
     assert json.loads(message["tool_calls"][0]["function"]["arguments"])["to"] == "anna.keller@acme.com"
     assert len(backend.requests) == 1  # the click costs no Jev call
-    assert pending_key(card["x_jev"]["pending_id"], pending_scope(router)) not in store and len(store) == 0
+    assert pending_key(card["x_jev"]["pending_id"], pending_scope(router)) not in store and cards(store) == 0
 
 
 def test_pending_is_matched_by_the_echoed_pending_id() -> None:

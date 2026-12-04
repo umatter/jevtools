@@ -23,6 +23,7 @@ pytest.importorskip("starlette")
 
 from starlette.testclient import TestClient  # noqa: E402
 
+from jevtools.adapters.pending import KEYS_STATE, InMemoryPendingStore  # noqa: E402
 from jevtools.backends.errors import JevUnavailable  # noqa: E402
 from jevtools.backends.scripted import ScriptedBackend  # noqa: E402
 from jevtools.policy import Tier  # noqa: E402
@@ -493,6 +494,138 @@ def test_a_consumed_card_is_never_executed_again(configured: dict[str, str] | No
     note(f"{first} then {second}: {again['x_jev']}")
     assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls"), again
     assert len(cards.backend.requests) == calls + 1
+
+
+class GatedR2(ScriptedBackend):
+    """The §13 R2 answers; the decision that starts after :meth:`hold` waits until the returned event is set (an ask
+    whose Jev call is still in flight)."""
+
+    def __init__(self) -> None:
+        super().__init__(scripts.R2, model=JEV_MODEL)
+        self.holds: list[asyncio.Event] = []
+        self.entered = 0
+
+    def hold(self) -> asyncio.Event:
+        self.holds.append(asyncio.Event())
+        return self.holds[-1]
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        self.entered += 1
+        if self.holds:
+            await self.holds.pop(0).wait()
+        return await super().adecide(request)
+
+
+TWIN_NOWS = (NOW, "2026-09-24T14:05:05+02:00")
+"""Two clocks for the same ask: the same card text, two ``pending_id``s."""
+
+
+@st.composite
+def twin_events(draw: st.DrawFn) -> list[tuple[str, int, str, str, int]]:
+    """``(event, now, route, reply, card)``: ``ask`` raises a card at once, ``slow`` sends the ask and holds its Jev
+    call until a ``land`` (the oldest held ask returns), ``reply`` answers a card the client received by a route."""
+    kinds = st.sampled_from(["ask", "slow", "slow", "slow", "land", "reply", "reply", "reply"])
+    step = st.tuples(kinds, st.integers(0, 1), st.sampled_from(ROUTES), st.sampled_from(("yes", "1", "cancel")),
+                     st.integers(0, 7))  # fmt: skip
+    return [("ask", 0, "", "", 0), *draw(st.lists(step, min_size=2, max_size=7))]
+
+
+@settings(
+    max_examples=examples(1 / 6), phases=[Phase.explicit, Phase.reuse, Phase.generate]
+)  # no shrinking: up to 10 requests each
+@given(st.one_of(st.none(), token_maps(max_size=1)), twin_events(), st.sampled_from(ROUTES))
+def test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed(
+    configured: dict[str, str] | None, events: list[tuple[str, int, str, str, int]], last: str
+) -> None:
+    """CHANGELOG Security ("A conversation asked twice raised two cards with one text, and a reply to one left the
+    other to execute the call again"); DECISIONS "§7.2.4 consumed pending cards" and "§7.2.4 late twins".
+
+    One client asks the same conversation several times, some asks still waiting on Jev while it replies to a card
+    it already holds (a double submit, a retry). A reply resumes a card, without a Jev call, exactly when a card of
+    the conversation is open: one asked after the last reply that resumed a card, and returned. A reply by
+    ``pending_id`` alone needs that card's own id. Every other reply is a fresh turn (one Jev call) that executes
+    nothing. So the call runs at most once per round of asks, however the asks and replies interleave, and no
+    card's record of store keys grows with the number of asks (at most four)."""
+    principal = next(iter(configured)) if configured else None
+    headers = {"Authorization": f"Bearer {configured[principal]}"} if configured and principal else {}
+    backend = GatedR2()
+    store = InMemoryPendingStore()
+    app = create_app(light_config(), backend=backend, tokens=configured, store=store)
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+
+    async def run() -> None:
+        generation = 0  # replies that resumed a card so far
+        seen: list[dict[str, Any]] = []  # every card the client received: message, generation at the ask, stored
+        flying: list[tuple[asyncio.Task[dict[str, Any]], asyncio.Event, int]] = []
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+
+            async def post(messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+                body = {"model": "jevtools", "messages": messages, "tools": scenario_tools(), **extra}
+                [message] = messages_of(await c.post(URL, headers=headers, json=body))
+                return message
+
+            async def land() -> None:
+                task, release, asked = flying.pop(0)
+                release.set()
+                got = await task
+                assert got["x_jev"]["outcome"] == "confirm", got
+                seen.append({"message": got, "asked": asked, "stored": asked == generation})
+
+            async def ask(now: int, slow: bool) -> None:
+                extra = {"jevtools": {"context": {"now": TWIN_NOWS[now]}}}
+                if not slow:
+                    got = await post(history, **extra)
+                    assert got["x_jev"]["outcome"] == "confirm", got
+                    seen.append({"message": got, "asked": generation, "stored": True})
+                    return
+                release, entered = backend.hold(), backend.entered
+                flying.append((asyncio.create_task(post(history, **extra)), release, generation))
+                while backend.entered == entered:
+                    await asyncio.sleep(0.001)
+
+            async def reply(route: str, text: str, which: int) -> None:
+                nonlocal generation
+                card = seen[which % len(seen)]["message"]
+                pid = card["x_jev"]["pending_id"]
+                echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
+                extra: dict[str, Any] = {}
+                if route in ("x_jev", "all"):
+                    echoed["x_jev"] = card["x_jev"]
+                if route == "pending_id":
+                    echoed = {"role": "assistant", "content": "(card)"}
+                if route in ("pending_id", "all"):
+                    extra = {"jevtools": {"pending_id": pid}}
+                open_ = [s for s in seen if s["stored"] and s["asked"] == generation]
+                if route == "pending_id":
+                    open_ = [s for s in open_ if s["message"]["x_jev"]["pending_id"] == pid]
+                calls = len(backend.requests)
+                got = await post([*history, echoed, {"role": "user", "content": text}], **extra)
+                note(f"reply {route} {text!r} to {pid} (open: {len(open_)}, in flight: {len(flying)}) -> "
+                     f"{got['x_jev']['outcome']}")  # fmt: skip
+                if open_:
+                    assert got["x_jev"]["outcome"] == ("abstain" if text == "cancel" else "execute"), got
+                    assert call_names(got) == ([] if text == "cancel" else ["send_email"])
+                    assert len(backend.requests) == calls  # a click: no Jev call
+                    generation += 1
+                else:
+                    assert got["x_jev"]["outcome"] != "execute" and not got.get("tool_calls"), got
+                    assert len(backend.requests) == calls + 1  # a fresh turn
+
+            for event_, now, route, text, which in events:
+                if event_ in ("ask", "slow"):
+                    await ask(now, event_ == "slow")
+                elif event_ == "land":
+                    if flying:
+                        await land()
+                else:
+                    await reply(route, text, which)
+            while flying:
+                await land()
+            await reply(last, "yes", len(seen) - 1)  # the reply retried on the last card the client received
+            event(f"late twins dropped: {sum(not s['stored'] for s in seen)}")
+
+    asyncio.run(run())
+    assert all(len(p.state.get(KEYS_STATE, ())) <= 4 for p, _ in store._items.values())
 
 
 # ====================================================================================================================
