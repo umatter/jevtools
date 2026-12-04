@@ -14,7 +14,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   with the same idempotency key, also after a cancel. A conversation asked twice raised two cards with one text,
   and a reply to one left the other to execute the call again. Threads replying to one card at once through the
   sync adapters each executed it. A reply now claims its card and consumes it, with its twins, under every key
-  before the resume runs, and never touches another principal's card.
+  before the resume runs, and never touches another principal's card. A twin whose ask was still waiting on Jev
+  when the reply consumed the card (a double submit) is not stored, so retrying the reply no longer runs the call
+  again.
 - `Guard` / `Router.check`: a trusted lookup's arguments vouch only for what its result confirms (a field of a
   structured result, or a string a text result names). An argument the lookup ignored (`fields="gift_card_…"`, or
   an undeclared argument, which reaches a read unchecked) no longer grounds a write while the lookup succeeds.
@@ -52,9 +54,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `adapters.pending.decide_turn`/`adecide_turn` claim a matched pending handle under a lock per store, with the
   store's atomic `take(key)` when it defines one (`InMemoryPendingStore.take` is new), and consume it before
   resuming it. A request that loses the claim, and the reply after a resume that raised, compile a fresh turn.
-  `remember()` records its store keys in `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`), and
-  `PendingMatch` has a `keys` field. Workers in several processes that share a store resume a card once only if
-  the store has an atomic `take`.
+  `remember()` records its store keys in `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`, at most four: its
+  own two and links to the cards it replaced), and `PendingMatch` has a `keys` field. Workers in several processes
+  that share a store resume a card once only if the store has an atomic `take`.
+- `adapters.pending`: consuming a card leaves a consumption mark under its conversation's `asked_key`
+  (`pending.CONSUMED_STATE`; `ASKED_STATE` on every card), one store entry per consumed conversation, so `len()` of
+  an `InMemoryPendingStore` counts it. `remember()` takes `mark=` (`ask_mark()`, the new `AskMark`) and stores
+  nothing for a late twin.
 - The Anthropic adapter's `to_openai_messages` keeps a `tool_result`'s `is_error` on the converted tool message, and
   the LangChain adapter keeps a `ToolMessage`'s `status="error"`.
 - `state.observations` shows `"status": "error"` for a drop-in tool message flagged as an error or an MCP result with

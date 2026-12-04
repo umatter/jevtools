@@ -29,6 +29,7 @@ from jevtools.serve.config import (  # noqa: E402
     parse_tokens,
 )
 from jevtools.wire import DecisionRequest, DecisionResponse  # noqa: E402
+from tests.adapters.support import cards  # noqa: E402
 from tests.scenario import scripts  # noqa: E402
 from tests.scenario.fixtures import scenario_messages, scenario_tools  # noqa: E402
 from tests.serve.support import scenario_config  # noqa: E402
@@ -541,12 +542,12 @@ def test_a_principals_consumed_card_is_gone_and_the_others_card_stays() -> None:
 
     done = message(chat(c, [*history, widget, yes], token=ALICE,
                         jevtools={"pending_id": alice["x_jev"]["pending_id"]}))  # fmt: skip
-    assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == 2 and len(store) == 2
+    assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == 2 and cards(store) == 2
     again = message(chat(c, [*history, echoed, yes], token=ALICE))
     assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls") and len(backend.requests) == 3
-    held = len(store)  # Bob's two keys, and whatever Alice's fresh turn raised
+    held = cards(store)  # Bob's two keys, and whatever Alice's fresh turn raised
     bob = message(chat(c, [*history, echoed, yes], token=BOB))
-    assert bob["x_jev"]["outcome"] == "execute" and len(backend.requests) == 3 and len(store) == held - 2
+    assert bob["x_jev"]["outcome"] == "execute" and len(backend.requests) == 3 and cards(store) == held - 2
 
 
 def test_pending_ids_are_stored_under_the_scope() -> None:

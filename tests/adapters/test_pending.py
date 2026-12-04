@@ -7,6 +7,7 @@ Answers are scripted: nothing here is evidence about Jev's accuracy."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ import pytest
 
 from jevtools.adapters import openai as jo
 from jevtools.adapters.pending import (
+    KEYS_STATE,
     InMemoryPendingStore,
     PendingMatch,
     adecide_turn,
@@ -30,6 +32,7 @@ from jevtools.adapters.pending import (
 )
 from jevtools.decision import Pending
 from jevtools.router import Router
+from tests.adapters.support import cards
 from tests.scenario import scripts
 from tests.scenario.fixtures import scenario_messages, scenario_router
 
@@ -101,7 +104,7 @@ def test_a_consumed_card_is_never_resumed_again_by_any_route(first: str, second:
     card = Card()
     done = card.click(first, "yes")
     assert done["x_jev"]["outcome"] == "execute" and len(card.backend.requests) == 1
-    assert len(card.store) == 0  # unreachable by every key it was stored under
+    assert cards(card.store) == 0  # unreachable by every key it was stored under
     again = card.click(second, "yes")
     assert not _executed(again), again
     assert len(card.backend.requests) == 2  # a fresh turn
@@ -115,7 +118,7 @@ def test_a_cancelled_card_is_never_confirmed_afterwards(first: str, second: str)
     card = Card()
     cancelled = card.click(first, "cancel")
     assert cancelled["x_jev"]["outcome"] == "abstain" and len(card.backend.requests) == 1
-    assert len(card.store) == 0
+    assert cards(card.store) == 0
     again = card.click(second, "yes")
     assert not _executed(again), again
     assert len(card.backend.requests) == 2
@@ -137,7 +140,7 @@ def test_a_card_reraised_after_its_consumption_resumes_once() -> None:
     card = Card()
     assert _executed(card.click("pending_id", "yes"))
     assert card.ask()["content"] == card.card["content"] and len(card.backend.requests) == 2
-    assert len(card.store) == 2
+    assert cards(card.store) == 2
     assert _executed(card.click("prefix", "yes")) and len(card.backend.requests) == 2
     assert not _executed(card.click("x_jev", "yes")) and len(card.backend.requests) == 3
 
@@ -156,10 +159,10 @@ def test_consuming_a_card_leaves_another_requesters_entries() -> None:
     done = decide_turn(router, widget, store=store, scope="alice", pending_id=alice.pending_id)
     assert done.outcome.value == "execute" and len(backend.requests) == 2
     assert pending_key(str(bob.pending_id), "bob") in store
-    assert prefix_key([*history, bob.to_openai_message()], "bob") in store and len(store) == 2
+    assert prefix_key([*history, bob.to_openai_message()], "bob") in store and cards(store) == 2
     echoed = [*history, bob.to_openai_message(), {"role": "user", "content": "yes"}]
     assert decide_turn(router, echoed, store=store, scope="bob").outcome.value == "execute"
-    assert len(backend.requests) == 2 and len(store) == 0
+    assert len(backend.requests) == 2 and cards(store) == 0
 
 
 def _handle(pending_id: str) -> Pending:
@@ -202,15 +205,15 @@ def test_a_card_replaced_at_one_of_its_keys_is_consumed_with_its_replacement() -
     held = store.get(b[1])
     assert held is not None and held.pending_id == "pnd_b" and a[0] in held.state["adapter_keys"]
     forget(store, PendingMatch(pending=held, reply="yes", via="prefix", prefix=b[1]))
-    assert len(store) == 0
+    assert cards(store) == 0
 
     x1 = remember(store, [{"role": "user", "content": "x1"}], _decision(router, "pnd_x"), scope="me")
     x2 = remember(store, [{"role": "user", "content": "x2"}], _decision(router, "pnd_x"), scope="me")
-    assert x1[0] == x2[0] and len(store) == 3
+    assert x1[0] == x2[0] and cards(store) == 3
     first = store.get(x1[1])
     assert first is not None
     forget(store, PendingMatch(pending=first, reply="yes", via="prefix", prefix=x1[1]))
-    assert len(store) == 0
+    assert cards(store) == 0
 
 
 TWIN_ROUTES = ("prefix", "x_jev:a", "x_jev:b", "pending_id:a", "pending_id:b")
@@ -236,7 +239,7 @@ def test_a_conversation_asked_twice_resumes_once(first: str, second: str, text: 
 
     done = click(first, text)
     assert done["x_jev"]["outcome"] == ("execute" if text == "yes" else "abstain"), done
-    assert len(card.backend.requests) == 2 and len(card.store) == 0
+    assert len(card.backend.requests) == 2 and cards(card.store) == 0
     again = click(second, "yes")
     assert not _executed(again), again
     assert len(card.backend.requests) == 3
@@ -339,7 +342,7 @@ def test_a_store_without_take_consumes_the_card_once(route: str) -> None:
         echoed, extra = {"role": "assistant", "content": "(card)"}, {"pending_id": pid}
     messages = [*history, echoed, {"role": "user", "content": "yes"}]
     assert decide_turn(router, messages, store=store, **extra).outcome.value == "execute"
-    assert store.items == {} and len(backend.requests) == 1
+    assert cards(store) == 0 and len(backend.requests) == 1
     assert decide_turn(router, messages, store=store, **extra).outcome.value != "execute"
 
 
@@ -379,7 +382,7 @@ async def test_the_async_turn_consumes_the_card_before_resuming(monkeypatch: pyt
     aresume = Router.aresume
 
     async def spy(self: Router, pending: Any, **kw: Any) -> Any:
-        seen.append(len(card.store))
+        seen.append(cards(card.store))
         return await aresume(self, pending, **kw)
 
     monkeypatch.setattr(Router, "aresume", spy)
@@ -387,3 +390,134 @@ async def test_the_async_turn_consumes_the_card_before_resuming(monkeypatch: pyt
     assert decision.outcome.value == "execute" and seen == [0]
     again = await adecide_turn(card.router, card.reply("prefix", "yes")[0], store=card.store)
     assert again.outcome.value != "execute" and len(card.backend.requests) == 2
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A twin that lands after the reply; the length of a card's record
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class _Gate:
+    """Wraps a backend: the ``adecide`` after each event queued in :attr:`holds` waits until that event is set (an
+    ask whose Jev call is still in flight). :attr:`entered` counts the calls that reached the backend."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.model = inner.model
+        self.name = inner.name
+        self.holds: list[asyncio.Event] = []
+        self.entered = 0
+
+    def decide(self, request: Any) -> Any:
+        return self.inner.decide(request)
+
+    async def adecide(self, request: Any) -> Any:
+        self.entered += 1
+        if self.holds:
+            await self.holds.pop(0).wait()
+        return await self.inner.adecide(request)
+
+
+def _answer(
+    history: list[dict[str, Any]], card: dict[str, Any], route: str, text: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """A reply to ``card`` (an assistant message with ``x_jev``) by a route, as :meth:`Card.reply`."""
+    echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
+    extra: dict[str, Any] = {}
+    if route == "x_jev":
+        echoed["x_jev"] = card["x_jev"]
+    elif route == "pending_id":
+        echoed, extra = {"role": "assistant", "content": "(card)"}, {"pending_id": card["x_jev"]["pending_id"]}
+    return [*history, echoed, {"role": "user", "content": text}], extra
+
+
+@pytest.mark.parametrize("again", ["prefix", "x_jev:a", "x_jev:b", "pending_id:a", "pending_id:b"])
+@pytest.mark.parametrize("text", ["yes", "cancel"])
+@pytest.mark.parametrize("first", ROUTES)
+async def test_a_twin_that_lands_after_the_reply_is_never_resumed(first: str, text: str, again: str) -> None:
+    """A double submit whose second ask is still waiting on Jev when the user answers the first card: the reply
+    consumes card A, then the second ask returns twin B (the same text, another ``pending_id``). B is not stored, so
+    no later reply resumes it, by any route: a retry of the reply, or a reply naming B, is a fresh turn. Before the
+    fix B was stored with nothing to link to, and a retried "yes" executed ``send_email`` again under another call id
+    and idempotency key with no Jev call (a cancel was undone the same way)."""
+    router, backend = scenario_router(scripts.R2)
+    gate = _Gate(backend)
+    router.backend = gate
+    store = InMemoryPendingStore()
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    now = router.context.now
+    assert now is not None
+    a = (await adecide_turn(router, history, store=store)).to_openai_message()
+    released = asyncio.Event()
+    gate.holds.append(released)
+    later = router.context.model_copy(update={"now": now + timedelta(seconds=5)})
+    second = asyncio.create_task(adecide_turn(router, history, store=store, context=later))
+    while gate.entered < 2:
+        await asyncio.sleep(0)
+    messages, extra = _answer(history, a, first, text)
+    done = await adecide_turn(router, messages, store=store, **extra)
+    assert done.outcome.value == ("execute" if text == "yes" else "abstain") and len(backend.requests) == 1
+    released.set()
+    b = (await second).to_openai_message()
+    assert b["x_jev"]["outcome"] == "confirm" and b["content"] == a["content"]
+    assert b["x_jev"]["pending_id"] != a["x_jev"]["pending_id"]
+    assert cards(store) == 0 and len(backend.requests) == 2  # the late twin was not stored
+    kind, _, which = again.partition(":")
+    messages, extra = _answer(history, b if which == "b" else a, kind, "yes")
+    retried = await adecide_turn(router, messages, store=store, **extra)
+    assert retried.outcome.value != "execute" and not retried.to_openai_message().get("tool_calls")
+    assert len(backend.requests) == 3  # a fresh turn
+
+
+def test_a_conversation_asked_again_after_its_card_was_consumed_resumes_once() -> None:
+    """The consumption mark stops only a turn that was already deciding when the card was consumed: the same
+    conversation asked afterwards (a later ``now``, another ``pending_id``) raises a card that a click executes once."""
+    card = Card()
+    assert _executed(card.click("prefix", "yes")) and len(card.backend.requests) == 1
+    b = card.twin()
+    assert cards(card.store) == 2 and len(card.backend.requests) == 2
+    assert _executed(card.click("x_jev", "yes", card=b)) and len(card.backend.requests) == 2
+    assert not _executed(card.click("prefix", "yes")) and len(card.backend.requests) == 3
+
+
+def _with_id(decision: Any, pending_id: str) -> Any:
+    assert decision.pending is not None
+    return decision.model_copy(update={"pending": decision.pending.model_copy(update={"pending_id": pending_id})})
+
+
+def test_a_conversation_asked_many_times_gives_each_card_a_few_keys() -> None:
+    """The same conversation asked N times (a retry loop, regenerate) gives N cards at one prefix key. Each card
+    records its own two keys and links to the card it replaced where that card still lives, so no record grows with
+    N, and one reply still consumes all N. Before, each card recorded every key of the chain (card N about N keys,
+    O(N^2) across the store)."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    base = _decision(router, "pnd_0")
+    same = [{"role": "user", "content": "a"}]
+    keys = [remember(store, same, _with_id(base, f"pnd_{i}"), scope="me") for i in range(40)]
+    held = [p for p, _ in store._items.values()]
+    assert len(held) == 41 and max(len(p.state[KEYS_STATE]) for p in held) <= 4
+    last = store.get(keys[-1][1])
+    assert last is not None and last.pending_id == "pnd_39"
+    forget(store, PendingMatch(pending=last, reply="yes", via="prefix", prefix=keys[-1][1]))
+    assert cards(store) == 0
+
+
+def test_a_card_that_lives_nowhere_else_hands_its_links_to_its_replacement() -> None:
+    """G and H are twins at prefix P1 (H links to G's ``pending_id`` key). X has H's ``pending_id`` behind another
+    conversation (P2), so it takes H's ``pending_id`` key and links to P1, where H still lives. N, another twin at P1,
+    then replaces H at its last key: H lives nowhere, so N takes over H's links (G's and X's keys). Consuming N
+    consumes G, H's id holder X and N, and no reply naming G resumes it."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    base = _decision(router, "pnd_g")
+    one, two = [{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]
+    g = remember(store, one, _with_id(base, "pnd_g"), scope="me")
+    h = remember(store, one, _with_id(base, "pnd_h"), scope="me")
+    x = remember(store, two, _with_id(base, "pnd_h"), scope="me")
+    n = remember(store, one, _with_id(base, "pnd_n"), scope="me")
+    assert g[1] == h[1] == n[1] and x[0] == h[0] and cards(store) == 5  # pnd_g, pnd_h (X), pnd_n, P1 (N), P2 (X)
+    held = store.get(n[1])
+    assert held is not None and {g[0], h[0]} <= set(held.state[KEYS_STATE])
+    forget(store, PendingMatch(pending=held, reply="yes", via="prefix", prefix=n[1]))
+    assert cards(store) == 0
