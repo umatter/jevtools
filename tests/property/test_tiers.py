@@ -6,7 +6,9 @@ limitations"):
 
 - a tool whose name has no verb jevtools knows is ``critical`` (rule 5, the fail-safe default);
 - a money or destructive word anywhere in the name makes it ``critical``, whatever the casing, separators or position,
-  unless a read verb leads and nothing follows ``and``/``or``/``then`` (rule 3, last paragraph);
+  unless a read verb leads and nothing follows ``and``/``or``/``then`` (rule 3, last paragraph), and each listed word
+  does so on its own;
+- a write tool with a slot over people (``format: email`` or a people source) is ``external`` at least (rule 4);
 - ``openWorldHint`` is a floor and never lowers a tier; ``destructiveHint`` is ``critical``; implicit MCP defaults
   count for nothing; a declared ``x-jev.risk`` wins everywhere;
 - an MCP ``readOnlyHint`` is honoured before the verb: a documented limitation (SECURITY.md), so no property here
@@ -33,7 +35,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
-from hypothesis import assume, event, example, given
+from hypothesis import assume, event, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
 
@@ -314,6 +316,36 @@ def test_plural_money_nouns_are_cues_too(plural: str, lead: str, rest: list[str]
     assert infer_tier(name)[0] is Tier.CRITICAL, name
 
 
+_PER_WORD = settings(max_examples=max(3, settings().max_examples // 10))
+"""A tenth of the profile's examples for each word of a parametrized list (6 under ``default``, 150 under
+``explore``): enough to vary the casing, separators and position, while every word is tried on every run."""
+
+_TIER_WORDS = frozenset((*CUES, *KNOWN_VERBS, *CONNECTORS, *HANDOFF_OBJECTS))
+_PLAIN_FILLER = st.lists(st.one_of(st.sampled_from(FILLER), unknown_words), max_size=3).map(
+    lambda ws: [w for w in ws if w not in _TIER_WORDS]
+)
+"""Words that are neither cues, verbs, connectors nor handoff objects: they change no tier."""
+
+
+@pytest.mark.parametrize("cue", CUES)
+@_PER_WORD
+@given(st.sampled_from(WRITE_VERBS + EXTERNAL_VERBS), _PLAIN_FILLER, st.data())
+def test_every_listed_money_or_destructive_word_is_a_cue(
+    cue: str, lead: str, rest: list[str], data: st.DataObject
+) -> None:
+    """SPEC §3.3.2 rule 3, word by word: each critical verb, each listed money or destructive word and the plural of
+    each makes a write- or external-led name ``critical``, wherever it stands after the verb and in any casing and
+    separator style. The leading verb is never read, critical or unknown and nothing else in the name is a cue,
+    connector or verb, so the word itself is the only reason the tool can be critical (the reason names it, so a
+    name the fail-safe default makes critical does not pass for one the cue does): a word dropped from
+    ``CRITICAL_CUES`` fails here on every run (``test_a_money_or_destructive_word_anywhere_is_critical`` samples a
+    few dozen of the 56 words per run, so under the derandomized ``default`` profile it can miss one)."""
+    tokens = [lead, *rest]
+    tokens.insert(data.draw(st.integers(1, len(tokens))), cue)
+    name = data.draw(rendered(tokens))
+    assert infer_tier(name) == (Tier.CRITICAL, f"name token '{cue}'"), name
+
+
 @given(st.sampled_from(HANDOFF_OBJECTS), st.sampled_from([c for c in CUES if c != "transfer"]), st.data(),
        slot_dicts, annotations(), sources_or_none())  # fmt: skip
 def test_a_money_word_next_to_a_handoff_is_still_critical(
@@ -327,6 +359,51 @@ def test_a_money_word_next_to_a_handoff_is_still_critical(
     rest.insert(data.draw(st.integers(0, len(rest))), cue)
     name = data.draw(rendered(["transfer", *rest]))
     _assert_critical(name, slots, hints, sources)
+
+
+# ====================================================================================================================
+# Rule 4: the invitee rule. A write tool over people is external
+# ====================================================================================================================
+
+_EMAIL = {"type": "string", "format": "email", "description": "An email address"}
+PEOPLE_BY_FORMAT: dict[str, dict[str, Any]] = {
+    "invitee": dict(_EMAIL),
+    "cc": {"type": "array", "description": "Copied", "items": dict(_EMAIL)},
+    "details": {"type": "object", "description": "Details", "properties": {"contact_email": dict(_EMAIL)}},
+    "maybe_guest": {"anyOf": [dict(_EMAIL), {"type": "null"}], "description": "A guest, if any"},
+}
+"""Slots over people by ``format: email``: top level, list items, a record field, a nullable union."""
+PEOPLE_BY_SOURCE: dict[str, dict[str, Any]] = {
+    "approver": {"type": "string", "description": "Who approves", "x-jev": {"source": "contacts"}},
+    "owners": {"type": "array", "description": "Who owns it", "items": {"type": "string"},
+               "x-jev": {"source": "contacts"}},
+    "watcher": {"type": "string", "description": "Who watches", "x-jev": {"kind": "ref", "source": "contacts"}},
+}  # fmt: skip
+"""Slots over people by a declared source that provides ``email`` and ``person`` (``contacts`` of
+:func:`S.registries`): a people source only when it is registered with the catalog."""
+
+
+@given(st.sampled_from(WRITE_VERBS), word_lists(), st.data(), slot_dicts, annotations(), sources_or_none())
+def test_a_write_tool_over_people_is_at_least_external(
+    verb: str, rest: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
+    sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """SPEC §3.3.2 rule 4: "A `write`-tier tool that has a `ref` or `list[ref]` slot over people (a source that
+    provides `email` or `person`, or `format: email`) is raised to `external`, because it notifies them" (SPEC
+    Appendix A: "create_event auto-executes invitations"). A write-led name with any words after it, in any style,
+    plus one or more people slots (``format: email`` anywhere a slot can be; or a declared people source when the
+    catalog has it) beside other drawn slots, under any annotations but ``readOnlyHint: true``: the compiled tier is
+    never below external, on ``Catalog.from_openai``/``from_mcp`` and on ``infer_tier`` with the compiled slots."""
+    pool = sorted(PEOPLE_BY_FORMAT) + (sorted(PEOPLE_BY_SOURCE) if sources else [])
+    people = data.draw(st.lists(st.sampled_from(pool), min_size=1, max_size=2, unique=True))
+    slots = {**slots, **{k: (json.loads(json.dumps({**PEOPLE_BY_FORMAT, **PEOPLE_BY_SOURCE}[k])), data.draw(
+        st.booleans())) for k in people}}  # fmt: skip
+    name = data.draw(rendered([verb, *rest]))
+    for wire, spec in compiled_tiers(name, slots, hints, sources).items():
+        assert spec.tier >= Tier.EXTERNAL, (wire, name, people, spec.tier, spec.tier_reason)
+        inferred, reason = infer_tier(name, annotations=hints if wire == "mcp" else None, slots=spec.slots,
+                                      sources=sources)  # fmt: skip
+        assert inferred >= Tier.EXTERNAL, (wire, name, people, reason)
 
 
 # ====================================================================================================================
