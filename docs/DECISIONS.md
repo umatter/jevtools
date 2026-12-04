@@ -2763,27 +2763,26 @@ setting and confirm cards, so they are unchanged.
   card's `Change…`: the weakest slot of its policy input; a menu's `Something else`: its bottleneck), and a card
   trace that verifies. Tests: tests/unit/test_trace_verify.py (change click, open click keeps the card's policy),
   tests/property/test_bind.py::test_a_change_click_trace_verifies.
-- §3.8.5/§3.9 a free-text reply read as a card option: `Router._apply_reply` applies the option's action at the
-  reply's p (re-applied after every later round of the session), but verify replayed only a reply's `CANCEL`, so
-  every pick trace failed `redecode` (the R2 free-text example included), and a yes/no answer still does → verify
-  replays the reply reading of the session's first round, only when that round is a resume round (`mode` `resume`)
-  of a resumed trace (`resumed_from`), at p ≥ 0.5. A `reply` question in any other round fails `redecode`: the
-  router asks it nowhere else. `CANCEL` → `with_cancel`, as before. `tool:<name>` → `with_tool`. `ok` → the reply
-  confirmed the card's call (below). `pick:<slot>:<i>` or `alt:<slot>:<i>` → `bind_value` of the slot at the
-  reply's p with `prov.user`, which also recomputes the values built from it. The option's value is the card's and
-  is not in the trace, so the bound value is taken from what the session's stored rounds offered for the slot (its
-  questions' options, the values its re-decode elected among, its §4.2.4 grid), never from the binding: the
-  binding's value and label must name one of them, and when the picked reply option's text (the card's option, as
-  shown to Jev) names offered labels, the binding's must be one of them. A binding rewritten to a value nothing
-  offered, relabelled or unlabelled, fails `redecode`. A late-bound offer (an observation's text, a template) is
-  filled from the context's rows and observations: without a context it cannot be, so, as late-bound values are then
-  not compared, the binding's value stands (its channel is still the replayed `user`). `yes`/`no` → the flag the card asked about bound to
-  true/false: the card's text is the last assistant turn of the resume round's state (`Router._with_reply`), and
-  `prompts.yes_no_menu` renders it from the flag's noun (with no such turn, the tool's only flag). Known limits: a
-  reply answer rewritten, together with its Ballot, to another pick of the same slot is not told apart (a resume
-  round is not rebuilt, so its Ballot is trusted as stored, as everywhere; the hashes are no signatures); a
-  passthrough reply (bound verbatim into an open passthrough content slot) is not replayed. Tests:
-  tests/unit/test_trace_verify.py (reply pick, reply pick binds only a value the round offered, reply question
+- §3.8.5/§3.9 a free-text reply read as a card option: `Router._apply_reply` applies the option's action at the reply's
+  p (re-applied after every later round of the session), but verify replayed only a reply's `CANCEL`, so every pick
+  trace failed `redecode` (the R2 free-text example included), and a yes/no answer still does → verify replays the reply
+  reading of the session's first round, only when that round is a resume round (`mode` `resume`) of a resumed trace
+  (`resumed_from`), at p ≥ 0.5. A `reply` question in any other round fails `redecode`: the router asks it nowhere else.
+  `CANCEL` → `with_cancel`, as before. `tool:<name>` → `with_tool`. `ok` → the reply confirmed the card's call (below).
+  `pick:<slot>:<i>` or `alt:<slot>:<i>` → `bind_value` of the slot at the reply's p with `prov.user`, which also
+  recomputes the values built from it. The option's value is the card's and is not in the trace, so the bound value is
+  taken from what the session's stored rounds offered for the slot (its questions' options, the values its re-decode
+  elected among, its §4.2.4 grid), never from the binding: the binding's value and label must name one of them, and when
+  the picked reply option's text (the card's option, as shown to Jev) names offered labels, the binding's must be one of
+  them. A binding rewritten to a value nothing offered, relabelled or unlabelled, fails `redecode`. A late-bound offer
+  (an observation's text, a template) is filled from the context's rows and observations: without a context it cannot
+  be, so, as late-bound values are then not compared, the binding's value stands (its channel is still the replayed
+  `user`). `yes`/`no` → the flag the card asked about bound to true/false: the card's text is the last assistant turn of
+  the resume round's state (`Router._with_reply`), and `prompts.yes_no_menu` renders it from the flag's noun (with no
+  such turn, the tool's only flag). Known limits: a reply answer rewritten, together with its Ballot, to another pick of
+  the same slot is not told apart (a resume round is not rebuilt, so its Ballot is trusted as stored, as everywhere; the
+  hashes are no signatures); a passthrough reply (bound verbatim into an open passthrough content slot) is not replayed.
+  Tests: tests/unit/test_trace_verify.py (reply pick, reply pick binds only a value the round offered, reply question
   outside a resume round, reply read as yes), tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies,
   ::test_tampering_with_a_reply_pick_trace_fails_verify.
 - §3.9 verify, `policy_input.confirmed` (which makes the policy execute `P9.<tier>.confirmed`) was never checked: a
@@ -2846,8 +2845,9 @@ setting and confirm cards, so they are unchanged.
   a click, a value recomputed from it (late-bound or a sibling's `default_from`) at the card's channel, not compared
   (the rows' attributes are not in the trace). When the given context is the card's (same hash), the card is
   verified and re-decoded with it, so R3's clicks verify. Without a catalog the clicked value is not checked
-  (`redecode` SKIP), nor, without a context, a click on a late-bound offer (an observation's text). Tests: tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel
-  cannot be laundered, click binds only an offered value, every demo click verifies),
+  (`redecode` SKIP), nor, without a context, a click on a late-bound offer (an observation's text). Tests:
+  tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel cannot be laundered, click
+  binds only an offered value, every demo click verifies),
   tests/property/test_bind.py::test_a_clicked_content_probability_is_checked.
 
 ## Proxy hardening and request limits (2026-12-03)
