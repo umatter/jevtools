@@ -2100,6 +2100,15 @@ Extends "Documentation and final merge":
   (the `tool` Choice), then, in a same-state follow-up round, the questions of the tools the answer gives at least
   `tool.stage2_min` (0.15; at most `tool.stage2_max` = 2). Other tools count as not speculated; both rounds decode
   together, so P(tool) still enters C. One more round trip; no held-out app ballot and no golden case is that large.
+- §3.9 verify, step 2 ("the Ballot (rebuilt from catalog and context…)") on a two-stage decision: round 1 records
+  the first stage, which is a pure function of the compiled Ballot, but `verify` compared the whole compile with it,
+  so every two-stage trace checked with its context failed `ballot_rebuild` ("rebuilt Ballot differs"; property test
+  `test_every_trace_verifies` under the `explore` profile, on three tools with two or three email REF slots each) →
+  `verify` rebuilds what round 1 sent: the compile's first stage (`plan.first_stage`) when `plan.is_two_stage`
+  holds under the verifying policy, else the compile. The router uses the same two functions, so the rule lives in
+  one place; the pools come from the whole compile, as the router's do. The stage-2 round (merged) is decoded from
+  its stored Ballot, as other same-state follow-ups are; which tools it asks is not re-derived. The router's
+  Ballots and the golden bytes are unchanged.
 - §4.7: a coverage escalation (`P7` out of pool, `P6`) now needs P(chosen tool) ≥ `shapes.escalate_min_tool` (0.70):
   the remaining calls on When2Call's cannot-answer cases were mostly a confidently chosen near-miss tool whose
   missing value had hidden the mistake. Estimated on the recorded run: 16 → 12 such calls, 1 of 281 gained calls lost.

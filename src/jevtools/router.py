@@ -80,8 +80,10 @@ from jevtools.plan import (
     RoundPlan,
     ToolChoice,
     compile_round,
+    first_stage,
     followup_ballot,
     inject_candidates,
+    is_two_stage,
     merge_ballots,
 )
 from jevtools.policy import (
@@ -733,16 +735,14 @@ class Router:
 
     def _staged(self, ballot: Ballot) -> bool:
         """Whether a round asks the tool first (``tool.two_stage_min``): a large ballot with a ``tool`` question."""
-        limit = self.policy.tool.two_stage_min
-        return bool(limit) and len(ballot.questions) > limit and any(q.qid == TOOL_QID for q in ballot.questions)
+        return is_two_stage(ballot, self.policy)
 
     def _staged_round(self, s: _Session, plan: RoundPlan, state: _State) -> Generator[Effect, Any, _State]:
         """Ask the questions no tool owns (the ``tool`` Choice) first, then, in a same-state round, only the
         questions of the tools Jev favoured (``tool.stage2_min``, at most ``tool.stage2_max``); other tools count as
         not speculated. Both rounds decode together (I4: same state)."""
         limits = self.round_limits()
-        first = followup_ballot(plan.ballot, [q for q in plan.ballot.questions if q.tool is None],
-                                mode=plan.ballot.mode, limits=limits)  # fmt: skip
+        first = first_stage(plan.ballot, limits)
         asked = yield from self._ask(s, first, state, merged=False)
         if asked is None:
             return state

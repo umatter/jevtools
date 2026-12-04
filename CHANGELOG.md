@@ -87,6 +87,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   a menu pick that recomputes a late value, of a menu pick for a tool that was not speculated (P6), and of a decision
   whose 422 isolation dropped a bound slot. A click is verified with the context when it is the card's, and a resumed
   trace with its context.
+- `jt.verify(trace, catalog=…, context=…)` passes the trace of a two-stage decision (a round-1 Ballot of more than
+  `tool.two_stage_min` questions): it rebuilds the first stage the router sent, where it used to fail every such
+  trace with `ballot_rebuild` "rebuilt Ballot differs".
 
 ## [0.2.0] - 2026-12-03
 
