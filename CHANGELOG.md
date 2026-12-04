@@ -7,6 +7,24 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- A pending confirm card resumes at most once. A card consumed by `pending_id` (or an echoed `x_jev`) behind a
+  different assistant turn kept its prefix entry, so echoing the card text afterwards executed the same call again
+  with the same idempotency key, also after a cancel. A conversation asked twice raised two cards with one text,
+  and a reply to one left the other to execute the call again. Threads replying to one card at once through the
+  sync adapters each executed it. A reply now claims its card and consumes it, with its twins, under every key
+  before the resume runs, and never touches another principal's card.
+
+### Changed
+
+- `adapters.pending.decide_turn`/`adecide_turn` claim a matched pending handle under a lock per store, with the
+  store's atomic `take(key)` when it defines one (`InMemoryPendingStore.take` is new), and consume it before
+  resuming it. A request that loses the claim, and the reply after a resume that raised, compile a fresh turn.
+  `remember()` records its store keys in `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`), and
+  `PendingMatch` has a `keys` field. Workers in several processes that share a store resume a card once only if
+  the store has an atomic `take`.
+
 ### Fixed
 
 - `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,

@@ -751,7 +751,8 @@ These are condensed from SPEC §14.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
   sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secrets, are not.
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
-  extra round when a card is not found.
+  extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
+  one card at once can both resume it.
 - **Undocumented API limits** (label length, id charset, question cap) are guessed conservatively. Run
   `jevtools probe` once per backend.
 

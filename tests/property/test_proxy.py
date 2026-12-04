@@ -440,18 +440,16 @@ def test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it(
     card text and ``pending_id`` are the same for all of them) and click in any order and by any route. A principal
     that never raised the card never gets it executed: its click is a fresh turn (one Jev call) that executes
     nothing. A principal holding an open card of its own executes it with its click, without a Jev call, whatever
-    the other principals did. (Narrowed: a click by a principal whose own card was already consumed is not judged
-    here; see :func:`test_a_consumed_card_is_never_executed_again`.)"""
+    the other principals did. A principal whose own card was already consumed gets a fresh turn as well (see
+    :func:`test_a_consumed_card_is_never_executed_again`)."""
     actions = data.draw(principal_actions(sorted(configured)), label="actions")
     cards = CardClient(configured)
-    raised: set[str] = set()
     open_cards: set[str] = set()
     for action, who, route, reply in actions:
         calls = len(cards.backend.requests)
         if action == "ask":
             cards.ask(who)
             assert len(cards.backend.requests) == calls + 1
-            raised.add(who)
             open_cards.add(who)
             continue
         got = cards.click(who, route, reply)
@@ -460,17 +458,12 @@ def test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it(
             assert got["x_jev"]["outcome"] == "execute" and call_names(got) == ["send_email"]
             assert len(cards.backend.requests) == calls  # a click: no Jev call
             open_cards.discard(who)
-        elif who not in raised:
+        else:  # never raised one, or its own was consumed
             assert got["x_jev"]["outcome"] != "execute" and not got.get("tool_calls"), got
             assert len(cards.backend.requests) == calls + 1  # a fresh turn, never another principal's card
     event(f"cards open at the end: {len(open_cards)}")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="property-bug: a card consumed by pending_id behind another assistant turn "
-    "stays resumable by its prefix (pending.forget deletes the request's prefix, not the stored one)",
-)
 @settings(
     max_examples=examples(1 / 2), phases=[Phase.explicit, Phase.reuse, Phase.generate]
 )  # no shrinking: 4 requests each
