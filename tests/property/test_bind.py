@@ -19,7 +19,6 @@ received, so an "offered" value is one Jev actually saw.
 No I1 violation was found: every executed or carded value was offered. Bugs found in the trace/verify pair (each
 marked ``xfail(strict=True)`` with its minimal counterexample in the docstring):
 
-- ``verify(trace, catalog=…)`` never returns on a trace that decoded an ordinal (Score) slot;
 - ``verify`` raises ``JevProtocolError`` on the trace of a P0 decision whose stored response lacks answers;
 - the trace of a click on a card's ``open`` option ("Change…") fails verify's policy replay;
 - the trace of a free-text reply the resume round reads as a menu pick fails ``redecode``;
@@ -271,10 +270,6 @@ def assert_on_the_wire(d: Decision, backend: S.AdversarialBackend) -> None:
             assert call.request_sha256 in sent, f"round {rnd.round}: a recorded request the backend never received"
 
 
-def has_ordinal(catalog: Catalog) -> bool:
-    return any(spec.kind == "ordinal" for tool in catalog for slot in tool.slots for spec in slot.walk())
-
-
 def isolated(backend: S.AdversarialBackend) -> bool:
     """A question-level 422 the router isolated (§5.6): the trace records the reduced Ballot."""
     return any(isinstance(e, JevValidationError) and not e.request_level() for e in backend.errors)
@@ -285,17 +280,8 @@ def isolated(backend: S.AdversarialBackend) -> bool:
 # ====================================================================================================================
 
 
-def _drop_ordinal(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The tools without their ``rating`` slot (the one ordinal template of :data:`S.SLOT_TEMPLATES`)."""
-    out = json.loads(json.dumps(tools))
-    for tool in out:
-        params = tool["function"]["parameters"]
-        params["properties"].pop("rating", None)
-        params["required"] = [r for r in params["required"] if r != "rating"]
-    return out
-
-
 def _add_ordinal(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tools with the ``rating`` slot (the ordinal template of :data:`S.SLOT_TEMPLATES`) required on the first."""
     out = json.loads(json.dumps(tools))
     params = out[0]["function"]["parameters"]
     params["properties"]["rating"] = dict(S.SLOT_TEMPLATES["rating"][1])
@@ -310,7 +296,6 @@ def _with_subject(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-NO_ORDINAL_TOOLS = S.tool_lists().map(_drop_ordinal)
 WITH_ORDINAL_TOOLS = S.tool_lists(max_size=2).map(_add_ordinal)
 
 SHAPE_OK_FAULTS = tuple(f for f in S.QUESTION_FAULTS if f not in S.FATAL_FAULTS)
@@ -443,15 +428,14 @@ def replies(draw: st.DrawFn, card: Decision, world: S.World) -> str:
 
 
 @settings(max_examples=HALF)
-@given(st.one_of(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.worlds(tools=NO_ORDINAL_TOOLS)),
+@given(st.one_of(S.worlds(stated=True), S.worlds()),
        S.cooperative_plans(kinds=("attacker", "real", "sentinel")), st.data())  # fmt: skip
 def test_a_reply_binds_only_offered_values(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     """SPEC §3.8.5 (resume) and §4.7 (passthrough) under I1: after a free-text reply to a confirm/clarify card, the
     resumed call holds only values its resume round offered (the card's carried candidates and the reply's own
     words included), a card option's value, or — in a passthrough content slot — the reply verbatim. A selection
     that is not an option of the card is rejected (``ValueError``) and nothing executes. The resumed trace verifies
-    with the catalog (§3.9). Narrowed: catalogs without an ordinal slot (verifying without a context hangs on those,
-    :func:`test_verify_without_context_returns_on_an_ordinal_trace`); the trace of a reply that names an ``open``
+    with the catalog (§3.9). Narrowed: the trace of a reply that names an ``open``
     option ("Change…", :func:`test_a_change_click_trace_verifies`) or that the resume round reads as a menu pick
     (:func:`test_a_reply_read_as_a_pick_verifies`) is not verified here, since those never verify; their I1 check
     still runs. (Half the profile's examples, 30 by default: each one decides and resumes.)"""
@@ -482,7 +466,7 @@ def picked_by_reply(d: Decision) -> bool:
 
 @pytest.mark.xfail(strict=True, reason="property-bug: a reply read as a card's menu pick yields a trace verify rejects")
 @settings(phases=NO_SHRINK)
-@given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans(), st.data())
+@given(S.worlds(stated=True), S.cooperative_plans(), st.data())
 def test_a_reply_read_as_a_pick_verifies(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     """SPEC §3.8.5 (a free-text reply: one resume round with a ``reply`` Choice over the card options) and §3.9: when
     the resume round reads the reply as a menu option that binds a slot, the resumed decision's trace verifies with
@@ -524,7 +508,7 @@ def open_option_texts(card: Decision) -> set[str]:
 
 @pytest.mark.xfail(strict=True, reason="property-bug: the trace of a click on a card's Change… option fails verify")
 @settings(phases=NO_SHRINK)
-@given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans())
+@given(S.worlds(stated=True), S.cooperative_plans())
 def test_a_change_click_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 / README "Every decision carries a trace that ``jt.verify`` re-checks" on §3.8.5 resumes: clicking a
     card option whose action is ``open`` ("Change…" on a confirm card, "Something else" on a menu) yields a clarify
@@ -748,16 +732,15 @@ def _verify_all(world: S.World, backend: S.AdversarialBackend, decisions: Sequen
         card = d
 
 
-@given(st.one_of(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.worlds(tools=NO_ORDINAL_TOOLS)), shape_ok_plans())
+@given(st.one_of(S.worlds(stated=True), S.worlds()), shape_ok_plans())
 def test_every_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 / README "Replayable decisions" ("Every decision carries a trace that ``jt.verify`` re-checks"): the
     trace of every decision — any outcome, after typed backend errors, tolerated malformed answers and clicks —
     passes ``verify`` with the catalog, the context (README's ``context=router.context_for(request)``) and, for a
     click, the card's trace (``card=``). Narrowed: (a) after a 422 isolation, verify runs without the context
     (DECISIONS "Verify without a context": the trace records the isolated Ballot, so round 1 cannot be rebuilt);
-    (b) catalogs without an ordinal slot, responses that pass the answer-shape guards, and decisions where no 422
-    isolation dropped a bound slot: the complements are xfail tests below, which fail on real bugs."""
-    assert not has_ordinal(world.catalog)
+    (b) responses that pass the answer-shape guards, and decisions where no 422 isolation dropped a bound slot: the
+    complements are xfail tests below, which fail on real bugs."""
     backend = world.backend(plan)
     _verify_all(world, backend, world.decide_and_click(backend))
 
@@ -767,7 +750,7 @@ def test_every_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
 )
 @settings(phases=NO_SHRINK)
 @given(
-    S.worlds(stated=True, tools=NO_ORDINAL_TOOLS),
+    S.worlds(stated=True),
     S.cooperative_plans().map(lambda p: replace(p, request_faults=(S.RequestFault("slot", "validation_qid", None),))),
 )
 def test_an_isolated_slot_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
@@ -790,21 +773,16 @@ def test_an_isolated_slot_trace_verifies(world: S.World, plan: S.AnswerPlan) -> 
     assert report.ok, [(c.name, c.detail) for c in report.failures]
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: verify(trace, catalog=…) never returns on a decoded ordinal slot")
-@settings(phases=NO_SHRINK)
 @given(S.worlds(stated=True, tools=WITH_ORDINAL_TOOLS), S.cooperative_plans())
 def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 (``jt.verify(trace, *, catalog=None, context=None, …)``) and DECISIONS §4.2.10 ("A stored Ballot
     decodes on its own"): with only the catalog, verify returns, and passes, on the trace of a decision that
-    speculated an ordinal (Score) slot.
-
-    BUG: it never returns. ``kinds/ordinal.py`` ``OrdinalResolver.decode`` reads the levels from
-    ``pool.candidates``, which is empty when verify re-decodes without a context (the Score's levels are in the
-    stored question's ``meta["values"]``), and returns ``value=None`` that is not a bottom; ``decode.late_bind`` then
-    loops forever (``validate(None, integer)`` fails, ``discard_values`` returns the same result). Minimal: one tool
-    ``rate_order(rating: integer 1..5, required)``, any answers, ``verify(d.trace, catalog=router.catalog)``. The same
-    loop is reached by ``verify(click_trace, card=…)`` (it verifies the card without a context) and by a resume
-    round's trace."""
+    speculated an ordinal (Score) slot. Re-decoding without a context has no pools, so the Score's levels come from the
+    stored question's ``meta["values"]`` (``kinds/ordinal.py`` ``stored_levels``). It used to hang: the empty pool
+    decoded to a ``value=None`` that was no bottom, and ``decode.late_bind`` retried it forever (one tool
+    ``rate_order(rating: integer 1..5, required)``, any answers). ``verify(click_trace, card=…)`` verifies the card
+    without a context too, and a resume round's trace re-decodes the same way: :func:`test_every_trace_verifies`
+    covers those, now on catalogs with ordinal slots."""
     backend = world.backend(plan)
     for d in world.decide_and_click(backend, clicks=0):
         with bounded("verify(trace, catalog=…)"):
@@ -816,7 +794,7 @@ def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan
     strict=True, reason="property-bug: verify raises JevProtocolError on a P0 trace with missing answers"
 )
 @settings(phases=NO_SHRINK)
-@given(S.worlds(tools=NO_ORDINAL_TOOLS),
+@given(S.worlds(),
        S.answer_plans(errors=False).map(lambda p: replace(p, drop_all=True)))  # fmt: skip
 def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 (``verify(…) -> VerifyReport``; "Check ``ok`` is … ``None`` when it could not run") and I5: a response
@@ -904,7 +882,7 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
 
 
 @settings(max_examples=HALF)
-@given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans(), st.sampled_from(TAMPERS), st.data())
+@given(S.worlds(stated=True), S.cooperative_plans(), st.sampled_from(TAMPERS), st.data())
 def test_tampering_with_an_executed_trace_fails_verify(
     world: S.World, plan: S.AnswerPlan, how: str, data: st.DataObject
 ) -> None:
@@ -915,7 +893,7 @@ def test_tampering_with_an_executed_trace_fails_verify(
     for a decision with rounds; the card for a click). The untampered trace passes. Narrowed: the context is needed,
     since without one verify skips late-bound bindings (DECISIONS §3.9 trace: "Without a context, ``verify`` cannot
     rebuild row attributes … so it skips late-bound bindings"), so a consistently forged template value passes;
-    catalogs without an ordinal slot (verify hangs, see the xfail test above); and on a click trace a binding's
+    and on a click trace a binding's
     ``p`` is tampered only for slots that are factors (the others go unnoticed: xfail
     :func:`test_a_clicked_content_probability_is_checked`). (Half the profile's examples, 30 by default: each one
     decides, clicks and verifies twice.)"""
@@ -938,7 +916,7 @@ def test_tampering_with_an_executed_trace_fails_verify(
 
 @pytest.mark.xfail(strict=True, reason="property-bug: a click trace's non-factor binding p can be changed unnoticed")
 @settings(phases=NO_SHRINK)
-@given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS.map(_with_subject)), S.cooperative_plans(), st.data())
+@given(S.worlds(stated=True, tools=S.tool_lists().map(_with_subject)), S.cooperative_plans(), st.data())
 def test_a_clicked_content_probability_is_checked(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     """SPEC §3.9 and ``trace.verify``'s contract ("none can be swapped in alone"; DECISIONS §3.9 verify: "A tampered
     hold, channel, value, p or outcome still fails"): on the trace of a call executed by a click on its card, changing

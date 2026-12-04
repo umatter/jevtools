@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from jevtools.backends.scripted import score_answer
-from jevtools.candidates import NONE_OF_THESE, NOT_STATED, Bottom, Channel
+from jevtools.candidates import NONE_OF_THESE, NOT_STATED, Bottom, Channel, Pool
 from jevtools.context import Observation
 from jevtools.kinds import SlotResult, get_resolver
 from jevtools.kinds.late import LateBindError, derived_attr, late_bind, late_dependencies, make_lookup
@@ -193,6 +193,39 @@ def test_ordinal_score_exact_and_tolerant() -> None:
     tolerant = decode(tool, tool.slot("priority").model_copy(update={"tolerant": True}), pool, {q.qid: answer}, rc)
     assert tolerant.value == 2 and tolerant.factor == pytest.approx(0.35)  # round(expected level 1.45) = level 1
     assert decode(tool, tool.slot("priority"), pool, {}, rc).shape == "missing"
+
+
+def test_ordinal_without_an_answer_is_a_bottom_and_decodes_from_its_stored_question() -> None:
+    """Regression (property tests, "hang"): an unanswered Score (``Router.check`` asks no slot question) decoded to
+    ``value=None`` that was not a bottom, and an empty pool (``verify`` without a context) decoded to the same, so
+    ``decode.late_bind`` looped forever on a value it could neither validate nor discard. An unanswered Score is
+    ``⊥missing`` (fail closed, like a Choice), and a stored question decodes on its own (DECISIONS §4.2.10)."""
+    props = {"priority": {"type": "integer", "minimum": 1, "maximum": 3}}
+    tool, rc = custom("create_task", props, "an important task")
+    slot = tool.slot("priority")
+    pool, (q,) = resolve(tool, slot, rc)
+    missing = decode(tool, slot, pool, {}, rc)
+    assert missing.is_bottom and missing.value is Bottom.MISSING
+    assert (missing.shape, missing.factor, missing.flags) == ("missing", 0.0, ("no_answer",))
+    answer = score_answer(["1", "2", "3"], {0: 0.1, 1: 0.35, 2: 0.55})
+    with_pool = decode(tool, slot, pool, {q.qid: answer}, rc)
+    empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
+    stored = decode(tool, slot, empty, {q.qid: answer}, rc)
+    assert (stored.value, stored.factor, stored.dist, stored.label, stored.channel) == (
+        with_pool.value, with_pool.factor, with_pool.dist, with_pool.label, with_pool.channel)  # fmt: skip
+    assert stored.entries == with_pool.entries
+    assert decode(tool, slot, empty, {}, rc).value is Bottom.MISSING
+    described = {"size": {"type": "string", "oneOf": [{"const": "s", "title": "small: a pint"},
+                                                      {"const": "m", "title": "medium"}],
+                          "x-jev": {"kind": "ordinal"}}}  # fmt: skip
+    tool, rc = custom("order", described, "a small one")
+    slot = tool.slot("size")
+    pool, (q,) = resolve(tool, slot, rc)
+    answer = score_answer(q.levels, {0: 0.8, 1: 0.2})
+    stored = decode(tool, slot, Pool(tool=tool.name, path=slot.path, kind=slot.kind), {q.qid: answer}, rc)
+    assert stored.entries == decode(tool, slot, pool, {q.qid: answer}, rc).entries and stored.value == "s"
+    rc.questions = {}  # not asked at all: the slot's default, omit when optional, else missing (like a Choice)
+    assert decode(tool, slot, Pool(tool=tool.name, path=slot.path, kind=slot.kind), {}, rc).value is Bottom.OMIT
 
 
 def test_derived_const_and_secret() -> None:

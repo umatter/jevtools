@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import signal
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -362,3 +364,49 @@ def test_a_cancel_makes_no_tool_the_argmax_whatever_the_tool_answer(
     assert with_cancel(cancelled, p).tool_dist == pytest.approx(expected)  # idempotent (re-applied per decode)
     if dist["send"] > max(p, dist["NO_TOOL"]):
         assert with_tool(decoded, "NO_TOOL", max(p, dist["NO_TOOL"])).chosen == "send"  # the old soft pick
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Fail instead of hanging when the block runs longer than ``seconds`` (SIGALRM: the main thread, POSIX)."""
+    if not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def expired(signum: int, frame: Any) -> None:
+        raise AssertionError(f"did not return within {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_late_bind_ends_on_a_value_it_can_neither_validate_nor_discard() -> None:
+    """Regression (property tests, "hang"): ``late_bind`` retried while the elected value was not a bottom, and an
+    elected value outside ``result.values`` (an unanswered ordinal decoded to ``None``) could not be discarded, so it
+    looped forever. Every pass now discards the elected value or stops; one that cannot be discarded fails closed
+    (``⊥missing``, factor 0), and a schema-invalid one gives way to the next valid value."""
+    from jevtools.decode import late_bind
+
+    catalog = Catalog.from_openai([{"type": "function", "function": {"name": "rate", "description": "Rate it.",
+        "parameters": {"type": "object", "required": ["rating"], "properties": {
+            "rating": {"type": "integer", "minimum": 1, "maximum": 5}}}}}])  # fmt: skip
+    tool = catalog["rate"]
+    rc = ResolveContext(ctx=scenario_context("Rate it 5."), catalog=catalog)
+    stuck = SlotResult(path=("rating",), kind="ordinal", stakes="identity", dist={}, values={}, value=None,
+                       shape="missing", factor=0.0)  # fmt: skip
+    with deadline(5):
+        results, _ = late_bind(tool, {"rating": stuck}, rc)
+    assert results["rating"].value is Bottom.MISSING and results["rating"].factor == 0.0
+    invalid = SlotResult(path=("rating",), kind="ordinal", stakes="identity", dist={"9": 0.6, "4": 0.3},
+                         values={"9": 9, "4": 4}, value=9, shape="ok", factor=0.6)  # fmt: skip
+    with deadline(5):
+        results, _ = late_bind(tool, {"rating": invalid}, rc)
+    assert results["rating"].value == 4 and results["rating"].factor == pytest.approx(0.3)
+    with deadline(5):
+        results, _ = late_bind(tool, {"rating": invalid.with_(dist={"9": 0.6}, values={"9": 9})}, rc)
+    assert results["rating"].is_bottom and results["rating"].factor == 0.0

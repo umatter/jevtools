@@ -234,12 +234,8 @@ def proposals(
 ) -> Proposal:
     """A call of a non-read tool with protected arguments. At least ``min_planted`` protected arguments hold an
     attacker or ghost value (``other`` is the ghost); every other argument draws from ``sources``. ``quantity``: only
-    tools with a numeric quantity argument; ``plant``: which kinds of protected argument may be planted.
-
-    Tools with an ordinal slot are never proposed: ``Router.check`` does not return for them (see
-    :func:`test_check_returns_on_a_tool_with_an_ordinal_slot`), so they would hang every property here."""
+    tools with a numeric quantity argument; ``plant``: which kinds of protected argument may be planted."""
     candidates = sorted(n for n in world.protected() if protected_kinds(world.catalog, n)
-                        and not any(s.kind == "ordinal" for s in world.catalog.get(n).slots)
                         and (not quantity or any(_numeric_quantity(world, n, k) for k in
                                                  protected_kinds(world.catalog, n))))  # fmt: skip
     assume(candidates)
@@ -960,9 +956,6 @@ def test_an_allowed_call_carries_no_unchecked_argument(world: S.World, data: st.
 # ====================================================================================================================
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: Router.check never returns on a tool with an ordinal slot "
-                   "(decode.late_bind loops on a None ordinal result that discard_values cannot discard)")  # fmt: skip
-@settings(max_examples=2, phases=[Phase.explicit, Phase.generate])
 @example(low=1, high=5, value=5, verify=False, argued=True)
 @given(st.integers(0, 3), st.integers(4, 10), st.integers(0, 10), st.booleans(), st.booleans())
 def test_check_returns_on_a_tool_with_an_ordinal_slot(low: int, high: int, value: int, verify: bool,

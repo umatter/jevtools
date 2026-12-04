@@ -702,29 +702,56 @@ def late_bind(
     tool: ToolSpec, results: dict[str, SlotResult], rc: ResolveContext
 ) -> tuple[dict[str, SlotResult], list[str]]:
     """Compose late-bound values, then check every elected value against its slot schema; a failing value's mass
-    becomes error and the next value is taken (§3.6 rule 5, under the slot's family rule)."""
+    becomes error and the next value is taken (§3.6 rule 5, under the slot's family rule).
+
+    The retry ends: each pass either stops or discards the elected value, which leaves ``result.values`` smaller, so a
+    slot takes at most ``len(result.values) + 1`` passes. An elected value that cannot be discarded (it is not one of
+    ``result.values``) would elect itself again: the slot fails closed to ``⊥missing`` instead (I5)."""
     flags: list[str] = []
     snapshot = dict(results)
     for slot in tool.slots:
         result = results[slot.name]
         while not result.is_bottom:
             key = elected_key(result)
+            if key not in result.values:
+                result = _unbindable(result, f"elected value {key} is not one of the slot's values")
+                break
             entry = result.entries.get(key)
             recipe = entry.late if entry is not None else result.late
             try:
                 composed = _compose(slot, result.value, recipe, snapshot, rc)
             except LateBindingError as exc:
-                result = discard_values(slot, result, [key], rc, note=f"late binding failed: {exc}")
+                result = _discarded(result, discard_values(slot, result, [key], rc,
+                                                           note=f"late binding failed: {exc}"))  # fmt: skip
                 flags.append("late_binding_failed")
                 continue
             if validate(composed, slot.json_schema):
-                result = discard_values(slot, result, [key], rc, note="schema-invalid value discarded")
+                result = _discarded(result, discard_values(slot, result, [key], rc,
+                                                           note="schema-invalid value discarded"))  # fmt: skip
                 continue
             if composed is not result.value and value_key(composed) != key:
                 result = rekey(result, key, composed)
             break
         results[slot.name] = result
     return results, flags
+
+
+def _unbindable(result: SlotResult, note: str) -> SlotResult:
+    """Fail closed (I5): a slot whose elected value can be neither bound nor discarded is ``⊥missing``, factor 0;
+    its mass is error, never renormalized onto another value."""
+    return result.with_(
+        dist={**result.dist, Bottom.MISSING.value: result.dist.get(Bottom.MISSING.value, 0.0)}, value=Bottom.MISSING,
+        shape="missing", factor=0.0, display=None, label=None, channel=None, prov={}, late=None, attrs={},
+        alternatives=(), flags=(*result.flags, "unbindable"), notes=(*result.notes, note),
+    )  # fmt: skip
+
+
+def _discarded(before: SlotResult, after: SlotResult) -> SlotResult:
+    """``after`` when discarding made progress (a bottom, or fewer values to elect from), else the fail-closed
+    :func:`_unbindable`: the late-binding retry never repeats on the same state."""
+    if after.is_bottom or len(after.values) < len(before.values):
+        return after
+    return _unbindable(after, "discarding the elected value left the same values")
 
 
 def _compose(slot: SlotSpec, value: Any, recipe: Mapping[str, Any] | None, results: Mapping[str, SlotResult],
