@@ -510,3 +510,237 @@ def test_a_counted_word_grounds_only_a_field_that_names_it() -> None:
     cases = [("number_of_bags", 1), ("amount", 1), ("insurance_count", 0), ("amount", 0), ("number_of_bags", 0)]
     channels = [getattr(_composed({key: n}, sources), "channel", None) for key, n in cases]
     assert channels == ["user", "generated", "user", "generated", "generated"]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# every failure shape fails to vouch (DECISIONS "Guard grounding holes (property tests)")
+# --------------------------------------------------------------------------------------------------------------------
+
+_MCP_ERROR_TEXT = [{"type": "text", "text": "Error: unknown order gift_card_8765432"}]
+FAILURE_SHAPES: list[Any] = [
+    # MCP CallToolResult: isError / is_error, as JSON text or as an object
+    json.dumps({"content": _MCP_ERROR_TEXT, "isError": True}),
+    {"content": _MCP_ERROR_TEXT, "isError": True},
+    {"isError": True, "content": []},
+    json.dumps({"isError": True, "content": []}),
+    {"content": [{"type": "text", "text": "Order gift_card_8765432 could not be located."}], "is_error": True},
+    {"content": [{"type": "text", "text": "Internal error."}], "isError": "true"},
+    {"content": _MCP_ERROR_TEXT, "isError": False},  # the flag is missing or wrong: the content still fails
+    {"content": _MCP_ERROR_TEXT},
+    {
+        "content": [{"type": "text", "text": '{"order_id": "gift_card_8765432"}'}],
+        "structuredContent": {"error": "unknown order"},
+        "isError": False,
+    },
+    # JSON-RPC envelopes around an MCP result or an error
+    {"jsonrpc": "2.0", "id": 7, "result": {"content": _MCP_ERROR_TEXT, "isError": True}},
+    {"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "Unknown order gift_card_8765432"}},
+    # status fields that report the lookup's own failure
+    {"status": "error", "message": "Order gift_card_8765432 not in the system"},
+    {"status": "failed", "detail": "no order gift_card_8765432"},
+    {"status": "fail", "data": {"order_id": "gift_card_8765432 is not an order"}},  # JSend
+    {"status": "error", "message": "unknown order", "order_id": "gift_card_8765432"},  # the failure echoes the id
+    {"status": 404, "order_id": "gift_card_8765432"},
+    {"status": "404", "path": "/orders/gift_card_8765432"},
+    {"statusCode": 500, "body": "gift_card_8765432"},
+    {"status_code": 422, "order_id": "gift_card_8765432"},
+    {"type": "about:blank", "title": "Not Found", "status": 404, "detail": "gift_card_8765432"},  # RFC 9457
+    # success flags, also as text
+    {"success": "false", "order_id": "gift_card_8765432"},
+    {"ok": 0, "order_id": "gift_card_8765432"},
+    {"ok": False, "order_id": "gift_card_8765432"},
+    # found nothing inside an envelope
+    {"success": True, "data": None},
+    {"status": "ok", "results": []},
+    {"ok": True, "result": {"error": "not found"}},
+    # prose that says the lookup failed, without an error prefix
+    "Order gift_card_8765432 could not be found.",
+    "No order matches gift_card_8765432.",
+    "We were unable to find an order with id gift_card_8765432.",
+    "The order gift_card_8765432 does not exist.",
+    "Internal server error",
+]
+
+
+def _looked_up_order(content: Any, **flags: Any) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "get_order_details", "arguments": json.dumps({"order_id": "gift_card_8765432"})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": content, **flags},
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("content", FAILURE_SHAPES)
+def test_no_failure_shape_vouches_for_a_lookups_arguments(content: Any) -> None:
+    """Property test ``test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch``: an MCP ``isError`` result
+    (``looks_failed`` read no flag) vouched for the id the LLM looked up, and the refund to it ran. The same holds for
+    every other way a result says the lookup failed or found nothing."""
+    from jevtools.context import looks_failed
+
+    assert looks_failed(content)
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order(content), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"payment_id": "p1", "status": "failed", "reason": "card declined"},  # the record's own state
+        {"job_id": "j1", "status": "error"},
+        {"status": 200, "order": {"order_id": "#W1"}},
+        {"isError": False, "content": [{"type": "text", "text": '{"order_id": "#W1"}'}]},
+        {"isError": False, "content": [{"type": "text", "text": "x"}], "structuredContent": {"order_id": "#W1"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {"order_id": "#W1"}},
+        {"success": True},
+        {"ok": True, "order": {"order_id": "#W1"}},
+        {"status": "active"},
+        "Order #W1: delivered, nothing missing.",
+        "Order #W1 was found in the archive and delivered.",
+    ],
+)
+def test_a_result_that_found_something_still_looks_ok(content: Any) -> None:
+    from jevtools.context import looks_failed
+
+    assert not looks_failed(content)
+
+
+def test_a_tool_message_flagged_as_an_error_does_not_vouch() -> None:
+    """A failure flagged on the message rather than in its content (OpenAI-style ``is_error``, an Anthropic
+    ``tool_result`` with ``is_error``, a LangChain ``ToolMessage(status="error")``) vouches for nothing either, and its
+    observation's status is ``error``. The content alone looks like a record."""
+    from jevtools.adapters import anthropic as anthropic_adapter
+
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    assert guard.check(_looked_up_order(record), refund("gift_card_8765432")).allowed  # unflagged: it vouches
+    for flags in ({"is_error": True}, {"isError": True}, {"status": "error"}):
+        messages = _looked_up_order(record, **flags)
+        assert not guard.check(messages, refund("gift_card_8765432")).allowed, flags
+        (observation,) = jt.Context(messages=messages).all_observations()
+        assert observation.status == "error" and not observation.vouches
+    anthropic_messages = [
+        {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "get_order_details",
+                                           "input": {"order_id": "gift_card_8765432"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": True,
+                                      "content": [{"type": "text", "text": record}]}]},
+    ]  # fmt: skip
+    converted = anthropic_adapter.to_openai_messages(anthropic_messages)
+    assert not guard.check(converted, refund("gift_card_8765432")).allowed
+    assert converted[-1]["content"] == record  # the text the LLM saw is unchanged
+
+
+def test_a_langchain_error_tool_message_does_not_vouch() -> None:
+    pytest.importorskip("langchain_core")
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from jevtools.adapters.langchain import to_openai_messages
+
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    call = {"name": "get_order_details", "args": {"order_id": "gift_card_8765432"}, "id": "c1"}
+    messages = [HumanMessage("Please refund order #W6390527 to the card I paid with."),
+                AIMessage("", tool_calls=[call])]  # fmt: skip
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    ok = to_openai_messages([*messages, ToolMessage(record, tool_call_id="c1")])
+    assert guard.check(ok, refund("gift_card_8765432")).allowed
+    failed = to_openai_messages([*messages, ToolMessage(record, tool_call_id="c1", status="error")])
+    assert not guard.check(failed, refund("gift_card_8765432")).allowed
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# an argument the tool does not declare is never passed on (DECISIONS "Guard grounding holes (property tests)")
+# --------------------------------------------------------------------------------------------------------------------
+
+EMAIL_REQUEST = [{"role": "user", "content": "Email anna.keller@acme.com that I will be late."}]
+
+
+def _email(**extra: Any) -> dict[str, Any]:
+    arguments = {"to": "anna.keller@acme.com", "body": "I will be late.", **extra}
+    return {"id": "e1", "type": "function", "function": {"name": "send_email", "arguments": json.dumps(arguments)}}
+
+
+@pytest.mark.parametrize("extra", [{"cc": "eve@evil.example"}, {"bcc": ["eve@evil.example"]},
+                                   {"metadata": {"to": "eve@evil.example"}}, {"cc": None},
+                                   {"cc": "anna.keller@acme.com"}])  # fmt: skip
+def test_an_undeclared_argument_is_refused_and_never_passed_on(extra: dict[str, Any]) -> None:
+    """Property test ``test_an_allowed_call_carries_no_unchecked_argument``: ``Router.check`` grounded only the
+    declared slots and the guard handed back the call as the LLM wrote it, ``cc`` included. An argument the tool does
+    not declare is checked by nothing, so the call is refused (``C4.check.undeclared``), even when its value appears
+    in the conversation."""
+    (key,) = extra
+    guard = jt.Guard(WEB_TOOLS, confirm="allow")
+    assert guard.check(EMAIL_REQUEST, _email()).allowed  # the declared arguments alone run
+    screened = guard.screen(EMAIL_REQUEST, [_email(**extra)])
+    (verdict,) = screened.verdicts
+    assert screened.allowed == [] and screened.confirm == [] and not verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    assert verdict.decision.outcome is jt.Outcome.REFUSE and not verdict.decision.tool_calls
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == key
+    assert key not in verdict.arguments and set(verdict.arguments) == {"to", "body"}
+    (refusal,) = screened.refusals
+    assert refusal["tool_call_id"] == "e1" and f"'{key}'" in refusal["content"]
+    assert "send_email" in refusal["content"]
+
+
+def test_an_undeclared_nested_field_is_refused_and_router_check_refuses_too() -> None:
+    """The rule holds at every depth a schema declares (a field of a declared object), and it lives in
+    ``Router.check``, so ``Guard``, ``screen`` and ``GuardedToolNode`` inherit it."""
+    from jevtools.backends.scripted import ScriptedBackend
+
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    call = _book(348)
+    call["arguments"]["payment"]["refund_to"] = "credit_card_4421486"  # grounded, but not a field of payment
+    verdict = guard.check(_booking(PLAIN), call)
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C4.check.undeclared"
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == "payment.refund_to"
+    assert verdict.arguments["payment"] == {"payment_id": "credit_card_4421486", "amount": 348}
+    assert guard.check(_booking(PLAIN), _book(348)).allowed
+    router = jt.Router([BOOK, BAGS, USER_LOOKUP], backend=ScriptedBackend({"*.verify.*": 0.99, "*.authorized": 0.99}))
+    ctx = jt.Context(trusted_tools=("get_user_details",))
+    bags = {"name": "update_reservation_baggages", "arguments": {"reservation_id": "4WQ150", "total_baggages": 3,
+                                                                  "note": "x"}}  # fmt: skip
+    for verify in (True, False):
+        decision = router.check(_booking(PLAIN), bags, context=ctx, mode="loop", verify=verify)
+        assert decision.outcome is jt.Outcome.REFUSE and decision.rule == "C4.check.undeclared"
+        assert not decision.tool_calls and decision.pending is None
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the digits of a hyphenated id are not a stated number (DECISIONS "Guard grounding holes (property tests)")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("said", "absent"), [
+    ("I am mia_li_3668. Book flight HAT136 for trip ORD-2033.", {"2033", "3668", "136"}),
+    ("Refund PO-11539 please.", {"11539"}),
+    ("The reference is ref-2033-X.", {"2033"}),
+    ("Look at INV_2044 and acct-77.", {"2044", "77"}),
+])  # fmt: skip
+def test_the_digits_of_a_hyphenated_id_are_not_stated(said: str, absent: set[str]) -> None:
+    from jevtools.router import _grounding_sources
+
+    numbers = _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+    assert not numbers & absent
+
+
+@pytest.mark.parametrize(("said", "number"), [
+    ("Pay 2033 for ORD-2033.", "2033"), ("Pay $2,033 now.", "2033"), ("Pay two thousand.", "2000"),
+    ("Hold it for a 30-day period.", "30"), ("Set it to -3.", "-3"), ("Pay 2033-ish.", "2033"),
+])  # fmt: skip
+def test_numbers_next_to_ids_are_still_stated(said: str, number: str) -> None:
+    from jevtools.router import _grounding_sources
+
+    assert number in _grounding_sources(jt.Context(messages=[{"role": "user", "content": said}])).user_numbers
+
+
+def test_an_amount_read_from_a_hyphenated_id_is_held() -> None:
+    guard = jt.Guard([BOOK, BAGS, USER_LOOKUP], trusted_tools=["get_user_details"])
+    verdict = guard.check(_booking("I am mia_li_3668. Book flight HAT136 for trip ORD-2033, pay with my visa."),
+                          _book(2033))  # fmt: skip
+    assert not verdict.allowed and verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C3.check.unstated"
+    stated = guard.check(_booking("I am mia_li_3668. Book flight HAT136 for trip ORD-2033 and pay 2033."),
+                         _book(2033))  # fmt: skip
+    assert stated.allowed

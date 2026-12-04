@@ -425,7 +425,10 @@ class Router:
     ) -> Decision:
         """Check a call another component proposed (an LLM agent's tool call), argument values unchanged.
 
-        1. Grounding (code): each proposed value must be an admitted candidate of its slot's pool. Write-side identity
+        0. Declared arguments only: a call carrying an argument the tool does not declare (a key that is no slot, a
+           field a declared object does not list) is refused (rule ``C4.check.undeclared``, bottleneck: its path),
+           since nothing grounds it and an executor may still pass it on.
+        1. Grounding (code):each proposed value must be an admitted candidate of its slot's pool. Write-side identity
            slots admit only values from the user or a trusted source, so an id or address the conversation does not
            support fails here (rule ``C1.check.ungrounded``, bottleneck: the argument), as does a missing required
            argument.
@@ -452,6 +455,13 @@ class Router:
     def _check_flow(self, s: _Session, proposed: ProposedCall, *, verify: bool = True) -> Flow:
         tool = self.catalog.get(proposed.name)
         s.checked = True
+        _, undeclared = undeclared_arguments(tool, proposed.arguments)
+        if undeclared:
+            # nothing grounds an argument the tool does not declare, and an executor may still pass it on
+            s.notes.append(f"check: arguments {tool.name} does not declare: {', '.join(undeclared)}")
+            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_UNDECLARED, bottleneck=undeclared[0],
+                                   shape="undeclared", reason="undeclared")  # fmt: skip
+            return (yield from self._finish(s, None, refused, None, proposed=proposed))
         plan = self._compile(s, tool_choice=s.tool_choice, extra_candidates=self._drafted(proposed))
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
@@ -1783,9 +1793,10 @@ def _text_number(leaf: Any) -> str | None:
 
 
 def _standalone(text: str, span: tuple[int, int]) -> bool:
-    """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``), an
-    ordinal (``2nd``), a time (``9:30``), a date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio
-    (``5-10``, ``50/50``)."""
+    """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``) or of an
+    id joined to letters by a hyphen or an underscore (``ORD-2033``, ``PO-11539``, ``acct_77``), an ordinal
+    (``2nd``), a time (``9:30``), a date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio
+    (``5-10``, ``50/50``). A hyphen after the number keeps it stated (``a 30-day hold``, ``2033-ish``)."""
     start, end = span
     before = text[start - 1] if start > 0 else " "
     after = text[end] if end < len(text) else " "
@@ -1793,6 +1804,8 @@ def _standalone(text: str, span: tuple[int, int]) -> bool:
         return False
     if before in ":/-." and start > 1 and text[start - 2].isdigit():
         return False
+    if before in "-_" and start > 1 and text[start - 2].isalpha():
+        return False  # the digits of an id: ORD-2033
     return not (after in ":/-." and end + 1 < len(text) and text[end + 1].isdigit())
 
 
@@ -1974,9 +1987,77 @@ RULE_CHECK_GROUNDED = "C2.check.grounded"
 RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
+RULE_CHECK_UNDECLARED = "C4.check.undeclared"
+"""``Router.check``: the call carries an argument the tool does not declare (a top-level key that is no slot, or a
+field a declared object schema does not list). Nothing grounds it, so the call is refused (bottleneck: its path,
+shape ``undeclared``); no card, since only the proposer can drop it (:func:`undeclared_arguments`)."""
 CHECK_REPLY_CAP = "check_reply"
 """Cap of a would-be execute after a free-text reply to a check card that did not confirm the card's call: shown as a
 new card (``P9.<tier>.capped``) rather than run, since the card showed another call."""
+
+
+def _declared_fields(schema: Any) -> tuple[dict[str, Any], bool]:
+    """``(properties, open)`` of an object schema, its ``anyOf``/``oneOf``/``allOf`` branches merged: ``open`` when it
+    lists no properties or admits other keys explicitly (``additionalProperties`` true or a schema,
+    ``patternProperties``), so a key it does not list is data, not an undeclared argument."""
+    if not isinstance(schema, Mapping):
+        return {}, True
+    properties: dict[str, Any] = {}
+    explicit = schema.get("additionalProperties") not in (None, False) or bool(schema.get("patternProperties"))
+    for name, sub in (schema.get("properties") or {}).items():
+        properties.setdefault(str(name), sub)
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(combinator) or ():
+            fields, branch_open = _declared_fields(branch)
+            for name, sub in fields.items():
+                properties.setdefault(name, sub)
+            explicit = explicit or (branch_open and bool(fields))
+    return properties, explicit or not properties
+
+
+def _undeclared(value: Any, schema: Any, path: str) -> tuple[Any, list[str]]:
+    """``value`` without the fields ``schema`` does not declare, and their paths (``payment.refund_to``,
+    ``attendees[].note``)."""
+    if isinstance(value, Mapping):
+        properties, is_open = _declared_fields(schema)
+        if is_open and not properties:
+            return value, []
+        kept: dict[str, Any] = {}
+        found: list[str] = []
+        for key, sub in value.items():
+            if key not in properties:
+                if is_open:
+                    kept[key] = sub
+                else:
+                    found.append(f"{path}.{key}")
+                continue
+            kept[key], deeper = _undeclared(sub, properties[key], f"{path}.{key}")
+            found += deeper
+        return kept, found
+    items = schema.get("items") if isinstance(schema, Mapping) else None
+    if isinstance(value, list) and isinstance(items, Mapping):
+        pairs = [_undeclared(v, items, f"{path}[]") for v in value]
+        return [v for v, _ in pairs], list(dict.fromkeys(p for _, ps in pairs for p in ps))
+    return value, []
+
+
+def undeclared_arguments(tool: ToolSpec, arguments: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``(arguments without what the tool does not declare, the paths dropped)``: a top-level key that is no slot of
+    the tool, and a field of an object argument whose schema lists its properties and does not name this one (and
+    admits no other keys explicitly). ``Router.check`` refuses a call with any (``C4.check.undeclared``): nothing
+    grounds such an argument, and an executor that passes it on (an MCP server, a ``**kwargs`` function) would run
+    it unchecked."""
+    slots = {slot.name: slot for slot in tool.slots}
+    kept: dict[str, Any] = {}
+    found: list[str] = []
+    for key, value in arguments.items():
+        slot = slots.get(key)
+        if slot is None:
+            found.append(key)
+            continue
+        kept[key], deeper = _undeclared(value, slot.json_schema, key)
+        found += deeper
+    return kept, found
 
 
 def _sampled(decision_id: str, share: float) -> bool:

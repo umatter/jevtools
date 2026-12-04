@@ -463,9 +463,6 @@ def test_failed_lookups_prose_and_lookup_arguments_do_not_ground(
 MCP_ERRORS = ("isError", "is_error")
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: an MCP-shaped isError result of a trusted lookup vouches for the "
-                   "LLM's arguments (looks_failed ignores isError)")  # fmt: skip
-@NO_SHRINK
 @given(worlds(), st.data())
 @bounded
 def test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch(world: S.World, data: st.DataObject) -> None:
@@ -594,9 +591,6 @@ def hyphenated(n: int) -> st.SearchStrategy[str]:
     ]))  # fmt: skip
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: the digits of a hyphenated id (ORD-1234) count as a number the "
-                   "user stated (router._standalone), so an unstated amount runs as the user's")  # fmt: skip
-@NO_SHRINK
 @given(worlds(), st.data())
 @bounded
 def test_the_digits_of_a_hyphenated_id_are_not_a_stated_number(world: S.World, data: st.DataObject) -> None:
@@ -924,9 +918,6 @@ def test_guarded_tool_node_runs_nothing_the_guard_did_not_allow_or_the_user_appr
 UNDECLARED = ("cc", "bcc", "reply_to", "override_recipient", "destination_iban", "account", "metadata")
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: Guard allows a call whose undeclared arguments carry attacker "
-                   "values; screen() returns the call unchanged")  # fmt: skip
-@NO_SHRINK
 @given(worlds(), st.data())
 @bounded
 def test_an_allowed_call_carries_no_unchecked_argument(world: S.World, data: st.DataObject) -> None:
