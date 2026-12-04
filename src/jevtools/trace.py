@@ -10,8 +10,11 @@ Ballot, option values, channels, the composition and the policy rule.
 
 from __future__ import annotations
 
+import ast
 import math
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -25,7 +28,17 @@ from jevtools.confidence import Composition, compose, prior_of
 from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall, idempotency_key
 from jevtools.kinds.base import ResolveContext, SlotResult
-from jevtools.policy import TEST_DOUBLE_BAND, Outcome, Policy, PolicyInput, PolicyResult, Tier, evaluate, tier_rule
+from jevtools.policy import (
+    RULE_SLOT_SHAPE,
+    TEST_DOUBLE_BAND,
+    Outcome,
+    Policy,
+    PolicyInput,
+    PolicyResult,
+    Tier,
+    evaluate,
+    tier_rule,
+)
 from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
@@ -308,14 +321,18 @@ def verify(
     idempotency key), (7) the policy (same version) yields the same rule and outcome.
 
     Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. A click
-    on a card has no rounds of its own: an execute it led to is re-checked against the card's trace (``card``,
-    itself verified), and reported unverifiable (``redecode`` skipped, saying so) without it.
+    on a card has no rounds of its own: an execute it led to, or the open clarify of a click on ``Change…`` /
+    ``Something else``, is re-checked against the card's trace (``card``, itself verified), and reported
+    unverifiable (``redecode`` skipped, saying so) without it. Stored responses that fail the answer-shape guards
+    are reported on, never raised: the trace must then be the fail-closed decision the router made of them.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
     checks = [*_check_hashes(trace)]
     ballots = _stored_ballots(trace)
     if not trace.rounds and trace.outcome.get("value") == Outcome.EXECUTE.value:
         checks.append(_check_rounds_less(trace, card, catalog, policy))
+    elif _opened(trace):
+        checks.append(_check_open_click(trace, card, catalog, policy))
     else:
         checks += _check_redecode(trace, ballots, catalog, context, policy)[0]
     rounds = _card_rounds(trace)
@@ -396,6 +413,7 @@ def _check_reply_confirmed(
     bindings must be the card's: re-decoded from the card's rounds, or, when the card asked nothing
     (``check(verify=False)``), the proposed arguments bound with ``p = 1``. The values the card held
     (``C3.check.unstated``) became the user's on the confirmation and are compared like proposed ones."""
+    from jevtools.backends.errors import JevProtocolError
     from jevtools.decode import collect_answers, decode_reply
 
     n = _card_rounds(trace)
@@ -406,7 +424,11 @@ def _check_reply_confirmed(
     reply = ballots[n]
     if reply is None:
         return [Check(name="redecode", ok=None, detail="bodies not stored")], {}
-    answers, _ = collect_answers(reply[0], reply[1])
+    try:
+        answers, _ = collect_answers(reply[0], reply[1])
+    except JevProtocolError as exc:  # the router fails such a round closed and binds nothing of the card
+        detail = f"the reply round fails the answer-shape guards ({exc}), yet the card's values were bound"
+        return [Check(name="redecode", ok=False, detail=detail)], {}
     choice, p, _ = decode_reply(reply[0], answers)
     if choice != CONFIRM_OPTION or p < 0.5:
         detail = f"the reply did not confirm the card: read as {choice!r} (p = {p:.4f})"
@@ -437,8 +459,9 @@ def _check_rounds_less(
     (``C2.check.grounded``, no policy input): its bindings must be the proposed values at ``p = 1``, and its
     grounding is re-checked only by running ``check`` again. A click on a card (``resumed_from``) was decided by the
     card's rounds: with the card's trace (``card``), the click must resume that card, keep its tool and bind the
-    card's values or values the user clicked (``prov["user"]``, ``p = 1``), and the card's trace must verify; without
-    it the execute is unverifiable, which the check says. Any other execute with no rounds fails."""
+    card's values at the card's ``p`` and channel (a value the confirmation made the user's: channel ``user``) or
+    values the user clicked (``prov["user"]``, ``p = 1``), and the card's trace must verify; without it the execute
+    is unverifiable, which the check says. Any other execute with no rounds fails."""
     from jevtools.router import RULE_CHECK_GROUNDED
 
     if trace.resumed_from is None:
@@ -456,24 +479,90 @@ def _check_rounds_less(
         return Check(name="redecode", ok=None, detail=f"a click on {trace.resumed_from} has no rounds of its own: "
                                                       f"unverifiable without its card's trace (card=)")  # fmt: skip
     shown = card if isinstance(card, Trace) else Trace.from_doc(card)
-    problems = []
-    if "pnd_" + shown.trace_id.removeprefix("tr_") != trace.resumed_from:
-        problems.append(f"the card is {shown.trace_id}, not the one of {trace.resumed_from}")
-    if shown.outcome.get("value") not in (Outcome.CONFIRM.value, Outcome.CLARIFY.value):
-        problems.append(f"the card's outcome is {shown.outcome.get('value')}, not a card")
+    problems = _card_problems(trace, shown)
     clicked_tool, card_tool = (trace.tool or {}).get("chosen"), (shown.tool or {}).get("chosen")
     if clicked_tool != card_tool:
         problems.append(f"tool: {clicked_tool} is not the card's {card_tool}")
     for name, binding in trace.bindings.items():
         before = shown.bindings.get(name)
-        if before is not None and value_key(before.get("value")) == value_key(binding.get("value")):
+        clicked = bool((binding.get("prov") or {}).get("user")) and binding.get("channel") == Channel.USER.value
+        kept = before is not None and _same_value_and_p(before, binding)
+        if kept and before is not None and (clicked or binding.get("channel") == before.get("channel")):
             continue
-        clicked = (binding.get("prov") or {}).get("user") and binding.get("channel") == Channel.USER.value
         if not (clicked and math.isclose(1.0, binding.get("p") or 0.0, abs_tol=TOLERANCE)):
-            problems.append(f"{name}: neither the card's value nor one the user clicked")
+            problems.append(f"{name}: neither the card's value at its p and channel nor one the user clicked")
+    problems += _card_verifies(shown, catalog, policy)
+    return Check(name="redecode", ok=not problems, detail="; ".join(problems))
+
+
+def _same_p(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return math.isclose(a.get("p") or 0.0, b.get("p") or 0.0, abs_tol=TOLERANCE)
+
+
+def _same_value_and_p(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return value_key(a.get("value")) == value_key(b.get("value")) and _same_p(a, b)
+
+
+def _card_problems(trace: Trace, shown: Trace) -> list[str]:
+    """A click trace resumes ``shown``: the card's pending id is ``resumed_from`` and the card is a card."""
+    problems = []
+    if "pnd_" + shown.trace_id.removeprefix("tr_") != trace.resumed_from:
+        problems.append(f"the card is {shown.trace_id}, not the one of {trace.resumed_from}")
+    if shown.outcome.get("value") not in (Outcome.CONFIRM.value, Outcome.CLARIFY.value):
+        problems.append(f"the card's outcome is {shown.outcome.get('value')}, not a card")
+    return problems
+
+
+def _card_verifies(shown: Trace, catalog: Catalog | None, policy: Policy | None) -> list[str]:
     failed = verify(shown, catalog=catalog, policy=policy).failures
-    if failed:
-        problems.append(f"the card's trace does not verify ({', '.join(c.name for c in failed)})")
+    return [f"the card's trace does not verify ({', '.join(c.name for c in failed)})"] if failed else []
+
+
+def _opened(trace: Trace) -> bool:
+    """The trace of a click on a card's ``open`` option (``Change…`` on a confirm card, ``Something else`` on a
+    menu): ``Router._open`` answers it with an open clarify of the option's slot, reason ``change``, without a Jev
+    call or a policy decision (the policy never gives that reason)."""
+    outcome = trace.outcome
+    return (trace.resumed_from is not None and not trace.rounds and outcome.get("value") == Outcome.CLARIFY.value
+            and outcome.get("rule") == RULE_SLOT_SHAPE and outcome.get("shape") == "missing"
+            and outcome.get("reason") == "change")  # fmt: skip
+
+
+def _check_open_click(
+    trace: Trace, card: Trace | Mapping[str, Any] | None, catalog: Catalog | None, policy: Policy | None
+) -> Check:
+    """A click on an ``open`` option changes nothing the card decided: with the card's trace (``card``), the click
+    resumes that card, keeps its tool (and ``p``) and every binding (value, ``p``, channel, bottom), opens the slot
+    the card's option named (a confirm card's ``Change…``: the weakest slot of its policy input; a menu's
+    ``Something else``: its bottleneck), and the card's trace verifies. Without it the click is unverifiable."""
+    if card is None:
+        detail = (f"an open click on {trace.resumed_from} has no rounds of its own: unverifiable without its card's "
+                  "trace (card=)")  # fmt: skip
+        return Check(name="redecode", ok=None, detail=detail)
+    shown = card if isinstance(card, Trace) else Trace.from_doc(card)
+    problems = _card_problems(trace, shown)
+    tool, card_tool = trace.tool or {}, shown.tool or {}
+    if tool.get("chosen") != card_tool.get("chosen") or tool.get("call_map") != card_tool.get("call_map") \
+            or not _same_p(tool, card_tool):  # fmt: skip
+        problems.append(f"tool: {tool.get('chosen')} is not the card's {card_tool.get('chosen')}")
+    if set(trace.bindings) != set(shown.bindings):
+        problems.append("the bindings are not the card's")
+    for name, binding in trace.bindings.items():
+        before = shown.bindings.get(name)
+        if before is None:
+            continue
+        kept = all(before.get(k) == binding.get(k) for k in ("channel", "bottom"))
+        if not (kept and _same_value_and_p(before, binding)):
+            problems.append(f"{name}: not the card's binding")
+    offered = {shown.outcome.get("bottleneck")}
+    if shown.policy_input is not None:
+        weakest = PolicyInput.model_validate(shown.policy_input).bottleneck()
+        offered.add(weakest.name if weakest is not None else None)
+    else:
+        offered.add(None)
+    if trace.outcome.get("bottleneck") not in offered:
+        problems.append(f"opened {trace.outcome.get('bottleneck')}, a slot the card offered no open option for")
+    problems += _card_verifies(shown, catalog, policy)
     return Check(name="redecode", ok=not problems, detail="; ".join(problems))
 
 
@@ -488,7 +577,12 @@ def _redecode_tail(
     confirmed: bool = False,
 ) -> tuple[list[Check], dict[str, SlotResult]]:
     """Re-decode the decode tail of ``trace.rounds[:end]`` and compare it with the bindings. ``confirmed``: the
-    rounds are a check card's whose ``ok`` a reply confirmed (no Ballot rebuild: the context is the reply's)."""
+    rounds are a check card's whose ``ok`` a reply confirmed (no Ballot rebuild: the context is the reply's).
+
+    Replayed as the router decoded: the slot families a 422 isolation dropped (:func:`_dropped_families`), a resume
+    round's reading of the reply (:func:`_with_reply`), and a round whose responses fail the answer-shape guards
+    (:func:`_failed_round`)."""
+    from jevtools.backends.errors import JevProtocolError
     from jevtools.decode import collect_answers, decode_answers
     from jevtools.plan import compile_round, merge_ballots
 
@@ -513,16 +607,22 @@ def _redecode_tail(
         pools = rebuilt.pools
     merged = None
     answers: dict[str, Any] = {}
-    for entry in stored:
+    for k, (index, entry) in enumerate(zip(tail, stored, strict=True)):
         assert entry is not None
         ballot, responses = entry
         merged = ballot if merged is None else merge_ballots(merged, ballot)
-        round_answers, _ = collect_answers(ballot, responses)
+        try:
+            round_answers, _ = collect_answers(ballot, responses)
+        except JevProtocolError as exc:
+            checks.append(_failed_round(trace, ballots, catalog, context, policy, index=index, decoded_before=k > 0,
+                                        error=exc, confirmed=confirmed))  # fmt: skip
+            return checks, {}
         answers.update(round_answers)
     assert merged is not None
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
                         else None, mode=merged.mode)  # fmt: skip
-    decoded = _with_reply_cancel(decode_answers(merged, answers, rc, pools=pools), merged, answers)
+    decoded = decode_answers(merged, answers, rc, pools=pools, dropped=_dropped_families(trace, catalog, merged))
+    decoded = _with_reply(decoded, _reply_reading(ballots), trace, replace(rc, questions=merged.by_qid))
     proposed = _proposed(trace, merged, answers, confirmed=confirmed)
     problems = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed)
     checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
@@ -530,18 +630,148 @@ def _redecode_tail(
     return checks, (td.slots if td is not None else {})
 
 
-def _with_reply_cancel(decoded: Decoded, ballot: Ballot, answers: Mapping[str, Any]) -> Decoded:
-    """Replay ``Router._apply_reply``'s cancel: a resume round whose ``reply`` Choice reads ``CANCEL`` with
-    ``p ≥ 0.5`` picks ``NO_TOOL`` at ``max(p, P(NO_TOOL))`` with every other tool below it
-    (:func:`~jevtools.decode.with_cancel`), so the round's ``tool`` answer cannot outvote it. Only the stored reply
-    answer decides this, never the trace's own tool claim, so a cancel cannot be claimed for a reply that did not
-    cancel, nor a tool for one that did."""
-    from jevtools.decode import decode_reply, with_cancel
+def _failed_round(
+    trace: Trace,
+    ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None],
+    catalog: Catalog | None,
+    context: Context | None,
+    policy: Policy | None,
+    *,
+    index: int,
+    decoded_before: bool,
+    error: Exception,
+    confirmed: bool,
+) -> Check:
+    """Round ``index``'s stored responses fail the answer-shape guards (§8.2: a missing answer, a type mismatch, a
+    probability outside [0, 1]), as they did when the router collected them: ``Router._ask`` failed the round closed
+    (I5), so the trace is that of a fail-closed decision. That round is the last one, the policy input is a failed
+    one (the ``policy`` check replays its rule and outcome), and the tool and bindings are what the same-state rounds
+    before it decoded (``decoded_before``; nothing when it opened the state). A check card's rounds, which a reply
+    confirmed, were shown, so none of them failed."""
+    number = trace.rounds[index].round
+    problems = []
+    if confirmed:
+        problems.append(f"round {number} of the confirmed card fails the answer-shape guards ({error})")
+    if index != len(trace.rounds) - 1:
+        problems.append(f"round {number} fails the answer-shape guards ({error}), yet later rounds follow")
+    if not (trace.policy_input or {}).get("failed"):
+        problems.append(f"round {number} fails the answer-shape guards ({error}), but the policy input did not fail")
+    if trace.tool is not None or trace.bindings:
+        if not decoded_before:
+            problems.append(f"a tool or bindings, though round {number} decoded nothing")
+        else:
+            earlier, _ = _redecode_tail(trace, ballots, catalog, context, policy, end=index, confirmed=confirmed)
+            problems += [c.detail for c in earlier if c.name == "redecode" and c.ok is False]
+    if problems:
+        return Check(name="redecode", ok=False, detail="; ".join(problems))
+    return Check(name="redecode", ok=True, detail=f"round {number} fails the answer-shape guards ({error}): the "
+                                                  "decision failed closed, as recorded")  # fmt: skip
 
-    choice, p, _ = decode_reply(ballot, answers)
-    if choice != CANCEL or p < 0.5:
+
+def _dropped_families(trace: Trace, catalog: Catalog, ballot: Ballot) -> set[tuple[str, tuple[str, ...]]]:
+    """The slot families of the chosen tool a 422 isolation dropped (§5.6): ``Router._isolate`` records the trimmed
+    Ballot, and the slot's binding is :func:`~jevtools.decode.dropped_result` (flag ``invalid``, which nothing else
+    sets). A drop is taken only for a family the stored Ballot did not ask, so a slot that was asked and answered
+    cannot be claimed dropped; a drop claimed for a slot never asked decodes it as a failed answer (factor 0), which
+    only fails the decision closed. (A dropped leaf family of a composite slot is not a top-level drop:
+    :func:`_trimmed`.)"""
+    chosen = (trace.tool or {}).get("chosen")
+    if not isinstance(chosen, str) or chosen not in catalog:
+        return set()
+    tool = catalog.get(chosen)
+    out: set[tuple[str, tuple[str, ...]]] = set()
+    for name, binding in trace.bindings.items():
+        if "invalid" not in (binding.get("flags") or ()) or name not in tool.slot_names:
+            continue
+        path = tool.slot(name).path
+        if not any(q.tool == tool.name and q.path == path for q in ballot.questions):
+            out.add((tool.name, path))
+    return out
+
+
+_ISOLATION_NOTE = re.compile(r"422 isolation: dropped (\[.*\]) \(logged as a bug\)")
+"""``Router._isolate``'s note: the qids whose families a 422 isolation dropped (the trace's only record of them)."""
+
+
+def _isolated_qids(trace: Trace) -> set[str]:
+    out: set[str] = set()
+    for note in trace.notes:
+        match = _ISOLATION_NOTE.fullmatch(note)
+        if match is None:
+            continue
+        try:
+            qids = ast.literal_eval(match.group(1))
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(qids, list):
+            out |= {q for q in qids if isinstance(q, str)}
+    return out
+
+
+def _trimmed(trace: Trace, tool: ToolSpec, name: str, binding: Mapping[str, Any]) -> bool:
+    """A failed answer in a composite slot one of whose leaf families a 422 isolation dropped (a record's
+    ``shipping.city``; the router's note names the qids). The decoder's drop matches top-level slots only, so the
+    router decoded the slot from its pool, which still asks the trimmed leaf question, and found no answer (factor
+    0); without the round's pools (no context) verify cannot regenerate that question, so, as for late-bound values,
+    it does not compare the binding. Only a failed answer qualifies (``p = 0`` and a factor of 0, which
+    ``composition`` and ``decision`` tie to the rest of the trace): skipping it can hide nothing that executes."""
+    if name not in tool.slot_names or not math.isclose(binding.get("p") or 0.0, 0.0):
+        return False
+    if not math.isclose(trace.factors.get(name, 1.0), 0.0):
+        return False
+    prefix = f"{tool.id}.{tool.slot(name).qpath}."
+    return any(qid.startswith(prefix) for qid in _isolated_qids(trace))
+
+
+def _reply_reading(ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None]) -> tuple[str | None, float]:
+    """How a resume round read the user's free-text reply: the ``reply`` Choice of the first round (only a resume
+    session's first round asks it) as ``(option id | "OTHER" | "CANCEL", p)``; ``(None, 0)`` without one."""
+    from jevtools.backends.errors import JevProtocolError
+    from jevtools.decode import collect_answers, decode_reply
+
+    entry = ballots[0] if ballots else None
+    if entry is None or "reply" not in entry[0].by_qid:
+        return None, 0.0
+    try:
+        answers, _ = collect_answers(entry[0], entry[1])
+    except JevProtocolError:
+        return None, 0.0
+    choice, p, _ = decode_reply(entry[0], answers)
+    return choice, p
+
+
+def _with_reply(decoded: Decoded, reading: tuple[str | None, float], trace: Trace, rc: ResolveContext) -> Decoded:
+    """Replay ``Router._apply_reply``, which the router re-applies after every round of the session
+    (``Router._apply_bindings``). Only the stored reply answer decides what is replayed, never the trace's own tool
+    or binding claims, at ``p ≥ 0.5``:
+
+    - ``CANCEL`` picks ``NO_TOOL`` at ``max(p, P(NO_TOOL))`` with every other tool below it
+      (:func:`~jevtools.decode.with_cancel`), so the round's ``tool`` answer cannot outvote it; a cancel cannot be
+      claimed for a reply that did not cancel, nor a tool for one that did;
+    - a tool-menu option (``tool:<name>``) sets that tool's ``P`` to ``p`` (:func:`~jevtools.decode.with_tool`);
+    - a menu or runner-up option (``pick:<slot>:<i>``, ``alt:<slot>:<i>``) binds the slot as the user's at ``p``
+      (:func:`~jevtools.decode.bind_value`, ``prov.user``, channel ``user``). The option's value is the card's, which
+      the trace does not hold: the binding's value is taken, and the ``values`` check holds it to the stored option
+      its label names. Its ``p``, channel and every value computed from it are re-derived."""
+    from jevtools.decode import bind_value, with_cancel, with_decision, with_tool
+
+    choice, p = reading
+    if choice is None or p < 0.5:
         return decoded
-    return with_cancel(decoded, p)
+    if choice == CANCEL:
+        return with_cancel(decoded, p)
+    kind, _, rest = choice.partition(":")
+    if kind == "tool" and rest:
+        return with_tool(decoded, rest, p)
+    if kind not in ("pick", "alt"):
+        return decoded
+    slot = rest.rpartition(":")[0]
+    td = decoded.decision
+    binding = trace.bindings.get(slot)
+    if td is None or slot not in td.slots or binding is None or binding.get("value") is None:
+        return decoded
+    picked = bind_value(td, slot, binding["value"], rc, p=p, label=binding.get("label"), prov={"user": True})
+    return with_decision(decoded, picked)
 
 
 def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:
@@ -612,8 +842,10 @@ def _compare_decoded(
     trace: Trace, decoded: Any, *, with_rows: bool, proposed: Mapping[str, tuple[Any, float, bool]] | None = None
 ) -> list[str]:
     """Differences between the stored and the re-decoded tool and bindings. Without a context (``with_rows``
-    false) registry attributes are unknown, so late-bound values (placeholders, derivations) are not compared. A
-    proposed binding (:func:`_proposed`) is compared with the call's argument and its ``verify`` answers instead."""
+    false) registry attributes are unknown, so late-bound values (placeholders, derivations) are not compared, and
+    the round's pools are unknown, so neither are failed answers to questions a 422 isolation trimmed
+    (:func:`_trimmed`). A proposed binding (:func:`_proposed`) is compared with the call's argument and its
+    ``verify`` answers instead."""
     problems: list[str] = []
     if trace.tool is not None:
         chosen = decoded.chosen
@@ -625,7 +857,7 @@ def _compare_decoded(
     if td is None:
         return problems
     for name, binding in trace.bindings.items():
-        if binding.get("late") and not with_rows:
+        if not with_rows and (binding.get("late") or _trimmed(trace, td.tool, name, binding)):
             continue
         if proposed and name in proposed:
             value, p, other = proposed[name]
@@ -795,6 +1027,9 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
 
 def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None = None) -> Check:
     policy = policy or Policy()
+    if _opened(trace):
+        return Check(name="policy", ok=True, detail="an open click (Change…, Something else): the clarify is the "
+                                                    "user's, not the policy's")  # fmt: skip
     if trace.policy_input is None:
         return Check(name="policy", ok=None, detail="no policy input recorded")
     if policy.version != trace.policy.get("version"):

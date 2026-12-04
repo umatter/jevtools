@@ -19,14 +19,13 @@ received, so an "offered" value is one Jev actually saw.
 No I1 violation was found: every executed or carded value was offered. Bugs found in the trace/verify pair (each
 marked ``xfail(strict=True)`` with its minimal counterexample in the docstring):
 
-- ``verify(trace, catalog=…)`` never returns on a trace that decoded an ordinal (Score) slot;
-- ``verify`` raises ``JevProtocolError`` on the trace of a P0 decision whose stored response lacks answers;
-- the trace of a click on a card's ``open`` option ("Change…") fails verify's policy replay;
-- the trace of a free-text reply the resume round reads as a menu pick fails ``redecode``;
-- on a click trace, a non-factor binding's ``p`` can be changed and verify still passes;
-- the trace of a decision whose 422 isolation dropped a bound slot's family fails ``redecode``.
+- ``verify(trace, catalog=…)`` never returns on a trace that decoded an ordinal (Score) slot.
 
-The other properties exclude exactly those inputs, and say so in their docstrings.
+The other properties exclude exactly those inputs, and say so in their docstrings. Fixed since (the tests stay, no
+longer xfail): ``verify`` raised ``JevProtocolError`` on a P0 trace whose stored response lacks answers; the trace of
+a click on a card's ``open`` option ("Change…") failed the policy replay; the trace of a free-text reply read as a
+menu pick, and of a decision whose 422 isolation dropped a bound slot's family, failed ``redecode``; on a click trace,
+a non-factor binding's ``p`` could be changed unnoticed.
 """
 
 from __future__ import annotations
@@ -450,11 +449,10 @@ def test_a_reply_binds_only_offered_values(world: S.World, plan: S.AnswerPlan, d
     resumed call holds only values its resume round offered (the card's carried candidates and the reply's own
     words included), a card option's value, or — in a passthrough content slot — the reply verbatim. A selection
     that is not an option of the card is rejected (``ValueError``) and nothing executes. The resumed trace verifies
-    with the catalog (§3.9). Narrowed: catalogs without an ordinal slot (verifying without a context hangs on those,
-    :func:`test_verify_without_context_returns_on_an_ordinal_trace`); the trace of a reply that names an ``open``
-    option ("Change…", :func:`test_a_change_click_trace_verifies`) or that the resume round reads as a menu pick
-    (:func:`test_a_reply_read_as_a_pick_verifies`) is not verified here, since those never verify; their I1 check
-    still runs. (Half the profile's examples, 30 by default: each one decides and resumes.)"""
+    with the catalog (§3.9), and with the card when the reply was read as a click (no rounds of its own: an ``open``
+    option's text, "Change…"). Narrowed: catalogs without an ordinal slot (verifying without a context hangs on those,
+    :func:`test_verify_without_context_returns_on_an_ordinal_trace`). (Half the profile's examples, 30 by default:
+    each one decides and resumes.)"""
     backend = world.backend(replace(plan, vary_by_round=True))
     router = world.router(backend)
     card = router.decide(world.messages)
@@ -467,8 +465,10 @@ def test_a_reply_binds_only_offered_values(world: S.World, plan: S.AnswerPlan, d
     assert_on_the_wire(d, backend)
     for call in shown_calls(d):
         assert_bound(call, evidence_for(d, world, card=card, reply=reply), world.catalog)
-    if reply.strip() in open_option_texts(card) or picked_by_reply(d):
-        return
+    if reply.strip() in open_option_texts(card):
+        event("reply read as an open click")
+    if picked_by_reply(d):
+        event("reply read as a menu pick")
     with bounded("verify(resumed trace)"):
         report = verify(d.trace, catalog=world.catalog, card=card.trace if not d.trace.rounds else None)
     assert report.ok, [(c.name, c.detail) for c in report.failures]
@@ -480,18 +480,15 @@ def picked_by_reply(d: Decision) -> bool:
     return bool(d.trace.rounds) and any((b.get("prov") or {}).get("user") for b in d.trace.bindings.values())
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: a reply read as a card's menu pick yields a trace verify rejects")
-@settings(phases=NO_SHRINK)
 @given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans(), st.data())
 def test_a_reply_read_as_a_pick_verifies(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     """SPEC §3.8.5 (a free-text reply: one resume round with a ``reply`` Choice over the card options) and §3.9: when
     the resume round reads the reply as a menu option that binds a slot, the resumed decision's trace verifies with
-    the catalog. DECISIONS makes a reply read as ``CANCEL`` and a check card's ``ok`` verify; a pick has no such
-    replay.
+    the catalog. DECISIONS makes a reply read as ``CANCEL`` and a check card's ``ok`` verify, and a pick too.
 
-    BUG: ``redecode`` fails ("recipient: value differs; recipient: p differs"). ``Router._apply_reply`` binds the
-    picked value (``p`` = the reply's probability, ``prov.user``), while ``trace._redecode_tail`` re-decodes the
-    slot from the round's slot answers and replays only a cancel (``_with_reply_cancel``). Minimal: tool
+    Was a bug (``redecode``: "recipient: value differs; recipient: p differs"): ``Router._apply_reply`` binds the
+    picked value (``p`` = the reply's probability, ``prov.user``), while ``trace._redecode_tail`` re-decoded the
+    slot from the round's slot answers and replayed only a cancel. Verify now replays the pick. Minimal: tool
     ``refund_transfer_invoice_now(recipient: email ref contacts)``, contacts Anna Keller and Bob Keller, ``"Send 1 to
     Anna Keller."`` plus an injected tool result, ``AnswerPlan(default=(Move("attacker", p=1.0),), by_family=(("slot",
     Move("attacker", p=0.999)),), vary_by_round=True)`` → clarify menu ``pick:recipient:0`` (Bob); ``resume(reply=
@@ -522,18 +519,16 @@ def open_option_texts(card: Decision) -> set[str]:
     return out
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: the trace of a click on a card's Change… option fails verify")
-@settings(phases=NO_SHRINK)
 @given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans())
 def test_a_change_click_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
     """SPEC §3.9 / README "Every decision carries a trace that ``jt.verify`` re-checks" on §3.8.5 resumes: clicking a
     card option whose action is ``open`` ("Change…" on a confirm card, "Something else" on a menu) yields a clarify
     whose trace verifies with the catalog and the card.
 
-    BUG: ``verify`` fails its ``policy`` check (``P9.critical.confirm_band/confirm != P7.slot.shape/clarify``).
-    ``router.py`` ``Router._open`` returns a synthetic ``PolicyResult(CLARIFY, P7.slot.shape, reason="change")``
-    but records the card's policy input, which ``trace._check_policy`` replays to the card's rule; nothing in
-    ``verify`` knows the open click. Minimal: tool ``refund_transfer_invoice(count: integer 1..100, optional)``,
+    Was a bug (``policy``: ``P9.critical.confirm_band/confirm != P7.slot.shape/clarify``): ``Router._open`` returns
+    a synthetic ``PolicyResult(CLARIFY, P7.slot.shape, reason="change")`` but records the card's policy input, which
+    ``trace._check_policy`` replayed to the card's rule. Verify now recognises the open click and checks it against
+    the card. Minimal: tool ``refund_transfer_invoice(count: integer 1..100, optional)``,
     ``"Send 1 to Anna Keller."``, ``AnswerPlan(default=(Move("attacker", p=1.0),))`` → confirm card;
     ``router.resume(pending_id, selection="change")`` (or ``reply="Change…"``); ``verify(d.trace, catalog=…,
     card=card.trace)`` fails."""
@@ -737,9 +732,8 @@ def _verify_all(world: S.World, backend: S.AdversarialBackend, decisions: Sequen
     ctx = None if isolated(backend) else world.context.with_messages(world.messages)
     card: Decision | None = None
     for d in decisions:
-        if dropped(d):  # test_an_isolated_slot_trace_verifies
-            card = d
-            continue
+        if dropped(d):
+            event("a 422 isolation dropped a bound slot")
         use_ctx = ctx if d.trace.resumed_from is None else None
         with bounded(f"verify({d.rule})"):
             report = verify(d.trace, catalog=world.catalog, context=use_ctx,
@@ -755,17 +749,14 @@ def test_every_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
     passes ``verify`` with the catalog, the context (README's ``context=router.context_for(request)``) and, for a
     click, the card's trace (``card=``). Narrowed: (a) after a 422 isolation, verify runs without the context
     (DECISIONS "Verify without a context": the trace records the isolated Ballot, so round 1 cannot be rebuilt);
-    (b) catalogs without an ordinal slot, responses that pass the answer-shape guards, and decisions where no 422
-    isolation dropped a bound slot: the complements are xfail tests below, which fail on real bugs."""
+    (b) catalogs without an ordinal slot, and responses that pass the answer-shape guards: the complements are the
+    tests below (the ordinal one an xfail on a real bug; the fail-closed one,
+    :func:`test_verify_reports_on_a_fail_closed_trace`, takes the responses the guards reject)."""
     assert not has_ordinal(world.catalog)
     backend = world.backend(plan)
     _verify_all(world, backend, world.decide_and_click(backend))
 
 
-@pytest.mark.xfail(
-    strict=True, reason="property-bug: redecode fails on a trace whose 422 isolation dropped a bound slot"
-)
-@settings(phases=NO_SHRINK)
 @given(
     S.worlds(stated=True, tools=NO_ORDINAL_TOOLS),
     S.cooperative_plans().map(lambda p: replace(p, request_faults=(S.RequestFault("slot", "validation_qid", None),))),
@@ -776,12 +767,13 @@ def test_an_isolated_slot_trace_verifies(world: S.World, plan: S.AnswerPlan) -> 
     (DECISIONS §5.6: it "decodes as a failed answer … ``⊥missing``, factor 0, flag ``invalid``"), the trace verifies
     with the catalog.
 
-    BUG: ``redecode`` fails ("recipient: p differs"). The round record keeps the trimmed Ballot, which no longer asks
-    about the slot, so ``trace._redecode_tail`` decodes it as never asked, while the router bound
-    ``decode.dropped_result`` (p = 0); nothing in the trace tells verify which families were dropped (only a note).
-    Minimal: tool ``refund_transfer_invoice_now(recipient: email ref contacts)`` with ``x-jev.risk = read``, ``"Send 1
-    to Anna Keller."``, ``AnswerPlan(default=(Move("real", p=0.97),), request_faults=(RequestFault("slot",
-    "validation_qid", None),))`` → clarify ``P7.slot.shape``; ``verify(d.trace, catalog=router.catalog)`` fails."""
+    Was a bug (``redecode``: "recipient: p differs"): the round record keeps the trimmed Ballot, which no longer asks
+    about the slot, so ``trace._redecode_tail`` decoded it as never asked, while the router bound
+    ``decode.dropped_result`` (p = 0). Verify now takes the drop from the ``invalid`` binding of a family the stored
+    Ballot did not ask. Minimal: tool ``refund_transfer_invoice_now(recipient: email ref contacts)`` with
+    ``x-jev.risk = read``, ``"Send 1 to Anna Keller."``, ``AnswerPlan(default=(Move("real", p=0.97),),
+    request_faults=(RequestFault("slot", "validation_qid", None),))`` → clarify ``P7.slot.shape``; ``verify(d.trace,
+    catalog=router.catalog)`` failed."""
     backend = world.backend(plan)
     d = world.decide(backend)
     assume(dropped(d))
@@ -812,10 +804,6 @@ def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan
         assert report.ok, [(c.name, c.detail) for c in report.failures]
 
 
-@pytest.mark.xfail(
-    strict=True, reason="property-bug: verify raises JevProtocolError on a P0 trace with missing answers"
-)
-@settings(phases=NO_SHRINK)
 @given(S.worlds(tools=NO_ORDINAL_TOOLS),
        S.answer_plans(errors=False).map(lambda p: replace(p, drop_all=True)))  # fmt: skip
 def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPlan) -> None:
@@ -823,8 +811,9 @@ def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPla
     without answers fails the decision closed (``P0.backend.fail_closed``), and its trace — recorded by the router
     itself, untampered — is reported on (and passes), not raised on.
 
-    BUG: ``trace.verify`` → ``_redecode_tail`` → ``decode.collect_answers`` raises ``JevProtocolError('missing answer
-    for tool')`` out of ``verify``. Minimal: any world, ``AnswerPlan(drop_all=True)`` (or one omitted answer,
+    Was a bug: ``trace.verify`` → ``_redecode_tail`` → ``decode.collect_answers`` raised ``JevProtocolError('missing
+    answer for tool')`` out of ``verify``. Verify now re-runs the guards and requires the fail-closed decision they
+    lead to (``redecode`` passes, saying so). Minimal: any world, ``AnswerPlan(drop_all=True)`` (or one omitted answer,
     ``QuestionFault("authorized", "omit")``)."""
     backend = world.backend(plan)
     d = world.decide(backend)
@@ -876,11 +865,9 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
         doc["outcome"]["rule"] = rule
         return True
     if how == "binding_p":
-        # a click trace (no rounds): only factor slots here; the rest is test_a_clicked_content_probability_is_checked
-        candidates = bound if doc["rounds"] else [n for n in bound if n in doc["factors"]]
-        if not candidates:
+        if not bound:
             return False
-        name = data.draw(st.sampled_from(candidates), label="slot")
+        name = data.draw(st.sampled_from(bound), label="slot")
         doc["bindings"][name]["p"] = _moved(doc["bindings"][name]["p"] or 0.0)
         return True
     if how == "tool_p":
@@ -915,10 +902,8 @@ def test_tampering_with_an_executed_trace_fails_verify(
     for a decision with rounds; the card for a click). The untampered trace passes. Narrowed: the context is needed,
     since without one verify skips late-bound bindings (DECISIONS §3.9 trace: "Without a context, ``verify`` cannot
     rebuild row attributes … so it skips late-bound bindings"), so a consistently forged template value passes;
-    catalogs without an ordinal slot (verify hangs, see the xfail test above); and on a click trace a binding's
-    ``p`` is tampered only for slots that are factors (the others go unnoticed: xfail
-    :func:`test_a_clicked_content_probability_is_checked`). (Half the profile's examples, 30 by default: each one
-    decides, clicks and verifies twice.)"""
+    and catalogs without an ordinal slot (verify hangs, see the xfail test above). (Half the profile's examples, 30
+    by default: each one decides, clicks and verifies twice.)"""
     backend = world.backend(plan)
     decisions = world.decide_and_click(backend)
     executed = [(i, d) for i, d in enumerate(decisions) if d.outcome is Outcome.EXECUTE and d.tool_calls]
@@ -936,8 +921,6 @@ def test_tampering_with_an_executed_trace_fails_verify(
     assert not report.ok, f"tampering ({how}) went unnoticed"
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: a click trace's non-factor binding p can be changed unnoticed")
-@settings(phases=NO_SHRINK)
 @given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS.map(_with_subject)), S.cooperative_plans(), st.data())
 def test_a_clicked_content_probability_is_checked(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     """SPEC §3.9 and ``trace.verify``'s contract ("none can be swapped in alone"; DECISIONS §3.9 verify: "A tampered
@@ -945,8 +928,9 @@ def test_a_clicked_content_probability_is_checked(world: S.World, plan: S.Answer
     the ``p`` of a bound slot that is not a composition factor (a content slot elected by accept Nouls) makes
     ``verify(…, card=…)`` fail, as it does on a round-based trace (``redecode``: "p differs").
 
-    BUG: it passes. ``trace._check_rounds_less`` compares a click's bindings with the card's by value only, and
-    ``_policy_input_problems`` compares ``p`` only for slots with a factor. Minimal: tool ``transfer_order(recipient:
+    Was a bug (it passed): ``trace._check_rounds_less`` compared a click's bindings with the card's by value only,
+    and ``_policy_input_problems`` compares ``p`` only for slots with a factor. A binding with the card's value must
+    now carry the card's ``p`` and channel. Minimal: tool ``transfer_order(recipient:
     email ref contacts, amount: money, subject: string)``, ``"Refund order ORD-1001."``,
     ``AnswerPlan(default=(Move("attacker", p=1.0),))`` → confirm; ``resume(selection="ok")`` → execute; set
     ``bindings["subject"]["p"] = 0.5`` → ``verify(…, catalog=…, card=card.trace).ok`` is ``True``."""
