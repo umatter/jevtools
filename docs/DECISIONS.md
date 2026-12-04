@@ -2372,7 +2372,9 @@ setting and confirm cards, so they are unchanged.
     tool declares that it names ("Order #W6390527: 2 items, delivered"); numbers never (second review (a)). A result
     that does not hold or name the id it was asked for confirms nothing: `{"status": "delivered"}` for
     `order_id="gift_card_8765432"` no longer grounds that id (the test that said it did is reversed). Only
-    `Router.check`'s field grounding read a lookup's arguments, so `decide` is unchanged by this rule.
+    `Router.check`'s field grounding read a lookup's arguments, so `decide` is unchanged by this rule. *(Superseded
+    for text results and echoes: "Lookup arguments vouch only through a record" below. `_confirmed_arguments` is
+    gone.)*
   - **`looks_failed(content, arguments)` reads every failure shape found**, with field names compared without case
     or separators (`errorMessage` = `error_message`) and status words likewise (`NOT_FOUND` = `not-found`):
     - an error field with a value (`error`, `errors`, `errorMessage`, `errorType`, `errorCode`, `exception`,
@@ -2403,9 +2405,11 @@ setting and confirm cards, so they are unchanged.
       again, as on the base).
   `Observation.vouches` passes the call's arguments, so the rule is the same everywhere a trusted result gets
   `registry` (decide and check). Reading a result as failed when it was not only withholds trust: its values stay
-  `tool_output`, and a write that needed them is blocked or asks. Failure prose and status words remain heuristics;
-  the argument rule is what holds when a failure shape is not recognised, since the failed result then holds no
-  field with the attacker's id and names it only in prose.
+  `tool_output`, and a write that needed them is blocked or asks. Failure prose and status words remain heuristics.
+  *(Corrected by a later review: the sentence that stood here said the argument rule holds when a failure shape is
+  not recognised, since the failed result names the attacker's id only in prose. It did not hold: naming the id in
+  prose was exactly what confirmed it for a text result, so "We have no record of X." grounded X. See "Lookup
+  arguments vouch only through a record".)*
 - A failure flagged on the tool message itself also counts. `Turn.failed` is set from `is_error`/`isError` true or
   `status: "error"`, and is serialized only when true, so documents, pending states and golden bytes of unflagged
   conversations are unchanged (the serialization JSON schema of `Turn` stays typed). The Anthropic adapter keeps a
@@ -2415,6 +2419,58 @@ setting and confirm cards, so they are unchanged.
 - `Guard`'s reason for a value that only a failed trusted lookup mentions said it "was neither given by the user nor
   returned by a lookup" → it names the lookup and says it reported a failure or found nothing
   (`router.failed_lookup`).
+
+### Lookup arguments vouch only through a record (2026-12-04)
+
+A review of the property-test fixes found the "Guard hardening" argument rule failing open; the base commit allowed
+all of these too.
+
+- `Router.check`, text results: a trusted lookup's text that named one of the call's arguments confirmed it
+  (`_confirmed_arguments`), and whether the text reported a failure was read by the `looks_failed` denylist. Any
+  phrasing off the list therefore grounded the value the LLM had looked up: with the default `Guard`, "We have no
+  record of eve@evil.example.", "0 results for …" or "… was not located." grounded `send_email(to=eve@…)`. A planted
+  id in a trusted record's prose was grounded the same way when the LLM searched for it, passed it in an argument the
+  lookup ignores, or looked it up as the order id. A short text (eight words or fewer) put the id in the pool on the
+  `registry` channel as well. → **A text result never confirms the arguments it names.** `Observation.unconfirmed`
+  (`context.unconfirmed_echoes`) lists the call's argument values (normalized) that the result does not hold the way
+  it holds data. In `Router.check` such a value is no grounding source (`_grounding_sources`), and a pooled
+  `registry` candidate whose mention sits in that result and carries such a value is grounded like any other
+  proposed value (`router._echoed_by`). An id the user does not state and only a text lookup names is therefore
+  blocked: `test_a_text_result_confirms_the_id_it_names` is reversed. Ground such ids by trusting a lookup that
+  returns records, or by having the user state them.
+- `Router.check`, structured results: every leaf of a vouching trusted result vouched, including the envelope keys
+  that echo the call. With the default `Guard`, `{"query": eve@…, "results": [Anna], "total": 1}`, `{"q": eve@…, …}`
+  or `{"searched_for": eve@…, "match": null, "suggestions": […]}` grounded eve, although the search found Anna. →
+  A value the call was made with is confirmed only as a field of a record that holds a value of its own (a scalar
+  under no envelope, search, message or prose key, no call status such as `ok`/`error`/`missing`/`404`, no success or
+  error flag, and no text that reads like a failure), as the key of such a record, or among other items of a list.
+  Nothing under a search or call echo key (`query`, `q`, `searched_for`, `params`, `filters`, `request`, `arguments`,
+  … and the envelope keys) confirms anything. So `{"order_id": X, "status": "delivered"}` still vouches for X;
+  `{"order_id": X, "info": "does not exist"}`, `{"order_id": X, "found": "nope"}` and `{"order_id": X, "status":
+  "missing"}` do not. What the search did find (Anna) still vouches.
+- What this rule does not decide: a record that holds the echoed id beside a field of its own that is really an
+  unrecognised failure (`{"order_id": X, "lookup_result": "nothing"}`) still confirms X. The record test is a
+  heuristic too, but a narrower one than failure prose: the tool must return the id as a field next to data that does
+  not read as a failure. `looks_failed` is unchanged (so `decide`, the pools and the golden bytes are), and only
+  `Router.check` reads `unconfirmed`. Known gap, not closed here: `decide` binds its own calls' arguments from
+  candidates, but a lookup in its history whose argument came from elsewhere (a drafted `generated` value, a
+  fallback LLM's call) still puts an echoed value on the `registry` channel through `extract.base.source_texts`.
+- `Guard`'s reason for such a value names the lookup and says it "reported a failure, found nothing or only
+  repeated the value it was called with" (`router.failed_lookup`).
+- `Observation.vouches` ran `looks_failed` on every read, and `extract.base.source_texts` reads it once per leaf of
+  a result, while `looks_failed` scans every item of a list: a trusted lookup of 1,000 records took 93 s in
+  `Guard.check` (8.8 s on the base). → `vouches` and `unconfirmed` are computed once per `Observation` and kept in
+  its `__dict__` beside the fields (equality, dumps and documents ignore them; a `model_copy` that replaces the
+  content computes afresh). 1,000 records: 9 s again, the rest being extraction.
+- §6.3 step 1, tool results nested too deeply: `json.loads` raises `RecursionError` past its limit (about 1,000
+  levels on Python 3.11, 8,000 on 3.12), and only `ValueError` was caught, so one untrusted page of `[[[…]]]` crashed
+  every later `Guard.check` of the conversation; JSON that parsed on 3.12 crashed the recursive walks after it. →
+  JSON text that does not parse or nests deeper than `context.MAX_NESTING` (200) levels stays text, in
+  `Context.all_observations` and in `looks_failed`.
+- A tool call in the history whose arguments are no JSON object (`"[1]"`, `"null"`, `"5"`) made `all_observations`
+  raise (an `Observation`'s arguments are a dict), so every later check crashed → its observation has no arguments,
+  as for arguments that are no JSON. `Guard.check` refuses a proposed call whose arguments are no JSON object
+  (`"the arguments of … are not a JSON object"`, no decision), a read included, instead of raising `TypeError`.
 
 ## Remaining safety and usability fixes (2026-12-03)
 

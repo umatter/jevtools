@@ -468,7 +468,9 @@ class Router:
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
         ungrounded: list[str] = []
         unstated: list[str] = []
-        sources = _grounding_sources(s.ctx, self.catalog)
+        observations = s.ctx.all_observations()
+        by_step = {o.step: o for o in observations}
+        sources = _grounding_sources(s.ctx, observations)
         for slot in tool.slots:
             if slot.name not in proposed.arguments:
                 if slot.required and resolve_default(tool, slot, s.ctx) is None:
@@ -479,7 +481,10 @@ class Router:
             admitted = {value_key(c.value): c for c in (pool.candidates if pool else [])}
             # a list is grounded element by element (its pool holds the items); anything else as a whole
             parts = fitted if slot.kind == "list" and isinstance(fitted, list) else [fitted]
-            matched = [admitted.get(value_key(v)) or _composed(v, sources, slot.name) for v in parts]
+            # a pooled value whose only support is a lookup repeating its own argument is grounded like any other
+            pooled = [admitted.get(value_key(v)) for v in parts]
+            pooled = [None if c is not None and _echoed_by(c, by_step) else c for c in pooled]
+            matched = [c or _composed(v, sources, slot.name) for c, v in zip(pooled, parts, strict=True)]
             # a number the extractor read inside a code, a time or an ordinal (4WQ150, 9:30, 2nd) was not stated
             matched = [_composed(m.value, sources, slot.name) if m is not None and _misread(m, sources) else m
                        for m in matched]  # fmt: skip
@@ -1869,16 +1874,16 @@ def _counted(number: str, field_name: str, sources: _Sources) -> bool:
                for n, word in sources.counted)  # fmt: skip
 
 
-def _grounding_sources(ctx: Context, catalog: Catalog | None = None) -> _Sources:
+def _grounding_sources(ctx: Context, observations: Sequence[Observation] | None = None) -> _Sources:
     """What a composed value's fields may come from: the user's turns (as normalized text, as the numbers they state
     and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results
     (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number counts only
     when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results. A result
     that reports a failure or found nothing (``Observation.vouches``) vouches for nothing.
 
-    A lookup's arguments are the proposer's own choice, so they vouch only for what the lookup confirmed
-    (:func:`_confirmed_arguments`): a structured result vouches through its fields, and a text result for the
-    strings of the arguments the tool declares (``catalog``) that it names."""
+    A lookup's arguments are the proposer's own choice, and a result that repeats one vouches for it only by holding
+    it as a record's field (``Observation.unconfirmed``): never by naming it in text, echoing it under ``query`` or
+    in a record of nothing else. ``observations`` are ``ctx.all_observations()`` when the caller has them."""
     turns = [t.text for t in ctx.user_turns if t.text]
     user = " " + " ".join(_norm(text) for text in turns) + " "
     locale = get_locale(ctx.locale)
@@ -1890,51 +1895,51 @@ def _grounding_sources(ctx: Context, catalog: Catalog | None = None) -> _Sources
     trusted = set(ctx.trusted_tools)
     values: set[str] = set()
     numbers: set[str] = set()
-    for o in ctx.all_observations():
+    for o in ctx.all_observations() if observations is None else observations:
         if o.tool not in trusted or not o.vouches:
             continue
         part = jsonable(o.content)
-        vouched = [v for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))]
+        echoed = o.unconfirmed
+        vouched = [v for key, v in _leaves(part)
+                   if v is not None and trusted_leaf(key, str(v)) and _norm(v) not in echoed]  # fmt: skip
+        keys = [k for k in _keys(part) if _norm(k) not in echoed]
         values |= {_norm(v) for v in vouched}
-        values |= {_norm(k) for k in _keys(part)}
+        values |= {_norm(k) for k in keys}
         # a profile keyed by item ids vouches for them as numbers too
-        numbers |= {n for n in map(_text_number, [*vouched, *_keys(part)]) if n is not None}
-        values |= _confirmed_arguments(o, catalog)
+        numbers |= {n for n in map(_text_number, [*vouched, *keys]) if n is not None}
     return _Sources(user=user, trusted=frozenset(values), user_numbers=frozenset(said),
                     trusted_numbers=frozenset(numbers), counted=frozenset(counted))  # fmt: skip
 
 
-def _confirmed_arguments(observation: Observation, catalog: Catalog | None) -> set[str]:
-    """The strings of a vouching lookup's arguments that its text result names (normalized), never numbers: a text
-    result has no fields to vouch through, and naming the id it was asked for is how it confirms it ("Order #W1: 2
-    items, delivered"). Only arguments the tool declares count when the catalog knows the tool (a read passes the
-    guard unchecked, undeclared arguments included). A structured result vouches through its own fields only: an
-    argument it does not hold as a field (``fields="gift_card_X"`` beside the order it found) was never
-    confirmed."""
-    text = result_text(observation.content)
-    if text is None:
-        return set()
-    arguments: Any = observation.arguments
-    if catalog is not None and observation.tool in catalog:
-        arguments, _ = undeclared_arguments(catalog.get(observation.tool), observation.arguments)
-    said = f" {_norm(text)} "
-    found: set[str] = set()
-    for key, leaf in _leaves(jsonable(arguments)):
-        if leaf is None or isinstance(leaf, bool) or _number_key(leaf) is not None:
-            continue
-        name = _norm(leaf)
-        if name and trusted_leaf(key, str(leaf)) and f" {name} " in said:
-            found.add(name)
-    return found
+def _echoed_by(candidate: Candidate, by_step: Mapping[int, Observation]) -> bool:
+    """Whether a pooled candidate's only support is a lookup repeating the value it was called with
+    (``Observation.unconfirmed``): its mention sits in that lookup's result and a string or id of it is one the
+    result does not confirm ("We have no record of eve@evil.example." puts that address in the pool on the
+    ``registry`` channel)."""
+    if candidate.effective_channel is not Channel.REGISTRY:
+        return False
+    mention = candidate.prov.get("mention")
+    ref = mention.get("source_ref") or mention.get("ref") if isinstance(mention, Mapping) else None
+    match = re.match(r"obs:(\d+)(?::|$)", ref) if isinstance(ref, str) else None
+    observation = by_step.get(int(match.group(1))) if match else None
+    if observation is None:
+        return False
+    echoed = observation.unconfirmed
+    return any(_norm(leaf) in echoed for _, leaf in _leaves(candidate.value) if leaf is not None)
 
 
 def failed_lookup(ctx: Context, value: Any) -> str | None:
     """The trusted tool whose result reported a failure or found nothing (``Observation.vouches`` false) although its
-    result or its arguments mention ``value``: why a value the LLM took from that lookup is not grounded."""
+    result or its arguments mention ``value``, or whose result only repeated ``value`` from the call's arguments
+    (``Observation.unconfirmed``): why a value the LLM took from that lookup is not grounded."""
     trusted = set(ctx.trusted_tools)
     texts = {_norm(leaf) for _, leaf in _leaves(value) if leaf is not None and not isinstance(leaf, bool)} - {""}
     for o in ctx.all_observations():
-        if o.tool not in trusted or o.vouches:
+        if o.tool not in trusted:
+            continue
+        if o.vouches:
+            if texts & o.unconfirmed:
+                return o.tool
             continue
         text = result_text(o.content)
         parts = [jsonable(o.arguments), jsonable(o.content) if text is None else text]

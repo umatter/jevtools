@@ -121,21 +121,24 @@ def _get(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
 
-def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any]]:
+def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any] | None]:
     """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict or a
-    ``{"name", "arguments"}`` mapping."""
+    ``{"name", "arguments"}`` mapping. ``arguments`` is ``None`` when they are no JSON object (``"[1]"``, ``"5"``):
+    :meth:`Guard.check` refuses such a call."""
     function = _get(tool_call, "function")
     if function is not None:
         name, raw = _get(function, "name"), _get(function, "arguments")
     else:
         raw = _get(tool_call, "arguments")
         name, raw = _get(tool_call, "name"), raw if raw is not None else _get(tool_call, "args")
-    if isinstance(raw, str):
+    if raw is None:
+        raw = {}  # a call without arguments
+    elif isinstance(raw, str):
         try:
             raw = json.loads(raw) if raw.strip() else {}
-        except ValueError:
+        except (ValueError, RecursionError):
             raw = {}
-    return _get(tool_call, "id"), str(name), dict(raw or {})
+    return _get(tool_call, "id"), str(name), dict(raw) if isinstance(raw, Mapping) else None
 
 
 class Guard:
@@ -143,8 +146,9 @@ class Guard:
 
     - ``tools``: the agent's tools (OpenAI function tools, MCP tools, LangChain tools: anything a
       :class:`~jevtools.router.Router` accepts).
-    - ``trusted_tools``: tools whose results are the app's own records, so values they return (and the arguments of a
-      lookup that found something) may be used in writes. Default: none. Name only lookups whose output nobody outside
+    - ``trusted_tools``: tools whose results are the app's own records, so values they return as record fields (an
+      argument of the lookup only when a record it returns holds it, never when a text result or a search envelope
+      just repeats it) may be used in writes. Default: none. Name only lookups whose output nobody outside
       the app writes: not web search, fetch, email or ticket readers, and not write tools (a write's result echoes
       the arguments the LLM wrote). Unknown names are an error.
     - ``confirm``: ``"hold"`` (default) keeps grounded critical-tier calls (and writes with numbers only the LLM
@@ -180,7 +184,11 @@ class Guard:
     def check(self, messages: Sequence[Mapping[str, Any]], tool_call: Any) -> Verdict:
         """The verdict on one proposed call, given the conversation so far (OpenAI-format messages, tool results
         included)."""
-        call_id, name, arguments = _parts(tool_call)
+        call_id, name, parsed = _parts(tool_call)
+        if parsed is None:  # nothing to check, and no tool takes it: refused, never run (a read included)
+            return Verdict(name=name, arguments={}, allowed=False, tool_call_id=call_id,
+                           reason=f"the arguments of {name} are not a JSON object")  # fmt: skip
+        arguments = parsed
         if name in self.reads:
             return Verdict(name=name, arguments=arguments, allowed=True, tool_call_id=call_id)
         if name not in self.router.catalog:
@@ -209,7 +217,8 @@ class Guard:
                               f"'{slot}' only as the user gave it")  # fmt: skip
                 elif slot in arguments and (lookup := failed_lookup(ctx, arguments[slot])) is not None:
                     reason = (f"the value {value} for '{slot}' was not given by the user, and the {lookup} lookup "
-                              f"that mentions it reported a failure or found nothing")  # fmt: skip
+                              f"that mentions it reported a failure, found nothing or only repeated the value it "
+                              f"was called with")  # fmt: skip
                 else:
                     reason = f"the value {value} for '{slot}' was neither given by the user nor returned by a lookup"
             elif decision.outcome is Outcome.CONFIRM:
