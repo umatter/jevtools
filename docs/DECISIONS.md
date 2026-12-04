@@ -2890,6 +2890,113 @@ setting and confirm cards, so they are unchanged.
   object. → a composite slot whose pool lacks its leaf pools decodes each leaf from an empty pool. A union branch with
   no recorded viability counts as viable, because the stored Ballot asked only about viable branches. A stored Ballot
   decodes on its own, record and union slots included.
+- §3.9 verify on a fail-closed trace: a round whose stored responses fail the answer-shape guards (§8.2: a missing
+  answer, a type mismatch, a probability outside [0, 1]) made `jt.verify` raise `JevProtocolError` (re-decoding
+  re-ran `collect_answers`), although the router had failed that round closed (P0, I5) → verify re-runs the guards
+  and reports. `redecode` passes (detail "round N fails the answer-shape guards (…): the decision failed closed, as
+  recorded") only when the trace is the decision those responses lead to: the failing round is the last one, the
+  policy input is a failed one (the `policy` check replays its P0), and there is no tool and no bindings when that
+  round opened its state, or else the tool and bindings re-decode from the same-state rounds before it. A check
+  card's confirmed rounds never fail the guards, and a reply round that fails them cannot have confirmed the card. A
+  trace that claims a policy input that did not fail, a decoded tool, or a later round fails `redecode`. Tests:
+  tests/unit/test_trace_verify.py (fail-closed), tests/property/test_bind.py::test_verify_reports_on_a_fail_closed_trace.
+- §3.9 verify, a click on a card's open option (`Change…`, `Something else`): `Router._open` answers it with an open
+  clarify (`P7.slot.shape`, shape `missing`, reason `change`, no Jev call), but records the card's policy input, so
+  the policy replay gave the card's rule and failed every such trace → verify recognises that outcome on a click with
+  no rounds; the policy never gives reason `change`. The `policy` check passes it as the user's choice, not a policy
+  outcome (SKIP when the given policy's version is not the trace's, as for any trace). `redecode` is SKIP without
+  `card=`. With `card=` it requires the card's pending id, the card's tool (chosen, p, call_map), bindings identical
+  to the card's (value, p, channel, bottom), the card's policy (version and hash), policy input, composition,
+  factors and gates (`Router._open` decides nothing), an opened slot the card offered an open option for (a confirm
+  card's `Change…`: the weakest slot of its policy input; a menu's `Something else`: its bottleneck), and a card
+  trace that verifies. Tests: tests/unit/test_trace_verify.py (change click, open click keeps the card's policy),
+  tests/property/test_bind.py::test_a_change_click_trace_verifies.
+- §3.8.5/§3.9 a free-text reply read as a card option: `Router._apply_reply` applies the option's action at the reply's
+  p (re-applied after every later round of the session), but verify replayed only a reply's `CANCEL`, so every pick
+  trace failed `redecode` (the R2 free-text example included), and a yes/no answer still does → verify replays the reply
+  reading of the session's first round, only when that round is a resume round (`mode` `resume`) of a resumed trace
+  (`resumed_from`), at p ≥ 0.5. A `reply` question in any other round fails `redecode`: the router asks it nowhere else.
+  `CANCEL` → `with_cancel`, as before. `tool:<name>` → `with_tool`. `ok` → the reply confirmed the card's call (below).
+  `pick:<slot>:<i>` or `alt:<slot>:<i>` → `bind_value` of the slot at the reply's p with `prov.user`, which also
+  recomputes the values built from it. The option's value is the card's and is not in the trace, so the bound value is
+  taken from what the session's stored rounds offered for the slot (its questions' options, the values its re-decode
+  elected among, its §4.2.4 grid), never from the binding: the binding's value and label must name one of them, and when
+  the picked reply option's text (the card's option, as shown to Jev) names offered labels, the binding's must be one of
+  them. A binding rewritten to a value nothing offered, relabelled or unlabelled, fails `redecode`. A late-bound offer
+  (an observation's text, a template) is filled from the context's rows and observations: without a context it cannot
+  be, so, as late-bound values are then not compared, the binding's value stands (its channel is still the replayed
+  `user`). `yes`/`no` → the flag the card asked about bound to true/false: the card's text is the last assistant turn of
+  the resume round's state (`Router._with_reply`), and `prompts.yes_no_menu` renders it from the flag's noun (with no
+  such turn, the tool's only flag). Known limits: a reply answer rewritten, together with its Ballot, to another pick of
+  the same slot is not told apart (a resume round is not rebuilt, so its Ballot is trusted as stored, as everywhere; the
+  hashes are no signatures); a passthrough reply (bound verbatim into an open passthrough content slot) is not replayed.
+  Tests: tests/unit/test_trace_verify.py (reply pick, reply pick binds only a value the round offered, reply question
+  outside a resume round, reply read as yes), tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies,
+  ::test_tampering_with_a_reply_pick_trace_fails_verify.
+- §3.9 verify, `policy_input.confirmed` (which makes the policy execute `P9.<tier>.confirmed`) was never checked: a
+  plain decide trace or a reply-pick trace with `confirmed` set, its outcome and idempotency key made to match,
+  verified without a context → `redecode` requires the confirmation that sets it. On a trace with rounds: a reply
+  read as the card's `ok` (p ≥ 0.5), or the check-card path (`outcome.card_rounds`, whose reply round must read
+  `ok`). On a click: an `ok` on a confirm card with no slot clicked, or a menu or runner-up pick on an external or
+  critical tool (the option showed the complete call), never a yes/no (`flag_band`). Only the claim is checked:
+  whether the confirmed call equals the card's needs the card. Tests:
+  tests/unit/test_trace_verify.py::test_only_a_confirmation_claims_confirmed.
+- §3.9 verify, channels on re-decoding: `redecode` compared a binding's value and p, never its channel, and the
+  `decision` check only ties the binding's channel to the policy input's, so a registry or tool_output value
+  relabelled `user` (binding and policy input together) verified → `redecode` compares the channel of every decoded
+  value with the binding's (proposed bindings excepted: they are the call's arguments). A late-bound value that is
+  not compared (no context, or no rebuilt pools and no computed value) keeps a checkable channel: the replayed
+  `user` of a reply pick, or else, when the binding claims `user`, one the stored question it names offered (its
+  options', its accept/verify candidate's); an observation's text relabelled the user's fails. (A filled template
+  takes the template's channel, not its candidate's, so only the claim `user` is held to the offer.) Golden traces
+  are unchanged.
+  Tests: tests/unit/test_trace_verify.py::test_a_channel_cannot_be_laundered_into_user,
+  ::test_a_late_observation_cannot_be_laundered_into_user,
+  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `launder`),
+  ::test_tampering_with_a_reply_pick_trace_fails_verify.
+- §3.9 verify, a menu pick for a tool that was not speculated (P6, `Router._bind_unspeculated`): the click runs one
+  round with the tool named, whose pool holds the clicked value as a `user` candidate (`prov.source` `click`), and
+  binds that value with p = 1 over the round's answer; verify re-decoded the answer (p .999), so every such trace
+  failed `redecode` (found by the explore profile; base and the first fix alike) → verify replays the binding from
+  that stored candidate, only in the first round of a resumed decision that is not a resume round (a free-text
+  reply's round may carry the candidate from the card's pool and binds nothing of it). Tests:
+  tests/unit/test_trace_verify.py::test_a_grid_pick_for_an_unspeculated_tool_verifies,
+  tests/property/test_bind.py::test_a_reply_binds_only_offered_values.
+- §3.9 verify with a context on a round that was not rebuilt (a resume or a re-plan): its pools, and so the registry
+  rows' attributes, are unknown, so a late-bound value such as the body's `{recipient.first_name}` re-decoded to a
+  bottom and an honest reply-pick trace verified with its context failed (`body: value differs`) → with a context
+  whose pools were not rebuilt, a late-bound binding the re-decode could not compute (a bottom) is not compared, as
+  without a context; one it computes still is. Tests:
+  tests/unit/test_trace_verify.py::test_a_reply_pick_trace_verifies_with_its_context.
+- §5.6/§3.9 verify after a 422 isolation: the round records the trimmed Ballot and only a note names the dropped
+  families, so re-decoding treated a dropped slot as never asked, where the router had bound `decode.dropped_result`
+  (p = 0) → no trace-format change (golden 422-isolation unchanged). A binding with flag `invalid` (set only by
+  `dropped_result`) whose family the stored Ballot did not ask is decoded as dropped. A family that was asked cannot
+  be claimed dropped. A drop claimed for a family never asked only fails the decision closed (factor 0). A dropped
+  leaf family of a composite slot (`shipping.city`) is not a top-level drop: the router decodes the record from its
+  pool, which regenerates the trimmed question, and finds no answer (`no_answer`, p = 0). Verify cannot rebuild that
+  pool without a context, so, as for late-bound values, it does not compare such a binding then. The binding must
+  have p = 0, a factor of 0, and a leaf qid under the slot in the router's "422 isolation: dropped [...]" note. Notes
+  are unhashed free text: the qids are read with a pattern (quoted dotted identifiers, notes up to 64 KiB), never
+  evaluated, so a crafted note cannot make verify raise. With a context the binding is compared. Recording the
+  dropped families in the trace would remove the dependence on the note, but it would change the 422-isolation golden
+  bytes, so it was not done. Tests: tests/unit/test_trace_verify.py (isolation, forged isolation note),
+  tests/property/test_bind.py::test_an_isolated_slot_trace_verifies.
+- §3.9 verify, executes with no rounds (amends the entry above): a click's bindings were compared with the card's by
+  value only, so the p of a non-factor binding could change, any binding could be relabelled `user`, a value the card
+  never offered could be claimed as clicked, and an honest pick whose late body or sibling default was recomputed
+  (`Hi Annabel`, R3's currency) failed → with `card=`, the click keeps the card's tool and slots, and each binding is
+  one of: the card's (value, p, channel and provenance); a slot the card held (`C3.check.unstated`) made the user's
+  by an `ok` on that confirm card, with nothing clicked; the one slot clicked (`prov.user`, channel `user`, p = 1),
+  whose value the card offered as `Router._prompt` built its options from the card's re-decode (a confirm card's
+  runner-up, a menu's top `ambiguous_k` values of its bottleneck or its grid, a yes/no card's true/false); or, after
+  a click, a value recomputed from it (late-bound or a sibling's `default_from`) at the card's channel, not compared
+  (the rows' attributes are not in the trace). When the given context is the card's (same hash), the card is
+  verified and re-decoded with it, so R3's clicks verify. Without a catalog the clicked value is not checked
+  (`redecode` SKIP), nor, without a context, a click on a late-bound offer (an observation's text). Tests:
+  tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel cannot be laundered, click
+  binds only an offered value, every demo click verifies),
+  tests/property/test_bind.py::test_a_clicked_content_probability_is_checked.
 
 ## Proxy hardening and request limits (2026-12-03)
 

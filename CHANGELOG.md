@@ -32,6 +32,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   pass such an argument on; `screen` answers the call with `UNDECLARED_TEXT`.
 - `Router.check` grounds the keys of a free-form object argument like string values, so
   `flags: {"eve@evil.example": true}` is blocked unless the conversation states the key.
+- `jt.verify` compares each re-decoded binding's channel, so a value relabelled the user's (binding and policy input
+  together) fails. On a click (`card=`), every binding the card decided must keep its p, channel and provenance (only
+  a `C3.check.unstated` card's held slots become the user's, on its `ok`), and a clicked value must be one the card
+  offered.
+- `jt.verify` replays a free-text reply's pick from the values the resume round offered, never from the trace's
+  binding: a reply-pick trace rewritten to another recipient no longer verifies. A late-bound observation text
+  relabelled the user's fails even without a context. A `reply` question outside a resume round, and
+  `policy_input.confirmed` without the confirmation that sets it, fail.
 
 ### Added
 
@@ -71,6 +79,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - A successful text lookup whose prose mentions a failure in a sentence about something else ("the first delivery
   failed to reach the customer") vouches again; `Guard`'s reason for a value only a failed lookup mentions names that
   lookup.
+- `jt.verify` returns a report instead of raising `JevProtocolError` on the trace of a decision that failed closed on
+  malformed Jev answers (P0), and passes it only if the trace is that fail-closed decision. A crafted `422 isolation`
+  note no longer makes it raise.
+- `jt.verify` accepts the traces of a click on a card's "Change…" / "Something else" option (checked against the card
+  with `card=`, policy input included), of a free-text reply read as a menu pick, a runner-up, a tool or a yes/no, of
+  a menu pick that recomputes a late value, of a menu pick for a tool that was not speculated (P6), and of a decision
+  whose 422 isolation dropped a bound slot. A click is verified with the context when it is the card's, and a resumed
+  trace with its context.
 
 ## [0.2.0] - 2026-12-03
 

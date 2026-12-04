@@ -35,7 +35,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from hypothesis import Phase, assume, event, example, given, settings
+from hypothesis import assume, event, example, given, settings
 from hypothesis import strategies as st
 
 import jevtools as jt
@@ -48,9 +48,6 @@ TRUSTED_CHANNELS = ("user", "registry")
 HALF = max(1, settings.default.max_examples // 2)
 """The card test's example count: each example is a check plus one or two resumes, so it runs half the profile's
 examples (30 under ``default``, 750 under ``explore``)."""
-NO_SHRINK = settings(phases=[Phase.explicit, Phase.reuse, Phase.generate])
-"""For the strict xfails: the counterexample is in the report, and shrinking a known failure costs half a minute."""
-
 # ====================================================================================================================
 # A hang is a failure, not a frozen CI job
 # ====================================================================================================================
