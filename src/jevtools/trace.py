@@ -523,6 +523,7 @@ def _redecode_tail(
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
                         else None, mode=merged.mode)  # fmt: skip
     decoded = _with_reply_cancel(decode_answers(merged, answers, rc, pools=pools), merged, answers)
+    decoded = _with_omitted(trace, decoded, merged, rc)
     proposed = _proposed(trace, merged, answers, confirmed=confirmed)
     problems = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed)
     checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
@@ -542,6 +543,25 @@ def _with_reply_cancel(decoded: Decoded, ballot: Ballot, answers: Mapping[str, A
     if choice != CANCEL or p < 0.5:
         return decoded
     return with_cancel(decoded, p)
+
+
+def _with_omitted(trace: Trace, decoded: Decoded, ballot: Ballot, rc: ResolveContext) -> Decoded:
+    """Replay ``Router.check``'s rule for an argument the proposed call left out (:func:`~jevtools.decode.bind_unasked`:
+    the default, else omitted): only on a check round, whose questions about the call's tool are its ``authorized``
+    and ``verify`` Nouls, and only for a slot no stored question asks about. The expected binding is computed from the
+    catalog and the context, never taken from the trace."""
+    from jevtools.decode import bind_unasked, with_decision
+
+    td = decoded.decision
+    name = (trace.call or {}).get("name")
+    if td is None or td.tool.name != name:
+        return decoded
+    asked = [q for q in ballot.questions if q.tool == name]
+    if any(q.family not in ("authorized", "verify") for q in asked):
+        return decoded
+    omitted = [n for n, b in trace.bindings.items() if (b.get("prov") or {}).get("omitted") and n in td.slots
+               and not any(q.path == (n,) for q in asked)]  # fmt: skip
+    return with_decision(decoded, bind_unasked(td, omitted, rc)) if omitted else decoded
 
 
 def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:

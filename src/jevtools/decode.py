@@ -39,6 +39,8 @@ from jevtools.kinds.base import (
     ValueEntry,
     elect,
     get_resolver,
+    resolve_default,
+    unasked_result,
 )
 from jevtools.kinds.text import accept_result
 from jevtools.plan import PoolKey, sibling_source
@@ -879,6 +881,28 @@ def bind_value(
     return rebuild_tool(td, {**td.slots, name: result}, rc)
 
 
+def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> ToolDecode:
+    """Bind the named top-level slots as never asked (:func:`~jevtools.kinds.base.unasked_result`: the default,
+    omitted when optional, else missing, factor 0), whatever their decode found, and recompute the call.
+
+    ``Router.check`` asks no slot question, so a slot the proposed call leaves out is the proposer's omission, not
+    an unanswered question: it is bound the way an unasked slot is, never to a value no one proposed or declared
+    (``prov["omitted"]`` marks it for :func:`~jevtools.trace.verify`). A default taken from a sibling slot's row is
+    resolved against that sibling's bound value, else it is ``⊥missing``."""
+    names = list(names)
+    slots = dict(td.slots)
+    for name in names:
+        slot = td.tool.slot(name)
+        unasked = unasked_result(slot, resolve_default(td.tool, slot, rc.ctx, rc.catalog), note="not proposed")
+        slots[name] = unasked.with_(normalizer=slots[name].normalizer)
+    late = {n: src for n in names if (src := sibling_source(td.tool, td.tool.slot(n))) is not None
+            and LATE_DEFAULT in slots[n].dist}  # fmt: skip
+    slots = _resolve_late(slots, late, rc.policy.shapes.out_of_pool)
+    for name in names:
+        slots[name] = slots[name].with_(prov={**slots[name].prov, "omitted": True})
+    return rebuild_tool(td, slots, rc)
+
+
 def _refresh_late_defaults(tool: ToolSpec, slots: dict[str, SlotResult], oop: float) -> dict[str, SlotResult]:
     """Re-resolve ``default_from <sibling>.<attr>`` after the sibling was re-bound (a click on another account changes
     the currency it supplies). The default's mass (kept on the ``⊥default`` entry) leaves the old value and goes to
@@ -1028,6 +1052,7 @@ __all__ = [
     "ToolDecode",
     "RECOMPUTED_FLAGS",
     "assemble",
+    "bind_unasked",
     "bind_value",
     "channel_violations",
     "choice_mass",

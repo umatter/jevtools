@@ -53,6 +53,7 @@ from jevtools.decision import (
 from jevtools.decode import (
     Decoded,
     ToolDecode,
+    bind_unasked,
     bind_value,
     choice_mass,
     collect_answers,
@@ -525,6 +526,8 @@ class Router:
                 label = found[0].label if len(found) == 1 and tool.slot(name).kind != "list" else None
                 td = bind_value(td, name, value, rc, p=p, channel=channel, label=label,
                                 prov={"proposed": True, "from": [c.prov for c in found][:5]})  # fmt: skip
+            # an argument the call leaves out was not asked: its default, else omitted (never a decoded value)
+            td = bind_unasked(td, [sl.name for sl in tool.slots if sl.name not in proposed.arguments], rc)
             state.decoded = with_decision(state.decoded, td)
         held = PolicyResult(outcome=Outcome.CONFIRM, rule=RULE_CHECK_UNSTATED, bottleneck=unstated[0],
                             shape="out_of_pool", ask="confirm", reason="unstated") if hold else None  # fmt: skip

@@ -14,6 +14,7 @@ from jevtools import templates
 from jevtools.ballot import BallotQuestion, slot_qid
 from jevtools.candidates import Candidate, Channel, Pool, display_value, value_key
 from jevtools.kinds.base import (
+    SUM_TOLERANCE,
     ResolveContext,
     SlotResult,
     ValueEntry,
@@ -46,10 +47,16 @@ def levels_of(slot: SlotSpec) -> list[tuple[Any, str | None]]:
 
 def stored_levels(slot: SlotSpec, question: BallotQuestion) -> list[Candidate]:
     """The level candidates a stored Score question asked about (its ``meta["values"]``, labels from its levels),
-    for decoding without the round's pool; none when the question does not record one value per level."""
+    for decoding without the round's pool. None (so the slot is ``⊥missing``) unless the question records one value
+    per level and those values are the catalog's levels (:func:`levels_of`) in the catalog's order, all of them or
+    the subset a pool kept: the stored Ballot cannot relabel or reorder the levels Jev's index refers to."""
     values = question.meta.get("values")
     levels = question.levels or []
     if not isinstance(values, list) or len(values) != len(levels):
+        return []
+    catalog = [value_key(v) for v, _ in levels_of(slot)]
+    order = [catalog.index(k) if k in catalog else -1 for k in map(value_key, values)]
+    if any(i < 0 for i in order) or any(a >= b for a, b in zip(order, order[1:], strict=False)):
         return []
     texts = {value_key(v): t for v, t in levels_of(slot)}
     out = []
@@ -113,6 +120,10 @@ class OrdinalResolver:
                 normalizer=self.normalizer
             )
         probs = {int(k): float(p) for k, p in answer.probabilities.items() if 0 <= int(k) < len(values)}
+        total = sum(probs.values())
+        if total > 1.0 + SUM_TOLERANCE:  # no distribution: fail closed, as a Choice does (decode_choice)
+            note = f"probabilities sum to {total:.4f}, not a distribution"
+            return _no_answer(slot.path, slot.kind, slot.stakes, (qid,), note).with_(normalizer=self.normalizer)
         if slot.tolerant:
             index = min(max(round(answer.score), 0), len(values) - 1)
         else:
