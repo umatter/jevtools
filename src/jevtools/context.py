@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Literal
@@ -116,6 +116,10 @@ def parse_messages(messages: str | Turn | Iterable[Message | Turn]) -> list[Turn
     return [Turn.from_message(m) for m in messages]
 
 
+_MEMO = "_jevtools_memo"
+"""Where an :class:`Observation` keeps what it computed from its content (``vouches``, ``unconfirmed``)."""
+
+
 class Observation(BaseModel):
     """A tool result in loop mode (spec §6.3). Its full ``content`` never reaches Jev; only ``preview`` does."""
 
@@ -135,13 +139,35 @@ class Observation(BaseModel):
     """Short progress summary (``"1,412 words"``); defaults to a word count for text."""
     call_id: str | None = None
 
+    def _memoized(self, name: str, compute: Callable[[], Any]) -> Any:
+        """``compute()`` once per result: callers read :attr:`vouches` once per leaf of a large result. The memo sits
+        in ``__dict__`` beside the fields, as a ``cached_property`` would, so equality, dumps and documents ignore it;
+        its key holds the identity of the content and the arguments, so a ``model_copy`` that replaces them (and
+        shares the memo) computes afresh."""
+        memo: dict[Any, Any] = self.__dict__.setdefault(_MEMO, {})
+        key = (name, self.status, id(self.content), id(self.arguments))
+        if key not in memo:
+            memo[key] = compute()
+        return memo[key]
+
     @property
     def vouches(self) -> bool:
         """Whether this result can vouch for values when its tool is trusted: an ``ok`` result that holds data,
         not one that reports a failure or found nothing (:func:`looks_failed`, given the call's arguments: a value
         only echoed back is no finding). A failed lookup vouches neither for its fields nor for the arguments the LLM
         wrote for it; its text stays ``tool_output``."""
-        return self.status == "ok" and not looks_failed(self.content, self.arguments)
+        return bool(
+            self._memoized("vouches", lambda: self.status == "ok" and not looks_failed(self.content, self.arguments))
+        )
+
+    @property
+    def unconfirmed(self) -> frozenset[str]:
+        """The values the call was made with (normalized like ``router._norm``) that its result does not confirm
+        (:func:`unconfirmed_echoes`): the result names them only in prose, under a search or call envelope key
+        (``query``, ``q``, ``params``, ``requestId``, …) or in a record holding nothing else of its own. The LLM wrote
+        them, so where the result repeats them it vouches for nothing (``Router.check``)."""
+        found: frozenset[str] = self._memoized("unconfirmed", lambda: unconfirmed_echoes(self.content, self.arguments))
+        return found
 
     def preview_text(self) -> str:
         """The preview shown to Jev."""
@@ -466,20 +492,48 @@ def _tool_calls_by_id(turns: Sequence[Turn]) -> dict[str, tuple[str, dict[str, A
             function = call.get("function") or {}
             raw = function.get("arguments") or "{}"
             try:
-                arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
-            except (ValueError, TypeError):
-                arguments = {}
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+            except (ValueError, RecursionError):
+                parsed = None
+            # arguments that are no JSON object ("[1]", "null", "5") are none: an Observation's arguments are a dict
+            arguments = dict(parsed) if isinstance(parsed, Mapping) else {}
             calls[str(call.get("id", ""))] = (str(function.get("name", "tool")), arguments)
     return calls
 
 
+MAX_NESTING = 200
+"""How deeply JSON text may nest to be read as JSON. Deeper text stays text: ``json.loads`` raises
+``RecursionError`` past its own limit (about 1,000 levels on Python 3.11, 8,000 on 3.12), and the recursive walks
+over a result (``jsonable``, the leaves of a result) fail past the interpreter's limit (1,000 frames), so one such
+tool result would crash every later check of the conversation."""
+
+
+def _nested_deeper(value: Any, limit: int) -> bool:
+    """Whether ``value`` nests objects and arrays more than ``limit`` levels deep (iterative)."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, Mapping):
+            children: Iterable[Any] = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        stack.extend((child, depth + 1) for child in children if isinstance(child, (Mapping, list)))
+    return False
+
+
 def _structured(content: Any) -> Any:
-    """A tool result sent as JSON text, parsed into its object or array (other content unchanged)."""
+    """A tool result sent as JSON text, parsed into its object or array (other content unchanged; JSON that does
+    not parse, or nests deeper than :data:`MAX_NESTING`, stays text)."""
     if isinstance(content, str) and content.lstrip()[:1] in ("{", "["):
         try:
-            return json.loads(content)
-        except ValueError:
+            parsed = json.loads(content)
+        except (ValueError, RecursionError):
             return content
+        return content if _nested_deeper(parsed, MAX_NESTING) else parsed
     return content
 
 
@@ -715,7 +769,7 @@ def _text_failed(text: str, echoes: frozenset[str], depth: int) -> bool:
     if candidate[:1] == '"' and candidate[-1:] == '"' and len(candidate) > 1:
         try:
             inner = json.loads(candidate)  # JSON text quoted as a JSON string
-        except ValueError:
+        except (ValueError, RecursionError):
             inner = None
         if isinstance(inner, str) and inner != candidate:
             return _failed(inner, echoes, depth + 1)
@@ -842,6 +896,104 @@ def looks_failed(content: Any, arguments: Any = None) -> bool:
     ``status`` beside the record's own fields (a failed payment) is the record's state and says nothing about the
     lookup."""
     return _failed(content, _echo_texts(arguments) if arguments else frozenset())
+
+
+_CALL_ECHO_KEYS = _ENVELOPE_KEYS | _COUNTER_KEYS | frozenset({"searchedfor", "searchterm", "searchterms",
+                                                               "searchquery", "querystring", "term", "terms",
+                                                               "keyword", "keywords", "input", "inputs", "request",
+                                                               "args", "arguments", "criteria"})  # fmt: skip
+"""Keys under which a result repeats the call it answers (the query, the parameters, the request) or says how it went:
+a value there is the caller's, never a finding."""
+_ECHO_DEPTH = 64
+"""How deep a result is searched for records that confirm an argument (deeper: nothing confirmed)."""
+
+
+def _scalar(value: Any) -> bool:
+    return value is not None and not isinstance(value, (bool, Mapping, list, tuple)) and str(value).strip() != ""
+
+
+_CALL_STATUS = _OK_STATUS | _FAILED_STATUS | frozenset({"missing", "unknown", "none", "null", "nil", "absent",
+                                                       "nonexistent", "unavailable", "notavailable", "nomatch",
+                                                       "noresults", "empty"})  # fmt: skip
+"""Status words that say how a call went or that nothing is there: no state of a record."""
+_PROSE_KEYS = frozenset({"note", "notes", "comment", "comments", "description", "review", "reviews", "text", "body",
+                         "content", "summary", "instructions", "remark", "remarks", "memo", "details", "explanation",
+                         "feedback", "info", "information", "warning", "warnings", "hint", "notice"})  # fmt: skip
+"""Fields of prose (``extract.base.FREE_TEXT_FIELDS`` and a few a failure is reported under): no record data."""
+
+
+def _own_data(keys: Mapping[str, Any], echoes: frozenset[str]) -> bool:
+    """Whether a record holds a value of its own beside the values the call was made with: a scalar that is no echo
+    and that sits under no envelope, search, message or prose key, is no call status (``ok``, ``error``, ``404``) and
+    is no text that reads like a failure (``{"order_id": X, "info": "does not exist"}`` holds nothing of its own)."""
+    for key, value in keys.items():
+        if key in _CALL_ECHO_KEYS or key in _MESSAGE_KEYS or key in _PROSE_KEYS or not _scalar(value):
+            continue
+        if key in _OK_FLAGS or key in _ERROR_FLAGS:  # how the call went, in any value ("found": "nope")
+            continue
+        if key in _STATUS_KEYS and (_flag_word(value) in _CALL_STATUS or not isinstance(value, str)):
+            continue
+        if _echo_norm(value) in echoes or (isinstance(value, str) and _text_failed(value, echoes, _DEPTH)):
+            continue
+        return True
+    return False
+
+
+def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]:
+    """The echoes (normalized values the call was made with) that a result holds as a record's field, beside data of
+    the record's own (:func:`_own_data`), as a key of a record (a profile keyed by ids) or as an item of a list that
+    holds other values too. Prose never confirms, nor does anything under a call-echo key (:data:`_CALL_ECHO_KEYS`)."""
+    if depth > _ECHO_DEPTH:
+        return set()
+    content = _structured(content)
+    found: set[str] = set()
+    blocks = _blocks(content)
+    if blocks is not None:  # content blocks: a text block is prose, a JSON block is judged by its fields
+        for part in blocks:
+            found |= _confirmed(part, echoes, depth + 1) if part is not _DATA else set()
+        return found
+    if isinstance(content, Mapping):
+        keys: dict[str, Any] = {}
+        for k, v in content.items():
+            keys.setdefault(_key(k), v)
+        own = _own_data(keys, echoes)
+        for k, v in content.items():
+            key = _key(k)
+            if key in _CALL_ECHO_KEYS:
+                continue
+            if isinstance(v, (Mapping, list)):
+                found |= _confirmed(v, echoes, depth + 1)
+                inner = v if isinstance(v, Mapping) else {}
+                if (name := _echo_norm(k)) in echoes and _own_data({_key(i): x for i, x in inner.items()}, echoes):
+                    found.add(name)  # a record keyed by the id (a profile's payment methods)
+            elif isinstance(v, str) and _structured(v) is not v:
+                found |= _confirmed(v, echoes, depth + 1)  # JSON text in a field (an API Gateway body)
+            elif (own and key not in _MESSAGE_KEYS and key not in _PROSE_KEYS and key not in _OK_FLAGS
+                  and _scalar(v) and (name := _echo_norm(v)) in echoes):  # fmt: skip
+                found.add(name)
+    elif isinstance(content, (list, tuple)):
+        scalars = [_echo_norm(item) for item in content if _scalar(item)]
+        others = any(text not in echoes for text in scalars)
+        for item in content:
+            if isinstance(item, (Mapping, list, tuple)) or (isinstance(item, str) and _structured(item) is not item):
+                found |= _confirmed(item, echoes, depth + 1)
+            elif others and _scalar(item) and (name := _echo_norm(item)) in echoes:
+                found.add(name)
+    return found
+
+
+def unconfirmed_echoes(content: Any, arguments: Any) -> frozenset[str]:
+    """The values a call was made with (normalized like ``router._norm``) that its result does not confirm. A lookup's
+    arguments are the caller's (an LLM's) own choice, and a result that repeats one confirms it only by holding it the
+    way it holds data: as a field of a record that holds data of its own (``{"order_id": X, "status": "delivered"}``),
+    as the key of a record, or among other items of a list. Not confirmed: a value a text result names (a text has no
+    fields, and failure prose varies without end: "We have no record of X."), one under a search or call envelope key
+    (``{"query": X, "results": [...]}``, ``q``, ``searched_for``, ``params``, …) and one in a record that holds nothing
+    else of its own (``{"order_id": X, "info": "does not exist"}``)."""
+    echoes = _echo_texts(arguments) if arguments else frozenset()
+    if not echoes:
+        return frozenset()
+    return echoes - _confirmed(content, echoes)
 
 
 def is_loop(ctx: Context, mode: str = "turn") -> bool:

@@ -30,14 +30,20 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   when the reply consumed the card (a double submit) is not stored, so retrying the reply no longer runs the call
   again.
 - `Guard` / `Router.check`: a trusted lookup's arguments vouch only for what its result confirms (a field of a
-  structured result, or a string a text result names). An argument the lookup ignored (`fields="gift_card_…"`, or
-  an undeclared argument, which reaches a read unchecked) no longer grounds a write while the lookup succeeds.
+  record in a structured result; a text result confirms none). An argument the lookup ignored
+  (`fields="gift_card_…"`, or an undeclared argument, which reaches a read unchecked) no longer grounds a write while
+  the lookup succeeds.
 - `Guard` / `Router.check`: a trusted lookup that failed no longer vouches when it says so through an MCP
   `isError`/`is_error` result, an error field in any spelling (`errorMessage`, `error_code`, `exception`, …), a
   failure status word or an HTTP 4xx/5xx (`status`, `statusCode`, `http_code`, `code`), `ok`/`success`/`found`/`exists`
   false (also as text or `0`), an empty search or a result that only echoes the id it was asked for, an error inside
   content blocks, a JSON-RPC response, an API Gateway `body` or another wrapper, a batch with one failed item, or
   prose such as "[ERROR] …", "No results." or "There is no order with id X.".
+- `Guard` / `Router.check`: a trusted lookup no longer vouches for a value the LLM looked up when its result only
+  repeats it: a text result that names it ("We have no record of X.", any phrasing), a search envelope that echoes
+  the query (`{"query": X, "results": [...]}`, `q`, `searched_for`, `params`, …), or a record of nothing but X and a
+  failure (`{"order_id": X, "info": "does not exist"}`). An id only a text lookup names is no longer grounded
+  (`context.unconfirmed_echoes`, `Observation.unconfirmed`).
 - `Guard` / `Router.check`: neither does a tool message flagged as an error (`is_error`/`isError`, LangChain
   `status="error"`, an Anthropic `tool_result` with `is_error`); such a message is now an `error` observation.
 - `Router.check` refuses a call carrying an argument the tool does not declare (a key that is no slot, or a field a
@@ -57,6 +63,7 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Added
 
+- `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
 - `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
   `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
   `jevtools.context.looks_failed`.
@@ -108,6 +115,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The digits of an id no longer count as a number the user stated: `ORD-2033`, `ORD–2033` (any hyphen or dash
   but the em dash), `PO#11539`, `order #2033`, `ORD/2033`, `ORD:2033`, `acct_77`. An amount read from them is held
   (`C3.check.unstated`) rather than run.
+- `Guard.check` and `Context.all_observations` no longer raise on a tool result of JSON nested too deeply
+  (`RecursionError`; deeper than `context.MAX_NESTING` it is read as text) or on an earlier tool call whose arguments
+  are no JSON object; `Guard.check` refuses a proposed call whose arguments are no JSON object instead of raising.
+- `Guard.check` on a trusted lookup of many records is linear again: `Observation.vouches` is computed once per
+  observation, not once per leaf (1,000 records: 93 s before, 9 s now).
 - A successful text lookup whose prose mentions a failure in a sentence about something else ("the first delivery
   failed to reach the customer") vouches again; `Guard`'s reason for a value only a failed lookup mentions names that
   lookup.
