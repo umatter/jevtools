@@ -10,6 +10,7 @@ are ignored. Formats are asserted because an emitted argument must be usable, no
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import re
 from collections.abc import Callable, Mapping
@@ -164,7 +165,45 @@ def resolve_pointer(root: Mapping[str, Any], ref: str) -> Any:
     return node
 
 
-def _merge_ref_xjev(target: Mapping[str, Any], sibling: Mapping[str, Any], ref: str) -> dict[str, Any]:
+MAX_SCHEMA_DEPTH = 64
+"""How deeply a tool's schema may nest objects and arrays (:func:`check_nesting`); :func:`inline_refs` stops at 32
+levels anyway, so this only keeps the walkers that run before it from overflowing the stack."""
+MAX_INLINED_NODES = 20_000
+"""How many objects and arrays :func:`inline_refs` may build: each ``$ref`` copies its target, so a schema of a few
+hundred bytes whose definitions refer to each other several times per level expands exponentially."""
+
+_XJEV = "x-jev"
+_SCHEMA_MAPS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions"}
+)
+"""Keywords whose value maps names (any string, ``$ref`` included) to sub-schemas."""
+_DATA_KEYWORDS = frozenset({"default", "enum", "const", "examples"})
+"""Keywords whose value is data, never a schema: a ``$ref`` or an ``x-jev`` in it is a value like any other."""
+
+
+def check_nesting(schema: Any, limit: int = MAX_SCHEMA_DEPTH) -> None:
+    """Raise ``ValueError`` when ``schema`` nests objects and arrays more than ``limit`` levels deep. Iterative, so a
+    schema too deep for the recursive walkers is reported instead of overflowing the stack."""
+    stack: list[tuple[Any, int]] = [(schema, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, Mapping):
+            children: Any = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        if depth >= limit:
+            raise ValueError(f"schema nested too deep (more than {limit} levels of objects and arrays)")
+        stack.extend((child, depth + 1) for child in children)
+
+
+def _merge_ref_xjev(target: Any, sibling: Any, ref: str) -> Any:
+    if not isinstance(target, Mapping) or not isinstance(sibling, Mapping):
+        if json_equal(target, sibling):
+            return sibling
+        raise ValueError(f"x-jev beside $ref {ref!r} and the x-jev of {ref!r} differ and are not both objects: "
+                         "declare it once")  # fmt: skip
     conflicts = sorted((k for k in sibling.keys() & target.keys() if sibling[k] != target[k]), key=str)
     if conflicts:
         raise ValueError(f"x-jev key(s) {conflicts} beside $ref {ref!r} differ from the x-jev of {ref!r}: declare each "
@@ -172,33 +211,117 @@ def _merge_ref_xjev(target: Mapping[str, Any], sibling: Mapping[str, Any], ref: 
     return {**target, **sibling}
 
 
-def inline_refs(schema: Any, root: Mapping[str, Any] | None = None, *, _depth: int = 0) -> Any:
-    """Return a copy of ``schema`` with local ``$ref`` replaced by their targets (siblings of ``$ref`` win).
+def _carries_xjev(schema: Any) -> bool:
+    """Whether an (inlined) schema declares ``x-jev`` anywhere, data keywords aside."""
+    if isinstance(schema, list):
+        return any(_carries_xjev(sub) for sub in schema)
+    if not isinstance(schema, Mapping):
+        return False
+    if _XJEV in schema:
+        return True
+    for key, value in schema.items():
+        if key in _DATA_KEYWORDS:
+            continue
+        if key in _SCHEMA_MAPS and isinstance(value, Mapping):
+            if any(_carries_xjev(sub) for sub in value.values()):
+                return True
+        elif _carries_xjev(value):
+            return True
+    return False
 
-    An ``x-jev`` beside a ``$ref`` is merged key by key with the target's own ``x-jev`` (DECISIONS "§3.2 x-jev
-    locations"): a key both declare with different values raises ``ValueError``. ``$defs``/``definitions`` are dropped
-    from the result. Recursion deeper than 32 levels raises ``ValueError``.
+
+def _merge_ref_sibling(key: str, target: Any, sibling: Any, ref: str) -> Any:
+    """The value of ``key`` when the target of ``$ref`` and a sibling of the ``$ref`` both declare it. Both apply
+    (JSON Schema 2019-09), so sub-schemas merge recursively and ``required`` is the union; for any other keyword the
+    sibling wins, unless that would drop an ``x-jev`` the target declares (``ValueError``)."""
+    if key == _XJEV:
+        return _merge_ref_xjev(target, sibling, ref)
+    if key in _DATA_KEYWORDS:
+        return sibling
+    if key == "required" and isinstance(target, list) and isinstance(sibling, list):
+        return [*target, *(name for name in sibling if name not in target)]
+    if key in _SCHEMA_MAPS and isinstance(target, Mapping) and isinstance(sibling, Mapping):
+        merged = dict(target)
+        for name, sub in sibling.items():
+            merged[name] = _merge_ref_schemas(target[name], sub, ref, f"{key}/{name}") if name in target else sub
+        return merged
+    if isinstance(target, Mapping) and isinstance(sibling, Mapping):
+        return _merge_ref_schemas(target, sibling, ref, key)
+    if not json_equal(target, sibling) and _carries_xjev(target):
+        raise ValueError(f"{key!r} beside $ref {ref!r} replaces the {key!r} of {ref!r}, which declares x-jev: declare "
+                         "the x-jev beside the $ref, or merge the two")  # fmt: skip
+    return sibling
+
+
+def _merge_ref_schemas(target: Any, sibling: Any, ref: str, where: str) -> Any:
+    if not isinstance(target, Mapping) or not isinstance(sibling, Mapping):
+        return _merge_ref_sibling(where, target, sibling, ref)
+    merged = dict(target)
+    for key, value in sibling.items():
+        merged[key] = _merge_ref_sibling(key, merged[key], value, ref) if key in merged else value
+    return merged
+
+
+def inline_refs(schema: Any, root: Mapping[str, Any] | None = None, *, _depth: int = 0) -> Any:
+    """Return a copy of ``schema`` with local ``$ref`` replaced by their targets.
+
+    A sibling of a ``$ref`` applies together with the target (DECISIONS "§3.2 x-jev locations"): a keyword only one of
+    them declares is kept, sub-schemas both declare (``properties`` entries, ``items``…) merge recursively,
+    ``required`` is the union, ``x-jev`` merges key by key, and otherwise the sibling wins. A key both declare with
+    different values in an ``x-jev``, or a sibling that would replace a target sub-schema carrying ``x-jev`` (a
+    union, a tuple ``items``), raises ``ValueError``. The names in ``properties`` and the other name maps are never
+    keywords, data keywords (``default``, ``enum``, ``const``, ``examples``) are copied as they are, and a ``$ref``
+    that is not a string raises ``ValueError``. ``$defs``/``definitions`` are dropped from the result. Recursion
+    deeper than 32 levels, or a result of more than :data:`MAX_INLINED_NODES` objects and arrays, raises
+    ``ValueError``.
     """
-    if _depth > 32:
-        raise ValueError("schema $ref nesting too deep (recursive schema?)")
     if root is None:
         root = schema if isinstance(schema, Mapping) else {}
-    if isinstance(schema, list):
-        return [inline_refs(s, root, _depth=_depth + 1) for s in schema]
-    if not isinstance(schema, Mapping):
-        return schema
-    if "$ref" in schema:
-        target = inline_refs(resolve_pointer(root, schema["$ref"]), root, _depth=_depth + 1)
-        merged = dict(target) if isinstance(target, Mapping) else {}
-        for key, value in schema.items():
-            if key == "$ref":
-                continue
-            value = inline_refs(value, root, _depth=_depth + 1)
-            if key == "x-jev" and isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
-                value = _merge_ref_xjev(merged[key], value, schema["$ref"])
-            merged[key] = value
-        return merged
-    return {k: inline_refs(v, root, _depth=_depth + 1) for k, v in schema.items() if k not in ("$defs", "definitions")}
+    budget = [MAX_INLINED_NODES]
+
+    def count() -> None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError(f"schema expands to more than {MAX_INLINED_NODES} objects and arrays once its $ref are "
+                             "inlined")  # fmt: skip
+
+    def names(entries: Any, depth: int) -> Any:
+        if not isinstance(entries, Mapping):
+            return inline(entries, depth)
+        count()
+        return {name: inline(sub, depth + 1) for name, sub in entries.items()}
+
+    def inline(node: Any, depth: int) -> Any:
+        if depth > 32:
+            raise ValueError("schema $ref nesting too deep (recursive schema?)")
+        if isinstance(node, list):
+            count()
+            return [inline(sub, depth + 1) for sub in node]
+        if not isinstance(node, Mapping):
+            return node
+        count()
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str):
+                raise ValueError(f"$ref must be a string, not {type(ref).__name__}: {ref!r:.60}")
+            target = inline(resolve_pointer(root, ref), depth + 1)
+            merged: dict[str, Any] = dict(target) if isinstance(target, Mapping) else {}
+            for key, value in node.items():
+                if key == "$ref":
+                    continue
+                value = keyword(key, value, depth)
+                merged[key] = _merge_ref_sibling(key, merged[key], value, ref) if key in merged else value
+            return merged
+        return {k: keyword(k, v, depth) for k, v in node.items() if k not in ("$defs", "definitions")}
+
+    def keyword(key: Any, value: Any, depth: int) -> Any:
+        if key in _DATA_KEYWORDS or key == _XJEV:
+            return copy.deepcopy(value)
+        if key in _SCHEMA_MAPS:
+            return names(value, depth + 1)
+        return inline(value, depth + 1)
+
+    return inline(schema, _depth)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -398,7 +521,10 @@ def is_valid(value: Any, schema: Mapping[str, Any] | bool, *, root: Mapping[str,
 
 __all__ = [
     "FORMAT_CHECKS",
+    "MAX_INLINED_NODES",
+    "MAX_SCHEMA_DEPTH",
     "SchemaError",
+    "check_nesting",
     "inline_refs",
     "is_valid",
     "json_equal",

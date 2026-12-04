@@ -3247,3 +3247,61 @@ override) and a fix to the τ² guard harness.
   <token>)" went through api_error's redaction, which masks the word after every "bearer", and arrived garbled. → The
   text is now "a valid token is required in the Authorization header (scheme Bearer)", which no redaction rule
   touches. Every error message is still redacted.
+
+## Catalog: x-jev locations and schema limits (2026-12-04)
+
+#### §3.2 x-jev locations
+
+The code cites this entry (`schema.inline_refs`, `catalog.compile_tool`, `ingest.merge_declared`). It records the
+property-test fixes of 069e40b and ee74dad, which changed documented inputs, and the review fixes after them.
+
+- §3.2, one layer in several places: `function["x-jev"]` discarded every key of the wrapper's `tool["x-jev"]`, the
+  parameters root's `x-jev` lost to both, and MCP `meta` was not read → the function, the wrapper and the parameters
+  root (also through a root `$ref`) are one inline layer, and `_meta` and `meta` are one MCP layer. Each is merged
+  key by key, and a key declared in two places with different values is a `CatalogError` naming both. The same holds
+  for the sites of one parameter (a property and its union branches, or the property under several root branches).
+  An MCP tool with `x-jev` beside its name is rejected, since it belongs in `_meta`.
+- §3.2, an `x-jev` that is not an object (null included, on the function, the wrapper, the root, a property,
+  `_meta`, a `_meta` properties entry, a pydantic model) was skipped or raised `ValueError` → `CatalogError` naming
+  where. `jt.lint` reports a tool that does not load or compile as an ERROR line instead of raising.
+- §3.2, `x-jev` where it binds nothing (`additionalProperties`, `patternProperties`, `prefixItems`, a tuple `items`,
+  `not`, `if`/`then`/`else`, `dependentSchemas`, `contains`, `propertyNames`, `unevaluated*`, a branch of the root's
+  own union, a definition no `$ref` applies where `x-jev` binds) was stripped without effect → `CatalogError`, with
+  unknown keys named.
+- §3.2, `$ref` siblings: `inline_refs` merged only a sibling `x-jev`, and every other sibling keyword replaced the
+  target's wholesale. A sibling `items` or `properties` beside `{"$ref": "#/$defs/Recipients"}` therefore dropped the
+  target's `x-jev: {channels: [user]}`, so an identity slot of an external tool took the tier default allow-list, and
+  `xjev_problems` reported nothing. → Siblings apply together with the target (JSON Schema 2019-09): sub-schemas both
+  declare (`properties` entries, `items`, …) merge recursively, `required` is the union, `x-jev` merges key by key, a
+  keyword only one declares is kept, and otherwise the sibling wins, unless it would replace a target sub-schema that
+  carries `x-jev` (a union, a tuple `items`). That case, and two different `x-jev` that are not both objects, are a
+  `CatalogError`. The compiled slots of such a schema now include the target's other properties, which were
+  dropped before.
+- §3.2, `x-jev` under a key that is no JSON Schema keyword (OpenAPI `components`, an `x-*` extension) was never
+  visited: an unused one, an unknown key in it, or one that was not an object compiled silently, and the last was
+  ignored when a `$ref` reached it. → Every `x-jev` under such a key is a site that binds like a definition's: only
+  through a `$ref`, and it is checked like any other. `default`, `enum`, `const` and `examples` hold data: neither
+  an `x-jev` nor a `$ref` in them is read, and `inline_refs` copies them as they are (it used to resolve a `$ref`
+  in a `default`).
+- §3.2, names that look like keywords: `inline_refs` treated any mapping holding `$ref` as a reference, a
+  `properties` map included, so a parameter named `$ref` crashed `Catalog` and `jt.lint` with `AttributeError`, as did
+  `{"$ref": 5}`. → The names in `properties`, `patternProperties`, `dependentSchemas`, `dependencies` and
+  `$defs`/`definitions` are never read as keywords, and a `$ref` that is not a string is a `CatalogError`.
+- §3.2, `meta` that is not an object: reading MCP `meta` made `"meta": "v1"` a `CatalogError` even beside a valid
+  `_meta["x-jev"]`. `meta` is no MCP field. → A `meta` that is not an object is ignored. A non-object `_meta`, and an
+  object `meta` whose `x-jev` is malformed, are still errors.
+- §3.2, schema size: `inline_refs` copies a target at every use. A 1.6 KB schema whose definitions each use the next
+  one eight times took about 104 s to compile, and the proxy compiles request tools on its event loop. Separately,
+  `xjev_problems` walked a deeply nested schema recursively before `inline_refs`' depth guard ran, so a 61 KB schema
+  raised `RecursionError` instead of `CatalogError`. → `inline_refs` stops at 20,000 objects and arrays
+  (`schema.MAX_INLINED_NODES`; the largest bundled tool, in p2a, inlines to 34). `to_raw` and `compile_tool` reject a
+  parameters schema nested more than 64 levels deep (`schema.check_nesting`, iterative; `inline_refs` already
+  refused more than 32), and the `$ref`-following walk stops at 256 levels. All three are `CatalogError`, so the
+  proxy answers 400 `jevtools_bad_tool` or falls back. Moving the compile off the event loop is still the known gap
+  listed under "Interactions found after merging".
+
+#### §3.3.2 plural cue words
+
+- §3.3.2: `CRITICAL_CUES` listed some plurals (`payments`, `refunds`) but not others, so `create_checkouts` and
+  `add_purchases` were write → every listed critical word also matches its regular plural, which for a verb is the
+  third person too (`infer.plural`: `purchases`, `cancels`, plus `monies`). A tool whose name carries one is critical.
