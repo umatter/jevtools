@@ -225,6 +225,40 @@ def test_name_cues_raise_to_critical(name: str, tier: Tier, reason: str) -> None
     assert infer_tier(name) == (tier, reason)
 
 
+@pytest.mark.parametrize(
+    ("name", "cue"),
+    [
+        # §3.3.2 rule 3, "and the plural nouns": every listed word's plural is a cue, not a hand-picked few.
+        ("create_checkouts", "checkouts"),
+        ("add_purchases", "purchases"),
+        ("update_sells", "sells"),
+        ("schedule_wires", "wires"),
+        ("sendMonies", "monies"),
+        ("save_moneys", "moneys"),
+        ("add_cancels", "cancels"),
+        ("set-purges", "purges"),
+        ("notify_withdraws", "withdraws"),
+    ],
+)
+def test_plural_cue_nouns_raise_to_critical(name: str, cue: str) -> None:
+    assert infer_tier(name) == (Tier.CRITICAL, f"name token '{cue}'")
+
+
+def test_every_cue_has_its_plural() -> None:
+    from jevtools.spec.infer import CRITICAL_CUES, plural
+
+    assert plural("purchase") == "purchases" and plural("checkout") == "checkouts" and plural("pay") == "pays"
+    assert plural("money") == "moneys" and plural("cash") == "cashes" and plural("company") == "companies"
+    listed = ("transfer pay wire refund purchase buy delete remove drop destroy revoke "  # §3.3.2, rule 3
+              "payment payout charge trade sell withdraw withdrawal deposit checkout money fund "
+              "purge wipe erase terminate truncate cancel").split()  # fmt: skip
+    assert set(listed) <= CRITICAL_CUES
+    for cue in listed:
+        assert plural(cue) in CRITICAL_CUES, cue
+        assert infer_tier(f"add_{plural(cue)}") == (Tier.CRITICAL, f"name token '{plural(cue)}'")
+        assert infer_tier(f"list_{plural(cue)}")[0] is Tier.READ  # reading purchases moves nothing
+
+
 def test_unknown_verbs_never_fall_to_an_auto_executing_tier() -> None:
     # The fail-safe default is confirm-only (critical: execute "never" until certified, §3.8.3, §11.4).
     from jevtools.policy import Policy

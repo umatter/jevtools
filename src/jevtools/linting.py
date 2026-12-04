@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Any
 
 from jevtools.errors import CatalogError
 from jevtools.policy import Policy, Tier
-from jevtools.spec.catalog import Catalog, collect_inline, to_raw, unregistered_note
+from jevtools.spec.catalog import Catalog, to_raw, unregistered_note, xjev_sites
 from jevtools.spec.infer import VERB_TIERS, tool_verb
 from jevtools.spec.ingest import RawTool
-from jevtools.spec.models import SlotSpec, ToolSpec
+from jevtools.spec.models import SlotSpec, ToolSpec, path_key
 from jevtools.spec.sidecar import Sidecar
 from jevtools.spec.xjev import PARAM_KEYS, TOOL_KEYS
 
@@ -179,24 +179,50 @@ def _line(name: str, what: str, stakes: str, notes: Sequence[tuple[str, str]], *
 
 
 def _unknown_keys(raw: RawTool, sidecar: Sidecar | None, names: Sequence[str]) -> list[tuple[str, list[str]]]:
-    """``(where, unknown keys)`` over inline, MCP ``_meta`` and sidecar ``x-jev`` of one tool."""
-    found: list[tuple[str, list[str]]] = []
-    tool_layers = [raw.tool_xjev, {k: v for k, v in raw.meta_xjev.items() if k != "properties"}]
-    root_x = raw.parameters.get("x-jev")
-    root: Mapping[str, Any] = root_x if isinstance(root_x, Mapping) else {}
+    """``(where, unknown keys)`` over inline (every sub-schema of the parameters, :func:`xjev_sites`), MCP ``_meta``
+    and sidecar ``x-jev`` of one tool. An ``x-jev`` that is not an object, or one in a sub-schema that binds no
+    parameter, is a compile error and reported as one."""
+    found: dict[str, set[str]] = {}
+
+    def check(where: str, layer: Any, allowed: Collection[str]) -> None:
+        if isinstance(layer, Mapping) and set(layer) - set(allowed):
+            found.setdefault(where, set()).update(set(layer) - set(allowed))
+
     side_tool, side_params = sidecar.for_tool(raw.name, all_names=names) if sidecar else ({}, {})
-    for layer in [*tool_layers, root, side_tool]:
-        bad = sorted(set(layer) - TOOL_KEYS)
-        if bad:
-            found.append((raw.name, bad))
-    params: list[tuple[str, Mapping[str, Any]]] = list(collect_inline(raw.parameters).items())
-    params += [(str(k), v) for k, v in (raw.meta_xjev.get("properties") or {}).items() if isinstance(v, Mapping)]
-    params += list(side_params.items())
-    for key, value in params:
-        bad = sorted(set(value) - PARAM_KEYS)
-        if bad:
-            found.append((f"{raw.name}.{key}", bad))
-    return found
+    for layer in (raw.tool_xjev, {k: v for k, v in raw.meta_xjev.items() if k != "properties"}, side_tool):
+        check(raw.name, layer, TOOL_KEYS)
+    for site in xjev_sites(raw.parameters):
+        if site.binds == "root":
+            check(raw.name, site.value, TOOL_KEYS)
+        elif site.binds == "param":
+            check(f"{raw.name}.{path_key(site.path)}", site.value, PARAM_KEYS)
+        else:  # a definition, or a sub-schema that binds nothing: compilation reports the latter as well
+            check(f"{raw.name}.<x-jev at parameters{site.pointer}>", site.value, PARAM_KEYS | TOOL_KEYS)
+    for key, value in [*(raw.meta_xjev.get("properties") or {}).items(), *side_params.items()]:
+        check(f"{raw.name}.{key}", value, PARAM_KEYS)
+    return [(where, sorted(bad, key=str)) for where, bad in found.items()]
+
+
+def _load(tools: Sequence[Any]) -> tuple[list[RawTool], list[LintLine]]:
+    """The tools as :class:`RawTool` and an ERROR line for each one that does not load (an ``x-jev`` that is not an
+    object, a key declared twice with different values, a definition that is no tool)."""
+    raws: list[RawTool] = []
+    errors: list[LintLine] = []
+    for tool in tools:
+        try:
+            raws.append(to_raw(tool))
+        except CatalogError as exc:
+            name = _tool_name(tool)
+            errors.append(_error(f"TOOL {name}", "does not load", str(exc), tool=name, indent=0))
+    return raws, errors
+
+
+def _tool_name(tool: Any) -> str:
+    if isinstance(tool, Mapping):
+        function = tool.get("function")
+        name = function.get("name") if isinstance(function, Mapping) else tool.get("name")
+        return name if isinstance(name, str) else "?"
+    return str(getattr(tool, "name", None) or getattr(tool, "__name__", "?"))
 
 
 def _source_info(specs: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
@@ -409,9 +435,12 @@ def lint(
     sources = _source_info([_object_spec(s) for s in objects] + specs)
     checked = context is not None or source_specs is not None or bool(specs)
     registered = set(context.sources) if context is not None else None  # the Router reads only these (kinds/ref)
-    raws = list(catalog.raw) if catalog is not None else [to_raw(t) for t in tools]
-    names = [r.name for r in raws]
     lines: list[LintLine] = []
+    if catalog is not None:
+        raws = list(catalog.raw)
+    else:
+        raws, lines = _load(list(tools))
+    names = [r.name for r in raws]
     for raw in raws:
         for where, keys in _unknown_keys(raw, sidecar, names):
             lines.append(_error(where, "unknown x-jev key(s) " + ", ".join(repr(k) for k in keys), "", tool=raw.name,
