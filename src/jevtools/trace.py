@@ -606,9 +606,11 @@ def _click_offered(
             first = next((entry for entry in ballots if entry is not None), None)
             if first is not None:
                 rc = ResolveContext(ctx=_minimal_context(shown, first[0]), catalog=catalog, policy=policy)
-                offered += _offered(tool, name, (), rc, None)
+                offered += _offered(tool, name, (), rc, None)[0]
     key, label = value_key(binding.get("value")), binding.get("label")
     if not any(value_key(v) == key and (not lb or lb == label) for v, lb in offered):
+        if context is None and any(entry.late is not None for entry in result.entries.values()):
+            return "", ""  # a late-bound offer (an observation's text), filled from the context: not compared
         return f"{name}: the clicked value is not one the card offered", ""
     return "", ""
 
@@ -762,13 +764,15 @@ def _redecode_tail(
     decoded = decode_answers(merged, answers, rc, pools=pools, dropped=_dropped_families(trace, catalog, merged))
     problems = _misplaced_replies(trace, ballots[:end])
     reply = _reply_reading(trace, ballots)
-    decoded, replayed, reply_confirmed = _with_reply(decoded, reply, trace, replace(rc, questions=merged.by_qid))
+    rc = replace(rc, questions=merged.by_qid)
+    decoded, replayed, reply_confirmed = _with_reply(decoded, reply, trace, rc, rows=context is not None)
+    decoded = _with_menu_click(decoded, trace, ballots, rc)
     problems += replayed
     if (trace.policy_input or {}).get("confirmed") and not (confirmed or reply_confirmed):
         problems.append("policy_input: confirmed, but no reply confirmed the card's call")
     proposed = _proposed(trace, merged, answers, confirmed=confirmed)
     problems += _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed,
-                                 rows_known=bool(pools))  # fmt: skip
+                                 rows_known=bool(pools), questions=merged.by_qid)  # fmt: skip
     checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
     td = decoded.decision
     return checks, (td.slots if td is not None else {})
@@ -904,7 +908,12 @@ def _reply_reading(
 
 
 def _with_reply(
-    decoded: Decoded, reading: tuple[str | None, float, Ballot | None], trace: Trace, rc: ResolveContext
+    decoded: Decoded,
+    reading: tuple[str | None, float, Ballot | None],
+    trace: Trace,
+    rc: ResolveContext,
+    *,
+    rows: bool = True,
 ) -> tuple[Decoded, list[str], bool]:
     """Replay ``Router._apply_reply``, which the router re-applies after every round of the session
     (``Router._apply_bindings``). Only the stored reply answer decides what is replayed, never the trace's own tool
@@ -919,7 +928,9 @@ def _with_reply(
     - a menu or runner-up option (``pick:<slot>:<i>``, ``alt:<slot>:<i>``) binds the slot as the user's at ``p``
       (:func:`~jevtools.decode.bind_value`, ``prov.user``, channel ``user``). The option's value is the card's, which
       the trace does not hold, so the binding must name a value the session's stored rounds offer for the slot
-      (:func:`_picked`), and the bound value is that offered one;
+      (:func:`_picked`), and the bound value is that offered one. A late-bound offer (an observation's text, a
+      template) is filled from the rows and observations: without a context (``rows`` false) it cannot be, and, as
+      late-bound values are then not compared, the binding's value stands;
     - ``yes``/``no`` (a yes/no menu of a flag in the Noul dead band) binds the flag the card asked about
       (:func:`_yes_no_slot`) to ``True``/``False``, likewise.
 
@@ -944,8 +955,11 @@ def _with_reply(
         slot = rest.rpartition(":")[0]
         if slot not in td.slots:
             return decoded, [], False
-        offered = _offered(td.tool, slot, (rc.questions or {}).values(), rc, td.slots[slot])
-        picked, problem = _picked(slot, trace.bindings.get(slot), offered, _reply_text(ballot, choice))
+        offered, late = _offered(td.tool, slot, (rc.questions or {}).values(), rc, td.slots[slot])
+        binding = trace.bindings.get(slot)
+        picked, problem = _picked(slot, binding, offered, _reply_text(ballot, choice))
+        if picked is None and late and not rows and binding is not None and binding.get("value") is not None:
+            picked = (binding["value"], binding.get("label"))
         if picked is None:
             return decoded, [problem], False
         value, label = picked
@@ -962,26 +976,64 @@ def _with_reply(
     return with_decision(decoded, rebound), [], False
 
 
+def _with_menu_click(
+    decoded: Decoded,
+    trace: Trace,
+    ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None],
+    rc: ResolveContext,
+) -> Decoded:
+    """Replay ``Router._bind_unspeculated``: a menu pick for a tool that was not speculated (P6) runs one round with
+    the tool named, whose pool holds the clicked value as a ``user`` candidate (``prov.source`` ``click``), and binds
+    that value with ``p = 1`` after every round of the session. Taken only from the stored first round of a resumed
+    decision that is not a resume round (a free-text reply's round may carry that candidate from the card's pool, but
+    binds nothing of it), never from the trace's claims."""
+    from jevtools.decode import bind_value, with_decision
+
+    td = decoded.decision
+    first = ballots[0] if ballots else None
+    if td is None or first is None or trace.resumed_from is None or _resume_round(trace, 0):
+        return decoded
+    for question in first[0].questions:
+        if question.tool != td.tool.name or len(question.path) != 1 or question.path[0] not in td.slots:
+            continue
+        for option in question.options:
+            if (option.prov or {}).get("source") == "click" and option.channel == Channel.USER.value:
+                td = bind_value(td, question.path[0], option.value, rc, p=1.0, prov={"user": True})
+    return with_decision(decoded, td)
+
+
 def _offered(
     tool: ToolSpec, name: str, questions: Iterable[Any], rc: ResolveContext, result: SlotResult | None
-) -> list[tuple[Any, str | None]]:
-    """The values a card or a resume round offered for slot ``name`` as ``(value, label)``: the options of the slot's
-    stored questions, the values its decode elected among (``result``; whole values of composite slots), and the
-    grid of a slot without candidates (``clarify_values``, §4.2.4). All come from the stored rounds or the catalog,
-    never from the trace's claims."""
+) -> tuple[list[tuple[Any, str | None]], bool]:
+    """The values a card or a resume round offered for slot ``name`` as ``(value, label)``: the options and the
+    accept/verify candidates of the slot's stored questions, the values its decode elected among (``result``; whole
+    values of composite slots), and the grid of a slot without candidates (``clarify_values``, §4.2.4). All come from
+    the stored rounds or the catalog, never from the trace's claims. Also whether an offer is late-bound (its value is
+    filled from rows or observations at decode time)."""
     from jevtools.kinds.base import get_resolver
 
     slot = tool.slot(name)
-    out: list[tuple[Any, str | None]] = [(o.value, o.label) for q in questions if q.tool == tool.name
-                                         and q.path == slot.path for o in q.options if o.late is None]  # fmt: skip
+    out: list[tuple[Any, str | None]] = []
+    late = False
+    for question in questions:
+        if question.tool != tool.name or question.path != slot.path:
+            continue
+        for option in question.options:
+            late |= option.late is not None
+            out += [(option.value, option.label)] if option.late is None else []
+        candidate = question.meta.get("candidate") if isinstance(question.meta, dict) else None
+        if isinstance(candidate, dict) and "value" in candidate:
+            late |= bool(candidate.get("late"))
+            out += [] if candidate.get("late") else [(candidate["value"], None)]
     if result is not None:
         for key, value in result.values.items():
             entry = result.entries.get(key)
+            late |= entry is not None and entry.late is not None
             out.append((value, entry.label if entry is not None else None))
     hook = getattr(get_resolver(slot.kind), "clarify_values", None)
     if callable(hook):
         out += [(c.value, c.label or None) for c in hook(tool, slot, None, rc)]
-    return out
+    return out, late
 
 
 def _picked(
@@ -1098,14 +1150,16 @@ def _compare_decoded(
     with_rows: bool,
     proposed: Mapping[str, tuple[Any, float, bool]] | None = None,
     rows_known: bool = True,
+    questions: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Differences between the stored and the re-decoded tool and bindings (value, ``p``, and the channel of a
     value). Without a context (``with_rows`` false) registry attributes are unknown, so late-bound values
     (placeholders, derivations) are not compared, and the round's pools are unknown, so neither are failed answers
     to questions a 422 isolation trimmed (:func:`_trimmed`). With a context whose pools were not rebuilt
     (``rows_known`` false: a resume or re-plan round), a late-bound value the re-decode could not compute (a bottom:
-    the rows' attributes are unknown) is not compared either; one it computes is. A proposed binding
-    (:func:`_proposed`) is compared with the call's argument and its ``verify`` answers instead."""
+    the rows' attributes are unknown) is not compared either; one it computes is. The channel of a late-bound value
+    that is not compared is still checked (:func:`_late_channel`). A proposed binding (:func:`_proposed`) is compared
+    with the call's argument and its ``verify`` answers instead."""
     problems: list[str] = []
     if trace.tool is not None:
         chosen = decoded.chosen
@@ -1118,6 +1172,7 @@ def _compare_decoded(
         return problems
     for name, binding in trace.bindings.items():
         if not with_rows and (binding.get("late") or _trimmed(trace, td.tool, name, binding)):
+            problems += _late_channel(name, binding, td.slots.get(name), questions) if binding.get("late") else []
             continue
         if proposed and name in proposed:
             value, p, other = proposed[name]
@@ -1133,6 +1188,7 @@ def _compare_decoded(
             problems.append(f"{name}: not decoded")
             continue
         if binding.get("late") and not rows_known and result.is_bottom:
+            problems += _late_channel(name, binding, result, questions)
             continue
         value = None if result.is_bottom else jsonable(result.value)
         if value_key(value) != value_key(binding.get("value")):
@@ -1144,6 +1200,34 @@ def _compare_decoded(
         if value is not None and channel != binding.get("channel"):
             problems.append(f"{name}: channel {binding.get('channel')} is not the re-decoded {channel}")
     return problems
+
+
+def _late_channel(
+    name: str, binding: Mapping[str, Any], result: SlotResult | None, questions: Mapping[str, Any] | None
+) -> list[str]:
+    """A late-bound value that is not compared (its rows or observation are unknown) keeps a channel verify can still
+    check: the re-decoded one when the replay bound a value (a reply's pick: ``user``); else, for a value claimed the
+    user's, one of those the stored question it names offered (its options' channels, its accept/verify candidate's;
+    a filled template takes the template's channel, so only the claim ``user`` is held to the offer). An
+    observation's text relabelled the user's fails."""
+    if binding.get("value") is None:
+        return []
+    replayed = result is not None and not result.is_bottom and bool(result.prov.get("user"))
+    if not replayed and binding.get("channel") != Channel.USER.value:
+        return []
+    if replayed and result is not None and result.channel is not None:
+        expected = {result.channel.value}
+    else:
+        question = (questions or {}).get(binding.get("qid") or "")
+        if question is None:
+            return []
+        expected = {str(o.channel) for o in question.options if o.channel is not None}
+        candidate = question.meta.get("candidate") if isinstance(question.meta, dict) else None
+        if isinstance(candidate, dict) and candidate.get("channel"):
+            expected.add(str(candidate["channel"]))
+    if expected and binding.get("channel") not in expected:
+        return [f"{name}: channel {binding.get('channel')} is not one the stored offer had ({sorted(expected)})"]
+    return []
 
 
 def _check_values(trace: Trace, ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None]) -> Check:

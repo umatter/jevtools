@@ -455,6 +455,50 @@ def test_a_channel_cannot_be_laundered_into_user() -> None:
         assert "redecode" in {c.name for c in report.failures}, slot
 
 
+BOOK: dict[str, Any] = {"type": "function", "function": {
+    "name": "book_slot", "description": "Book a meeting slot.",
+    "parameters": {"type": "object", "required": ["duration_minutes"], "properties": {
+        "duration_minutes": {"type": "integer", "minimum": 5, "maximum": 480, "description": "Length"}}},
+    "x-jev": {"risk": "read", "speculate": "never"}}}  # fmt: skip
+
+
+def test_a_grid_pick_for_an_unspeculated_tool_verifies() -> None:
+    """A menu pick for a tool that was not speculated (P6, ``Router._bind_unspeculated``) runs one round whose pool
+    holds the clicked value as a ``user`` candidate (``prov.source`` ``click``), and binds it with p = 1 over that
+    round's answer. verify replays the binding from the stored candidate; a binding moved to another grid value fails.
+    (The explore profile found it: ``redecode``: "duration_minutes: p differs" on base and on the first fix.)"""
+    router = Router([BOOK], backend=ScriptedBackend({"tool": {"book_slot": 0.97, "NO_TOOL": 0.02,
+                                                              "UNSUPPORTED": 0.01}, "*": 0.999}))  # fmt: skip
+    card = router.decide("Book a slot.")
+    assert card.rule == "P6.tool.not_speculated" and card.pending is not None
+    d = router.resume(card.pending_id or "", selection="pick:duration_minutes:0")
+    assert d.trace.rounds and d.trace.bindings["duration_minutes"]["p"] == 1.0
+    report = verify(d.trace, catalog=router.catalog)
+    assert report.ok, report.failures
+
+    def thirty(doc: dict[str, Any]) -> None:
+        doc["bindings"]["duration_minutes"].update({"value": 30, "label": "30"})
+        doc["call"]["arguments"]["duration_minutes"] = 30
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    assert "redecode" in {c.name for c in verify(forged(d.trace, thirty), catalog=router.catalog).failures}
+
+
+def test_a_late_observation_cannot_be_laundered_into_user() -> None:
+    """R6 step 2: the body is the invoice text, late-bound from observation 1 (channel ``tool_output``). Without a
+    context verify cannot fill it and does not compare its value, but the stored question still says what channel its
+    candidate had: relabelled the user's (policy input made consistent), it fails ``redecode``."""
+    from tests.loop.support import r6_agent, r6_messages, r6_script
+
+    agent, router, _, _ = r6_agent(r6_script())
+    trace = agent.run(r6_messages()).decisions[1].trace
+    body = trace.bindings["body"]
+    assert body["late"] and body["channel"] == "tool_output"
+    assert verify(trace, catalog=router.catalog).ok
+    report = verify(forged(trace, launder("body")), catalog=router.catalog)
+    assert "redecode" in {c.name for c in report.failures}
+
+
 def test_a_click_binds_only_a_value_the_card_offered() -> None:
     """A click binds an option of its card: on a confirm card a runner-up, on a menu one of the bottleneck's top values
     (with the late body recomputed from it). A value the card never offered, claimed as the user's click with the

@@ -14,8 +14,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   a `C3.check.unstated` card's held slots become the user's, on its `ok`), and a clicked value must be one the card
   offered.
 - `jt.verify` replays a free-text reply's pick from the values the resume round offered, never from the trace's
-  binding: a reply-pick trace rewritten to another recipient no longer verifies. A `reply` question outside a resume
-  round, and `policy_input.confirmed` without the confirmation that sets it, fail.
+  binding: a reply-pick trace rewritten to another recipient no longer verifies. A late-bound observation text
+  relabelled the user's fails even without a context. A `reply` question outside a resume round, and
+  `policy_input.confirmed` without the confirmation that sets it, fail.
 
 ### Fixed
 
@@ -24,8 +25,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   note no longer makes it raise.
 - `jt.verify` accepts the traces of a click on a card's "Change…" / "Something else" option (checked against the card
   with `card=`, policy input included), of a free-text reply read as a menu pick, a runner-up, a tool or a yes/no, of
-  a menu pick that recomputes a late value, and of a decision whose 422 isolation dropped a bound slot. A click is
-  verified with the context when it is the card's, and a resumed trace with its context.
+  a menu pick that recomputes a late value, of a menu pick for a tool that was not speculated (P6), and of a decision
+  whose 422 isolation dropped a bound slot. A click is verified with the context when it is the card's, and a resumed
+  trace with its context.
 
 ## [0.2.0] - 2026-12-03
 

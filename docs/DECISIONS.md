@@ -2775,7 +2775,9 @@ setting and confirm cards, so they are unchanged.
   questions' options, the values its re-decode elected among, its §4.2.4 grid), never from the binding: the
   binding's value and label must name one of them, and when the picked reply option's text (the card's option, as
   shown to Jev) names offered labels, the binding's must be one of them. A binding rewritten to a value nothing
-  offered, relabelled or unlabelled, fails `redecode`. `yes`/`no` → the flag the card asked about bound to
+  offered, relabelled or unlabelled, fails `redecode`. A late-bound offer (an observation's text, a template) is
+  filled from the context's rows and observations: without a context it cannot be, so, as late-bound values are then
+  not compared, the binding's value stands (its channel is still the replayed `user`). `yes`/`no` → the flag the card asked about bound to
   true/false: the card's text is the last assistant turn of the resume round's state (`Router._with_reply`), and
   `prompts.yes_no_menu` renders it from the flag's noun (with no such turn, the tool's only flag). Known limits: a
   reply answer rewritten, together with its Ballot, to another pick of the same slot is not told apart (a resume
@@ -2795,9 +2797,24 @@ setting and confirm cards, so they are unchanged.
 - §3.9 verify, channels on re-decoding: `redecode` compared a binding's value and p, never its channel, and the
   `decision` check only ties the binding's channel to the policy input's, so a registry or tool_output value
   relabelled `user` (binding and policy input together) verified → `redecode` compares the channel of every decoded
-  value with the binding's (proposed bindings excepted: they are the call's arguments). Golden traces are unchanged.
+  value with the binding's (proposed bindings excepted: they are the call's arguments). A late-bound value that is
+  not compared (no context, or no rebuilt pools and no computed value) keeps a checkable channel: the replayed
+  `user` of a reply pick, or else, when the binding claims `user`, one the stored question it names offered (its
+  options', its accept/verify candidate's); an observation's text relabelled the user's fails. (A filled template
+  takes the template's channel, not its candidate's, so only the claim `user` is held to the offer.) Golden traces
+  are unchanged.
   Tests: tests/unit/test_trace_verify.py::test_a_channel_cannot_be_laundered_into_user,
-  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `launder`).
+  ::test_a_late_observation_cannot_be_laundered_into_user,
+  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `launder`),
+  ::test_tampering_with_a_reply_pick_trace_fails_verify.
+- §3.9 verify, a menu pick for a tool that was not speculated (P6, `Router._bind_unspeculated`): the click runs one
+  round with the tool named, whose pool holds the clicked value as a `user` candidate (`prov.source` `click`), and
+  binds that value with p = 1 over the round's answer; verify re-decoded the answer (p .999), so every such trace
+  failed `redecode` (found by the explore profile; base and the first fix alike) → verify replays the binding from
+  that stored candidate, only in the first round of a resumed decision that is not a resume round (a free-text
+  reply's round may carry the candidate from the card's pool and binds nothing of it). Tests:
+  tests/unit/test_trace_verify.py::test_a_grid_pick_for_an_unspeculated_tool_verifies,
+  tests/property/test_bind.py::test_a_reply_binds_only_offered_values.
 - §3.9 verify with a context on a round that was not rebuilt (a resume or a re-plan): its pools, and so the registry
   rows' attributes, are unknown, so a late-bound value such as the body's `{recipient.first_name}` re-decoded to a
   bottom and an honest reply-pick trace verified with its context failed (`body: value differs`) → with a context
@@ -2829,7 +2846,7 @@ setting and confirm cards, so they are unchanged.
   a click, a value recomputed from it (late-bound or a sibling's `default_from`) at the card's channel, not compared
   (the rows' attributes are not in the trace). When the given context is the card's (same hash), the card is
   verified and re-decoded with it, so R3's clicks verify. Without a catalog the clicked value is not checked
-  (`redecode` SKIP). Tests: tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel
+  (`redecode` SKIP), nor, without a context, a click on a late-bound offer (an observation's text). Tests: tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel
   cannot be laundered, click binds only an offered value, every demo click verifies),
   tests/property/test_bind.py::test_a_clicked_content_probability_is_checked.
 
