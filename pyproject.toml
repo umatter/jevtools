@@ -36,7 +36,7 @@ mcp = ["mcp>=1.19"]
 yaml = ["pyyaml"]
 jsonschema = ["jsonschema>=4"]
 all = ["jevtools[serve,langchain,pydantic-ai,mcp,yaml,jsonschema]"]
-dev = ["pytest", "pytest-asyncio", "ruff", "mypy", "openai", "langgraph"]
+dev = ["pytest", "pytest-asyncio", "hypothesis>=6.100", "ruff", "mypy", "openai", "langgraph"]
 
 [project.urls]
 Homepage = "https://github.com/umatter/jevtools"
