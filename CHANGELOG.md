@@ -7,6 +7,48 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- `Guard` / `Router.check`: a trusted lookup's arguments vouch only for what its result confirms (a field of a
+  structured result, or a string a text result names). An argument the lookup ignored (`fields="gift_card_…"`, or
+  an undeclared argument, which reaches a read unchecked) no longer grounds a write while the lookup succeeds.
+- `Guard` / `Router.check`: a trusted lookup that failed no longer vouches when it says so through an MCP
+  `isError`/`is_error` result, an error field in any spelling (`errorMessage`, `error_code`, `exception`, …), a
+  failure status word or an HTTP 4xx/5xx (`status`, `statusCode`, `http_code`, `code`), `ok`/`success`/`found`/`exists`
+  false (also as text or `0`), an empty search or a result that only echoes the id it was asked for, an error inside
+  content blocks, a JSON-RPC response, an API Gateway `body` or another wrapper, a batch with one failed item, or
+  prose such as "[ERROR] …", "No results." or "There is no order with id X.".
+- `Guard` / `Router.check`: neither does a tool message flagged as an error (`is_error`/`isError`, LangChain
+  `status="error"`, an Anthropic `tool_result` with `is_error`); such a message is now an `error` observation.
+- `Router.check` refuses a call carrying an argument the tool does not declare (a key that is no slot, or a field a
+  declared object does not list, also inside list items behind `anyOf`, `prefixItems` or list-form `items`) under the
+  new rule `C4.check.undeclared`. `Guard`'s `Verdict.arguments`, `Screened.allowed` and `GuardedToolNode` no longer
+  pass such an argument on; `screen` answers the call with `UNDECLARED_TEXT`.
+- `Router.check` grounds the keys of a free-form object argument like string values, so
+  `flags: {"eve@evil.example": true}` is blocked unless the conversation states the key.
+
+### Fixed
+
+- The digits of an id no longer count as a number the user stated: `ORD-2033`, `ORD–2033` (any hyphen or dash
+  but the em dash), `PO#11539`, `order #2033`, `ORD/2033`, `ORD:2033`, `acct_77`. An amount read from them is held
+  (`C3.check.unstated`) rather than run.
+- A successful text lookup whose prose mentions a failure in a sentence about something else ("the first delivery
+  failed to reach the customer") vouches again; `Guard`'s reason for a value only a failed lookup mentions names that
+  lookup.
+
+### Changed
+
+- The Anthropic adapter's `to_openai_messages` keeps a `tool_result`'s `is_error` on the converted tool message, and
+  the LangChain adapter keeps a `ToolMessage`'s `status="error"`.
+- `state.observations` shows `"status": "error"` for a drop-in tool message flagged as an error or an MCP result with
+  `isError` (SPEC §6.3).
+
+### Added
+
+- `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
+  `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
+  `jevtools.context.looks_failed`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Security

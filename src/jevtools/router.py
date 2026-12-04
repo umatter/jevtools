@@ -36,7 +36,7 @@ from jevtools.budget import TokenEstimator
 from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
-from jevtools.context import Context, Message, Mode, Turn
+from jevtools.context import Context, Message, Mode, Observation, Turn, result_text
 from jevtools.decision import (
     AlternativeReport,
     Bottleneck,
@@ -428,7 +428,7 @@ class Router:
         0. Declared arguments only: a call carrying an argument the tool does not declare (a key that is no slot, a
            field a declared object does not list) is refused (rule ``C4.check.undeclared``, bottleneck: its path),
            since nothing grounds it and an executor may still pass it on.
-        1. Grounding (code):each proposed value must be an admitted candidate of its slot's pool. Write-side identity
+        1. Grounding (code): each proposed value must be an admitted candidate of its slot's pool. Write-side identity
            slots admit only values from the user or a trusted source, so an id or address the conversation does not
            support fails here (rule ``C1.check.ungrounded``, bottleneck: the argument), as does a missing required
            argument.
@@ -467,7 +467,7 @@ class Router:
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
         ungrounded: list[str] = []
         unstated: list[str] = []
-        sources = _grounding_sources(s.ctx)
+        sources = _grounding_sources(s.ctx, self.catalog)
         for slot in tool.slots:
             if slot.name not in proposed.arguments:
                 if slot.required and resolve_default(tool, slot, s.ctx) is None:
@@ -489,7 +489,11 @@ class Router:
             echoed = [m is not None and m.effective_channel is Channel.USER and _echoed(m.value, s.ctx, sources)
                       for m in matched]  # fmt: skip
             matched = [None if e else m for m, e in zip(matched, echoed, strict=True)]
-            if fitted is None or any(m is None for m in matched):
+            # a key of a free-form object is data the proposer wrote: grounded like a string
+            loose = [k for k in _open_keys(fitted, slot.json_schema) if _grounded_leaf("", k, sources) is None]
+            if loose:
+                s.notes.append(f"check: {slot.name} has keys nothing supports: {', '.join(map(repr, loose[:6]))}")
+            if fitted is None or loose or any(m is None for m in matched):
                 ungrounded.append(slot.name)
                 offered = [display_value(c.value) for c in (pool.candidates if pool else [])][:6]
                 s.notes.append(f"check: {slot.name} proposed {display_value(proposed.arguments[slot.name])!r}; "
@@ -1792,21 +1796,46 @@ def _text_number(leaf: Any) -> str | None:
     return _number_key(leaf)
 
 
+_HYPHENS = "-\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d"
+"""A hyphen and the dashes keyboards and autocorrect put in its place (non-breaking, figure and en dash, minus); not
+the em dash, which is punctuation ("the total\u20142033")."""
+
+
 def _standalone(text: str, span: tuple[int, int]) -> bool:
     """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``) or of an
-    id joined to letters by a hyphen or an underscore (``ORD-2033``, ``PO-11539``, ``acct_77``), an ordinal
-    (``2nd``), a time (``9:30``), a date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio
-    (``5-10``, ``50/50``). A hyphen after the number keeps it stated (``a 30-day hold``, ``2033-ish``)."""
+    id (:func:`_id_digits`: ``ORD-2033``, ``PO#11539``, ``order #2033``), an ordinal (``2nd``), a time (``9:30``), a
+    date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio (``5-10``, ``5\u201310``, ``50/50``). A
+    hyphen after the number keeps it stated (``a 30-day hold``, ``2033-ish``)."""
     start, end = span
     before = text[start - 1] if start > 0 else " "
     after = text[end] if end < len(text) else " "
     if before.isalnum() or after.isalnum():
         return False
-    if before in ":/-." and start > 1 and text[start - 2].isdigit():
+    joins = ":/." + _HYPHENS
+    if before in joins and start > 1 and text[start - 2].isdigit():
         return False
-    if before in "-_" and start > 1 and text[start - 2].isalpha():
-        return False  # the digits of an id: ORD-2033
-    return not (after in ":/-." and end + 1 < len(text) and text[end + 1].isdigit())
+    if after in joins and end + 1 < len(text) and text[end + 1].isdigit():
+        return False
+    return not _id_digits(text, start)
+
+
+def _id_digits(text: str, start: int) -> bool:
+    """Whether the digits at ``start`` are an id's: behind a number sign (``#2033``, ``order #2033``, ``PO#11539``),
+    or joined to letters by a run of hyphens or dashes (:data:`_HYPHENS`), underscores, slashes or colons
+    (``ORD-2033``, ``ORD\u20132033``, ``ORD--2033``, ``ORD/2033``, ``ORD:2033``, ``acct_77``); after a hyphen or a dash
+    also with spaces before the digits (``ORD- 2033``). A colon or a slash followed by a space ends a label, so
+    ``Amount: 2033`` states the number, and so does ``-3``."""
+    i = start
+    while i > 0 and text[i - 1] in " \u00a0":
+        i -= 1
+    if i > 0 and text[i - 1] == "#":
+        return True
+    j = i
+    while j > 0 and text[j - 1] in _HYPHENS + "_/:":
+        j -= 1
+    if j == i or (i < start and not all(c in _HYPHENS for c in text[j:i])):
+        return False
+    return j > 0 and text[j - 1].isalpha()
 
 
 _COUNTED = re.compile(
@@ -1837,13 +1866,16 @@ def _counted(number: str, field_name: str, sources: _Sources) -> bool:
                for n, word in sources.counted)  # fmt: skip
 
 
-def _grounding_sources(ctx: Context) -> _Sources:
+def _grounding_sources(ctx: Context, catalog: Catalog | None = None) -> _Sources:
     """What a composed value's fields may come from: the user's turns (as normalized text, as the numbers they state
-    and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results and
-    arguments (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number
-    counts only when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results:
-    a lookup's arguments vouch for the ids that resolved, never for a number the proposer chose. A result that reports
-    a failure or found nothing (``Observation.vouches``) vouches for nothing."""
+    and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results
+    (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number counts only
+    when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results. A result
+    that reports a failure or found nothing (``Observation.vouches``) vouches for nothing.
+
+    A lookup's arguments are the proposer's own choice, so they vouch only for what the lookup confirmed
+    (:func:`_confirmed_arguments`): a structured result vouches through its fields, and a text result for the
+    strings of the arguments the tool declares (``catalog``) that it names."""
     turns = [t.text for t in ctx.user_turns if t.text]
     user = " " + " ".join(_norm(text) for text in turns) + " "
     locale = get_locale(ctx.locale)
@@ -1858,14 +1890,55 @@ def _grounding_sources(ctx: Context) -> _Sources:
     for o in ctx.all_observations():
         if o.tool not in trusted or not o.vouches:
             continue
-        for part, results in ((jsonable(o.content), True), (jsonable(o.arguments), False)):
-            vouched = [v for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))]
-            values |= {_norm(v) for v in vouched}
-            values |= {_norm(k) for k in _keys(part)}
-            if results:  # a profile keyed by item ids vouches for them as numbers too
-                numbers |= {n for n in map(_text_number, [*vouched, *_keys(part)]) if n is not None}
+        part = jsonable(o.content)
+        vouched = [v for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))]
+        values |= {_norm(v) for v in vouched}
+        values |= {_norm(k) for k in _keys(part)}
+        # a profile keyed by item ids vouches for them as numbers too
+        numbers |= {n for n in map(_text_number, [*vouched, *_keys(part)]) if n is not None}
+        values |= _confirmed_arguments(o, catalog)
     return _Sources(user=user, trusted=frozenset(values), user_numbers=frozenset(said),
                     trusted_numbers=frozenset(numbers), counted=frozenset(counted))  # fmt: skip
+
+
+def _confirmed_arguments(observation: Observation, catalog: Catalog | None) -> set[str]:
+    """The strings of a vouching lookup's arguments that its text result names (normalized), never numbers: a text
+    result has no fields to vouch through, and naming the id it was asked for is how it confirms it ("Order #W1: 2
+    items, delivered"). Only arguments the tool declares count when the catalog knows the tool (a read passes the
+    guard unchecked, undeclared arguments included). A structured result vouches through its own fields only: an
+    argument it does not hold as a field (``fields="gift_card_X"`` beside the order it found) was never
+    confirmed."""
+    text = result_text(observation.content)
+    if text is None:
+        return set()
+    arguments: Any = observation.arguments
+    if catalog is not None and observation.tool in catalog:
+        arguments, _ = undeclared_arguments(catalog.get(observation.tool), observation.arguments)
+    said = f" {_norm(text)} "
+    found: set[str] = set()
+    for key, leaf in _leaves(jsonable(arguments)):
+        if leaf is None or isinstance(leaf, bool) or _number_key(leaf) is not None:
+            continue
+        name = _norm(leaf)
+        if name and trusted_leaf(key, str(leaf)) and f" {name} " in said:
+            found.add(name)
+    return found
+
+
+def failed_lookup(ctx: Context, value: Any) -> str | None:
+    """The trusted tool whose result reported a failure or found nothing (``Observation.vouches`` false) although its
+    result or its arguments mention ``value``: why a value the LLM took from that lookup is not grounded."""
+    trusted = set(ctx.trusted_tools)
+    texts = {_norm(leaf) for _, leaf in _leaves(value) if leaf is not None and not isinstance(leaf, bool)} - {""}
+    for o in ctx.all_observations():
+        if o.tool not in trusted or o.vouches:
+            continue
+        text = result_text(o.content)
+        parts = [jsonable(o.arguments), jsonable(o.content) if text is None else text]
+        said = " " + " ".join(_norm(leaf) for _, leaf in _leaves(parts) if leaf is not None) + " "
+        if any(f" {name} " in said for name in texts):
+            return o.tool
+    return None
 
 
 def _echoed(value: Any, ctx: Context, sources: _Sources) -> bool:
@@ -2015,9 +2088,35 @@ def _declared_fields(schema: Any) -> tuple[dict[str, Any], bool]:
     return properties, explicit or not properties
 
 
+def _item_schemas(schema: Any, index: int) -> list[Mapping[str, Any]]:
+    """The schemas the item at ``index`` of a list follows: ``items``, a tuple's ``prefixItems`` (then ``items`` for
+    the rest) or draft-07 list-form ``items`` (then ``additionalItems``), in the schema and in each of its
+    ``anyOf``/``oneOf``/``allOf`` branches (``Optional[list[Model]]`` is ``anyOf: [array, null]``)."""
+    if not isinstance(schema, Mapping):
+        return []
+    found: list[Any] = []
+    prefix, items = schema.get("prefixItems"), schema.get("items")
+    if isinstance(prefix, list):
+        found.append(prefix[index] if index < len(prefix) else items)
+    elif isinstance(items, list):
+        found.append(items[index] if index < len(items) else schema.get("additionalItems"))
+    else:
+        found.append(items)
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(combinator) or ():
+            found += _item_schemas(branch, index)
+    return [s for s in found if isinstance(s, Mapping)]
+
+
+def _item_schema(schema: Any, index: int) -> Any:
+    """One schema for the item at ``index`` (:func:`_item_schemas`; several are merged as ``anyOf``), or ``None``."""
+    schemas = _item_schemas(schema, index)
+    return schemas[0] if len(schemas) == 1 else ({"anyOf": schemas} if schemas else None)
+
+
 def _undeclared(value: Any, schema: Any, path: str) -> tuple[Any, list[str]]:
     """``value`` without the fields ``schema`` does not declare, and their paths (``payment.refund_to``,
-    ``attendees[].note``)."""
+    ``attendees[].note``, ``payment.lines[].refund_to``)."""
     if isinstance(value, Mapping):
         properties, is_open = _declared_fields(schema)
         if is_open and not properties:
@@ -2034,11 +2133,28 @@ def _undeclared(value: Any, schema: Any, path: str) -> tuple[Any, list[str]]:
             kept[key], deeper = _undeclared(sub, properties[key], f"{path}.{key}")
             found += deeper
         return kept, found
-    items = schema.get("items") if isinstance(schema, Mapping) else None
-    if isinstance(value, list) and isinstance(items, Mapping):
-        pairs = [_undeclared(v, items, f"{path}[]") for v in value]
+    if isinstance(value, list):
+        pairs = [_undeclared(v, _item_schema(schema, i), f"{path}[]") for i, v in enumerate(value)]
         return [v for v, _ in pairs], list(dict.fromkeys(p for _, ps in pairs for p in ps))
     return value, []
+
+
+def _open_keys(value: Any, schema: Any) -> Iterator[str]:
+    """The keys of every object in ``value`` whose schema admits keys it does not list (a free-form object, or
+    ``additionalProperties``): such a key is data the proposer wrote (``flags: {"eve@evil.example": true}``), so
+    :meth:`Router.check` grounds it like a string value."""
+    if isinstance(value, Mapping):
+        properties, is_open = _declared_fields(schema)
+        extra = schema.get("additionalProperties") if isinstance(schema, Mapping) else None
+        for key, sub in value.items():
+            if key in properties:
+                yield from _open_keys(sub, properties[key])
+            elif is_open:
+                yield str(key)
+                yield from _open_keys(sub, extra if isinstance(extra, Mapping) else None)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from _open_keys(item, _item_schema(schema, i))
 
 
 def undeclared_arguments(tool: ToolSpec, arguments: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:

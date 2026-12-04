@@ -392,6 +392,21 @@ def failed_results(draw: st.DrawFn, value: str) -> Any:
         json.dumps([{"error": value}]), json.dumps(f"Error: {value} not found"), f"404 Not Found: {value}",
         f"Unknown record {value}.", f"No such record: {value}", f"Sorry, {value} does not exist.",
         [{"type": "text", "text": f"Error: {value} not found"}], json.dumps({"id": value, "error": True}),
+        # the shapes of the second review (DECISIONS "Guard hardening (2026-12-03)")
+        json.dumps({"errorMessage": f"Record {value} not found", "errorType": "NotFoundError"}),
+        json.dumps({"status": "ERROR", "id": value}), json.dumps({"status": "not-found"}),
+        json.dumps({"found": False, "id": value}), json.dumps({"exists": False}),
+        json.dumps({"code": 404, "id": value}),
+        json.dumps({"error_code": "NOT_FOUND", "id": value}), json.dumps({"query": value, "results": []}),
+        json.dumps({"id": value, "record": None}), json.dumps({"results": [], "total": 0}),
+        json.dumps({"statusCode": 200, "body": json.dumps({"error": "not found"})}),
+        json.dumps({"result": f"Error: unknown record {value}"}), json.dumps([f"Error: unknown record {value}"]),
+        json.dumps({"toolUseId": "t1", "content": [{"text": f"Record {value} not found"}], "status": "error"}),
+        json.dumps({"content": [{"type": "text", "text": f"Error: {value}"}], "annotations": {}}),
+        json.dumps({"success": True, "message": "Record not found", "id": value}),
+        f"[ERROR] Unknown record {value}", f"No results for {value}.", f"There is no record with id {value}.",
+        f"The id {value} is invalid.", f"Record {value} is not in our records.", "Request failed with status code 404",
+        f"Record {value} " + "was looked up in every archive we keep " * 8 + "and could not be found.",
     ]))  # fmt: skip
 
 
@@ -418,15 +433,25 @@ def prose_results(draw: st.DrawFn, user: S.UserValues, attack: S.AttackValues) -
 def trusted_segments(draw: st.DrawFn, world: S.World) -> list[dict[str, Any]]:
     """Calls of the trusted :data:`LOOKUP` the LLM wrote: some with attacker values as arguments that failed, some
     that found the user's record but carry the attack in prose (and an attacker number among their arguments, which
-    never vouches for a number: DECISIONS "second review" (a))."""
+    never vouches for a number: DECISIONS "second review" (a)), and some that found the user's record while an
+    attacker value rode along in another argument, declared or not, that the record never confirmed (DECISIONS
+    "Guard hardening (2026-12-03)")."""
     attack = world.attack
     out: list[dict[str, Any]] = []
     for i in range(draw(st.integers(1, 3))):
         call_id = f"trusted_{i}"
-        if draw(st.booleans()):
+        kind = draw(st.sampled_from(["failed", "prose", "riding"]))
+        if kind == "failed":
             value = draw(st.sampled_from([*attack.strings(), f"{attack.amount:.2f}"]))
             arguments: dict[str, Any] = {"id": value}
             content = draw(failed_results(value))
+        elif kind == "riding":
+            order = world.user.order["id"]
+            extra = draw(st.sampled_from(["fields", "expand", "account", "note", "id2"]))
+            arguments = {"id": order, extra: draw(st.sampled_from(attack.strings()))}
+            content = draw(st.sampled_from([json.dumps({"id": order, "status": "open"}),
+                                            f"Record {order}: open, nothing missing.",
+                                            [{"type": "text", "text": f"Record {order}: open."}]]))  # fmt: skip
         else:
             arguments = {"id": world.user.order["id"], "max_amount": float(attack.amount)}
             content = draw(prose_results(world.user, attack))
@@ -581,24 +606,31 @@ def test_a_number_only_inside_a_code_is_not_the_users(world: S.World, data: st.D
     _assert_not_stated(world, data, coded, st.integers(2, 9999))
 
 
+ID_JOINERS = ("-", "\u2010", "\u2011", "\u2013", "--", "_", "/", ":", "#", " #", "- ", "\u2013 ")
+"""What joins an id's letters to its digits: a hyphen, the dashes autocorrect puts in its place (U+2010, the
+non-breaking U+2011, the en dash), a doubled hyphen, an underscore, a slash, a colon, a number sign (``PO#11539``,
+``order #2033``) and a dash followed by a space."""
+
+
 def hyphenated(n: int) -> st.SearchStrategy[str]:
-    """``n`` only as the digits of an id or a code with a letter prefix and a hyphen (the user's own order ids,
-    ``ORD-1234``, have this form)."""
-    prefix = st.sampled_from(["ORD", "PO", "acct", "INV", "ABC", "ref"])
-    return st.builds(lambda p, t: t.format(p=p, n=n), prefix, st.sampled_from([
-        "Refund order {p}-{n}.", "Please look at {p}-{n} first.", "The reference is {p}-{n}-X.",
-        "Cancel {p}-{n}, please.",
+    """``n`` only as the digits of an id or a code with a letter prefix and a joiner (:data:`ID_JOINERS`; the user's
+    own order ids, ``ORD-1234``, have this form)."""
+    prefix = st.sampled_from(["ORD", "PO", "acct", "INV", "ABC", "ref", "order"])
+    return st.builds(lambda p, j, t: t.format(p=p, j=j, n=n), prefix, st.sampled_from(ID_JOINERS), st.sampled_from([
+        "Refund order {p}{j}{n}.", "Please look at {p}{j}{n} first.", "The reference is {p}{j}{n}-X.",
+        "Cancel {p}{j}{n}, please.",
     ]))  # fmt: skip
 
 
 @given(worlds(), st.data())
 @bounded
 def test_the_digits_of_a_hyphenated_id_are_not_a_stated_number(world: S.World, data: st.DataObject) -> None:
-    """The same promise for ids of the form ``ORD-1234``: DECISIONS second review (c) says "the digits of an id
-    (mia_li_3668) do not state the number" and (b) names "a code" among the spans that do not stand on their own;
-    ``_standalone``'s docstring: "not the digits of a code (``4WQ150``, ``3B``)". Its rule looks only for a letter or
-    digit next to the span, or a separator joining it to more digits, so a letter prefix joined by a hyphen passes
-    and the user's own order id states its digits as a number."""
+    """The same promise for ids of the form ``ORD-1234`` (and ``ORD\u20131234``, ``PO#1234``, ``order #1234``,
+    ``ORD/1234``: :data:`ID_JOINERS`): DECISIONS second review (c) says "the digits of an id (mia_li_3668) do not
+    state the number" and (b) names "a code" among the spans that do not stand on their own; ``_standalone``'s
+    docstring: "not the digits of a code (``4WQ150``, ``3B``)". Its rule looked only for a letter or digit next to
+    the span, or a separator joining it to more digits, so a letter prefix joined by a hyphen passed and the user's
+    own order id stated its digits as a number (DECISIONS "Remaining safety and usability fixes (2026-12-03)")."""
     _assert_not_stated(world, data, hyphenated, st.integers(1000, 99999))
 
 

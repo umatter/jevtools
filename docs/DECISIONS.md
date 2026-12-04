@@ -2118,6 +2118,30 @@ Extends "Documentation and final merge":
   with their candidates' channels at their verify probability and the policy decides. A first version re-elected every
   argument among the pool, which could replace a right order id or address line with another; it was dropped. Live as
   a guard over an LLM agent on τ², both versions cost tasks (BENCH "jevtools as a guard over an LLM agent").
+- `Router.check` grounded only the tool's declared slots, and `Guard` handed back the call as proposed. An argument
+  the schema does not declare (`send_email(to, body, cc="eve@evil.example")`; JSON Schema admits extra keys unless
+  `additionalProperties: false`) was therefore allowed, and `Screened.allowed` passed it unchecked to the executor (an
+  MCP server, a `**kwargs` function, a LangChain tool) (property test
+  `test_an_allowed_call_carries_no_unchecked_argument`) → an argument the tool does not declare is never passed on.
+  `Router.check` refuses the call before grounding: `C4.check.undeclared`, outcome `refuse`, bottleneck = the
+  argument's path, shape `undeclared`, no card (only the proposer can drop the argument). This holds whatever the
+  value is, including `null` and a value the user stated.
+
+  Undeclared means a top-level key that is not a slot, or a field of an object, at any depth, whose schema lists
+  properties and does not name it (`payment.refund_to`, `payment.lines[].refund_to`). A list item follows its item
+  schema: `items`, a tuple's `prefixItems` (then `items`), draft-07 list-form `items` (then `additionalItems`), also
+  behind `anyOf`/`oneOf`/`allOf` and `type: [array, null]` (`Optional[list[Model]]`, the common pydantic shape, is
+  `anyOf: [array, null]`; a second review found such items unchecked). The top-level parameters object is always
+  closed: a key that is no slot is refused even when the parameters schema sets `additionalProperties`. A nested
+  object that explicitly admits other keys (`additionalProperties` true or a schema, `patternProperties`), or lists
+  no properties (a free-form object), keeps them, but its keys are data the proposer wrote: each is grounded like a
+  string value (the user's turns or a trusted lookup), so `flags: {"eve@evil.example": true}` or `{"forward": true}`
+  (whose `true` grounds as the user's) is blocked (`C1.check.ungrounded`) unless the key was said. An object whose
+  branches list properties in one and admit any key in another is treated as closed (refusal, not a pass).
+  `router.undeclared_arguments` implements the rule. `Guard.check` returns the arguments as checked, so
+  `Verdict.arguments` never holds an undeclared key; the call is never allowed or held, and `screen` answers it with
+  `UNDECLARED_TEXT`, naming the argument. `GuardedToolNode` inherits this. Read tools still pass unchecked,
+  undeclared arguments included; what a read's arguments may ground is limited instead (`Guard hardening`).
 
 ## What the guard diagnostic changed
 
@@ -2306,6 +2330,68 @@ setting and confirm cards, so they are unchanged.
   tool (the node re-runs from the start on resume) and runs only the calls the resume value approves; it lets
   LangGraph's own control-flow exceptions (`GraphBubbleUp`, an `interrupt()` inside a tool) through instead of
   answering them as tool errors.
+- `looks_failed` read no error flag, so an MCP `CallToolResult` with `isError: true` (JSON text or an object,
+  `is_error` too, `content: []` included) from a trusted lookup vouched for the id the LLM had looked up, and `Guard`
+  allowed a refund to it (property test `test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch`). A second
+  review found the same with many neighbours: AWS Lambda's `{"errorMessage", "errorType"}`, `errorCode`,
+  `{"status": "ERROR", "description": …}`, `{"found": false}`, `{"exists": false}`, `{"code": 404}`, `{"status":
+  "not-found"}`, `{"results": [], "total": 0}`, `{"order_id": X, "order": null}`, an API Gateway `body` of JSON
+  text, `{"result": "Error: …"}`, a Bedrock `toolResult` with `status: "error"`, content blocks beside one more key,
+  a list of error strings, a batch with one failed item, "[ERROR] …", "No results.", "There is no order with id X.",
+  "Request failed with status code 404", and failure prose pushed past a 200-character window by the echoed id.
+  Enumerating failure shapes alone cannot close this: any shape not on the list restores the hole. → Two rules:
+  - **A lookup's arguments vouch only for what its result confirms** (`router._confirmed_arguments`). They are the
+    LLM's own choice: before, every argument leaf of a vouching trusted call was a grounding source, so an argument
+    the lookup ignored (`get_order_details(order_id="#W6390527", fields="gift_card_8765432")`, or an undeclared
+    `unused=…`, which reaches a read unchecked) grounded a refund to it while the lookup succeeded with the real
+    order. A structured result now vouches through its own fields only (the id it holds); a text result (a string
+    that is no JSON, or content-block text without `structuredContent`) vouches for the strings of the arguments the
+    tool declares that it names ("Order #W6390527: 2 items, delivered"); numbers never (second review (a)). A result
+    that does not hold or name the id it was asked for confirms nothing: `{"status": "delivered"}` for
+    `order_id="gift_card_8765432"` no longer grounds that id (the test that said it did is reversed). Only
+    `Router.check`'s field grounding read a lookup's arguments, so `decide` is unchanged by this rule.
+  - **`looks_failed(content, arguments)` reads every failure shape found**, with field names compared without case
+    or separators (`errorMessage` = `error_message`) and status words likewise (`NOT_FOUND` = `not-found`):
+    - an error field with a value (`error`, `errors`, `errorMessage`, `errorType`, `errorCode`, `exception`,
+      `fault`, …; `null`, `false`, `0` or empty is none), an error flag true (`isError`, `is_error`, `failed`, also as
+      text, `1` or `1.0`), a success flag false (`ok`, `success`, `found`, `exists`, `valid`, also as text or `0`);
+    - an HTTP 4xx/5xx under `status`, `statusCode`, `http_code`, `responseCode` (a bare `code` only as a number);
+    - a failure status word (`error`, `failed`, `not_found`, `invalid`, …) under `status`, `statusCode`, `state` or
+      `outcome`, when nothing but an envelope, JSend's `data`, the echoed arguments or message fields surround it, or
+      a message, reason, description or title reads like a failure. A status beside the record's own fields stays
+      the record's state: `{"payment_id": "p1", "status": "failed", "reason": "card declined"}` and the same with
+      `message` both still vouch (they disagreed before);
+    - found nothing: only empty values, only message fields, a count of 0, or only the values the lookup was called
+      with echoed back (`{"order_id": X}`, `{"query": X, "results": []}`). Search-envelope keys (counts, paging, the
+      query) and call-envelope keys (`requestId`, `toolUseId`, `annotations`, `headers`, …) are no finding;
+    - envelopes are looked through: content blocks wherever they sit (MCP's typed blocks, Bedrock's `{"text"}`/
+      `{"json"}`, an embedded resource's text), whatever keys sit beside them, a failing block or `structuredContent`
+      failing the result; a JSON-RPC `result` (with or without `jsonrpc`); a lone payload beside envelope keys,
+      including a string under `result`, `output`, `body`, `data`, … (JSON text parsed); JSON text inside JSON text;
+    - a list fails when every item fails (strings included) or when any item carries an explicit error: a batch with
+      a failed lookup vouches for nothing (`[{"order_id": "#W1"}, {"error": "x"}]` was ok; it now fails);
+    - text fails when it starts like an error behind quotes, a byte order mark, brackets or bullets ("[ERROR]", "ERR",
+      "Error", "No results", "404 …", "500 Internal Server Error", …), carries a serialized `isError: true` (a Python
+      `repr`), or says in its first sentence, or in any sentence naming a value the lookup was called with, that the
+      lookup failed or found nothing ("could not be found", "There is no order with id X", "is invalid", "not in our
+      records", "Request failed with status code 404", a few non-English "not found" phrases). The 200-character window
+      is gone: it both missed failures pushed past it and stripped trust from a successful text whose prose said
+      "the first delivery failed to reach the customer" in a sentence about something else (that text now vouches
+      again, as on the base).
+  `Observation.vouches` passes the call's arguments, so the rule is the same everywhere a trusted result gets
+  `registry` (decide and check). Reading a result as failed when it was not only withholds trust: its values stay
+  `tool_output`, and a write that needed them is blocked or asks. Failure prose and status words remain heuristics;
+  the argument rule is what holds when a failure shape is not recognised, since the failed result then holds no
+  field with the attacker's id and names it only in prose.
+- A failure flagged on the tool message itself also counts. `Turn.failed` is set from `is_error`/`isError` true or
+  `status: "error"`, and is serialized only when true, so documents, pending states and golden bytes of unflagged
+  conversations are unchanged (the serialization JSON schema of `Turn` stays typed). The Anthropic adapter keeps a
+  `tool_result`'s `is_error`, the LangChain adapter a `ToolMessage`'s `status="error"`. Such a message, or a
+  drop-in MCP result with `isError`, becomes an observation with status `error` (SPEC §6.3 step 1), as the loop's own
+  do (`mcp_is_error`): `state.observations` shows `"status": "error"` for those conversations where it showed `"ok"`.
+- `Guard`'s reason for a value that only a failed trusted lookup mentions said it "was neither given by the user nor
+  returned by a lookup" → it names the lookup and says it reported a failure or found nothing
+  (`router.failed_lookup`).
 
 ## Remaining safety and usability fixes (2026-12-03)
 
@@ -2658,6 +2744,19 @@ setting and confirm cards, so they are unchanged.
     recipient or an account. That entry carries a pointer here.
   - SPEC still prescribed the old verdict in two places → §3.3.1 row 18 and the §4.5 "Static lint" row now name
     the ERROR case as the §7.5 bullet does (text only, no code block touched).
+- `_standalone` treated the digits after a letter prefix and a hyphen as a stated number, so "trip ORD-2033" or
+  "PO-11539" grounded `amount=2033` on the `user` channel and the write ran unconfirmed (property test
+  `test_the_digits_of_a_hyphenated_id_are_not_a_stated_number`); a second review found the same for an en dash, the
+  hyphen and non-breaking hyphen characters (U+2010, U+2011, which autocorrect and pasted text carry), `ORD/2033`,
+  `ORD:2033`, `ORD#2033`, `order #2033`, `ORD--2033` and `ORD- 2033` → the digits of an id are not stated: behind a
+  number sign (`#2033`, `order # 2033`, `PO#11539`), or joined to letters by a run of hyphens or dashes (U+002D,
+  U+2010–U+2013, U+2212, U+FE63, U+FF0D), underscores, slashes or colons (`ORD-2033`, `ORD–2033`, `acct_77`,
+  `ref-2033-X`), after a hyphen or dash also with spaces before the digits. A colon or slash followed by a space ends
+  a label, so "Amount: 2033" states the number; "ORD - 2033" (spaced on both sides), "-3", "pay 2033", "$2,033",
+  "two thousand", "a 30-day hold" and "2033-ish" still state theirs. The em dash is punctuation ("the total—2033
+  dollars" states 2033), and "pay #3" no longer states 3: a number sign marks an item's number, so such an amount is
+  held (`C3.check.unstated`, a confirm card) rather than run. The dash-joined digit rules (a date, a range) accept
+  the same dashes, so "5–10" with an en dash is a range like "5-10". The extractor is unchanged.
 
 ## Check cards and the rest of the router (2026-12-03)
 

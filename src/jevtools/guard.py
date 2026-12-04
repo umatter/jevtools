@@ -43,7 +43,7 @@ from jevtools.candidates import Channel
 from jevtools.context import Context
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
-from jevtools.router import RULE_CHECK_UNDECLARED, Router, undeclared_arguments
+from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
 from jevtools.spec.catalog import Catalog
 
 BLOCKED_TEXT = (
@@ -207,6 +207,9 @@ class Guard:
                     # text the tier takes only from the user (a critical tool's): a lookup may well have returned it
                     reason = (f"the value {value} for '{slot}' did not come from the user, and {name} accepts "
                               f"'{slot}' only as the user gave it")  # fmt: skip
+                elif slot in arguments and (lookup := failed_lookup(ctx, arguments[slot])) is not None:
+                    reason = (f"the value {value} for '{slot}' was not given by the user, and the {lookup} lookup "
+                              f"that mentions it reported a failure or found nothing")  # fmt: skip
                 else:
                     reason = f"the value {value} for '{slot}' was neither given by the user nor returned by a lookup"
             elif decision.outcome is Outcome.CONFIRM:

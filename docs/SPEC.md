@@ -1330,7 +1330,7 @@ A community report [C: pi-jev-context] found that Jev-judged pruning of old cont
 
 ### 6.3 Observations become candidate pools
 
-1. **Receive.** A result arrives from an executor or as a `role: tool` message in drop-in mode.
+1. **Receive.** A result arrives from an executor or as a `role: tool` message in drop-in mode. A message flagged as an error (`is_error`/`isError` true, or `status: "error"`), or an MCP result with `isError`, is an observation with status `error`; any other drop-in message is `ok` (DECISIONS "Guard hardening (2026-12-03)").
 2. **Parse.**
    - With an MCP `outputSchema` / `structuredContent` or `x-jev.emits`, it yields typed items, e.g. `{title, url, snippet}` or `{invoice_no, date, total}`.
    - Unknown JSON is flattened to leaves, each with a JSONPath provenance.
