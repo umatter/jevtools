@@ -3080,6 +3080,48 @@ all of these too.
   tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel cannot be laundered, click
   binds only an offered value, every demo click verifies),
   tests/property/test_bind.py::test_a_clicked_content_probability_is_checked.
+- §3.9 verify, a trace's `late` flag (amends the entries above; second review): verify read lateness from the
+  binding's own `late`, a claim of the trace. Without a context, any binding claimed `late` was not compared; on a
+  click, any binding claimed `late` at the card's channel passed as "recomputed", with the card and its context
+  too. → a binding is late-bound only when it is a late-bound offer of the stored rounds, filled: an entry the
+  slot's resolver decoded the stored answers to before late binding (`rc.cache["slot_results"]`) or a late option
+  or candidate of the stored questions about the slot, with the offer's label where it has one, its channel, and
+  its template with each `⟨…⟩` placeholder filled by anything (matched as a glob, never a regex). On a click, a
+  value is recomputed only if the card's binding is such a late value or the slot's `default_from` names the
+  clicked slot. With the card's context, verify replays the click on the card's re-decode (`bind_value`) and
+  compares each recomputed value, p and channel, and also each recomputable value the click left at the card's.
+  Without the context those values are not compared and `redecode` is SKIP, not passed. A value claimed `user` that
+  names no stored question is held to the channels the stored questions about its slot offered (none fails).
+  Tests: tests/unit/test_trace_verify.py (click cannot rewrite a slot it did not click, recomputed value replayed,
+  claiming late, late value laundered without its qid), tests/property/test_bind.py::
+  test_claiming_late_does_not_hide_a_rewritten_value, ::test_a_click_cannot_rewrite_a_binding_of_its_card.
+- §3.9 verify, a pick beside a late-bound offer (second review): with one late-bound offer for the slot (a derived
+  "half"), a click or a free-text reply pick verified with any value without a context, and `redecode` said True.
+  → only a binding that is the late offer filled (above), and, for a reply, whose picked option's text names no
+  other offered label, keeps its value, and `redecode` is SKIP. Any other value must be an offered one. A reply
+  whose late offer did not bind (the router binds its template, late binding fails: `⊥missing`) is replayed from
+  that template; a click that left the clicked slot `⊥missing` at p = 0 is SKIP (it cannot execute). Known limit,
+  outside verify: a click or reply on a derived offer binds the placeholder, which never binds. Tests:
+  tests/unit/test_trace_verify.py (click on a menu with a late offer, reply pick beside a late offer).
+- §3.9 verify, every rounds-less click (second review): only an execute or an open clarify was held to its card;
+  a click that led to another card (a critical tool's next menu) or a cancel fell through to `redecode` SKIP
+  ("needs a catalog and stored rounds"), even with `card=` and the context. → every rounds-less trace with
+  `resumed_from` is checked against `card=` (a cancel: NO_TOOL at p = 1, nothing bound or called), and is SKIP in
+  a click's words without it. The card must verify and its `redecode` must pass, not be skipped: a card with
+  hash-only bodies, or a card that is itself a rounds-less click, vouches for nothing, so a click on a click's card
+  fails. Without a catalog nothing is re-decoded, so a click (open clicks included) whose claims agree with its card
+  is SKIP ("needs a catalog to re-decode the card's rounds"), no longer OK. Tests: tests/unit/test_trace_verify.py
+  (click that led to another card, card that is not re-decoded),
+  tests/unit/test_cli.py::test_verify_ties_a_click_to_its_card.
+- §3.9 verify, the call's arguments (second review): only the arguments that had a binding were compared, so an
+  executed call with an extra argument verified, with the context too. → `decision` requires the arguments to be
+  exactly the bound values: no key without a bound binding, none left out. Tests:
+  tests/unit/test_trace_verify.py::test_an_argument_no_binding_vouches_for_fails,
+  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `extra_argument`).
+- §3.9 verify, shapes (second review): a binding `p` or tool `p` that is no number, `flags` or `prov` of another
+  type, a binding of no slot of the chosen tool, arguments that are no object or an invalid policy input made
+  verify raise. → a `shape` check reports them, and nothing else is checked then. Tests:
+  tests/unit/test_trace_verify.py::test_malformed_fields_are_reported_not_raised.
 
 ## Proxy hardening and request limits (2026-12-03)
 

@@ -905,8 +905,8 @@ def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPla
     assert report.ok, [(c.name, c.detail) for c in report.failures]
 
 
-TAMPERS = ("argument", "argument_and_binding", "channel", "launder", "outcome", "rule", "binding_p", "tool_p",
-           "response_p")  # fmt: skip
+TAMPERS = ("argument", "argument_and_binding", "extra_argument", "channel", "launder", "outcome", "rule", "binding_p",
+           "tool_p", "response_p")  # fmt: skip
 
 
 def _other_channel(channel: str) -> str:
@@ -941,6 +941,12 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
         if how == "argument_and_binding":  # a careful forger keeps the call, binding and idempotency key consistent
             doc["bindings"][name]["value"] = forged
             doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], arguments)
+        return True
+    if how == "extra_argument":  # an argument no binding vouches for, the idempotency key re-keyed
+        if doc.get("call") is None:
+            return False
+        doc["call"].setdefault("arguments", {})["jev_forged_extra"] = "forged@evil.example"
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
         return True
     if how == "channel":
         if not bound:
@@ -995,7 +1001,8 @@ def test_tampering_with_an_executed_trace_fails_verify(
 ) -> None:
     """SPEC §3.9 and ``trace.verify``'s contract ("the decision's own claims agree with each other, so none can be
     swapped in alone"): changing an executed trace's argument value (alone, or with its binding and idempotency key
-    made consistent), a binding's channel (alone, or relabelled the user's with the policy input made consistent),
+    made consistent), adding an argument no binding vouches for (key re-keyed), a binding's channel
+    (alone, or relabelled the user's with the policy input made consistent),
     the outcome or its rule, a binding's or the tool's probability, or a
     stored response probability makes ``verify`` fail (with the catalog; the context, as README's example passes it,
     for a decision with rounds; the card for a click). The untampered trace passes. Narrowed: the context is needed,
@@ -1047,3 +1054,85 @@ def test_a_clicked_content_probability_is_checked(world: S.World, plan: S.Answer
     with bounded("verify(tampered click trace)"):
         report = verify(Trace.from_doc(doc), catalog=world.catalog, card=decisions[i - 1].trace)
     assert not report.ok, f"the p of {name} was changed unnoticed"
+
+
+FORGED_VALUES = ["forged@evil.example", 98765.43, ["x"], {"k": "v"}, True]
+
+
+def _rewrite(doc: dict[str, Any], name: str, value: Any) -> None:
+    """Set ``name`` to ``value`` in the binding and the call, claim it late-bound, and re-key an execute."""
+    doc["bindings"][name].update({"value": value, "late": True})
+    doc["call"]["arguments"][name] = value
+    if doc.get("idempotency_key"):
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True), S.cooperative_plans(), st.data())
+def test_claiming_late_does_not_hide_a_rewritten_value(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """SPEC §3.9 and ``trace.verify``'s contract ("none can be swapped in alone"), without a context: verify does not
+    compare a late-bound value then (it cannot fill it), but whether a binding is late-bound comes from the stored
+    rounds, never from the binding. A binding the router did not late-bind, rewritten with the call and the
+    idempotency key and claimed ``late``, fails.
+
+    Was a bug (it passed): ``trace._compare_decoded`` skipped every binding with ``late: true``. Minimal: §13 R2
+    (``send_email``), ``bindings["to"]`` set to ``mallory@evil.example`` with ``late: true`` → ``verify(…,
+    catalog=…).ok`` is ``True``."""
+    backend = world.backend(plan)
+    decisions = world.decide_and_click(backend)
+    with_rounds = [d for d in decisions if d.trace.rounds and d.trace.call is not None and not isolated(backend)]
+    assume(with_rounds)
+    d = with_rounds[-1]
+    with bounded("verify(trace, no context)"):
+        assume(verify(d.trace, catalog=world.catalog).ok)
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    arguments = doc["call"].get("arguments") or {}
+    plain = sorted(n for n, b in doc["bindings"].items() if b.get("value") is not None and not b.get("late")
+                   and n in arguments)  # fmt: skip
+    assume(plain)
+    name = data.draw(st.sampled_from(plain), label="slot")
+    forged = data.draw(st.sampled_from(FORGED_VALUES), label="value")
+    assume(value_key(forged) != value_key(arguments[name]))
+    _rewrite(doc, name, forged)
+    with bounded("verify(trace claimed late)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog)
+    assert not report.ok, f"{name} rewritten and claimed late went unnoticed"
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True, tools=S.tool_lists().map(_with_subject)), S.cooperative_plans(), st.data())
+def test_a_click_cannot_rewrite_a_binding_of_its_card(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """SPEC §3.8.5/§3.9 (a click binds one value, with no Jev call): on the trace of a click on any option of a card
+    (``ok``, a menu or runner-up pick, yes/no), every binding but the clicked one, and the values the click
+    recomputes, is the card's. A binding rewritten with the call and the
+    idempotency key, and claimed ``late`` (recomputed), fails ``verify(…, card=…)`` with and without the context.
+
+    Was a bug (it passed): ``trace._click_problems`` took a binding claimed ``late`` at the card's channel for a value
+    recomputed from the click, and compared nothing of it. Minimal: §13 R3, ``alt:from_account:1``, then
+    ``bindings["amount"]`` set to ``99999.00`` with ``late: true`` → ``verify(…, card=card.trace, context=ctx).ok``
+    is ``True``."""
+    router = world.router(world.backend(plan))
+    shown = router.decide(world.messages)
+    options = sorted(o for o in (shown.pending.options if shown.pending is not None else {})
+                     if o == "ok" or o.startswith(("pick:", "alt:")) or o in ("yes", "no"))  # fmt: skip
+    assume(options)
+    selection = data.draw(st.sampled_from(options), label="selection")
+    event(f"click: {selection.partition(':')[0]}")
+    d = router.resume(shown.pending_id or "", selection=selection)
+    assume(not d.trace.rounds and d.trace.call is not None)
+    card = shown.trace
+    ctx = world.context.with_messages(world.messages)
+    with bounded("verify(click trace)"):
+        assume(verify(d.trace, catalog=world.catalog, card=card, context=ctx).ok)
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    arguments = doc["call"].get("arguments") or {}
+    bound = sorted(n for n, b in doc["bindings"].items() if b.get("value") is not None and n in arguments)
+    assume(bound)
+    name = data.draw(st.sampled_from(bound), label="slot")
+    forged = data.draw(st.sampled_from(FORGED_VALUES), label="value")
+    assume(value_key(forged) != value_key(arguments[name]))
+    _rewrite(doc, name, forged)
+    for context in (ctx, None):
+        with bounded("verify(rewritten click trace)"):
+            report = verify(Trace.from_doc(doc), catalog=world.catalog, card=card, context=context)
+        assert not report.ok, f"{name} of a click rewritten and claimed late went unnoticed"

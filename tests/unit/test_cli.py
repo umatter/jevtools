@@ -322,7 +322,10 @@ def test_verify_ties_a_click_to_its_card(tmp_path: Path) -> None:
     trace = _trace_file(tmp_path, done)
     code, out, _ = run("verify", trace)  # a click has no rounds: unverifiable without its card, and said so
     assert code == 0 and f"SKIP  redecode        a click on {card.pending_id}" in out
-    code, out, _ = run("verify", trace, "--card", _trace_file(tmp_path, card, "card.json"))
+    shown = _trace_file(tmp_path, card, "card.json")
+    code, out, _ = run("verify", trace, "--card", shown)  # the card's rounds are not re-decoded without a catalog
+    assert code == 0 and "SKIP  redecode        needs a catalog to re-decode the card's rounds" in out, out
+    code, out, _ = run("verify", trace, "--card", shown, "--catalog", str(CATALOG), "--sources", str(SOURCES))
     assert code == 0 and "OK    redecode" in out, out
     code, out, _ = run("verify", trace, "--card", trace)  # not the card it resumed
     assert code == 1 and "FAIL  redecode" in out
