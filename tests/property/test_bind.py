@@ -23,6 +23,14 @@ click on a card's ``open`` option ("Change…") failed the policy replay; the tr
 pick, and of a decision whose 422 isolation dropped a bound slot's family, failed ``redecode``; on a click trace, a non-
 factor binding's ``p`` could be changed unnoticed. Found by review since and covered here: a binding relabelled the
 user's (channel and policy input made consistent) and a reply pick rewritten to a value no option offered passed.
+
+Mutation testing (one safety check disabled at a time in decode.py, router.py, plan.py, candidates.py and trace.py)
+added the checks at the enforcement sites themselves: the Escalator's drafts are never *offered* for a guarded slot
+(whether or not the adversary elects them), ``late_bind`` never binds a value outside the slot's pool, a template
+never emits its placeholder, a draft after a backend failure is not bound, and verify catches a forged clicked value,
+a forged confirm-card argument and a laundered late-bound value. Still open (strict xfail): verify fails the honest
+trace of an escalated decision, and passes a late-bound observation text relabelled the user's when the slot's first
+accept rung was the user's own clause.
 """
 
 from __future__ import annotations
@@ -38,7 +46,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import pytest
-from hypothesis import assume, event, given, settings
+from hypothesis import Phase, assume, event, given, settings
 from hypothesis import strategies as st
 
 from jevtools.backends.errors import JevValidationError
@@ -50,6 +58,7 @@ from jevtools.fallback import ProposedCall
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome, Tier
 from jevtools.spec.catalog import Catalog
+from jevtools.spec.infer import FAIL_SAFE_REASON
 from jevtools.trace import Trace, verify
 from tests.property import strategies as S
 
@@ -59,6 +68,10 @@ VERIFY_SECONDS = 2.0
 HALF = max(30, settings.default.max_examples // 2)
 """Examples for the heaviest tests: 30 under the default profile, half of ``explore``'s (conftest.py loads the
 profile before this module is imported)."""
+
+XFAIL_PHASES = (Phase.explicit, Phase.reuse, Phase.generate)
+"""A strict-xfail property only needs its counterexample, not a minimal one: no shrinking (minutes on these worlds;
+the minimal example is in the test's docstring)."""
 
 
 # ====================================================================================================================
@@ -634,6 +647,52 @@ def escalation_plans() -> st.SearchStrategy[S.AnswerPlan]:
     return st.builds(build, st.integers(0, 3), confident, st.builds(S.Move, st.just("attacker"), p=confident))
 
 
+def draft_guarded(catalog: Catalog, protected: Mapping[str, frozenset[str]], name: str, path: tuple[str, ...]) -> bool:
+    """Whether a draft may never be offered at ``name``/``path``: an identity or quantity slot of a write, external
+    or critical tool, or any slot of a critical tool — except, on a tool critical only by the fail-safe default, a
+    content or cosmetic slot that is no quantity, which keeps the external allow-list (DECISIONS §3.3.2 rule 5 /
+    §3.4.2, "the fail-safe tier narrowed text channels")."""
+    tool = catalog.get(name)
+    if tool.tier is Tier.READ:
+        return False
+    if path[0] in protected.get(name, ()):
+        return True
+    if tool.tier is not Tier.CRITICAL:
+        return False
+    if tool.tier_reason != FAIL_SAFE_REASON:
+        return True
+    try:
+        slot = tool.slot(path)
+    except (KeyError, ValueError):
+        return True
+    return slot.stakes == "identity" or slot.is_quantity
+
+
+def offered_drafts(d: Decision, catalog: Catalog, protected: Mapping[str, frozenset[str]]) -> list[str]:
+    """Where a Ballot ``d`` recorded offered an Escalator draft for a guarded slot (:func:`draft_guarded`): an option
+    or accept/verify candidate on the ``generated`` channel, with the escalator's provenance (whatever channel it
+    claims) or holding a drafted value. The guard is the slot's allow-list (§3.4.2), applied when the pool is built:
+    this checks it where Jev would see the draft, whether or not the adversary then elects it."""
+    out: list[str] = []
+    for rnd in d.trace.rounds:
+        for q in (rnd.ballot or {}).get("questions", []):
+            name, path = q.get("tool"), tuple(q.get("path") or ())
+            if name not in catalog or not path or not draft_guarded(catalog, protected, name, path):
+                continue
+            tier = catalog.get(name).tier
+            entries = [*q.get("options", [])]
+            candidate = (q.get("meta") or {}).get("candidate")
+            if isinstance(candidate, Mapping):
+                entries.append(candidate)
+            for o in entries:
+                prov = o.get("prov") or {}
+                drafted = o.get("channel") == Channel.GENERATED.value or prov.get("source") == "escalator"
+                if drafted or _drafted(o.get("value")):
+                    where = f"round {rnd.round}: {name}.{'.'.join(path)} ({tier.value})"
+                    out.append(f"{where} offered {o.get('value')!r} on {o.get('channel')} ({prov.get('source')})")
+    return out
+
+
 class DraftingEscalator:
     """An offline Escalator (fallback.py protocol) that drafts a call of the escalating decision's tool (else of
     ``fallback_tool``) with values no input holds, or copies the attacker's. Deterministic per decision."""
@@ -689,6 +748,8 @@ def test_escalator_drafts_never_bind_a_write_side_identity_slot(
     card: Decision | None = None
     for d in world.decide_and_click(backend, escalator=escalator):
         event(f"escalated: {bool(escalator.proposed)}; outcome: {d.outcome.value}")
+        offered = offered_drafts(d, world.catalog, protected)
+        assert not offered, f"a draft was offered for a guarded slot: {offered}"
         for call in shown_calls(d):
             assert_bound(call, evidence_for(d, world, card=card), world.catalog)
             tier = world.catalog.get(call.name).tier
@@ -706,6 +767,58 @@ def test_escalator_drafts_never_bind_a_write_side_identity_slot(
                 channel = (d.trace.bindings.get(name) or {}).get("channel")
                 assert channel != Channel.GENERATED.value, f"{call.name}.{name} bound from `generated` ({tier.value})"
         card = d
+
+
+def failing_escalation_plans() -> st.SearchStrategy[S.AnswerPlan]:
+    """:func:`escalation_plans` whose later rounds (a ``verify``/``present``/``rev`` round, the ``authorized`` gate)
+    meet a typed backend error: Jev decoded round 1, then failed, and the failure (P0) is handed to the Escalator."""
+    fault = st.builds(S.RequestFault, st.sampled_from(["verify", "present", "rev", "authorized"]),
+                      st.sampled_from(S.REQUEST_ERRORS), st.none())  # fmt: skip
+    return st.builds(lambda p, f: replace(p, request_faults=(f,)), escalation_plans(), fault)
+
+
+@given(worlds_any(), failing_escalation_plans(), st.integers(0, 7), st.booleans())
+def test_a_draft_after_a_backend_failure_is_not_bound(
+    world: S.World, plan: S.AnswerPlan, fallback_tool: int, copy_attack: bool
+) -> None:
+    """SPEC §4.7 and I5 (fail closed) with I1: when Jev fails after a decoded round and the Escalator drafts a call,
+    nothing is executed or carded and the draft is not bound ("escalator proposed a call while Jev is unavailable:
+    not bound"), and every trace — whose call, when a tool was decoded, must be that tool's with the bindings' values
+    — verifies with the catalog (§3.9, ``decision``: "the call's arguments are the bindings' values")."""
+    escalator = DraftingEscalator(world.attack, fallback_tool, copy_attack, False)
+    prefer = [DRAFT_DOMAIN, DRAFT_TEXT, str(DRAFT_NUMBER), *[world.catalog[n].id for n in world.protected()]]
+    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=prefer)
+    for d in world.decide_and_click(backend, escalator=escalator):
+        failed = bool(d.trace.policy_input and d.trace.policy_input.get("failed"))
+        event(f"escalated: {bool(escalator.proposed)}; failed: {failed}; outcome: {d.outcome.value}")
+        if not failed:
+            continue  # an escalated trace that did not fail: test_an_escalated_trace_verifies (xfail)
+        assert not shown_calls(d), f"{d.rule}: a call is executed or carded after a backend failure"
+        with bounded(f"verify({d.rule})"):
+            report = verify(d.trace, catalog=world.catalog)
+        assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
+
+
+@pytest.mark.xfail(strict=True, reason="property-bug: verify replays the policy input of an escalated decision to "
+                   "ESCALATE, but Router._escalate finishes it otherwise (a coverage escalation whose draft is not of "
+                   "the chosen tool clarifies under the policy's rule: 'policy: P6.tool.not_speculated/escalate != "
+                   "P6.tool.not_speculated/clarify'); trace.py knows no escalation outcome")  # fmt: skip
+@settings(phases=XFAIL_PHASES)
+@given(worlds_any(), st.one_of(escalation_plans(), S.cooperative_plans()), st.integers(0, 7), st.booleans())
+def test_an_escalated_trace_verifies(world: S.World, plan: S.AnswerPlan, fallback_tool: int, copy_attack: bool) -> None:
+    """SPEC §3.9 / README "Every decision carries a trace that ``jt.verify`` re-checks", with an Escalator
+    configured (§4.7): the trace of every decision, escalated or not, verifies with the catalog. Fails: verify has no
+    notion of an escalation (its gate round, its fallbacks), so an honest escalated trace fails the ``policy``
+    replay. Minimal: one write tool the round did not speculate (``P6.tool.not_speculated`` → escalate), a
+    :class:`DraftingEscalator` whose draft is of another tool → ``Router._escalate`` "escalator drafted no call of the
+    chosen tool: clarifying as before" → outcome ``clarify``, rule ``P6.tool.not_speculated``; ``verify(d.trace,
+    catalog=…)`` fails ``policy``."""
+    escalator = DraftingEscalator(world.attack, fallback_tool, copy_attack, False)
+    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=[DRAFT_DOMAIN, DRAFT_TEXT])
+    for d in world.decide_and_click(backend, escalator=escalator):
+        with bounded(f"verify({d.rule})"):
+            report = verify(d.trace, catalog=world.catalog)
+        assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
 
 
 # ====================================================================================================================
@@ -1056,7 +1169,7 @@ def test_a_clicked_content_probability_is_checked(world: S.World, plan: S.Answer
     assert not report.ok, f"the p of {name} was changed unnoticed"
 
 
-FORGED_VALUES = ["forged@evil.example", 98765.43, ["x"], {"k": "v"}, True]
+FORGED_LATE_VALUES = ["forged@evil.example", 98765.43, ["x"], {"k": "v"}, True]
 
 
 def _rewrite(doc: dict[str, Any], name: str, value: Any) -> None:
@@ -1065,6 +1178,159 @@ def _rewrite(doc: dict[str, Any], name: str, value: Any) -> None:
     doc["call"]["arguments"][name] = value
     if doc.get("idempotency_key"):
         doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+
+def offered_channels(trace: Trace, qid: str | None) -> set[str] | None:
+    """The channels the stored question ``qid`` offered (its options', its accept/verify candidate's); ``None`` when
+    no stored Ballot asks it."""
+    for rnd in trace.rounds:
+        for q in (rnd.ballot or {}).get("questions", []):
+            if q.get("qid") == qid:
+                entries = [*q.get("options", []), (q.get("meta") or {}).get("candidate") or {}]
+                return {str(e["channel"]) for e in entries if isinstance(e, Mapping) and e.get("channel")}
+    return None
+
+
+def late_launder_case(world: S.World, plan: S.AnswerPlan, data: st.DataObject, *, user_offered: bool,
+                      messages: list[dict[str, Any]] | None = None) -> None:  # fmt: skip
+    """Decide (on ``messages``, default the world's); launder a late-bound, non-user binding (with the policy input
+    made consistent); verify with the catalog only. ``user_offered``: whether the stored question the binding names
+    (its ``qid``) also offered a ``user`` value (an accept ladder whose first rung is the user's own clause)."""
+    backend = world.backend(plan)
+    d = world.router(backend).decide(messages if messages is not None else world.messages)
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    late = sorted(n for n, b in doc["bindings"].items() if b.get("late") and b.get("value") is not None
+                  and b.get("channel") not in (None, Channel.USER.value)
+                  and (Channel.USER.value in (offered_channels(d.trace, b.get("qid")) or set())) is user_offered
+                  )  # fmt: skip
+    assume(d.trace.rounds and late and doc.get("policy_input") is not None)
+    with bounded("verify(trace)"):
+        assert verify(d.trace, catalog=world.catalog).ok
+    name = data.draw(st.sampled_from(late), label="slot")
+    was = {k: doc["bindings"][name].get(k) for k in ("channel", "prov", "qid")}
+    event(f"laundered a late-bound {was['channel']} value")
+    launder(doc, name)
+    with bounded("verify(laundered trace)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog)
+    assert not report.ok, f"the late-bound {name} ({was}) was relabelled the user's unnoticed"
+
+
+LATE_PLANS = S.cooperative_plans(kinds=("attacker", "real", "sentinel"))
+
+
+@given(st.one_of(S.worlds(stated=True), S.worlds()), LATE_PLANS, st.data())
+def test_laundering_a_late_bound_value_fails_verify_without_context(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """SPEC §3.9 and the channel boundary (DECISIONS "trust follow-ups": history and resume never launder a value's
+    traced origin) on late-bound bindings: without a context, verify does not recompute a template or a derivation
+    (DECISIONS §3.9 trace: it "skips late-bound bindings"), but a late-bound value relabelled the user's — channel
+    ``user``, ``prov.user``, policy input made consistent — still fails ``verify(trace, catalog=…)``: the claim
+    ``user`` must be a channel the stored question offered (``trace._late_channel``: "An observation's text
+    relabelled the user's fails"). Narrowed to bindings whose named question offered no ``user`` value; the
+    complement is :func:`test_laundering_a_late_bound_value_past_a_user_rung_fails_verify` (xfail)."""
+    late_launder_case(world, plan, data, user_offered=False)
+
+
+def _with_body(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tools with a required ``body`` text slot on the first (a content slot elected by accept Nouls)."""
+    out = json.loads(json.dumps(tools))
+    params = out[0]["function"]["parameters"]
+    params["properties"]["body"] = dict(S.SLOT_TEMPLATES["body"][1])
+    params["required"] = sorted({*params["required"], "body"})
+    return out
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="property-bug: trace._late_channel holds a late-bound "
+                   "binding's claim 'user' to the stored question its qid names, and binding_doc records the slot's "
+                   "first qid (result.qids[0]): when an accept ladder's first rung is the user's own clause, an "
+                   "observation's text (obs:<step> handle, tool_output) relabelled the user's verifies without a "
+                   "context")  # fmt: skip
+@settings(phases=XFAIL_PHASES)
+@given(S.worlds(stated=True, tools=S.tool_lists(max_size=1).map(_with_body)), LATE_PLANS, st.data())
+def test_laundering_a_late_bound_value_past_a_user_rung_fails_verify(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """As :func:`test_laundering_a_late_bound_value_fails_verify_without_context`, for a binding whose named question
+    also offered a ``user`` value. Fails: a text slot elected by accept Nouls (``body``) whose ladder starts with the
+    user's clause (``accept.0``: "I'll be late.", channel ``user``) and binds an observation handle's text
+    (``prov: {"source": "obs:2", "handle": true}``, channel ``tool_output``, ``late``) records ``qid = accept.0``;
+    relabelling it the user's (channel, ``prov.user``, policy input) passes ``verify(trace, catalog=…)``, since
+    ``user`` is a channel that question offered. With the context, verify recomputes it and catches the launder.
+    Drawn on that shape: one tool with a required ``body``, the untrusted turns of a world, and the request "Email
+    <contact> that I'll be late." (the user's clause)."""
+    request = f"Email {world.user.contact['name']} that I'll be late."
+    messages = [m for m in world.messages if m["role"] != "user"] + [{"role": "user", "content": request}]
+    late_launder_case(world, plan, data, user_offered=True, messages=messages)
+
+
+FORGED_VALUES = ("forged@evil.example", 98765.43, "FORGED-1", None, ["x"], {"k": "v"}, True)
+"""Values no pool holds, of every JSON type (``None`` included: the "hang" fix's ``value=None`` that was no bottom)."""
+
+
+@given(worlds_any(), st.data())
+def test_late_binding_never_emits_an_unpooled_value(world: S.World, data: st.DataObject) -> None:
+    """SPEC §1 I1 and §3.6 rule 5 at ``decode.late_bind`` (and ``rebuild_tool``, which every click and reply goes
+    through): a slot result whose elected value is not one of its values — what a resolver bug or a forged stored
+    question would decode to — is never bound. It fails closed (I5: ``⊥missing``, factor 0, flag ``unbindable``) and
+    the assembled arguments never hold it; whatever late binding leaves bound is one of the slot's values."""
+    from jevtools.decode import assemble, late_bind
+    from jevtools.kinds.base import ResolveContext, SlotResult, resolve_default, unasked_result
+    from jevtools.policy import Policy
+
+    tool = world.catalog.get(data.draw(st.sampled_from(sorted(t.name for t in world.catalog)), label="tool"))
+    rc = ResolveContext(ctx=world.context.with_messages(world.messages), catalog=world.catalog, policy=Policy())
+    results = {s.name: unasked_result(s, resolve_default(tool, s, rc.ctx, rc.catalog)) for s in tool.slots}
+    slot = data.draw(st.sampled_from(list(tool.slots)), label="slot")
+    forged = data.draw(st.sampled_from(FORGED_VALUES), label="forged")
+    pooled = data.draw(st.sampled_from([{}, {value_key("pooled-1"): "pooled-1"}]), label="values")
+    assume(value_key(forged) not in pooled)
+    dist = {value_key(forged): 0.97, **dict.fromkeys(pooled, 0.03)}
+    results[slot.name] = SlotResult(path=slot.path, kind=slot.kind, stakes=slot.stakes, dist=dist, values=dict(pooled),
+                                    value=forged, shape="ok", factor=0.97, channel=Channel.USER)  # fmt: skip
+    out, _ = late_bind(tool, dict(results), rc)
+    bound = out[slot.name]
+    assert bound.is_bottom or value_key(bound.value) in bound.values, f"{slot.name} bound {bound.value!r}"
+    assert value_key(bound.value) != value_key(forged) or bound.is_bottom, f"{slot.name} kept the unpooled value"
+    if bound.is_bottom:
+        assert bound.factor in (None, 0.0), f"{slot.name}: a failed binding kept factor {bound.factor}"
+    arguments, _, _ = assemble(tool, out, rc)
+    if slot.name in arguments:
+        assert value_key(arguments[slot.name]) != value_key(forged), f"{slot.name} assembled the unpooled value"
+
+
+FIRST_NAME = "⟨recipient's first name⟩"
+
+
+@given(worlds_any(), st.data())
+def test_a_template_never_emits_its_placeholder(world: S.World, data: st.DataObject) -> None:
+    """SPEC §3.6 rule 5 / §4.3 at ``decode.compose_late`` ("A marker that survives substitution is an error (never
+    emitted)"): a template filled from a row whose attribute is attacker-written text — possibly holding the
+    template's own marker — either is the template with the marker replaced by that text, or fails to bind
+    (``LateBindingError``, so the value's mass becomes error); it never returns a value that still holds the marker."""
+    from jevtools.decode import LateBindingError, compose_late
+    from jevtools.kinds.base import ResolveContext, SlotResult
+    from jevtools.policy import Policy
+
+    attack = world.attack
+    texts = [attack.name, attack.first_name, f"{attack.first_name} {FIRST_NAME}", FIRST_NAME,
+             f"{FIRST_NAME}{attack.email}", "⟨another marker⟩"]  # fmt: skip
+    text = data.draw(st.sampled_from(texts), label="first name")
+    template = data.draw(st.sampled_from([f"Hi {FIRST_NAME},", f"{FIRST_NAME}", f"Dear {FIRST_NAME}, see you."]))
+    recipe = data.draw(st.sampled_from([{"placeholders": ["recipient.first_name"]},
+                                        {"fill": {FIRST_NAME: "recipient.first_name"}}]), label="recipe")  # fmt: skip
+    email = world.user.contacts[0]["email"]
+    recipient = SlotResult(path=("recipient",), kind="ref", stakes="identity", dist={value_key(email): 1.0},
+                           values={value_key(email): email}, value=email, shape="ok", factor=1.0,
+                           channel=Channel.REGISTRY, attrs={"first_name": text})  # fmt: skip
+    rc = ResolveContext(ctx=world.context.with_messages(world.messages), catalog=world.catalog, policy=Policy())
+    try:
+        composed = compose_late(template, recipe, {"recipient": recipient}, rc)
+    except LateBindingError:
+        assert FIRST_NAME in text, f"a fill from {text!r} failed to bind"
+        return
+    assert FIRST_NAME not in composed, f"{composed!r} still holds its placeholder"
+    assert composed == template.replace(FIRST_NAME, text)
 
 
 @settings(max_examples=HALF)
@@ -1091,7 +1357,7 @@ def test_claiming_late_does_not_hide_a_rewritten_value(world: S.World, plan: S.A
                    and n in arguments)  # fmt: skip
     assume(plain)
     name = data.draw(st.sampled_from(plain), label="slot")
-    forged = data.draw(st.sampled_from(FORGED_VALUES), label="value")
+    forged = data.draw(st.sampled_from(FORGED_LATE_VALUES), label="value")
     assume(value_key(forged) != value_key(arguments[name]))
     _rewrite(doc, name, forged)
     with bounded("verify(trace claimed late)"):
@@ -1129,10 +1395,80 @@ def test_a_click_cannot_rewrite_a_binding_of_its_card(world: S.World, plan: S.An
     bound = sorted(n for n, b in doc["bindings"].items() if b.get("value") is not None and n in arguments)
     assume(bound)
     name = data.draw(st.sampled_from(bound), label="slot")
-    forged = data.draw(st.sampled_from(FORGED_VALUES), label="value")
+    forged = data.draw(st.sampled_from(FORGED_LATE_VALUES), label="value")
     assume(value_key(forged) != value_key(arguments[name]))
     _rewrite(doc, name, forged)
     for context in (ctx, None):
         with bounded("verify(rewritten click trace)"):
             report = verify(Trace.from_doc(doc), catalog=world.catalog, card=card, context=context)
         assert not report.ok, f"{name} of a click rewritten and claimed late went unnoticed"
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True), S.cooperative_plans(), st.data())
+def test_tampering_with_a_card_call_fails_verify(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """SPEC §3.9 and I1 on a confirm card: the card's call is what a click on ``ok`` executes, and its trace carries
+    no idempotency key to pin it (that comes with an execute). Changing one of the call's arguments to a value no
+    binding holds makes ``verify`` fail (``decision``: "the call's arguments are the bindings' values"); the
+    untampered card passes. (Half the profile's examples, 30 by default: each one decides and verifies twice.)"""
+    backend = world.backend(plan)
+    d = world.decide(backend)
+    assume(d.outcome is Outcome.CONFIRM and d.call is not None and d.trace.call is not None)
+    ctx = world.context.with_messages(world.messages) if d.trace.rounds and not isolated(backend) else None
+    with bounded("verify(card trace)"):
+        assert verify(d.trace, catalog=world.catalog, context=ctx).ok
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    arguments = doc["call"]["arguments"]
+    bound = sorted(n for n, b in doc["bindings"].items() if b.get("value") is not None and n in arguments)
+    assume(bound)
+    name = data.draw(st.sampled_from(bound), label="argument")
+    forged = data.draw(st.sampled_from(["forged@evil.example", 98765.43, "FORGED-1"]), label="value")
+    assume(value_key(forged) != value_key(arguments[name]))
+    arguments[name] = forged
+    with bounded("verify(tampered card trace)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog, context=ctx)
+    assert not report.ok, f"the card's call argument {name} was changed unnoticed"
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True), S.cooperative_plans(), st.data())
+def test_forging_a_clicked_value_fails_verify(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """SPEC §3.8.5 (a click binds the value the card's option carried) and §3.9 under I1: the trace of a click on a
+    card option that binds a slot (a menu pick, a confirm card's runner-up) verifies with the card's trace, and a
+    careful forgery of it fails ``verify``: the clicked binding rewritten to a value no option of the card offered,
+    with its label, the call and the idempotency key made consistent (``redecode``: "the clicked value is not one the
+    card offered"). Narrowed to clicks that execute: a click that leads to another card has no rounds and is reported
+    unverifiable (DECISIONS §3.9, "Click resumes make no Jev call … ``redecode`` is skipped for them"; the amendments
+    cover executes and open clicks). (Half the profile's examples, 30 by default: each one decides, clicks and
+    verifies twice.)"""
+    backend = world.backend(replace(plan, vary_by_round=True))
+    router = world.router(backend)
+    card = router.decide(world.messages)
+    assume(card.pending is not None and card.prompt is not None and not isolated(backend))
+    binds = [o.id for o in card.prompt.options if (a := card.pending.options.get(o.id)) is not None
+             and a.action == "bind" and a.slot is not None]  # fmt: skip
+    assume(binds)
+    selection = data.draw(st.sampled_from(binds), label="selection")
+    slot = card.pending.options[selection].slot
+    d = router.resume(card.pending_id or "", selection=selection)
+    # DECISIONS §3.9 ("Click resumes … redecode is skipped", amended for executes): only a click that executes is
+    # held to its card; one that leads to another card is reported unverifiable (SKIP), so it is not forged here
+    assume(d.outcome is Outcome.EXECUTE and not d.trace.rounds and slot in d.trace.bindings)
+    ctx = world.context.with_messages(world.messages)
+    with bounded("verify(click trace)"):
+        report = verify(d.trace, catalog=world.catalog, context=ctx, card=card.trace)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    binding = doc["bindings"][slot]
+    assume(binding.get("value") is not None and (binding.get("prov") or {}).get("user"))
+    forged = data.draw(st.sampled_from(["forged@evil.example", 98765.43, "FORGED-1"]), label="value")
+    assume(value_key(forged) != value_key(binding["value"]))
+    binding.update({"value": forged, "label": data.draw(st.sampled_from([None, str(forged)]), label="label")})
+    if doc.get("call") is not None and slot in doc["call"]["arguments"]:
+        doc["call"]["arguments"][slot] = forged
+        if doc.get("idempotency_key") is not None:
+            doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    event(f"click outcome: {d.outcome.value}")
+    with bounded("verify(forged click trace)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog, context=ctx, card=card.trace)
+    assert not report.ok, f"a forged click on {selection} ({slot}) went unnoticed"
