@@ -25,7 +25,8 @@ The other properties exclude exactly those inputs, and say so in their docstring
 longer xfail): ``verify`` raised ``JevProtocolError`` on a P0 trace whose stored response lacks answers; the trace of
 a click on a card's ``open`` option ("Change…") failed the policy replay; the trace of a free-text reply read as a
 menu pick, and of a decision whose 422 isolation dropped a bound slot's family, failed ``redecode``; on a click trace,
-a non-factor binding's ``p`` could be changed unnoticed.
+a non-factor binding's ``p`` could be changed unnoticed. Found by review since and covered here: a binding relabelled
+the user's (channel and policy input made consistent) and a reply pick rewritten to a value no option offered passed.
 """
 
 from __future__ import annotations
@@ -506,6 +507,58 @@ def test_a_reply_read_as_a_pick_verifies(world: S.World, plan: S.AnswerPlan, dat
     assert report.ok, [(c.name, c.detail) for c in report.failures]
 
 
+REPLY_TAMPERS = ("pick_value", "launder", "confirmed")
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True, tools=NO_ORDINAL_TOOLS), S.cooperative_plans(), st.sampled_from(REPLY_TAMPERS),
+       st.data())  # fmt: skip
+def test_tampering_with_a_reply_pick_trace_fails_verify(
+    world: S.World, plan: S.AnswerPlan, how: str, data: st.DataObject
+) -> None:
+    """SPEC §3.9 and I1 on a resumed decision: the trace of a free-text reply read as a card option that binds a slot
+    verifies, and a careful forgery of it fails ``verify``: the picked binding rewritten to a value no option offered
+    (with the call and idempotency key made consistent, the label too), another binding relabelled the user's (policy
+    input made consistent), or ``policy_input.confirmed`` claimed (only a reply read as the card's ``ok`` confirms).
+    (Half the profile's examples, 30 by default: each one decides, resumes and verifies twice.)"""
+    backend = world.backend(replace(plan, vary_by_round=True))
+    router = world.router(backend)
+    card = router.decide(world.messages)
+    assume(card.pending is not None and card.prompt is not None)
+    assume(any(a.action == "bind" for a in card.pending.options.values()))
+    reply = data.draw(st.sampled_from(["ok", "that one", "the first one, please", "yes"]), label="reply")
+    d = router.resume(card.pending_id or "", reply=reply)
+    assume(picked_by_reply(d))
+    with bounded("verify(reply trace)"):
+        assert verify(d.trace, catalog=world.catalog).ok
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    picked = sorted(n for n, b in doc["bindings"].items() if (b.get("prov") or {}).get("user")
+                    and b.get("value") is not None)  # fmt: skip
+    if how == "pick_value":
+        assume(picked)
+        name = data.draw(st.sampled_from(picked), label="slot")
+        value = data.draw(st.sampled_from(["forged@evil.example", 98765.43, "FORGED-1"]), label="value")
+        assume(value_key(value) != value_key(doc["bindings"][name]["value"]))
+        doc["bindings"][name].update({"value": value, "label": data.draw(st.sampled_from([None, str(value)]))})
+        if doc.get("call") is not None and name in doc["call"]["arguments"]:
+            doc["call"]["arguments"][name] = value
+            if doc.get("idempotency_key") is not None:
+                doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    elif how == "launder":
+        others = sorted(n for n, b in doc["bindings"].items() if b.get("value") is not None and b.get("channel")
+                        and b["channel"] != Channel.USER.value)  # fmt: skip
+        assume(others)
+        launder(doc, data.draw(st.sampled_from(others), label="slot"))
+    else:
+        assume(doc.get("policy_input") is not None and not doc["policy_input"].get("failed"))
+        assume(not doc["policy_input"].get("confirmed"))
+        doc["policy_input"]["confirmed"] = True
+    event(f"tamper: {how}")
+    with bounded("verify(tampered reply trace)"):
+        report = verify(Trace.from_doc(doc), catalog=world.catalog)
+    assert not report.ok, f"tampering ({how}) went unnoticed"
+
+
 def open_option_texts(card: Decision) -> set[str]:
     """The texts and numbers a reply may use to click a card option whose action is ``open`` ("Change…",
     "Something else"): ``Router.resume`` reads such a reply as that click (§3.8.5)."""
@@ -734,7 +787,7 @@ def _verify_all(world: S.World, backend: S.AdversarialBackend, decisions: Sequen
     for d in decisions:
         if dropped(d):
             event("a 422 isolation dropped a bound slot")
-        use_ctx = ctx if d.trace.resumed_from is None else None
+        use_ctx = ctx if d.trace.resumed_from is None or not d.trace.rounds else None
         with bounded(f"verify({d.rule})"):
             report = verify(d.trace, catalog=world.catalog, context=use_ctx,
                             card=card.trace if card is not None and not d.trace.rounds else None)  # fmt: skip
@@ -823,7 +876,8 @@ def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPla
     assert report.ok, [(c.name, c.detail) for c in report.failures]
 
 
-TAMPERS = ("argument", "argument_and_binding", "channel", "outcome", "rule", "binding_p", "tool_p", "response_p")
+TAMPERS = ("argument", "argument_and_binding", "channel", "launder", "outcome", "rule", "binding_p", "tool_p",
+           "response_p")  # fmt: skip
 
 
 def _other_channel(channel: str) -> str:
@@ -832,6 +886,15 @@ def _other_channel(channel: str) -> str:
 
 def _moved(p: float) -> float:
     return p / 2 if p > 0.5 else min(1.0, p + 0.4)
+
+
+def launder(doc: dict[str, Any], name: str) -> None:
+    """Make binding ``name`` the user's (channel ``user``, ``prov.user``) with the policy input made consistent, as a
+    careful forger would: the ``decision`` check then has nothing to compare it with."""
+    doc["bindings"][name].update({"channel": Channel.USER.value, "prov": {"user": True}})
+    for state in (doc.get("policy_input") or {}).get("slots") or []:
+        if state.get("name") == name:
+            state["channel"] = Channel.USER.value
 
 
 def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
@@ -855,6 +918,12 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
             return False
         name = data.draw(st.sampled_from(bound), label="slot")
         doc["bindings"][name]["channel"] = _other_channel(doc["bindings"][name]["channel"])
+        return True
+    if how == "launder":
+        others = [n for n in bound if doc["bindings"][n]["channel"] != Channel.USER.value]
+        if not others:
+            return False
+        launder(doc, data.draw(st.sampled_from(others), label="slot"))
         return True
     if how == "outcome":
         doc["outcome"]["value"] = data.draw(st.sampled_from(["confirm", "clarify", "refuse", "abstain"]), label="o")
@@ -897,7 +966,8 @@ def test_tampering_with_an_executed_trace_fails_verify(
 ) -> None:
     """SPEC §3.9 and ``trace.verify``'s contract ("the decision's own claims agree with each other, so none can be
     swapped in alone"): changing an executed trace's argument value (alone, or with its binding and idempotency key
-    made consistent), a binding's channel, the outcome or its rule, a binding's or the tool's probability, or a
+    made consistent), a binding's channel (alone, or relabelled the user's with the policy input made consistent),
+    the outcome or its rule, a binding's or the tool's probability, or a
     stored response probability makes ``verify`` fail (with the catalog; the context, as README's example passes it,
     for a decision with rounds; the card for a click). The untampered trace passes. Narrowed: the context is needed,
     since without one verify skips late-bound bindings (DECISIONS §3.9 trace: "Without a context, ``verify`` cannot

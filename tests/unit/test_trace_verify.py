@@ -1,8 +1,9 @@
 """``jt.verify`` (§3.9) on traces the router writes outside the plain decide path: a decision that failed closed on
-the answer-shape guards, a click on a card's ``open`` option, a free-text reply read as a menu pick, a click whose
-non-factor bindings carry the card's probabilities, and a decision whose 422 isolation dropped a bound slot. Every
-honest trace verifies, and a tampered one fails. (The property tests in ``tests/property/test_bind.py`` found each
-case; these are their minimal examples on the §13 demo world.)"""
+the answer-shape guards, a click on a card's ``open`` option, a free-text reply read as a menu pick, a yes/no or a
+confirmation, a click whose bindings carry the card's probabilities and channels, and a decision whose 422 isolation
+dropped a bound slot. Every honest trace verifies, and a tampered one fails. (The property tests in
+``tests/property/test_bind.py`` found the first cases, two adversarial reviews the rest; these are their minimal
+examples on the §13 demo world.)"""
 
 from __future__ import annotations
 
@@ -14,9 +15,10 @@ import pytest
 
 from jevtools.backends.errors import BackendError, JevValidationError
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.ballot import Ballot
 from jevtools.canonical import sha256_of
 from jevtools.context import Context
-from jevtools.decision import Decision
+from jevtools.decision import Decision, idempotency_key
 from jevtools.demo.scenario import SCENARIO_MODEL, demo_router
 from jevtools.policy import Outcome
 from jevtools.router import Router
@@ -214,8 +216,9 @@ def test_a_reply_read_as_a_pick_verifies() -> None:
 
 def test_a_reply_pick_cannot_be_rewritten() -> None:
     """The pick's p and channel, and whether the reply picked at all, come from the stored reply answer; its value
-    is held to the stored option its label names (``values``). (Which value option ``pick:to:1`` carried is the
-    card's: a reply answer rewritten to another pick of the same slot is not told apart, as for clicks.)"""
+    must be one the resume round offered for the slot, and the one the picked option's text names. (Which value
+    ``pick:to:1`` carried is the card's: a reply answer rewritten, with its text, to another pick of the same slot is
+    not told apart, as for clicks.)"""
     router, d = r2_reply()
 
     def to_p(doc: dict[str, Any]) -> None:
@@ -245,6 +248,289 @@ def test_a_reply_pick_cannot_be_rewritten() -> None:
         assert not report.ok, edit.__name__
 
 
+EVIL = "mallory@evil.example"
+
+
+def test_a_reply_pick_binds_only_a_value_the_round_offered() -> None:
+    """The replay takes the picked value from the stored rounds, never from the binding: a binding rewritten to a
+    value no stored option offers fails ``redecode`` whatever its label or qid says (relabelled, unlabelled or
+    unqualified), and so does one moved to another offered value that the picked option's text does not name. The
+    ``ok`` click on a card forged this way fails too."""
+    router, d = r2_reply()
+
+    def relabel(label: str | None, qid: bool = True) -> Callable[[dict[str, Any]], None]:
+        def edit(doc: dict[str, Any]) -> None:
+            doc["bindings"]["to"].update({"value": EVIL, "label": label, **({} if qid else {"qid": None})})
+            doc["call"]["arguments"]["to"] = EVIL
+
+        return edit
+
+    def frey(doc: dict[str, Any]) -> None:  # offered by the round, but the reply picked the option naming Rossi
+        doc["bindings"]["to"].update(
+            {"value": "annabel.frey@muster.ch", "label": "Annabel Frey <annabel.frey@muster.ch>"}
+        )
+        doc["call"]["arguments"]["to"] = "annabel.frey@muster.ch"
+
+    for edit in (relabel(f"Mallory <{EVIL}>"), relabel(None), relabel(None, qid=False), frey):
+        report = verify(forged(d.trace, edit), catalog=router.catalog)
+        assert "redecode" in {c.name for c in report.failures}, report.checks
+    card = forged(d.trace, relabel(f"Mallory <{EVIL}>"))
+    click = router.resume(d.pending_id or "", selection="ok")
+    assert click.outcome is Outcome.EXECUTE
+
+    def to_evil(doc: dict[str, Any]) -> None:
+        doc["bindings"]["to"] = copy.deepcopy(card.bindings["to"])
+        doc["call"]["arguments"]["to"] = EVIL
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    assert not verify(forged(click.trace, to_evil), catalog=router.catalog, card=card).ok
+
+
+def test_a_reply_pick_trace_verifies_with_its_context() -> None:
+    """With the context (the card as an assistant turn, then the reply), a resume round's pools are not rebuilt, so a
+    late-bound value whose rows' attributes it cannot know (the body's ``{recipient.first_name}``) is not compared;
+    every other binding is."""
+    router, d = r2_reply()
+    ctx = router.context.with_messages([*scenario_messages(scripts.R2_REQUEST), {"role": "assistant",
+                                        "content": "Which recipient did you mean?"},
+                                        {"role": "user", "content": scripts.R2_REPLY}])  # fmt: skip
+    report = verify(d.trace, catalog=router.catalog, context=ctx)
+    assert report.ok, report.failures
+
+    def to_p(doc: dict[str, Any]) -> None:
+        doc["bindings"]["to"]["p"] = 0.5
+
+    assert not verify(forged(d.trace, to_p), catalog=router.catalog, context=ctx).ok
+
+
+def test_a_reply_question_outside_a_resume_round_fails() -> None:
+    """Only a resume round of a resumed decision asks the ``reply`` Choice: one added to a plain decide round (its
+    Ballot and response rehashed), to launder a value as the user's pick, fails ``redecode``."""
+    router, _, d = decide(scripts.R2, scripts.R2_REQUEST)
+
+    def inject(doc: dict[str, Any]) -> None:
+        rnd = doc["rounds"][0]
+        rnd["ballot"]["questions"].append({
+            "qid": "reply", "family": "reply", "primitive": "choice", "instructions": "x",
+            "options": [{"label": "option_1", "value": "pick:to:0", "text": "x"}],
+            "sentinels": {"OTHER": {"decodes_to": "other", "text": "o"},
+                          "CANCEL": {"decodes_to": "cancel", "text": "c"}},
+        })  # fmt: skip
+        rnd["ballot"]["calls"][0].append("reply")
+        rnd["ballot"].pop("ballot_sha256", None)
+        rnd["ballot_sha256"] = Ballot.from_doc(rnd["ballot"]).sha256
+        rnd["ballot"]["ballot_sha256"] = rnd["ballot_sha256"]
+        rnd["calls"][0]["response"]["answers"]["reply"] = {
+            "type": "choice", "choice": "option_1", "confidence": 0.86,
+            "probabilities": {"option_1": 0.86, "OTHER": 0.07, "CANCEL": 0.07}}  # fmt: skip
+        rehash(doc)
+        doc["bindings"]["to"].update({"channel": "user", "prov": {"user": True}})
+        for slot in doc["policy_input"]["slots"]:
+            if slot["name"] == "to":
+                slot["channel"] = "user"
+
+    report = verify(forged(d.trace, inject), catalog=router.catalog)
+    assert "redecode" in {c.name for c in report.failures}
+    assert "is not a resume round" in next(c.detail for c in report.failures if c.name == "redecode")
+
+
+FORECAST: dict[str, Any] = {"type": "function", "function": {
+    "name": "get_forecast", "description": "Get the weather forecast for a city",
+    "parameters": {"type": "object", "required": ["city", "detailed"], "properties": {
+        "city": {"type": "string", "enum": ["Zurich", "Bern"], "description": "The city"},
+        "detailed": {"type": "boolean", "description": "Whether to include the hourly detail"}}}}}  # fmt: skip
+
+
+def forecast_reply(reply: dict[str, float]) -> tuple[Router, Decision, Decision]:
+    """A yes/no card (``detailed`` in the Noul dead band), answered by a free-text reply read through ``reply``."""
+    script = {"tool": {"get_forecast": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01},
+              "get_forecast.city": {"Zurich": 0.98, "NONE_OF_THESE": 0.02}, "get_forecast.detailed": 0.5,
+              "reply": reply}  # fmt: skip
+    router = Router([FORECAST], backend=ScriptedBackend(script))
+    card = router.decide("Weather forecast for Zurich")
+    assert card.prompt is not None and [o.id for o in card.prompt.options] == ["yes", "no"]
+    return router, card, router.resume(card.pending_id or "", reply="yes, with the hourly detail")
+
+
+def test_a_reply_read_as_yes_verifies() -> None:
+    """``Router._apply_reply`` applies every ``bind`` action of the card, not only ``pick:``/``alt:`` ids: a reply read
+    as ``yes`` binds the flag the card asked about to true at the reply's p. verify finds that flag from the card's
+    text, which the resume round's state records, and replays it; a flipped value or p fails."""
+    router, _, d = forecast_reply({"Yes": 0.9, "No": 0.02, "OTHER": 0.04, "CANCEL": 0.04})
+    detailed = d.trace.bindings["detailed"]
+    assert (d.outcome, detailed["value"], detailed["p"], detailed["channel"]) == (Outcome.EXECUTE, True, 0.9, "user")
+    report = verify(d.trace, catalog=router.catalog)
+    assert report.ok, report.failures
+
+    def flipped(doc: dict[str, Any]) -> None:
+        doc["bindings"]["detailed"]["value"] = False
+        doc["call"]["arguments"]["detailed"] = False
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    def surer(doc: dict[str, Any]) -> None:
+        doc["bindings"]["detailed"]["p"] = 1.0
+
+    for edit in (flipped, surer):
+        assert "redecode" in {c.name for c in verify(forged(d.trace, edit), catalog=router.catalog).failures}
+
+
+R2_OK_REPLY: dict[str, Any] = {**scripts.R2, "reply": {"Send": 0.9, "OTHER": 0.05, "CANCEL": 0.05}}
+"""R2's confirm card, then a free-text reply the ``reply`` Choice reads as its ``ok`` ("Send") at .9."""
+
+
+def test_only_a_confirmation_claims_confirmed() -> None:
+    """``policy_input.confirmed`` (P9.<tier>.confirmed executes) needs the user's confirmation: a reply read as the
+    card's ``ok`` gives it and verifies; claimed on a plain decision, on a reply read as a pick, or on a click that
+    showed no complete call, with the outcome and idempotency key made to match, it fails ``redecode``."""
+    router, _, card = decide(R2_OK_REPLY, scripts.R2_REQUEST)
+    d = router.resume(card.pending_id or "", reply="Yes, send it.")
+    assert (d.outcome, d.rule, (d.trace.policy_input or {}).get("confirmed")) == (
+        Outcome.EXECUTE,
+        "P9.external.confirmed",
+        True,
+    )
+    report = verify(d.trace, catalog=router.catalog)
+    assert report.ok, report.failures
+
+    def confirmed(doc: dict[str, Any]) -> None:
+        doc["policy_input"]["confirmed"] = True
+        doc["outcome"] = {"value": "execute", "rule": "P9.external.confirmed", "bottleneck": None, "shape": None}
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    pick = r2_reply()
+    for trace, catalog in ((card.trace, router.catalog), (pick[1].trace, pick[0].catalog)):
+        report = verify(forged(trace, confirmed), catalog=catalog)
+        assert "redecode" in {c.name for c in report.failures}, report.checks
+
+    yes_router, yes_card, _ = forecast_reply({"Yes": 0.9, "No": 0.02, "OTHER": 0.04, "CANCEL": 0.04})
+    click = yes_router.resume(yes_card.pending_id or "", selection="yes")
+    assert click.outcome is Outcome.EXECUTE and not (click.trace.policy_input or {}).get("confirmed")
+    assert verify(click.trace, catalog=yes_router.catalog, card=yes_card.trace).ok
+    report = verify(forged(click.trace, confirmed), catalog=yes_router.catalog, card=yes_card.trace)
+    assert "redecode" in {c.name for c in report.failures}
+
+
+# -- a forged note ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("payload", ["1+" * 100_000 + "1", "-" * 200_000 + "1", "'" + "x" * 1_000_000 + "'"])
+def test_a_forged_isolation_note_is_reported_on_not_raised(payload: str) -> None:
+    """Notes are free text the hashes do not cover. A ``422 isolation`` note crafted to exhaust a parser (deep nesting,
+    a huge literal) is read with a pattern, never evaluated: verify returns its report."""
+    router, d = isolated("send_email.to")
+
+    def note(doc: dict[str, Any]) -> None:
+        doc["notes"].append(f"422 isolation: dropped [{payload}] (logged as a bug)")
+
+    report = verify(forged(d.trace, note), catalog=router.catalog)
+    assert isinstance(report, VerifyReport) and report.ok, report.failures
+
+
+# -- channels are compared, on rounds and on clicks -------------------------------------------------------------------
+
+
+def launder(slot: str) -> Callable[[dict[str, Any]], None]:
+    """Make ``slot`` the user's (channel and provenance), with the policy input made consistent."""
+
+    def edit(doc: dict[str, Any]) -> None:
+        doc["bindings"][slot].update({"channel": "user", "prov": {"user": True}})
+        for state in doc["policy_input"]["slots"]:
+            if state["name"] == slot:
+                state["channel"] = "user"
+
+    return edit
+
+
+def test_a_channel_cannot_be_laundered_into_user() -> None:
+    """A registry value relabelled the user's (channel ``user``, ``prov.user``, the policy input made consistent)
+    fails ``redecode``: on a decision with rounds, where the re-decoded channel is compared, and on the ``ok`` click
+    of a card that held nothing (only a ``C3.check.unstated`` card's held slots become the user's on its ``ok``)."""
+    router, _, d = decide(scripts.R2, scripts.R2_REQUEST)
+    report = verify(forged(d.trace, launder("to")), catalog=router.catalog)
+    assert "redecode" in {c.name for c in report.failures}
+    router, card = r2_card()
+    click = router.resume(card.pending_id or "", selection="ok")
+    for slot in ("to", "subject", "body"):
+        report = verify(forged(click.trace, launder(slot)), catalog=router.catalog, card=card.trace)
+        assert "redecode" in {c.name for c in report.failures}, slot
+
+
+def test_a_click_binds_only_a_value_the_card_offered() -> None:
+    """A click binds an option of its card: on a confirm card a runner-up, on a menu one of the bottleneck's top values
+    (with the late body recomputed from it). A value the card never offered, claimed as the user's click with the
+    call, factors, composition and idempotency key made consistent, fails ``redecode``."""
+    from jevtools.confidence import compose, prior_of
+    from jevtools.policy import Policy, Tier
+
+    router, card = r2_card()
+    d = router.resume(card.pending_id or "", selection="ok")
+
+    def clicked_evil(doc: dict[str, Any]) -> None:
+        doc["bindings"]["to"].update(
+            {"value": EVIL, "label": EVIL, "p": 1.0, "channel": "user", "prov": {"user": True}}
+        )
+        doc["call"]["arguments"]["to"] = EVIL
+        for state in doc["policy_input"]["slots"]:
+            if state["name"] == "to":
+                state.update({"channel": "user", "factor": 1.0, "top": [1.0]})
+        doc["factors"]["to"] = 1.0
+        comp = compose(doc["factors"], doc["composition"].get("J"))
+        c = min(prior_of(comp, Policy().tier(Tier(doc["composition"]["tier"])).composition), comp.W)
+        doc["composition"].update({"W": comp.W, "PI": comp.PI, "L": comp.L, "C": c})
+        doc["policy_input"]["C"] = c
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    report = verify(forged(d.trace, clicked_evil), catalog=router.catalog, card=card.trace)
+    assert {c.name: c.detail for c in report.failures}.get("redecode", "").startswith("to: the clicked value")
+
+
+@pytest.mark.parametrize("name", ["R2", "R2_NO_HISTORY", "R2_FREE_TEXT", "R3", "R5"])
+def test_every_click_on_a_demo_card_verifies(name: str) -> None:
+    """Every option of every §13 card that has one: the click's trace verifies with the card and the context (the card
+    is then verified with it too, which R3's late currency default needs). A menu pick recomputes the late body
+    (``Hi Annabel``) and a runner-up account its currency default: values recomputed from the click are not
+    compared, as late-bound values without the rows' attributes."""
+    request = getattr(scripts, name.split("_")[0] + "_REQUEST")
+    router, _, card = decide(getattr(scripts, name), request)
+    assert card.pending is not None
+    ctx = router.context.with_messages(scenario_messages(request))
+    for selection in card.pending.options:
+        router, _, card = decide(getattr(scripts, name), request)
+        d = router.resume(card.pending_id or "", selection=selection)
+        assert not d.trace.rounds
+        report = verify(d.trace, catalog=router.catalog, card=card.trace, context=ctx)
+        assert report.ok, (selection, report.failures)
+
+
+# -- an open click keeps everything the card decided ------------------------------------------------------------------
+
+
+def test_an_open_click_keeps_the_cards_policy() -> None:
+    """``Router._open`` decides nothing: the click's policy, policy input, composition, factors and gates are the
+    card's. A ``Change…`` trace with any of them rewritten fails ``redecode`` with the card."""
+    router, card = r2_card()
+    d = router.resume(card.pending_id or "", selection="change")
+
+    def failed(doc: dict[str, Any]) -> None:
+        doc["policy_input"]["failed"] = True
+
+    def no_input(doc: dict[str, Any]) -> None:
+        doc["policy_input"] = None
+
+    def version(doc: dict[str, Any]) -> None:
+        doc["policy"]["version"] = "bogus"
+
+    def no_composition(doc: dict[str, Any]) -> None:
+        doc["composition"], doc["factors"] = None, {}
+
+    def gate(doc: dict[str, Any]) -> None:
+        doc["gates"]["authorized"] = 0.5
+
+    for edit in (failed, no_input, version, no_composition, gate):
+        report = verify(forged(d.trace, edit), catalog=router.catalog, card=card.trace)
+        assert "redecode" in {c.name for c in report.failures}, edit.__name__
+
+
 # -- 422 isolation dropped a bound slot's family ----------------------------------------------------------------------
 
 
@@ -266,8 +552,9 @@ def test_an_isolated_slot_trace_verifies(qid: str, slot: str) -> None:
     """A 422 naming one of a slot's questions drops the slot's family (§5.6): the slot decodes as a failed answer
     (``⊥missing``, factor 0, flag ``invalid``) and the call clarifies. The stored round holds the trimmed Ballot, which
     no longer asks about the slot, so verify takes the drop from the binding that records it, for a family the round
-    did not ask. (Unasked, ``subject`` would decode to its template at .93; ``to`` happens to decode to ⊥missing at 0
-    either way.)"""
+    did not ask. (Unasked, ``subject`` would decode to its template at .93, so its case is the regression test; ``to``
+    decodes to ⊥missing at 0 either way, so its case only guards the drop of a slot the round asked by its own
+    qid.)"""
     router, d = isolated(qid)
     dropped = d.trace.bindings[slot]
     assert (dropped["bottom"], dropped["p"], dropped["flags"]) == ("⊥missing", 0.0, ["invalid"])
