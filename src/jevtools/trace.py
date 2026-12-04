@@ -724,7 +724,7 @@ def _redecode_tail(
     (:func:`_failed_round`)."""
     from jevtools.backends.errors import JevProtocolError
     from jevtools.decode import collect_answers, decode_answers
-    from jevtools.plan import compile_round, merge_ballots
+    from jevtools.plan import compile_round, first_stage, is_two_stage, merge_ballots
 
     if catalog is None or end == 0:
         return [Check(name="redecode", ok=None, detail="needs a catalog and stored rounds")], {}
@@ -742,7 +742,10 @@ def _redecode_tail(
         ballot = stored[0][0]  # type: ignore[index]
         mode: Mode = "loop" if first_mode == "loop" else "turn"
         rebuilt = compile_round(catalog, context, policy, mode=mode, tool_choice=_tool_choice_of(ballot))
-        same = rebuilt.ballot.sha256 == trace.rounds[tail[0]].ballot_sha256
+        # a two-stage round (§3.5.5) sent only its first stage as round 1; the pools are the whole compile's
+        sent = first_stage(rebuilt.ballot, rebuilt.rc.limits) if is_two_stage(rebuilt.ballot, policy) \
+            else rebuilt.ballot  # fmt: skip
+        same = sent.sha256 == trace.rounds[tail[0]].ballot_sha256
         checks.append(Check(name="ballot_rebuild", ok=same, detail="" if same else "rebuilt Ballot differs"))
         pools = rebuilt.pools
     merged = None

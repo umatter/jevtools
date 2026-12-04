@@ -186,6 +186,19 @@ def followup_ballot(base: Ballot, questions: Sequence[BallotQuestion], *, mode: 
     return ballot
 
 
+def is_two_stage(ballot: Ballot, policy: Policy) -> bool:
+    """Whether a round is sent in two stages (§3.5.5, ``tool.two_stage_min``): more than that many questions, one
+    of them the ``tool`` Choice."""
+    limit = policy.tool.two_stage_min
+    return bool(limit) and len(ballot.questions) > limit and any(q.qid == TOOL_QID for q in ballot.questions)
+
+
+def first_stage(ballot: Ballot, limits: Limits) -> Ballot:
+    """The first stage of a two-stage round (§3.5.5): only the questions no tool owns, in the same state. A pure
+    function of the compiled Ballot, so ``verify`` rebuilds the round-1 Ballot the router sent."""
+    return followup_ballot(ballot, [q for q in ballot.questions if q.tool is None], mode=ballot.mode, limits=limits)
+
+
 def merge_ballots(base: Ballot, extra: Ballot) -> Ballot:
     """The decode view of two same-state rounds: ``base`` questions, replaced or extended by ``extra``'s."""
     replaced = {q.qid for q in extra.questions}
@@ -766,10 +779,12 @@ __all__ = [
     "pinned_mentions",
     "done_after_question",
     "family_units",
+    "first_stage",
     "followup_ballot",
     "inject_candidates",
     "injected_by_slot",
     "is_anchored",
+    "is_two_stage",
     "joint_questions",
     "merge_ballots",
     "parse_tool_choice",

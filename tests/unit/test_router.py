@@ -572,6 +572,38 @@ def test_a_large_ballot_asks_the_tool_first_then_only_the_favoured_tool() -> Non
     assert len(unstaged.requests) == 1 and len(unstaged.requests[0].questions) > 40
 
 
+@pytest.mark.parametrize("tool_answer", [
+    {"get_weather_3": 0.9, "get_weather_4": 0.06, "NO_TOOL": 0.04},  # stage 2 asks get_weather_3; executes
+    {**{f"get_weather_{i}": 0.1 for i in range(9)}, "NO_TOOL": 0.1},  # no tool reaches stage2_min: no stage 2
+])  # fmt: skip
+def test_a_two_stage_trace_verifies_with_its_context(tool_answer: dict[str, float]) -> None:
+    """SPEC §3.9 (the Ballot is "rebuilt from catalog and context") and §3.5.5 (two stages): round 1 of a two-stage
+    decision is the first stage, so verify rebuilds the compiled Ballot's first stage, not the whole compile.
+
+    Was a bug (property tests, ``HYPOTHESIS_PROFILE=explore``: ``test_every_trace_verifies`` failed with
+    ``ballot_rebuild``: "rebuilt Ballot differs" on any world whose round-1 Ballot had over 40 questions, e.g. three
+    tools with two or three email REF slots each, decided as ``P8.consistency`` or ``P9.read.execute``)."""
+    from jevtools.plan import first_stage
+
+    def weather(i: int) -> dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": f"get_weather_{i}", "description": f"Get the weather from provider {i}.", "x-jev": {"risk": "read"},
+            "parameters": {"type": "object", "required": ["city", "unit"], "properties": {
+                "city": {"type": "string"}, "unit": {"type": "string", "enum": ["c", "f"]}}}}}  # fmt: skip
+
+    script = {"tool": tool_answer, "get_weather_3.city": "Paris", "get_weather_3.unit": "c"}
+    r = Router([weather(i) for i in range(20)], backend=ScriptedBackend(script))
+    message = "What's the weather in Paris in Celsius?"
+    d = r.decide(message)
+    assert d.trace.rounds[0].ballot_sha256 == first_stage(r.compile(message), r.round_limits()).sha256
+    report = verify(d.trace, catalog=r.catalog, context=r.context_for(message))
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    assert [c.ok for c in report.checks if c.name == "ballot_rebuild"] == [True]
+    # the rebuild still binds the trace to its context: another request does not rebuild round 1
+    other = verify(d.trace, catalog=r.catalog, context=r.context_for("What's the weather in Rome?"))
+    assert [(c.ok, c.detail) for c in other.checks if c.name == "ballot_rebuild"] == [(False, "rebuilt Ballot differs")]
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Ordinal slots on the check and verify paths (property tests, "hang")
 # --------------------------------------------------------------------------------------------------------------------
