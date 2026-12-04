@@ -164,10 +164,20 @@ def resolve_pointer(root: Mapping[str, Any], ref: str) -> Any:
     return node
 
 
+def _merge_ref_xjev(target: Mapping[str, Any], sibling: Mapping[str, Any], ref: str) -> dict[str, Any]:
+    conflicts = sorted((k for k in sibling.keys() & target.keys() if sibling[k] != target[k]), key=str)
+    if conflicts:
+        raise ValueError(f"x-jev key(s) {conflicts} beside $ref {ref!r} differ from the x-jev of {ref!r}: declare each "
+                         "key once")  # fmt: skip
+    return {**target, **sibling}
+
+
 def inline_refs(schema: Any, root: Mapping[str, Any] | None = None, *, _depth: int = 0) -> Any:
     """Return a copy of ``schema`` with local ``$ref`` replaced by their targets (siblings of ``$ref`` win).
 
-    ``$defs``/``definitions`` are dropped from the result. Recursion deeper than 32 levels raises ``ValueError``.
+    An ``x-jev`` beside a ``$ref`` is merged key by key with the target's own ``x-jev`` (DECISIONS "§3.2 x-jev
+    locations"): a key both declare with different values raises ``ValueError``. ``$defs``/``definitions`` are dropped
+    from the result. Recursion deeper than 32 levels raises ``ValueError``.
     """
     if _depth > 32:
         raise ValueError("schema $ref nesting too deep (recursive schema?)")
@@ -180,7 +190,13 @@ def inline_refs(schema: Any, root: Mapping[str, Any] | None = None, *, _depth: i
     if "$ref" in schema:
         target = inline_refs(resolve_pointer(root, schema["$ref"]), root, _depth=_depth + 1)
         merged = dict(target) if isinstance(target, Mapping) else {}
-        merged.update({k: inline_refs(v, root, _depth=_depth + 1) for k, v in schema.items() if k != "$ref"})
+        for key, value in schema.items():
+            if key == "$ref":
+                continue
+            value = inline_refs(value, root, _depth=_depth + 1)
+            if key == "x-jev" and isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+                value = _merge_ref_xjev(merged[key], value, schema["$ref"])
+            merged[key] = value
         return merged
     return {k: inline_refs(v, root, _depth=_depth + 1) for k, v in schema.items() if k not in ("$defs", "definitions")}
 

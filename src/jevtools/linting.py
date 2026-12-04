@@ -196,12 +196,11 @@ def _unknown_keys(raw: RawTool, sidecar: Sidecar | None, names: Sequence[str]) -
             check(raw.name, site.value, TOOL_KEYS)
         elif site.binds == "param":
             check(f"{raw.name}.{path_key(site.path)}", site.value, PARAM_KEYS)
-        else:
-            check(f"{raw.name}.<x-jev at parameters{site.pointer}>", site.value,
-                  PARAM_KEYS | TOOL_KEYS if site.binds == "definition" else PARAM_KEYS)  # fmt: skip
+        else:  # a definition, or a sub-schema that binds nothing: compilation reports the latter as well
+            check(f"{raw.name}.<x-jev at parameters{site.pointer}>", site.value, PARAM_KEYS | TOOL_KEYS)
     for key, value in [*(raw.meta_xjev.get("properties") or {}).items(), *side_params.items()]:
         check(f"{raw.name}.{key}", value, PARAM_KEYS)
-    return [(where, sorted(bad)) for where, bad in found.items()]
+    return [(where, sorted(bad, key=str)) for where, bad in found.items()]
 
 
 def _load(tools: Sequence[Any]) -> tuple[list[RawTool], list[LintLine]]:

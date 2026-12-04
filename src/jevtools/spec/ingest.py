@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 import re
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -31,7 +31,9 @@ class RawTool:
 
     ``parameters`` may contain inline ``x-jev`` on its root, properties, items and union branches (anywhere else is
     an error at compilation). ``tool_xjev`` holds inline tool-level keys (``function["x-jev"]`` merged with the
-    wrapper's ``tool["x-jev"]``, or ``@jt.tool(**keys)``), ``meta_xjev`` the MCP ``_meta["x-jev"]`` (tool keys plus
+    wrapper's ``tool["x-jev"]``, or ``@jt.tool(**keys)``); compilation merges the parameters root's ``x-jev`` into the
+    same layer, and a key declared there with a different value is an error. ``tool_xjev_where`` names where each of
+    those keys was declared, for that error. ``meta_xjev`` is the MCP ``_meta["x-jev"]`` (tool keys plus
     ``properties``). ``markers_are_inline`` marks property ``x-jev`` that came from ``Annotated`` markers, which rank
     below sidecars (§3.2 precedence).
     """
@@ -44,6 +46,9 @@ class RawTool:
     annotations: dict[str, Any] = field(default_factory=dict)
     tool_xjev: dict[str, Any] = field(default_factory=dict)
     meta_xjev: dict[str, Any] = field(default_factory=dict)
+    tool_xjev_where: dict[str, str] = field(default_factory=dict)
+    """Where each ``tool_xjev`` key was declared (``function['x-jev']``…); a key not listed reads as ``the tool's
+    x-jev``."""
     markers_are_inline: bool = False
     origin: str = "openai"
     """``openai`` | ``mcp`` | ``callable`` | ``pydantic``."""
@@ -60,14 +65,37 @@ def _object_schema(schema: Any, where: str) -> dict[str, Any]:
 
 
 def _xjev_object(holder: Mapping[str, Any], name: str, where: str) -> dict[str, Any]:
-    """``holder["x-jev"]`` as a dict (``{}`` when absent); anything but an object is a :class:`CatalogError`."""
+    """``holder["x-jev"]`` as a dict (``{}`` when absent); anything but an object with string keys is a
+    :class:`CatalogError`."""
     if XJEV not in holder:
         return {}
     value = holder[XJEV]
     if not isinstance(value, Mapping):
         kind = type(value).__name__
         raise CatalogError(f"{name}: {where} must be an object of x-jev keys, not {kind}: {value!r:.80}")
+    odd = [k for k in value if not isinstance(k, str)]
+    if odd:
+        raise CatalogError(f"{name}: {where} has non-string key(s) {odd!r:.80}")
     return dict(value)
+
+
+def merge_declared(name: str, layers: Sequence[tuple[str, Mapping[str, Any]]]) -> tuple[dict[str, Any], dict[str, str]]:
+    """One ``x-jev`` layer declared in several places, as ``(merged keys, where each key was declared)``.
+
+    A key declared in two places with different values is a :class:`CatalogError` naming the key and both places;
+    the same value declared twice is accepted (DECISIONS "§3.2 x-jev locations").
+    """
+    merged: dict[str, Any] = {}
+    where: dict[str, str] = {}
+    for place, layer in layers:
+        for key, value in layer.items():
+            if key in merged and merged[key] != value:
+                first, second = f"{where[key]} ({merged[key]!r:.60})", f"{place} ({value!r:.60})"
+                raise CatalogError(f"{name}: x-jev key {key!r} declared with different values in {first} and "
+                                   f"{second}: declare each key once")  # fmt: skip
+            merged.setdefault(key, value)
+            where.setdefault(key, place)
+    return merged, where
 
 
 def raw_from_openai(tool: Mapping[str, Any]) -> RawTool:
@@ -83,15 +111,13 @@ def raw_from_openai(tool: Mapping[str, Any]) -> RawTool:
     name = function["name"]
     own = _xjev_object(function, name, "function['x-jev']")
     wrapper = _xjev_object(tool, name, "tool['x-jev']") if function is not tool else {}
-    conflicts = sorted(k for k in own.keys() & wrapper.keys() if own[k] != wrapper[k])
-    if conflicts:
-        raise CatalogError(f"{name}: x-jev key(s) {conflicts} declared with different values in tool['x-jev'] and "
-                           "function['x-jev']: declare each key once")  # fmt: skip
+    tool_xjev, where = merge_declared(name, [("function['x-jev']", own), ("tool['x-jev']", wrapper)])
     return RawTool(
         name=name,
         description=function.get("description") or "",
         parameters=_object_schema(function.get("parameters"), name),
-        tool_xjev={**wrapper, **own},
+        tool_xjev=tool_xjev,
+        tool_xjev_where=where,
         origin="openai",
         definition=tool,
     )
@@ -112,17 +138,6 @@ def raw_from_mcp(tool: Any) -> RawTool:
     if XJEV in data:
         raise CatalogError(f"{name}: an MCP tool declares x-jev in _meta['x-jev'], not beside its name")
     annotations = {k: v for k, v in (data.get("annotations") or {}).items() if v is not None}
-    meta = data.get("_meta") or data.get("meta") or {}
-    if not isinstance(meta, Mapping):
-        raise CatalogError(f"{name}: _meta must be an object, not {type(meta).__name__}")
-    meta_xjev = _xjev_object(meta, name, "_meta['x-jev']")
-    if "properties" in meta_xjev:
-        properties = meta_xjev["properties"]
-        if not isinstance(properties, Mapping):
-            raise CatalogError(f"{name}: _meta['x-jev']['properties'] must be an object keyed by parameter, not "
-                               f"{type(properties).__name__}")  # fmt: skip
-        for key in properties:
-            _xjev_object({XJEV: properties[key]}, name, f"_meta['x-jev']['properties'][{str(key)!r}]")
     return RawTool(
         name=data["name"],
         description=data.get("description") or "",
@@ -130,10 +145,50 @@ def raw_from_mcp(tool: Any) -> RawTool:
         title=data.get("title") or annotations.get("title"),
         output_schema=data.get("outputSchema"),
         annotations=annotations,
-        meta_xjev=meta_xjev,
+        meta_xjev=_mcp_meta_xjev(data, name),
         origin="mcp",
         definition=tool,
     )
+
+
+def _meta_layer(
+    data: Mapping[str, Any], name: str, key: str
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]] | None]:
+    """``(tool keys, {parameter: keys} or None when undeclared)`` of ``data[key]["x-jev"]``. A ``null`` ``_meta`` is
+    MCP's "absent"; any other value that is not an object is a :class:`CatalogError`, falsy ones included, and so is
+    an ``x-jev`` in it, or a ``properties`` entry, that is not an object."""
+    meta = data.get(key)
+    if meta is None:
+        return {}, None
+    if not isinstance(meta, Mapping):
+        raise CatalogError(f"{name}: {key} must be an object, not {type(meta).__name__}: {meta!r:.80}")
+    xjev = _xjev_object(meta, name, f"{key}['x-jev']")
+    if "properties" not in xjev:
+        return xjev, None
+    properties = xjev.pop("properties")
+    if not isinstance(properties, Mapping):
+        raise CatalogError(f"{name}: {key}['x-jev']['properties'] must be an object keyed by parameter, not "
+                           f"{type(properties).__name__}")  # fmt: skip
+    params = {str(p): _xjev_object({XJEV: v}, name, f"{key}['x-jev']['properties'][{str(p)!r}]")
+              for p, v in properties.items()}  # fmt: skip
+    return xjev, params
+
+
+def _mcp_meta_xjev(data: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """The MCP ``_meta["x-jev"]`` layer. ``_meta`` and ``meta`` (what a client that dumps without the alias sends) are
+    one layer: both are read and merged key by key (per parameter for ``properties``), and a key declared in both with
+    different values is a :class:`CatalogError` (DECISIONS "§3.2 x-jev locations")."""
+    layers = {key: _meta_layer(data, name, key) for key in ("_meta", "meta")}
+    merged, _ = merge_declared(name, [(f"{key}['x-jev']", tool_keys) for key, (tool_keys, _) in layers.items()])
+    declared = {key: params for key, (_, params) in layers.items() if params is not None}
+    if not declared:
+        return merged
+    properties: dict[str, Any] = {}
+    for param in dict.fromkeys(p for params in declared.values() for p in params):
+        places = [(f"{key}['x-jev']['properties'][{param!r}]", params[param]) for key, params in declared.items()
+                  if param in params]  # fmt: skip
+        properties[param] = merge_declared(name, places)[0]
+    return {**merged, "properties": properties}
 
 
 def mcp_tools(list_tools_result: Any) -> list[Any]:
@@ -280,6 +335,7 @@ __all__ = [
     "RawTool",
     "callable_schema",
     "mcp_tools",
+    "merge_declared",
     "parse_docstring",
     "raw_from_callable",
     "raw_from_mcp",

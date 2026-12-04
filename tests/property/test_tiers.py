@@ -448,8 +448,13 @@ def test_a_declared_risk_is_honoured_in_every_layer(
     included) and the name. Declared in any layer SPEC §3.2 lists (inline on the tool, MCP ``_meta``, a sidecar or
     ``jt.hints``; ``@jt.tool(risk=...)`` counts as inline, DECISIONS §3.2), the compiled tier is a declared value, and
     it is the value of the highest-ranking layer present (inline > ``_meta`` > sidecar/hints; ``hints`` over the
-    sidecar it extends). The two inline places of one wire are not ranked against each other here (SPEC does not)."""
+    sidecar it extends). The OpenAI function and parameters root are one inline layer (SPEC §3.2): declaring two
+    different risks there is a ``CatalogError``, so neither is dropped."""
     wire, layers = wired
+    if wire == "openai" and layers.get("function", layers.get("root")) != layers.get("root", layers.get("function")):
+        with pytest.raises(CatalogError, match=r"'risk'.*parameters\['x-jev'\].*function\['x-jev'\]"):
+            _layered_catalog(wire, name, slots, hints, layers)
+        return
     (spec,) = list(_layered_catalog(wire, name, slots, hints, layers))
     assert spec.tier_reason == "x-jev.risk", (layers, spec.tier_reason)
     for rank in (["function", "root", "decorator"], ["meta"], ["hints"], ["sidecar"]):
@@ -697,6 +702,45 @@ def test_wrapper_x_jev_is_not_dropped_beside_function_x_jev(risk: str, unknown: 
     del tool["x-jev"][unknown]
     (spec,) = list(Catalog.from_openai([tool]))
     assert (spec.tier.value, spec.tier_reason, spec.intent) == (risk, "x-jev.risk", "do it")
+
+
+INLINE_TOOL_PLACES = {"function": "function['x-jev']", "wrapper": "tool['x-jev']", "root": "parameters['x-jev']",
+                      "root_ref": "parameters['x-jev']"}  # fmt: skip
+
+
+@given(st.dictionaries(st.sampled_from(sorted(INLINE_TOOL_PLACES)), st.sampled_from(RISKS), min_size=1),
+       st.sampled_from(["update_note", "get_note", "send_money", "delete_account"]))  # fmt: skip
+def test_no_inline_tool_location_drops_a_declared_risk(places: dict[str, str], name: str) -> None:
+    """SPEC §3.2: the inline tool layer is ``function["x-jev"]``, the wrapper's ``tool["x-jev"]`` and the parameters
+    root's ``x-jev`` (also through a root ``$ref``, whose definition's ``x-jev`` merges with the one beside it).
+    ``compile_tool`` merged the root under the function and the wrapper with ``dict.update``, so a root ``critical``
+    beside a function ``read`` compiled to ``read``, and a sibling ``x-jev`` beside a ``$ref`` replaced the
+    definition's. Now: all declared values agree and the tier is that value, or ``CatalogError`` names two of the
+    places that disagree; lint reports the same as an ERROR."""
+    definition: dict[str, Any] = {"type": "object", "properties": {"p": _STR}}
+    parameters: dict[str, Any] = definition
+    if "root_ref" in places:
+        definition["x-jev"] = {"risk": places["root_ref"]}
+        parameters = {"$ref": "#/$defs/R", "$defs": {"R": definition}}
+    if "root" in places:
+        parameters["x-jev"] = {"risk": places["root"]}
+    function: dict[str, Any] = {"name": name, "description": "Do it.", "parameters": parameters}
+    if "function" in places:
+        function["x-jev"] = {"risk": places["function"]}
+    tool: dict[str, Any] = {"type": "function", "function": function}
+    if "wrapper" in places:
+        tool["x-jev"] = {"risk": places["wrapper"]}
+    if len(set(places.values())) > 1:
+        event("conflict")
+        with pytest.raises(CatalogError, match="declared with different values|differ from the x-jev") as caught:
+            Catalog.from_openai([tool])
+        message = str(caught.value)
+        named = {INLINE_TOOL_PLACES[p] for p in places if INLINE_TOOL_PLACES[p] in message}
+        assert len(named) == 2 or "beside $ref '#/$defs/R'" in message, message
+        assert not jt.lint([tool]).ok
+        return
+    (spec,) = list(Catalog.from_openai([tool]))
+    assert (spec.tier.value, spec.tier_reason) == (next(iter(places.values())), "x-jev.risk")
 
 
 NON_OBJECTS = st.one_of(json_scalars, st.lists(st.sampled_from(["source", "risk", "contacts"]), max_size=2),
