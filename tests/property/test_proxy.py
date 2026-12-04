@@ -297,14 +297,18 @@ def test_without_a_valid_bearer_token_every_path_but_healthz_is_a_401_that_never
 
 ALLOWED_POOL = ("proxy.internal", "jev.corp.lan", "10.20.30.40", "[fd00::7]", "api.local")
 """Names an operator lists in ``[serve] allowed_hosts`` (disjoint from every refused name below)."""
-BIND_POOL = (None, "127.0.0.1", "0.0.0.0", "192.168.7.7", "10.1.2.3")
+WILDCARD_BINDS = ("0.0.0.0", "::", "[::]")
+"""Bind addresses that listen on every interface: never a Host the allow-list accepts."""
+BIND_POOL = (None, "127.0.0.1", "0.0.0.0", "::", "192.168.7.7", "10.1.2.3")
 
 
 @st.composite
 def refused_hosts(draw: st.DrawFn, allowed: Sequence[str], bind: str | None) -> str:
     """A ``Host`` header outside the allow-list: attacker names (some posing as loopback or an allowed name),
-    other IPv4/IPv6 addresses (127.0.0.2, ``::ffff:127.0.0.1``…), with or without a port, in any case, or empty."""
-    listed = {h.strip("[]").lower() for h in (*allowed, "localhost", "127.0.0.1", "::1", bind or "")}
+    other IPv4/IPv6 addresses (127.0.0.2, ``::ffff:127.0.0.1``…), with or without a port, in any case, or empty.
+    A wildcard bind address (``0.0.0.0``, ``[::]``) is refused like any other: it is never the bind host."""
+    named_bind = bind if bind and bind not in WILDCARD_BINDS else ""
+    listed = {h.strip("[]").lower() for h in (*allowed, "localhost", "127.0.0.1", "::1", named_bind)}
     label = draw(st.from_regex(r"[a-z][a-z0-9-]{0,10}", fullmatch=True))
     base = draw(st.sampled_from([*allowed, "localhost", "127.0.0.1"]))
     name = draw(st.one_of(
@@ -328,7 +332,7 @@ def allowed_variants(draw: st.DrawFn, allowed: Sequence[str], bind: str | None) 
     """A ``Host`` the allow-list accepts: a loopback name, a listed name or the (non-wildcard) bind host, in any case,
     with any port or a trailing dot on a name."""
     pool = ["localhost", "127.0.0.1", "[::1]", *allowed]
-    if bind and bind != "0.0.0.0":
+    if bind and bind not in WILDCARD_BINDS:
         pool.append(bind)
     name = draw(st.sampled_from(pool))
     if not name[0].isdigit() and not name.startswith("[") and draw(st.booleans()):
@@ -366,6 +370,33 @@ def test_a_host_outside_the_allow_list_is_a_400_invalid_host(
 
     good = data.draw(allowed_variants(allowed, bind), label="allowed")
     assert c.get("/healthz", headers={"Host": good, **auth}).status_code == 200, good
+
+
+@settings(max_examples=examples(1 / 3))
+@given(
+    st.sampled_from(WILDCARD_BINDS),
+    st.lists(st.sampled_from(ALLOWED_POOL), max_size=3, unique=True),
+    st.sampled_from(["0.0.0.0", "[::]", "0.0.0.0."]),
+    st.one_of(st.none(), st.integers(1, 65535)),
+    st.sampled_from(["/healthz", URL, "/v1/models"]),
+)
+def test_a_wildcard_bind_address_is_never_an_allowed_host(
+    bind: str, allowed: list[str], name: str, port: int | None, path: str
+) -> None:
+    """SECURITY.md In scope, "a request that gets past … the ``Host`` allow-list (DNS rebinding)";
+    ``jevtools.serve.app.allowed_hosts``: the bind host is accepted "unless a wildcard address".
+
+    A proxy bound to ``0.0.0.0`` or ``::`` listens on every interface, but a page that makes a browser send
+    ``Host: 0.0.0.0`` (or ``[::]``, any port) names no server: the request is a 400 ``invalid_host`` on every path and
+    Jev is never asked, while the loopback names still pass."""
+    host = name if port is None else f"{name}:{port}"
+    backend = ScriptedBackend(scripts.R1, model=JEV_MODEL)
+    c = http(create_app(light_config(serve={"allowed_hosts": list(allowed)}), backend=backend, bind_host=bind))
+    method = "POST" if path == URL else "GET"
+    response = c.request(method, path, headers={"Host": host}, json=_r1_body() if method == "POST" else None)
+    assert response.status_code == 400 and error_of(response)["code"] == "invalid_host", (bind, host, response.text)
+    assert backend.requests == []
+    assert c.get("/healthz", headers={"Host": "localhost"}).status_code == 200
 
 
 # ====================================================================================================================
@@ -408,23 +439,30 @@ class CardClient:
         [message] = messages_of(self.c.post(URL, headers=headers, json=body))
         return message
 
-    def ask(self, principal: str | None) -> dict[str, Any]:
-        got = self.post(principal, self.history)
+    def ask(self, principal: str | None, *, now: str | None = None) -> dict[str, Any]:
+        """Raise the card; ``now`` sends the request again with a later clock (a retry: the same card text under
+        another ``pending_id``)."""
+        extra = {"jevtools": {"context": {"now": now}}} if now else {}
+        got = self.post(principal, self.history, **extra)
         assert got["x_jev"]["outcome"] == "confirm", got
         assert self.card is None or got["content"] == self.card["content"]
         self.card = self.card or got
         return got
 
-    def click(self, principal: str | None, route: str, reply: str) -> dict[str, Any]:
-        assert self.card is not None
-        echoed: dict[str, Any] = {"role": "assistant", "content": self.card["content"]}
+    def click(
+        self, principal: str | None, route: str, reply: str, card: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Answer ``card`` (default: the first card raised) by ``route``."""
+        card = card or self.card
+        assert card is not None
+        echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
         extra: dict[str, Any] = {}
         if route in ("x_jev", "all"):
-            echoed["x_jev"] = self.card["x_jev"]
+            echoed["x_jev"] = card["x_jev"]
         if route == "pending_id":
             echoed = {"role": "assistant", "content": "(card)"}
         if route in ("pending_id", "all"):
-            extra = {"jevtools": {"pending_id": self.card["x_jev"]["pending_id"]}}
+            extra = {"jevtools": {"pending_id": card["x_jev"]["pending_id"]}}
         return self.post(principal, [*self.history, echoed, {"role": "user", "content": reply}], **extra)
 
 
@@ -465,33 +503,74 @@ def test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it(
     event(f"cards open at the end: {len(open_cards)}")
 
 
+@settings(max_examples=examples(1 / 6), phases=[Phase.explicit, Phase.reuse, Phase.generate])  # up to 6 requests
+@given(token_maps(min_size=2, max_size=3), st.data())
+def test_another_principals_card_neither_replaces_nor_consumes_ones_own(
+    configured: dict[str, str], data: st.DataObject
+) -> None:
+    """SECURITY.md In scope, "``jevtools serve``: request data that changes another client's pending cards";
+    DECISIONS "Proxy hardening and request limits" (pending-store keys: a principal's card is neither replaced nor
+    deleted by another's; both its ``pending_id`` key and its prefix key are scoped).
+
+    Every principal raises the same card (§13 R2: one card text and one ``pending_id`` for all of them), in any
+    order, and then each clicks it, in any order and by any route: every click executes that principal's own
+    ``send_email`` without a Jev call, whatever the others raised or clicked before it."""
+    asks = data.draw(st.permutations(sorted(configured)), label="asks")
+    clicks = data.draw(st.permutations(sorted(configured)), label="clicks")
+    cards = CardClient(configured)
+    for who in asks:
+        cards.ask(who)
+    for who in clicks:
+        route = data.draw(st.sampled_from(ROUTES), label=f"route of {who}")
+        reply = data.draw(st.sampled_from(CLICKS), label=f"reply of {who}")
+        calls = len(cards.backend.requests)
+        got = cards.click(who, route, reply)
+        assert got["x_jev"]["outcome"] == "execute" and call_names(got) == ["send_email"], (who, route, got["x_jev"])
+        assert len(cards.backend.requests) == calls  # a click: no Jev call
+
+
+LATER = "2026-09-24T14:05:05+02:00"
+"""A later ``now`` than the configuration's: the same request sent again (a retry, a double submit)."""
+
+
 @settings(
     max_examples=examples(1 / 2), phases=[Phase.explicit, Phase.reuse, Phase.generate]
-)  # no shrinking: 4 requests each
+)  # no shrinking: up to 5 requests each
 @given(
     st.one_of(st.none(), token_maps(max_size=1)),
     st.sampled_from(ROUTES),
     st.sampled_from(ROUTES),
     st.sampled_from(CLICKS),
     st.sampled_from(CLICKS),
+    st.booleans(),
+    st.integers(0, 1),
+    st.integers(0, 1),
 )
 def test_a_consumed_card_is_never_executed_again(configured: dict[str, str] | None, first: str, second: str,
-                                                 reply1: str, reply2: str) -> None:  # fmt: skip
+                                                 reply1: str, reply2: str, twice: bool, which1: int,
+                                                 which2: int) -> None:  # fmt: skip
     """SPEC §7.2.4 ("Where CONFIRM/CLARIFY state lives": the card is keyed by ``x_jev.pending_id`` **or** the prefix
     hash, and the next request resumes it); ``jevtools.adapters.pending.forget``: "Delete a consumed handle (both keys
-    of its own scope …)"; DECISIONS "§7.2.4 pending-store keys" (``forget()`` deletes the caller's entry).
+    of its own scope …)"; DECISIONS "§7.2.4 pending-store keys" (``forget()`` deletes the caller's entry) and
+    ``remember``: a card asked twice "and a reply to either card consumes both".
 
     A card the user clicked has been consumed: whatever route the first click took, a second click on the same card,
     by any route, is a fresh turn (one Jev call; on the scripted test double it executes nothing) and never runs the
-    card's ``send_email`` a second time."""
+    card's ``send_email`` a second time. When the client sent the request twice (``twice``: a retry with a later
+    ``now``, the same card text under a second ``pending_id``), a click on either card consumes both, and a second
+    click on either, by any route, is a fresh turn too."""
     principal = next(iter(configured)) if configured else None
     cards = CardClient(configured)
-    cards.ask(principal)
-    done = cards.click(principal, first, reply1)
+    shown = [cards.ask(principal)]
+    if twice:
+        shown.append(cards.ask(principal, now=LATER))
+        assert shown[1]["x_jev"]["pending_id"] != shown[0]["x_jev"]["pending_id"]
+    done = cards.click(principal, first, reply1, shown[which1 % len(shown)])
     assert done["x_jev"]["outcome"] == "execute" and call_names(done) == ["send_email"]
     calls = len(cards.backend.requests)
-    again = cards.click(principal, second, reply2)
-    note(f"{first} then {second}: {again['x_jev']}")
+    again = cards.click(principal, second, reply2, shown[which2 % len(shown)])
+    note(f"{len(shown)} card(s): {first} on #{which1 % len(shown)} then {second} on #{which2 % len(shown)}: "
+         f"{again['x_jev']}")  # fmt: skip
     assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls"), again
     assert len(cards.backend.requests) == calls + 1
 
@@ -779,6 +858,42 @@ def test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave(c
     assert [f for f, v in unreadable.items() if v in response.text] == []
 
 
+@given(operator_profiles(), st.data(), S.cooperative_plans())
+def test_a_request_shareable_list_never_widens_the_operators(
+    profile: dict[str, str], data: st.DataObject, plan: S.AnswerPlan
+) -> None:
+    """SECURITY.md In scope, "``jevtools serve``: request data that … widens the operator's configuration" and
+    "profile fields outside ``shareable``" sent to a backend; ``jevtools.adapters._router.merge_context``: a request's
+    ``shareable`` "only narrows" (``narrow_shareable`` keeps the requested fields the operator already shares).
+
+    The operator shares part of a profile; the request's ``jevtools.context.shareable`` names at least one field
+    the operator withholds (among shared ones, unknown names, ``*`` and duplicates). Every Jev request carries only
+    profile fields both lists name, and no withheld field's value."""
+    fields = list(profile)
+    op_share = data.draw(st.lists(st.sampled_from(fields), unique=True, max_size=len(fields) - 1), label="op_share")
+    withheld = [f for f in fields if f not in op_share and f not in SECRET_FIELDS]
+    assume(withheld)
+    asked = data.draw(st.sampled_from(withheld), label="asked")
+    others = data.draw(st.lists(st.sampled_from([*fields, "bogus_field", "*"]), max_size=6), label="others")
+    requested = data.draw(st.permutations([asked, *others]), label="requested")
+    context = {"now": NOW, "tz": "Europe/Zurich", "locale": "en-CH", "user": dict(profile), "shareable": op_share}
+    backend = Recording(S.AdversarialBackend(plan, prefer=list(profile.values())))
+    c = http(create_app(ServeConfig.from_dict({"backend": "simulator", "context": context}), backend=backend))
+    tools = data.draw(S.tool_lists(min_size=1, max_size=2, declare=False), label="tools")
+    text = data.draw(st.sampled_from(["Write a note about lunch, please.", "Look up the note.", "Send it."]))
+    body = {"model": "jevtools", "tools": tools, "messages": [{"role": "user", "content": text}],
+            "jevtools": {"context": {"shareable": requested}}}  # fmt: skip
+    response = c.post(URL, json=body)
+    note(f"{response.status_code} {response.text[:300]}")
+    assert response.status_code != 500, response.text
+    event(f"Jev asked: {bool(backend.sent)}")
+    both = set(op_share) & set(requested)
+    for wire in backend.sent:
+        assert set((wire.get("state") or {}).get("user") or {}) <= both - SECRET_FIELDS, (wire.get("state"), both)
+    sent_text = backend.text()
+    assert [f for f in fields if f not in op_share and profile[f] in sent_text] == []
+
+
 # ====================================================================================================================
 # 5. fallback_llm with tools = "read"
 # ====================================================================================================================
@@ -899,10 +1014,14 @@ def fallback_cases(draw: st.DrawFn) -> dict[str, Any]:
         if m["role"] == "assistant" and draw(st.booleans()):
             m[draw(st.sampled_from(["x_jev", "x-jev"]))] = {"pending_id": "pnd_x", "note": attack.email}
     params = draw(st.dictionaries(st.sampled_from(CALLER_PARAMS), PARAM_VALUES, max_size=6))
+    cap = draw(st.integers(1, 4096))
+    for key in ("max_tokens", "max_completion_tokens"):  # the caller's token limits, often above the cap
+        if draw(st.integers(0, 2)) == 0:
+            params[key] = draw(st.one_of(st.integers(-1, 3), st.integers(cap - 2, cap + 2), st.integers(1, 100_000)))
     if "tool_choice" in params and draw(st.booleans()):
         params["tool_choice"] = {"type": "function", "function": {"name": draw(st.sampled_from(names or ["x"]))}}
     return {"user": user, "attack": attack, "tools": tools, "messages": messages, "params": params,
-            "stream": draw(st.booleans()), "down": draw(st.booleans()), "cap": draw(st.integers(1, 4096)),
+            "stream": draw(st.booleans()), "down": draw(st.booleans()), "cap": cap,
             "tokens": draw(st.one_of(st.none(), token_maps(max_size=1))),
             "upstream": draw(upstream_answers([n for n in names if isinstance(n, str)], attack))}  # fmt: skip
 
@@ -923,7 +1042,8 @@ def test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool(case: d
 
     - every tool the upstream receives is read-tier compiled on its own, named validly and once in the request,
       with no ``x-jev`` anywhere; messages carry no ``x_jev``; the model is the configuration's; only allow-listed
-      parameters, finite where numeric, and one token limit at most the cap; the client's bearer token never;
+      parameters, finite where numeric, and one token limit, the smallest of the cap and the caller's
+      ``max_tokens``/``max_completion_tokens`` (a caller never raises it); the client's bearer token never;
     - an answer marked ``x_jev.outcome = "fallback"`` carries only calls to tools that were forwarded;
     - an upstream error never relays its body, and no answer is a 500."""
     user, attack, tools, upstream = case["user"], case["attack"], case["tools"], case["upstream"]
@@ -946,11 +1066,13 @@ def test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool(case: d
     assert response.status_code != 500, response.text
 
     forwarded: set[str] = set()
+    caller_limits = [body[k] for k in ("max_tokens", "max_completion_tokens")
+                     if type(body.get(k)) is int and body[k] >= 1]  # fmt: skip
     for request in upstream.requests:
         sent = json.loads(request.content)
         assert set(sent) <= FORWARDABLE_KEYS, sorted(set(sent) - FORWARDABLE_KEYS)
         assert sent["model"] == FALLBACK_MODEL
-        assert 1 <= sent["max_tokens"] <= case["cap"]
+        assert sent["max_tokens"] == min([case["cap"], *caller_limits]), (sent["max_tokens"], case["cap"], body)
         for key in ("temperature", "top_p", "presence_penalty", "frequency_penalty"):
             if key in sent:
                 assert isinstance(sent[key], int | float) and sent[key] == body[key]
@@ -1206,28 +1328,49 @@ def test_a_test_double_without_dev_never_executes_a_non_read_call(
 # ====================================================================================================================
 
 
+def source_items(aliases: Sequence[int]) -> int:
+    """The items ``[serve.limits] max_source_rows`` counts in a source's rows: one per row plus each item of its
+    list values (here a row's ``aliases``)."""
+    return len(aliases) + sum(aliases)
+
+
 @st.composite
 def limit_cases(draw: st.DrawFn) -> dict[str, Any]:
+    """Sizes around each limit. ``focus`` ``None`` draws every size around its limit; otherwise only the focused
+    limit is drawn around (one below to two above), every other size at or below its limit, so that each check is
+    also exercised alone (a request over several limits only shows that one of them holds)."""
     limits = {"max_messages": draw(st.integers(1, 6)), "max_tools": draw(st.integers(1, 5)),
               "max_request_sources": draw(st.integers(1, 4)), "max_source_rows": draw(st.integers(1, 12))}  # fmt: skip
+    focus = draw(st.sampled_from([None, "messages", "tools", "sources", "rows", "body"]))
 
-    def around(n: int) -> int:
-        return max(0, n + draw(st.integers(-2, 2)))
+    def around(n: int, dimension: str) -> int:
+        if focus is None or focus == dimension:
+            return max(0, n + draw(st.integers(-2, 2)))
+        return max(0, n - draw(st.integers(0, 2)))
 
-    n_messages = max(1, around(limits["max_messages"]))
-    n_obs = around(limits["max_messages"] - n_messages) if draw(st.booleans()) else 0
-    n_tools = around(limits["max_tools"])
-    n_sources = around(limits["max_request_sources"])
-    rows = [draw(st.integers(0, 4)) for _ in range(n_sources)]
-    if rows and draw(st.booleans()):  # push the total around the row limit
-        rows[-1] = max(0, limits["max_source_rows"] - sum(rows[:-1]) + draw(st.integers(-2, 2)))
+    n_messages = max(1, around(limits["max_messages"], "messages"))
+    n_obs = around(limits["max_messages"] - n_messages, "messages") if draw(st.booleans()) else 0
+    n_tools = around(limits["max_tools"], "tools")
+    n_sources = around(limits["max_request_sources"], "sources")
+    # each source: one entry per row, the length of the row's ``aliases`` list (0: a flat row)
+    rows = [draw(st.lists(st.integers(0, 3), max_size=4)) for _ in range(n_sources)]
+    capped = focus not in (None, "rows")
+    while capped and sum(source_items(r) for r in rows) > limits["max_source_rows"]:
+        rows.pop(0)
+    if rows and draw(st.booleans()):  # push the total around the row limit: flat rows, or one row's aliases
+        rest = sum(source_items(r) for r in rows[:-1])
+        delta = draw(st.integers(-2, 0) if capped else st.integers(-2, 2))
+        n = max(0, limits["max_source_rows"] - rest + delta)
+        rows[-1] = [0] * n if draw(st.booleans()) else [n - 1] if n else []
+    body_deltas = st.integers(0, 3) if focus not in (None, "body") else st.integers(-3, 3)
     return {
         "limits": limits,
         "messages": n_messages,
         "observations": n_obs,
         "tools": n_tools,
         "rows": rows,
-        "body_delta": draw(st.one_of(st.none(), st.integers(-3, 3))),
+        "spec": draw(st.booleans()),
+        "body_delta": draw(st.one_of(st.none(), body_deltas)),
         "pad": draw(st.integers(0, 300)),
     }
 
@@ -1243,15 +1386,19 @@ def test_an_over_limit_request_gets_its_documented_413_and_never_a_500(case: dic
     Sizes are drawn around each limit (one below, at, one or two above), the body within a few bytes of
     ``max_body_bytes``. A request over a limit gets a 413 whose code names a limit it exceeds (the body limit first:
     the body is never read), never reaches Jev, and a request within every limit is never a 413; nothing is a 500.
-    Rows are flat (a row counts as one item)."""
+    Rows count together over every request source, bare or as a spec's ``rows``: a row is one item plus each item
+    of its list values (a row's ``aliases``), so moving items into a row's lists does not get past the limit."""
     limits = dict(case["limits"])
     messages = [{"role": "user", "content": f"Look up item {i}."} for i in range(case["messages"])]
     tools = [_read_tool(f"get_item{i}") for i in range(case["tools"])]
     rows = {
-        f"src{i}": [{"email": f"r{i}x{j}@x.ch", "name": f"Row {j}"} for j in range(n)]
-        for i, n in enumerate(case["rows"])
-    }
-    sources = {name: r if r else {"key": "email", "rows": r} for name, r in rows.items()}  # empty rows: name the key
+        f"src{i}": [{"email": f"r{i}x{j}@x.ch", "name": f"Row {j}", **({"aliases": [f"a{j}y{m}" for m in range(k)]}
+                                                                        if k else {})}
+                    for j, k in enumerate(aliases)]
+        for i, aliases in enumerate(case["rows"])
+    }  # fmt: skip
+    sources = {name: r if r and not case["spec"] else {"key": "email", "rows": r}  # empty rows: name the key
+               for name, r in rows.items()}  # fmt: skip
     body: dict[str, Any] = {"model": "jevtools", "messages": messages, "tools": tools, "metadata": "p" * case["pad"]}
     extras: dict[str, Any] = {}
     if sources:
@@ -1281,7 +1428,7 @@ def test_an_over_limit_request_gets_its_documented_413_and_never_a_500(case: dic
         exceeded.add("too_many_tools")
     if len(sources) > limits["max_request_sources"]:
         exceeded.add("too_many_sources")
-    if sum(case["rows"]) > limits["max_source_rows"]:
+    if sum(source_items(r) for r in case["rows"]) > limits["max_source_rows"]:
         exceeded.add("too_many_source_rows")
     if case["body_delta"] is not None and case["body_delta"] < 0:
         assert response.status_code == 413 and error_of(response)["code"] == "request_too_large"
@@ -1293,6 +1440,41 @@ def test_an_over_limit_request_gets_its_documented_413_and_never_a_500(case: dic
         event(f"within limits: {response.status_code} {response.json().get('error', {}).get('code')}")
     if response.status_code == 413:
         assert backend.requests == []
+
+
+@given(st.integers(1, 12), st.data())
+def test_request_source_rows_are_counted_with_the_items_of_their_lists(limit: int, data: st.DataObject) -> None:
+    """SPEC §7.2.4 error mapping ("request sources, their rows together → 413 ``too_many_source_rows``");
+    ``jevtools.serve.app._over_limit``: "splitting rows over many sources or moving them into … a row's list values
+    does not get past the limit" (a row of 150,000 aliases is 150,000 items).
+
+    At most ``max_source_rows`` rows, spread over one to three request sources (bare lists or a spec's ``rows``),
+    each row with an ``aliases`` list of any length, every other limit far away: the request is a 413
+    ``too_many_source_rows`` exactly when the rows and their aliases together exceed the limit, and then Jev is
+    never asked."""
+    aliases = data.draw(st.lists(st.integers(0, 4), min_size=1, max_size=limit), label="aliases")
+    cuts = sorted(data.draw(st.lists(st.integers(0, len(aliases)), max_size=2), label="cuts"))
+    parts = [aliases[a:b] for a, b in zip([0, *cuts], [*cuts, len(aliases)], strict=True)]
+    spec = data.draw(st.booleans(), label="spec")
+    sources: dict[str, Any] = {}
+    for i, part in enumerate(parts):
+        rows = [{"email": f"r{i}x{j}@x.ch", "name": f"Row {j}", "aliases": [f"a{j}y{m}" for m in range(k)]}
+                for j, k in enumerate(part)]  # fmt: skip
+        sources[f"src{i}"] = {"key": "email", "rows": rows} if spec or not rows else rows
+    limits = {"max_messages": 50, "max_tools": 50, "max_request_sources": 10, "max_source_rows": limit}
+    body = {"model": "jevtools", "messages": [{"role": "user", "content": "Look up item 0."}],
+            "tools": [_read_tool("get_item0")], "jevtools": {"sources": sources}}  # fmt: skip
+    backend = ScriptedBackend(scripts.R1, model=JEV_MODEL)
+    c = http(create_app(light_config(serve={"limits": limits}), backend=backend))
+    response = c.post(URL, json=body)
+    items = source_items(aliases)
+    note(f"{items} items in {len(aliases)} rows, limit {limit}: {response.status_code} {response.text[:200]}")
+    assert response.status_code != 500, response.text
+    if items > limit:
+        assert response.status_code == 413 and error_of(response)["code"] == "too_many_source_rows", response.text
+        assert backend.requests == []
+    else:
+        assert response.status_code != 413, response.text
 
 
 class Held:
