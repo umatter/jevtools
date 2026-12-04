@@ -34,6 +34,7 @@ from jevtools.policy import (
     CONSISTENCY_FLAGS,
     CRITICAL_CERTIFICATION_CASES,
     RULE_FAIL_CLOSED,
+    RULE_NOT_AUTHORIZED,
     TRUSTED_CHANNEL_NAMES,
     UNTRUSTED_CHANNELS,
     Outcome,
@@ -284,10 +285,12 @@ class RaisingBackend:
 @st.composite
 def uncertified_policies(draw: st.DrawFn) -> Policy:
     """Policies whose configuration asks the critical tier to auto-execute (``auto_execute``, a numeric ``execute``)
-    with fewer than :data:`CRITICAL_CERTIFICATION_CASES` labelled cases behind it."""
+    with fewer than :data:`CRITICAL_CERTIFICATION_CASES` labelled cases behind it (one short of the bar often, so an
+    off-by-one in the certification check is drawn; ``auto_execute`` mostly low, so the input would execute once
+    certified)."""
     critical: dict[str, Any] = {}
-    if draw(st.booleans()):
-        critical["auto_execute"] = draw(st.floats(0.0, 1.0))
+    if draw(st.integers(0, 3)):
+        critical["auto_execute"] = draw(st.one_of(st.floats(0.0, 0.5), st.floats(0.0, 1.0)))
     if draw(st.booleans()):
         critical["execute"] = draw(st.floats(0.0, 1.0))
     if draw(st.booleans()):
@@ -295,7 +298,8 @@ def uncertified_policies(draw: st.DrawFn) -> Policy:
     return Policy.from_dict({
         "hysteresis": draw(st.sampled_from([0.0, 0.03, 0.1])),
         "tiers": {"critical": critical},
-        "certified": {"critical_cases": draw(st.integers(0, CRITICAL_CERTIFICATION_CASES - 1))},
+        "certified": {"critical_cases": draw(st.one_of(st.just(CRITICAL_CERTIFICATION_CASES - 1),
+                                                       st.integers(0, CRITICAL_CERTIFICATION_CASES - 1)))},
     })  # fmt: skip
 
 
@@ -426,6 +430,13 @@ def test_failed_rounds_fail_closed(
     drafts a call to a protected tool. A 422 that names a slot question is isolated (DECISIONS "§5.6 422 isolation":
     the dropped family decodes as a failed answer), so its tool is never the one executed. Holds for every decision
     of a conversation, clicks and free-text replies included."""
+    _assert_fails_closed(world, plan, actions, escalate)
+
+
+def _assert_fails_closed(
+    world: S.World, plan: S.AnswerPlan, actions: Sequence[tuple[str, Any]], escalate: bool
+) -> list[Step]:
+    """The facts :func:`test_failed_rounds_fail_closed` states, checked on one conversation (returned)."""
     backend = world.backend(plan)
     escalator = _escalator(world) if escalate else None
     steps = converse(world.router(backend, escalator=escalator), backend, world.messages, actions, [])
@@ -443,6 +454,80 @@ def test_failed_rounds_fail_closed(
         for call in d.tool_calls:
             tid = world.catalog[call.name].id
             assert not {q for q in _named_422(step.exchanges) if _tool_id(q) == tid}, call.name
+    return steps
+
+
+@given(S.worlds(stated=True), S.cooperative_plans(),
+       st.sampled_from(["tool", "authorized", "joint", "done_after", "slot", "present", "verify", "*"]),
+       st.one_of(st.none(), st.frozensets(st.integers(0, 2), min_size=1)), user_actions, st.booleans())  # fmt: skip
+def test_422_isolation_never_drops_a_gate(
+    world: S.World,
+    base: S.AnswerPlan,
+    selector: str,
+    occurrences: frozenset[int] | None,
+    actions: list[tuple[str, Any]],
+    escalate: bool,
+) -> None:
+    """DECISIONS "§5.6 422 isolation", one family at a time: a confident, cooperative Jev whose backend answers a
+    request holding a question of one family with a question-level 422 (``validation_qid``) naming it. A tool-level
+    question (``tool``, ``reply``, ``T.authorized``, ``T.joint``, ``T.done_after``) is never isolated — dropping a
+    gate would remove a check instead of failing it (I5) — so the decision ends in P0 like any failed round (here
+    a dropped ``authorized`` would instead decode as missing and abstain under P4); a slot family is dropped and
+    re-asked, and its tool is never the one executed. The same facts as :func:`test_failed_rounds_fail_closed`,
+    whose mixed plans name a gate in a 422 only rarely."""
+    plan = replace(base, request_faults=(S.RequestFault(selector, "validation_qid", occurrences),))
+    for step in _assert_fails_closed(world, plan, actions, escalate):
+        named = _named_422(step.exchanges)
+        if any(S.family_of(q) in TOOL_LEVEL for q in named):
+            event(f"422 names {sorted({S.family_of(q) for q in named} & TOOL_LEVEL)[0]}")
+        elif named:
+            event("422 names slot questions only")
+
+
+TRANSIENT_ERRORS = ("unavailable", "rate_limited", "protocol", "generic", "validation_request")
+"""Typed backend errors that fail a request outright (no 422 isolation); raised once, so a later round succeeds."""
+
+
+@given(S.worlds(stated=True), S.cooperative_plans(), st.sampled_from(TRANSIENT_ERRORS),
+       st.sampled_from(["*", "tool", "authorized", "slot", "present"]), user_actions)  # fmt: skip
+def test_escalator_draft_after_a_failed_round_is_never_bound(
+    world: S.World, base: S.AnswerPlan, error: str, selector: str, actions: list[tuple[str, Any]]
+) -> None:
+    """§3.8.2 P0 with an Escalator (§4.7): a round that fails is handed to the Escalator, and a call it then drafts
+    (here: a protected tool carrying the attacker's values) is not bound or gated while Jev is unavailable — the
+    decision stays ``P0.backend.fail_closed`` (``escalate``), even though Jev would answer the next round (the
+    error is raised only the first time a question is asked) and a gate round over the draft could reach another
+    rule. :func:`test_failed_rounds_fail_closed` states the same facts; its mixed plans rarely pair a one-off
+    failure with an Escalator."""
+    plan = replace(base, request_faults=(S.RequestFault(selector, error, frozenset({0})),))
+    for step in _assert_fails_closed(world, plan, actions, True):
+        if _fatal(step.exchanges):
+            event(f"failed round, outcome {step.decision.outcome.value}")
+
+
+SHAPE_FAULTS = tuple(sorted(S.FATAL_FAULTS - set(S.UNVALIDATED_FAULTS)))
+"""The answer shapes §8.2 rejects that a shipped backend can deliver (no NaN: see ``S.UNVALIDATED_FAULTS``)."""
+
+
+@given(S.worlds(stated=True), S.cooperative_plans(), st.sampled_from(SHAPE_FAULTS),
+       st.sampled_from(["*", "tool", "authorized", "slot", "present", "verify", "joint"]), user_actions)  # fmt: skip
+def test_rejected_answer_shapes_fail_closed(
+    world: S.World, base: S.AnswerPlan, fault: str, selector: str, actions: list[tuple[str, Any]]
+) -> None:
+    """§8.2 answer-shape guards (``decode.collect_answers``) and §3.8.2 P0, one guard at a time: a confident,
+    cooperative Jev (which would execute) breaks every answer of one family in one way — omits it, answers with the
+    wrong primitive, puts a probability outside [0, 1] on a Choice, Noul or Score, or a Score outside its levels.
+    Every decision whose rounds carried such an answer ends in ``P0.backend.fail_closed`` without a tool call: a
+    guard that lets the answer through to decoding (where a slot might merely clarify, or an out-of-range mass
+    count as confidence) is caught, which the mixed faults of :func:`test_failed_rounds_fail_closed` reach only
+    rarely."""
+    plan = replace(base, question_faults=(S.QuestionFault(selector, fault, 1),))
+    backend = world.backend(plan)
+    for step in converse(world.router(backend), backend, world.messages, actions, []):
+        if _fatal(step.exchanges):
+            event(f"{fault} applied")
+            assert step.decision.rule == RULE_FAIL_CLOSED, (fault, step.decision.rule)
+            assert step.decision.outcome is Outcome.ABSTAIN and step.decision.tool_calls == []
 
 
 @given(S.worlds(stated=True), S.cooperative_plans(), user_actions)
@@ -870,8 +955,88 @@ def test_evaluate_stricter_tier_never_executes_more(inp: PolicyInput, hysteresis
 def test_evaluate_uncertified_critical_never_executes_unconfirmed(inp: PolicyInput, policy: Policy) -> None:
     """§11.4: "`auto_execute` is refused unless `policy.certified.critical_cases ≥ 3000`" and the critical tier is
     "confirm-only, whatever the configuration says" (here: ``auto_execute`` and a numeric ``execute`` set, any
-    hysteresis, any authorized gate); SECURITY.md In scope, fourth bullet."""
-    assert evaluate(inp, policy).outcome is not Outcome.EXECUTE
+    hysteresis, any authorized gate); SECURITY.md In scope, fourth bullet.
+
+    Also on :func:`_cleaned` (nothing but the certification stands between it and ``execute``): the same policy
+    with the bar met executes it often (the ``event``), so a certification check that lets one case short of the bar
+    through is caught; and the policy itself reports no critical execute threshold."""
+    assert policy.critical_auto_execute() is None and policy.execute_at(Tier.CRITICAL) is None
+    clean = _cleaned(inp)
+    for candidate in (inp, clean):
+        assert evaluate(candidate, policy).outcome is not Outcome.EXECUTE, (candidate, policy.certified)
+    certified = policy.model_copy(update={"certified": policy.certified.model_copy(
+        update={"critical_cases": CRITICAL_CERTIFICATION_CASES})})  # fmt: skip
+    if evaluate(clean, certified).outcome is Outcome.EXECUTE:
+        event("executes once certified")
+
+
+def _cleaned(inp: PolicyInput) -> PolicyInput:
+    """``inp`` with every error P0–P8 and the P9 caps look at removed: one confident real tool, ``authorized``
+    1.0, every slot ``ok`` with factor 1.0, no flags, user-channel values, all gates 1.0, no ``confirm_always``,
+    ``C = 1``. A gate a test then breaks is the only thing between it and ``execute`` (whether it executes still
+    depends on the drawn policy's thresholds)."""
+    slots = [s.model_copy(update={"shape": "ok", "bottom": None, "flags": [], "top": [1.0],
+                                  "factor": None if s.factor is None else 1.0,
+                                  "channel": None if s.channel is None else "user"})
+             for s in inp.slots]  # fmt: skip
+    ones = {s.name: 1.0 for s in inp.slots}
+    return inp.model_copy(update={
+        "failed": False, "tools": {"pay": 1.0}, "chosen": "pay", "call_map": "pay", "viable": "ok",
+        "speculated": True, "authorized": 1.0, "slots": slots, "flags": [], "C": 1.0, "present": ones,
+        "verify": ones, "unique": ones, "confirm_always": False,
+    })  # fmt: skip
+
+
+@given(policy_inputs(tiers=(Tier.WRITE, Tier.EXTERNAL, Tier.CRITICAL)), policies(), st.booleans())
+def test_evaluate_missing_authorized_never_executes(inp: PolicyInput, policy: Policy, clean: bool) -> None:
+    """CLAUDE.md "Fail closed" ("a missing `authorized` answer … must never lead to `execute`") and DECISIONS
+    "§3.8.2 P4/P9: a missing `authorized` fails closed": for a speculated tool of tier ≥ write, ``authorized =
+    None`` is a failed answer. Whatever else the round says (confirmed included), it never executes, and a real
+    tool gets no card a click could execute either: P4 abstains (or P3 refused first). Checked in every write-side
+    tier, on drawn inputs and on :func:`_cleaned` ones (which, answered, execute often: the ``event``)."""
+    base = _cleaned(inp) if clean else inp
+    answered = base.model_copy(update={"speculated": True, "authorized": 1.0})
+    missing = answered.model_copy(update={"authorized": None})
+    if evaluate(answered, policy).outcome is Outcome.EXECUTE:
+        event("executes when answered")
+    result = evaluate(missing, policy)
+    assert result.outcome is not Outcome.EXECUTE, result
+    if missing.chosen_is_tool and not missing.failed:
+        assert result.outcome in (Outcome.ABSTAIN, Outcome.REFUSE), result
+        if result.outcome is Outcome.ABSTAIN:
+            assert (result.rule, result.reason) == (RULE_NOT_AUTHORIZED, "authorized_missing"), result
+
+
+@given(policy_inputs(tiers=(Tier.EXTERNAL, Tier.CRITICAL)), policies(), st.sampled_from(sorted(UNTRUSTED_CHANNELS)),
+       st.integers(0, 3), st.booleans())  # fmt: skip
+def test_evaluate_untrusted_value_caps_external_and_critical(
+    inp: PolicyInput, policy: Policy, channel: str, index: int, clean: bool
+) -> None:
+    """§3.8.2 P9 cap / SECURITY.md In scope, second bullet: a ``tool_output`` or ``generated`` value in any slot of
+    an external or critical call caps it at ``confirm``, unconfirmed or not: never ``execute`` straight from the
+    round, and every P9 outcome carries the ``untrusted_channel`` cap. Each untrusted channel is checked on its own
+    (a cap that forgets one of them is caught), on drawn inputs and on :func:`_cleaned` ones, which execute when the
+    value is the user's (the ``event``) and then must come back as a ``confirm`` card."""
+    base = _cleaned(inp) if clean else inp
+    if not base.slots:
+        base = base.model_copy(update={"slots": [SlotState(name="to", stakes="identity", shape="ok", factor=1.0,
+                                                           top=[1.0], channel="user")]})  # fmt: skip
+    i = index % len(base.slots)
+    trusted = base.model_copy(update={"slots": [s.model_copy(update={"channel": "user"}) if j == i else s
+                                                for j, s in enumerate(base.slots)]})  # fmt: skip
+    tainted = base.model_copy(update={"slots": [s.model_copy(update={"channel": channel}) if j == i else s
+                                                for j, s in enumerate(base.slots)]})  # fmt: skip
+    for confirmed in (False, True):
+        result = evaluate(tainted.model_copy(update={"confirmed": confirmed}), policy)
+        if not confirmed:
+            assert result.outcome is not Outcome.EXECUTE, result
+        if result.rule.startswith("P9."):
+            assert "untrusted_channel" in result.caps, result
+    plain = evaluate(trusted.model_copy(update={"confirmed": False}), policy)
+    if plain.outcome is Outcome.EXECUTE:
+        event("executes with a user value")
+        capped = evaluate(tainted.model_copy(update={"confirmed": False}), policy)
+        assert capped.outcome is Outcome.CONFIRM and "untrusted_channel" in capped.caps, capped
 
 
 @given(policy_inputs(), policies())
