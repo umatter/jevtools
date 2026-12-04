@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -340,14 +341,27 @@ def test_conflicting_mcp_meta_and_underscore_meta_are_an_error(meta: Any, unders
     assert not jt.lint([tool]).ok
 
 
-@pytest.mark.parametrize("key", ["_meta", "meta"])
 @pytest.mark.parametrize("value", ["", [], 0, False, "x", ["x-jev"]])
-def test_a_non_object_mcp_meta_is_an_error_even_when_falsy(key: str, value: Any) -> None:
+def test_a_non_object_mcp_meta_is_an_error_even_when_falsy(value: Any) -> None:
     """``data.get('_meta') or data.get('meta')`` skipped a falsy ``_meta`` and read ``meta`` instead."""
-    tool = _mcp(**{key: value}, **({} if key == "meta" else {"meta": {"x-jev": {"risk": "critical"}}}))
-    with pytest.raises(CatalogError, match=rf"{key} must be an object"):
+    tool = _mcp(_meta=value, meta={"x-jev": {"risk": "critical"}})
+    with pytest.raises(CatalogError, match=r"_meta must be an object"):
         Catalog.from_mcp([tool])
     assert not jt.lint([tool]).ok
+
+
+@pytest.mark.parametrize("value", ["", [], 0, False, "v1", ["tag"]])
+@pytest.mark.parametrize("underscore", [None, {"io.example/v": 1}, {"x-jev": {"risk": "critical"}}])
+def test_a_non_object_meta_is_no_x_jev_carrier(value: Any, underscore: Any) -> None:
+    """``meta`` is no MCP field: one that is not an object (a version string, a tag list) carries no ``x-jev``. It
+    was a ``CatalogError``, so such a tool did not load even with a valid ``_meta['x-jev']``."""
+    tool = _mcp(meta=value, **({} if underscore is None else {"_meta": underscore}))
+    spec = Catalog.from_mcp([tool])["update_note"]
+    if underscore is not None and "x-jev" in underscore:
+        assert (spec.tier, spec.tier_reason) == (Tier.CRITICAL, "x-jev.risk")
+    else:
+        assert spec.tier_reason == "verb 'update'"
+    assert not [f for f in jt.lint([tool]).findings if f.status == "ERROR" and "meta" in f.message]
 
 
 def test_a_null_mcp_meta_is_absent() -> None:
@@ -483,3 +497,172 @@ def test_a_non_string_x_jev_key_is_a_catalog_error_and_lint_does_not_crash(build
         Catalog.from_any([tool])
     assert where in str(caught.value)
     assert not jt.lint([tool]).ok
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A $ref sibling that redeclares a sub-schema applies together with the target (2019-09): no x-jev is dropped
+# --------------------------------------------------------------------------------------------------------------------
+
+_RECIPIENTS = {"type": "array", "items": {"type": "string", "format": "email", "x-jev": {"channels": ["user"]}}}
+_PAYEE = {"type": "object", "required": ["iban"], "properties": {
+    "iban": {"type": "string", "x-jev": {"channels": ["user"]}}, "name": {"type": "string"}}}  # fmt: skip
+
+
+def _send_invoice(defs: dict[str, Any], props: dict[str, Any]) -> dict[str, Any]:
+    return _tool({"type": "object", "$defs": defs, "properties": {**props, "amount": {"type": "number"}}},
+                 name="send_invoice")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("defs", "prop", "key"),
+    [
+        ({"R": _RECIPIENTS}, {"to": {"$ref": "#/$defs/R", "items": {"type": "string", "format": "email"}}}, "to[]"),
+        ({"P": _PAYEE}, {"payee": {"$ref": "#/$defs/P", "properties": {"iban": {"type": "string"}}}}, "payee.iban"),
+        ({"P": _PAYEE}, {"payee": {"$ref": "#/$defs/P", "properties": {"iban": {"x-jev": {"noun": "the IBAN"}}}}},
+         "payee.iban"),
+    ],
+    ids=["items", "properties", "properties-with-sibling-x-jev"],
+)  # fmt: skip
+def test_a_ref_sibling_that_redeclares_a_sub_schema_keeps_the_target_x_jev(
+    defs: dict[str, Any], prop: dict[str, Any], key: str
+) -> None:
+    """A sibling ``items`` or ``properties`` beside a ``$ref`` replaced the target's wholesale, the ``x-jev`` in it
+    too: the declared ``channels: [user]`` was lost, the identity slot of an external tool took the tier default, and
+    ``xjev_problems`` reported nothing (it marks the target's site as bound). Both apply: they merge."""
+    spec = Catalog.from_openai([_send_invoice(defs, prop)])["send_invoice"]
+    slot = next(s for s in spec.walk() if s.key == key)
+    assert [c.value for c in slot.channels] == ["user"], slot.channels
+    if key == "payee.iban":  # the target's other properties and its required list are kept
+        assert {s.key for s in spec.walk()} >= {"payee.iban", "payee.name"}
+        assert slot.required
+
+
+@pytest.mark.parametrize(
+    "prop",
+    [
+        {"$ref": "#/$defs/P",
+         "properties": {"iban": {"type": "string", "x-jev": {"channels": ["user", "tool_output"]}}}},
+        {"$ref": "#/$defs/U", "anyOf": [{"type": "string"}, {"type": "null"}]},
+        {"$ref": "#/$defs/U", "x-jev": {"channels": ["user"]}, "anyOf": [{"type": "string"}]},
+    ],
+    ids=["conflicting-nested-x-jev", "union-replaced", "union-replaced-beside-x-jev"],
+)  # fmt: skip
+def test_a_ref_sibling_that_would_drop_or_contradict_the_target_x_jev_is_an_error(prop: dict[str, Any]) -> None:
+    union = {"anyOf": [{"type": "string", "x-jev": {"channels": ["user"]}}, {"type": "null"}]}
+    defs = {"P": _PAYEE} if prop["$ref"].endswith("P") else {"U": union}
+    tool = _send_invoice(defs, {"payee": prop})
+    with pytest.raises(CatalogError, match=r"beside \$ref '#/\$defs/[PU]'"):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# x-jev under keys that are no JSON Schema keyword (OpenAPI components, x-* extensions)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _components(xjev: Any, *, used: bool = True, container: str = "components") -> dict[str, Any]:
+    params: dict[str, Any] = {"type": "object", container: {"schemas": {"A": {"type": "string", "x-jev": xjev}}},
+                              "properties": {"to": {"type": "string"}, "amount": {"type": "number"}}}  # fmt: skip
+    if used:
+        params["properties"]["to"] = {"$ref": f"#/{container}/schemas/A"}
+    return _tool(params, name="send_money")
+
+
+@pytest.mark.parametrize("container", ["components", "x-openapi"])
+@pytest.mark.parametrize(
+    ("xjev", "used", "message"),
+    [
+        (["user"], True, r"x-jev at parameters/{c}/schemas/A must be an object of x-jev keys, not an array"),
+        ("user", True, r"x-jev at parameters/{c}/schemas/A must be an object of x-jev keys, not a string"),
+        ({"channels": ["user"]}, False, r"x-jev at parameters/{c}/schemas/A binds nothing: no \$ref uses"),
+        ({"chanels": ["user"]}, True, r"x-jev at parameters/{c}/schemas/A: unknown key\(s\) \['chanels'\]"),
+    ],
+    ids=["array", "string", "unused", "unknown-key"],
+)  # fmt: skip
+def test_x_jev_under_an_unknown_container_is_checked_like_a_definition(
+    xjev: Any, used: bool, message: str, container: str
+) -> None:
+    """``xjev_sites`` walked only the JSON Schema keywords it knows: an ``x-jev`` under OpenAPI ``components`` (or an
+    ``x-*`` extension) that was not an object, or that no ``$ref`` used, compiled without a word, and one that was not
+    an object was silently ignored when a ``$ref`` reached it (``to`` kept the tier default channels)."""
+    tool = _components(xjev, used=used, container=container)
+    with pytest.raises(CatalogError, match=message.format(c=container)):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+
+
+def test_x_jev_under_an_unknown_container_applies_through_ref() -> None:
+    slot = Catalog.from_openai([_components({"channels": ["user"]})])["send_money"].slot("to")
+    assert [c.value for c in slot.channels] == ["user"]
+
+
+def test_x_jev_and_ref_in_data_are_values() -> None:
+    """``default``/``enum``/``const``/``examples`` hold values: an ``x-jev`` or a ``$ref`` there is data."""
+    to = {"type": "object", "properties": {"a": {"type": "string"}}, "default": {"x-jev": "data", "$ref": 5},
+          "examples": [{"$ref": "#/nowhere"}]}  # fmt: skip
+    spec = Catalog.from_openai([_tool({"type": "object", "properties": {"to": to}})])["update_note"]
+    schema = spec.slot("to").json_schema
+    assert schema["default"] == {"$ref": 5} and schema["examples"] == [{"$ref": "#/nowhere"}]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Malformed $ref, names that look like keywords, and schemas too deep or too large: CatalogError, never a crash
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ref", [5, None, ["#/$defs/A"], {"a": 1}, True])
+def test_a_ref_that_is_not_a_string_is_a_catalog_error_and_lint_does_not_crash(ref: Any) -> None:
+    tool = _tool({"type": "object", "$defs": {"A": _STR}, "properties": {"to": {"$ref": ref}}})
+    with pytest.raises(CatalogError, match=r"update_note: \$ref must be a string"):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+
+
+def test_a_parameter_named_ref_is_a_parameter() -> None:
+    """``inline_refs`` read any mapping holding ``$ref`` as a reference, a ``properties`` map included: a parameter
+    named ``$ref`` crashed the catalog and lint with ``AttributeError``."""
+    params = {"type": "object", "properties": {"$ref": {"type": "string"}, "$defs": {"type": "integer"}}}
+    tool = _tool(params)
+    spec = Catalog.from_openai([tool])["update_note"]
+    assert [s.key for s in spec.slots] == ["$ref", "$defs"]
+    assert jt.lint([tool]).lines
+
+
+@pytest.mark.parametrize("depth", [70, 1500, 3000])
+def test_a_deeply_nested_schema_is_a_catalog_error_not_a_recursion_error(depth: int) -> None:
+    """``xjev_problems`` ran its recursive walk before ``inline_refs``' depth guard: a 61 KB schema raised
+    ``RecursionError`` from ``Catalog`` and ``jt.lint``."""
+    leaf: dict[str, Any] = {"type": "string"}
+    for _ in range(depth):
+        leaf = {"type": "object", "properties": {"a": leaf}}
+    tool = _tool({"type": "object", "properties": {"to": leaf}})
+    with pytest.raises(CatalogError, match="nested too deep"):
+        Catalog.from_openai([tool])
+    report = jt.lint([tool])
+    assert any("nested too deep" in f.message for f in report.findings if f.status == "ERROR")
+
+
+def test_a_long_ref_chain_is_a_catalog_error_not_a_recursion_error() -> None:
+    """Each definition is shallow, but ``xjev_problems`` follows the chain of ``$ref`` through all of them."""
+    defs: dict[str, Any] = {"D0": {"type": "string", "x-jev": {"noun": "n"}}}
+    for i in range(1, 400):
+        defs[f"D{i}"] = {"type": "object", "properties": {"a": {"$ref": f"#/$defs/D{i - 1}"}}}
+    tool = _tool({"type": "object", "$defs": defs, "properties": {"to": {"$ref": "#/$defs/D399"}}})
+    with pytest.raises(CatalogError, match="too deep"):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+
+
+def test_exponential_ref_expansion_is_a_catalog_error_and_fast() -> None:
+    """Each definition used eight times by the one above it: 1.6 KB of JSON took about 104 s to compile (and the
+    proxy compiles request tools on its event loop). ``inline_refs`` now stops at a node budget."""
+    defs: dict[str, Any] = {"L8": {"type": "string"}}
+    for k in range(8):
+        defs[f"L{k}"] = {"allOf": [{"$ref": f"#/$defs/L{k + 1}"}] * 8}
+    tool = _tool({"type": "object", "$defs": defs, "properties": {"to": {"$ref": "#/$defs/L0"}}})
+    started = time.perf_counter()
+    with pytest.raises(CatalogError, match="expands to more than"):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+    assert time.perf_counter() - started < 10

@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
-from hypothesis import assume, event, given
+from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
 
@@ -473,10 +473,13 @@ _STR = {"type": "string", "description": "A value"}
 
 def base_parameters() -> dict[str, Any]:
     """A schema with every place SPEC §3.2 and DECISIONS §3.2 address a parameter: a property ``p``, a record field
-    ``r.c``, list items ``l[]`` and their field ``l[].f``, a nullable union ``u`` and a ``$ref`` ``d``."""
+    ``r.c``, list items ``l[]`` and their field ``l[].f``, a nullable union ``u``, a ``$ref`` ``d``, and ``$ref``
+    whose siblings redeclare the target's ``items`` (``e[]``) or ``properties`` (``o.c``), which apply together with
+    the target (JSON Schema 2019-09)."""
     return {
         "type": "object",
-        "$defs": {"D": dict(_STR)},
+        "$defs": {"D": dict(_STR), "E": {"type": "array", "description": "A list", "items": dict(_STR)},
+                  "O": {"type": "object", "description": "A record", "properties": {"c": dict(_STR)}}},
         "properties": {
             "p": dict(_STR),
             "r": {"type": "object", "description": "A record", "properties": {"c": dict(_STR)}},
@@ -484,21 +487,27 @@ def base_parameters() -> dict[str, Any]:
                 "f": dict(_STR)}}},
             "u": {"anyOf": [dict(_STR), {"type": "null"}], "description": "Maybe a value"},
             "d": {"$ref": "#/$defs/D"},
+            "e": {"$ref": "#/$defs/E", "items": {"type": "string"}},
+            "o": {"$ref": "#/$defs/O", "properties": {"c": {"type": "string"}}},
         },
     }  # fmt: skip
 
 
-PARAM_PATHS = ("p", "r", "r.c", "l", "l[]", "l[].f", "u", "d")
+PARAM_PATHS = ("p", "r", "r.c", "l", "l[]", "l[].f", "u", "d", "e[]", "o.c")
 
 
 def _schema_at(parameters: dict[str, Any], path: str, *, variant: int) -> dict[str, Any]:
     """The inline schema that carries ``path``'s ``x-jev`` (``variant`` picks the union branch over the union itself,
-    and the ``$ref`` target over the ``$ref`` site)."""
+    and the ``$ref`` target over the ``$ref`` site or the sub-schema its sibling redeclares)."""
     props = parameters["properties"]
     if path == "u":
         return props["u"]["anyOf"][0] if variant % 2 else props["u"]
     if path == "d":
         return parameters["$defs"]["D"] if variant % 2 else props["d"]
+    if path == "e[]":
+        return (parameters["$defs"]["E"] if variant % 2 else props["e"])["items"]
+    if path == "o.c":
+        return (parameters["$defs"]["O"] if variant % 2 else props["o"])["properties"]["c"]
     head, _, field = path.partition(".")
     node = props[head.removesuffix("[]")]
     if head.endswith("[]"):
@@ -621,6 +630,8 @@ def known_declarations(draw: st.DrawFn) -> tuple[str, str, str, str, int, dict[s
 
 
 @given(known_declarations())
+@example(("openai", "param", "inline", "e[]", 1, {"noun": "the value"}))  # a sibling items replaced the target's
+@example(("mcp", "param", "inline", "o.c", 1, {"stakes": "identity"}))  # a sibling properties replaced the target's
 def test_a_known_x_jev_key_is_never_dropped(case: tuple[str, str, str, str, int, dict[str, Any]]) -> None:
     """SPEC §3.2 (every key has a meaning in every layer it may live in): a valid declaration is never dropped or
     renamed on the way to the compiled tool. Whatever place carries it, the compiled ``ToolSpec.xjev`` (tool level)
@@ -658,9 +669,12 @@ SUBSCHEMA_HOLDERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "contentSchema": lambda sub: {"type": "string", "contentSchema": sub},
     "$defs": lambda sub: {"type": "string", "$defs": {"E": sub}},
     "definitions": lambda sub: {"type": "string", "definitions": {"E": sub}},
+    "components": lambda sub: {"type": "string", "components": {"schemas": {"E": sub}}},
+    "x-extension": lambda sub: {"type": "string", "x-ext": [{"schema": sub}]},
 }
 """Every JSON Schema keyword whose value is (or holds) a sub-schema that is not a ``properties`` entry, a
-schema-valued ``items`` or a union branch, applied to a property ``meta``."""
+schema-valued ``items`` or a union branch, and keys that are no keyword (OpenAPI ``components``, an ``x-*``
+extension), applied to a property ``meta``."""
 
 
 @given(st.sampled_from(sorted(PARAM_KEYS)).flatmap(lambda k: st.just(k + "x")), json_scalars,

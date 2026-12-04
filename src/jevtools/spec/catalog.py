@@ -39,7 +39,7 @@ from jevtools.spec.ingest import (
     raw_from_pydantic,
 )
 from jevtools.spec.models import ITEM, SlotSpec, ToolSpec, path_key
-from jevtools.spec.schema import inline_refs, resolve_pointer
+from jevtools.spec.schema import check_nesting, inline_refs, resolve_pointer
 from jevtools.spec.sidecar import Sidecar, coerce_sidecar
 from jevtools.spec.xjev import PARAM_KEYS, TOOL_KEYS, ParamXJev, ToolXJev
 from jevtools.templates import humanize
@@ -75,6 +75,16 @@ _DETACHED_LISTS = ("prefixItems",)
 """Keywords whose value is a list of sub-schemas that no parameter is compiled from (so is a tuple ``items``)."""
 _DEFINITION_MAPS = ("$defs", "definitions")
 """Definitions: their ``x-jev`` applies wherever a ``$ref`` uses them (refs are inlined before compilation)."""
+_DATA_KEYWORDS = ("default", "enum", "const", "examples")
+"""Keywords whose value is data: an ``x-jev`` in it is a value, not a site."""
+_KNOWN_KEYWORDS = frozenset(
+    ("properties", "items", "$ref", XJEV, *_DATA_KEYWORDS, *_UNION_KEYWORDS, *_DETACHED_SCHEMA, *_DETACHED_MAPS,
+     *_DETACHED_LISTS, *_DEFINITION_MAPS)
+)  # fmt: skip
+"""Keywords :func:`xjev_sites` reads as JSON Schema. Under any other key (OpenAPI ``components``, an ``x-*``
+extension) every ``x-jev`` is found by a plain scan and binds like a definition's: only through a ``$ref``."""
+_MAX_WALK_DEPTH = 256
+"""How deep :func:`xjev_sites` follows ``$ref`` chains before it reports the schema as too deep."""
 
 
 @dataclass(frozen=True)
@@ -110,7 +120,8 @@ def xjev_sites(
     definitions. Every other sub-schema (``additionalProperties``, ``patternProperties``, ``prefixItems``, a tuple
     ``items``, ``not``, ``if``/``then``/``else``, ``dependentSchemas``, ``contains``, ``propertyNames``,
     ``unevaluated*``, …) binds none, and nor does anything below it. ``x-jev`` in data (``default``, ``enum``,
-    ``examples``) is not a site.
+    ``const``, ``examples``) is not a site. Under a key that is no JSON Schema keyword (OpenAPI ``components``, an
+    ``x-*`` extension), every ``x-jev`` at any depth is a site and binds like a definition's.
 
     With ``follow_refs``, a local ``$ref`` at a location that binds is followed: its target is walked as if it sat
     there (its sites carry the target's pointer), definitions are reached only that way, and each target is walked
@@ -120,7 +131,7 @@ def xjev_sites(
     at_root = not path and not pointer and binds in (None, "param")
     seen: set[tuple[str, str]] | None = set() if follow_refs else None
     root_doc = schema if isinstance(schema, Mapping) else {}
-    yield from _sites(schema, path, pointer, binds or "param", at_root, root_doc, seen)
+    yield from _sites(schema, path, pointer, binds or "param", at_root, root_doc, seen, 0)
 
 
 def _sites(
@@ -131,9 +142,12 @@ def _sites(
     at_root: bool,
     root_doc: Mapping[str, Any],
     seen: set[tuple[str, str]] | None,
+    depth: int,
 ) -> Iterator[XJevSite]:
     if not isinstance(schema, Mapping):
         return
+    if depth > _MAX_WALK_DEPTH:
+        raise ValueError(f"schema nested too deep (more than {_MAX_WALK_DEPTH} levels through $ref)")
     here: Binds = mode
     if mode == "param" and not path:
         here = "root" if at_root else "none"  # a branch of the root's own union binds no parameter
@@ -147,10 +161,10 @@ def _sites(
                 target = resolve_pointer(root_doc, ref)
             except KeyError:  # reported when the refs are inlined
                 target = None
-            yield from _sites(target, path, ref[1:], mode, at_root, root_doc, seen)
+            yield from _sites(target, path, ref[1:], mode, at_root, root_doc, seen, depth + 1)
 
     def walk(sub: Any, sub_path: tuple[str, ...], sub_pointer: str, sub_mode: Binds) -> Iterator[XJevSite]:
-        return _sites(sub, sub_path, sub_pointer, sub_mode, False, root_doc, seen)
+        return _sites(sub, sub_path, sub_pointer, sub_mode, False, root_doc, seen, depth + 1)
 
     detached: Binds = "none"
     properties = schema.get("properties")
@@ -180,6 +194,24 @@ def _sites(
         entries = schema.get(keyword)
         for i, sub in enumerate(entries if isinstance(entries, list) else ()):
             yield from walk(sub, path, f"{pointer}/{keyword}/{i}", detached)
+    if seen is None:  # with follow_refs, reached through $ref like a definition
+        unknown: Binds = "definition" if mode != "none" else detached
+        for keyword, value in schema.items():
+            if keyword not in _KNOWN_KEYWORDS:
+                yield from _scan(value, path, f"{pointer}/{_pointer_token(keyword)}", unknown)
+
+
+def _scan(node: Any, path: tuple[str, ...], pointer: str, binds: Binds) -> Iterator[XJevSite]:
+    """Every ``x-jev`` below a key that is no JSON Schema keyword, whatever the nesting means."""
+    if isinstance(node, Mapping):
+        if XJEV in node:
+            yield XJevSite(pointer, path, binds, node[XJEV])
+        for key, value in node.items():
+            if key != XJEV:
+                yield from _scan(value, path, f"{pointer}/{_pointer_token(key)}", binds)
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _scan(value, path, f"{pointer}/{i}", binds)
 
 
 BINDING_LOCATIONS = ("jevtools reads tool-level keys on the parameters root, and parameter keys on properties, a "
@@ -232,14 +264,17 @@ def collect_inline(schema: Any, path: tuple[str, ...] = (), *, prefix: str = "pa
     Union branches do not add a path segment; list items add ``[]``. Every site of one parameter (the property and
     its union branches, or the same property under several branches of a root union) is one layer: a key declared at
     two of them with different values is a :class:`CatalogError` naming both pointers. The root's own ``x-jev`` is not
-    included, and neither are definitions, sub-schemas that bind no parameter or an ``x-jev`` that is not an object
-    (see :func:`xjev_problems`, which reports them).
+    included, and neither are definitions or sub-schemas that bind no parameter (see :func:`xjev_problems`, which
+    reports them); an ``x-jev`` that is not an object is a :class:`CatalogError`.
     """
     found: dict[str, dict[str, Any]] = {}
     origin: dict[tuple[str, str], str] = {}
     for site in xjev_sites(schema, path):
-        if site.binds != "param" or not isinstance(site.value, Mapping):
+        if site.binds != "param":
             continue
+        if not isinstance(site.value, Mapping):
+            raise CatalogError(f"x-jev at {prefix}{site.pointer} must be an object of x-jev keys, not "
+                               f"{_type_name(site.value)}")  # fmt: skip
         key = path_key(site.path)
         layer = found.setdefault(key, {})
         for name, value in site.value.items():
@@ -329,7 +364,11 @@ def compile_tool(
 ) -> ToolSpec:
     """Compile one :class:`RawTool` into a :class:`ToolSpec` (see the module docstring for the steps)."""
     prefix = "inputSchema" if raw.origin == "mcp" else "parameters"
-    problems = xjev_problems(raw.parameters, prefix=prefix)
+    try:
+        check_nesting(raw.parameters)
+        problems = xjev_problems(raw.parameters, prefix=prefix)
+    except ValueError as exc:
+        raise CatalogError(f"{raw.name}: {exc}") from exc
     if problems:
         raise CatalogError(f"{raw.name}: " + "; ".join(problems))
     try:
@@ -627,7 +666,17 @@ class Catalog:
 
 
 def to_raw(tool: Any) -> RawTool:
-    """Normalize one tool-like object (see :data:`ToolLike`)."""
+    """Normalize one tool-like object (see :data:`ToolLike`). A parameters schema nested deeper than
+    :data:`~jevtools.spec.schema.MAX_SCHEMA_DEPTH` levels is a :class:`CatalogError`."""
+    raw = _to_raw(tool)
+    try:
+        check_nesting(raw.parameters)
+    except ValueError as exc:
+        raise CatalogError(f"{raw.name}: {exc}") from exc
+    return raw
+
+
+def _to_raw(tool: Any) -> RawTool:
     if isinstance(tool, RawTool):
         return tool
     if isinstance(tool, Mapping):

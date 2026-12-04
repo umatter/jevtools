@@ -156,9 +156,10 @@ def _meta_layer(
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]] | None]:
     """``(tool keys, {parameter: keys} or None when undeclared)`` of ``data[key]["x-jev"]``. A ``null`` ``_meta`` is
     MCP's "absent"; any other value that is not an object is a :class:`CatalogError`, falsy ones included, and so is
-    an ``x-jev`` in it, or a ``properties`` entry, that is not an object."""
+    an ``x-jev`` in it, or a ``properties`` entry, that is not an object. ``meta`` is no MCP field: one that is not an
+    object carries no ``x-jev`` and is ignored (DECISIONS "§3.2 x-jev locations")."""
     meta = data.get(key)
-    if meta is None:
+    if meta is None or (key == "meta" and not isinstance(meta, Mapping)):
         return {}, None
     if not isinstance(meta, Mapping):
         raise CatalogError(f"{name}: {key} must be an object, not {type(meta).__name__}: {meta!r:.80}")
