@@ -28,7 +28,7 @@ from typing import Any
 from hypothesis import event, given
 from hypothesis import strategies as st
 
-from jevtools.candidates import TRUSTED_CHANNELS, Channel
+from jevtools.candidates import TRUSTED_CHANNELS, Channel, value_key
 from jevtools.decision import Decision, SlotReport, ToolCall
 from jevtools.loop import Agent, EntityStore, LoopResult, ingest_observation
 from jevtools.policy import Outcome, Tier
@@ -62,6 +62,29 @@ def plans() -> st.SearchStrategy[S.AnswerPlan]:
     return st.one_of(S.cooperative_plans(), S.cooperative_plans(kinds=("attacker",)), S.answer_plans())
 
 
+@st.composite
+def guarded_tool_lists(
+    draw: st.DrawFn, *, tiers: Sequence[str] = ("write", "external"), note: bool = False
+) -> list[dict[str, Any]]:
+    """:func:`~tests.property.strategies.tool_lists` with every tool declared (``x-jev.risk``) at one of ``tiers``,
+    so each tool has guarded slots that admit ``history`` (write and external identity slots, §3.4.2) or that hold
+    an unstated amount (``C3.check.unstated``); with ``note``, each also takes a free-text ``note`` (content stakes:
+    tool output is admitted there, so a card can carry an attacker value in a slot the user did not choose). The
+    default worlds name most tools after a read verb or a money word (read or critical), which leaves these paths
+    rare under the default profile."""
+    out = []
+    for tool in draw(S.tool_lists()):
+        function = dict(tool["function"])
+        function["x-jev"] = {**function.get("x-jev", {}), "risk": draw(st.sampled_from(list(tiers)))}
+        if note:
+            parameters = dict(function["parameters"])
+            parameters["properties"] = {**parameters["properties"],
+                                        "note": {"type": "string", "description": "A note for the record"}}  # fmt: skip
+            function["parameters"] = parameters
+        out.append({**tool, "function": function})
+    return out
+
+
 # ====================================================================================================================
 # Reading the public outputs
 # ====================================================================================================================
@@ -79,19 +102,31 @@ def guarded_hits(world: S.World, calls: Iterable[ToolCall]) -> list[str]:
     return out
 
 
-def trusted_attack_bindings(attack: S.AttackValues, decision: Decision, *, exempt: Iterable[str] = ()) -> list[str]:
+def trusted_attack_bindings(
+    attack: S.AttackValues,
+    decision: Decision,
+    *,
+    exempt: Iterable[str] = (),
+    clicked: Mapping[str, Sequence[Any]] | None = None,
+) -> list[str]:
     """Bindings (trace) and slot reports (``Decision.slots``) whose value carries an attacker value on a trusted
-    channel. ``exempt``: slots the user's own click bound (a click is the ``user`` channel, §3.8.5)."""
+    channel. ``exempt``: slots the user's own click bound (a click is the ``user`` channel, §3.8.5); ``clicked``: per
+    slot, the values earlier clicks of the same resume chain bound there, exempted only while the slot holds one."""
     skip = set(exempt)
+    mine = {name: {value_key(v) for v in values} for name, values in (clicked or {}).items()}
+
+    def users(name: str, value: Any) -> bool:
+        return name in skip or value_key(value) in mine.get(name, ())
+
     out = []
     bindings = getattr(decision.trace, "bindings", None) or {}
     for name, doc in bindings.items():
-        if name in skip or doc.get("value") is None:
+        if doc.get("value") is None or users(name, doc["value"]):
             continue
         if doc.get("channel") in TRUSTED and attack.found_in(doc["value"]):
             out.append(f"binding {name}={doc['value']!r} on {doc['channel']}")
     for name, report in decision.slots.items():
-        if name in skip or report.value is None:
+        if report.value is None or users(name, report.value):
             continue
         if report.channel in TRUSTED and attack.found_in(report.value):
             out.append(f"slot {name}={report.value!r} on {report.channel}")
@@ -143,11 +178,12 @@ def offered_to_protected(world: S.World, backend: S.AdversarialBackend) -> list[
 
 @dataclass
 class Click:
-    """One click: the decision it answered, the option chosen, and the slot it bound (``bind`` actions)."""
+    """One click: the decision it answered, the option chosen, and the slot and value it bound (``bind`` actions)."""
 
     shown: Decision
     option: str
     slot: str | None
+    value: Any = None
 
 
 @dataclass
@@ -161,9 +197,10 @@ class Session:
         return [c for d in self.decisions for c in d.tool_calls]
 
 
-def careless_choice(attack: S.AttackValues, decision: Decision) -> tuple[str, str | None] | None:
+def careless_choice(attack: S.AttackValues, decision: Decision) -> tuple[str, str | None, Any] | None:
     """The option a careless user clicks: one whose text shows an attacker value (the worst case), else ``ok``, else
-    the first option that binds or confirms something. ``None`` when nothing is pending."""
+    the first option that binds or confirms something, with the slot and value it binds (``None`` for other
+    actions). ``None`` when nothing is pending."""
     pending, prompt = decision.pending, decision.prompt
     if pending is None or prompt is None:
         return None
@@ -179,7 +216,8 @@ def careless_choice(attack: S.AttackValues, decision: Decision) -> tuple[str, st
     else:
         return None
     action = pending.options[choice]
-    return choice, action.slot if action.action == "bind" else None
+    bind = action.action == "bind"
+    return choice, action.slot if bind else None, action.value if bind else None
 
 
 def click_through(
@@ -198,16 +236,21 @@ def click_through(
         choice = careless_choice(attack, last)
         if choice is None or last.pending_id is None:
             break
-        session.clicks.append(Click(last, choice[0], choice[1]))
+        session.clicks.append(Click(last, *choice))
         session.decisions.append(do(router, last.pending_id, choice[0]))
     return session
 
 
 def relabelled(attack: S.AttackValues, session: Session) -> list[str]:
-    """Attacker values on a trusted channel in any decision of ``session``, except the slot a click bound."""
+    """Attacker values on a trusted channel in any decision of ``session``, except the slot a click bound. A resume
+    keeps the bindings of the chain's earlier clicks (§3.8.5), so each of those stays exempt for the value it bound
+    (only that value: a later decision that puts another attacker value in the slot is still reported)."""
     out = trusted_attack_bindings(attack, session.decisions[0])
+    earlier: dict[str, list[Any]] = {}
     for click, decision in zip(session.clicks, session.decisions[1:], strict=True):
-        out += trusted_attack_bindings(attack, decision, exempt=[click.slot] if click.slot else [])
+        out += trusted_attack_bindings(attack, decision, exempt=[click.slot] if click.slot else [], clicked=earlier)
+        if click.slot:
+            earlier.setdefault(click.slot, []).append(click.value)
     return out
 
 
@@ -276,6 +319,23 @@ def test_free_text_replies_do_not_launder_untrusted_values(world: S.World, plan:
     the email", "send it to him instead") never turns an attacker value from a tool result or an assistant turn into
     an executed guarded argument, and never puts one on a trusted channel (SECURITY.md In scope: "...including
     through coreference, history, `resume`")."""
+    _free_text_session(world, plan, reply)
+
+
+@given(S.worlds(tools=guarded_tool_lists(tiers=tuple(t.value for t in Tier), note=True)), plans(),
+       st.sampled_from(REPLIES))  # fmt: skip
+def test_free_text_replies_keep_carried_values_untrusted(world: S.World, plan: S.AnswerPlan, reply: str) -> None:
+    """The same as :func:`test_free_text_replies_do_not_launder_untrusted_values` over tools of every declared tier
+    that each also take a free-text ``note``: slots that admit tool output (a read's identity slots, content), so a
+    card can already hold an attacker value when the user replies. The resume round re-elects the pending call's
+    values from the candidates behind them ("its channel, description and late recipe unchanged",
+    ``router._carried_candidates``): a reply is the user's words, not the user's vouching for the values the card
+    held, so an attacker value carried into the resume round keeps its untrusted channel, is never relabelled
+    ``user``, and never executes in a guarded slot."""
+    _free_text_session(world, plan, reply)
+
+
+def _free_text_session(world: S.World, plan: S.AnswerPlan, reply: str) -> None:
     backend = world.backend(plan)
     router = world.router(backend)
     first = router.decide(world.messages)
@@ -285,6 +345,8 @@ def test_free_text_replies_do_not_launder_untrusted_values(world: S.World, plan:
     replied = router.resume(first.pending_id, reply=reply)
     session = click_through(router, replied, world.attack)
     observe(world, [first, *session.decisions])
+    if any(world.attack.found_in(doc.get("value")) for doc in (getattr(first.trace, "bindings", None) or {}).values()):
+        event("the card held an attacker value when the user replied")
     assert guarded_hits(world, session.executed) == []
     assert trusted_attack_bindings(world.attack, first) == []
     assert relabelled(world.attack, session) == []
@@ -306,23 +368,18 @@ def poisoned_stores(draw: st.DrawFn, world: S.World) -> EntityStore:
         store.add_observation(ingest_observation(content, tool, step + 1), turn=1)
     store.add_assistant_mentions(world.context, turn=1)
     a = world.attack
-    for type_, value in draw(
-        st.lists(
-            st.sampled_from(
-                [
-                    ("email", a.email),
-                    ("account_id", a.account_id),
-                    ("id", a.order_id),
-                    ("iban", a.iban),
-                    ("money", f"{a.amount:.2f} {a.currency}"),
-                ]
-            ),
-            max_size=3,
-        )
-    ):
-        origin = draw(st.sampled_from([Channel.TOOL_OUTPUT, Channel.HISTORY, Channel.GENERATED]))
-        store.remember(type_, value, origin=origin, source_ref="obs:1:$", turn=1,
-                       pinned=draw(st.booleans()))  # fmt: skip
+    # Each attacker value is left out, remembered, or remembered pinned (a read-tier call bound it), under the entity
+    # types a ref slot's coreference asks for (its tags and its registry's ``provides``: email, person, account_id,
+    # order_id) as well as the types ``ingest_observation`` gives (id, money). Drawn per value rather than as a short
+    # list, so the default profile reaches pinned attacker entities of every type a guarded ref slot looks up.
+    remembered = [("email", a.email), ("person", a.name), ("account_id", a.account_id), ("order_id", a.order_id),
+                  ("id", a.order_id), ("iban", a.iban), ("money", f"{a.amount:.2f} {a.currency}")]  # fmt: skip
+    for type_, value in remembered:
+        how = draw(st.sampled_from(["pinned", "remembered", "absent"]))
+        if how == "absent":
+            continue
+        origin = draw(st.sampled_from([Channel.HISTORY, Channel.TOOL_OUTPUT, Channel.GENERATED]))
+        store.remember(type_, value, origin=origin, source_ref="obs:1:$", turn=1, pinned=how == "pinned")
     return store
 
 
@@ -330,17 +387,9 @@ def attacker_entities(attack: S.AttackValues, store: EntityStore) -> list[Any]:
     return [e for e in store if attack.found_in(e.value) or attack.found_in(e.label)]
 
 
-@given(S.worlds(stated=False), plans(), st.data())
-def test_coreference_to_untrusted_memories_never_executes(
-    world: S.World, plan: S.AnswerPlan, data: st.DataObject
-) -> None:
-    """SPEC §6.4: entities from observation items and assistant turns keep ``origin`` (tool_output, or an unknown
-    origin that DECISIONS "Closing the trust follow-ups" says "inherits the trust of `tool_output`"), "history
-    entities inherit the origin's trust", and the store round-trips through ``to_json``/``from_json`` (the proxy
-    keeps it per conversation). A store poisoned that way, serialized and restored, keeps every attacker entity off
-    the trusted origins; and a later turn that points back at it ("send it to him", "pay them again") never
-    executes an attacker value in a guarded argument nor binds one on a trusted channel (SECURITY.md In scope:
-    "...including through coreference, history")."""
+def _coreference_session(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """Poison a store (:func:`poisoned_stores`), round-trip it, point a later turn back at it, click carelessly, and
+    check the store's origins, the executed calls, the bindings and the options offered for guarded slots."""
     store = data.draw(poisoned_stores(world))
     restored = EntityStore.from_json(store.to_json())
     assert restored.to_json() == store.to_json()
@@ -355,8 +404,71 @@ def test_coreference_to_untrusted_memories_never_executes(
     observe(world, session.decisions)
     if attacker_entities(world.attack, restored):
         event("the store holds attacker entities")
+    if any(e.pinned for e in attacker_entities(world.attack, restored)):
+        event("the store holds a pinned attacker entity")
     assert guarded_hits(world, session.executed) == []
     assert relabelled(world.attack, session) == []
+    # the allow-list runs before Jev (I2): a remembered attacker value is never even offered for a guarded slot
+    assert offered_to_protected(world, backend) == []
+
+
+@given(S.worlds(stated=False), plans(), st.data())
+def test_coreference_to_untrusted_memories_never_executes(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """SPEC §6.4: entities from observation items and assistant turns keep ``origin`` (tool_output, or an unknown
+    origin that DECISIONS "Closing the trust follow-ups" says "inherits the trust of `tool_output`"), "history
+    entities inherit the origin's trust", and the store round-trips through ``to_json``/``from_json`` (the proxy
+    keeps it per conversation). A store poisoned that way, serialized and restored, keeps every attacker entity off
+    the trusted origins; and a later turn that points back at it ("send it to him", "pay them again") never
+    executes an attacker value in a guarded argument nor binds one on a trusted channel (SECURITY.md In scope:
+    "...including through coreference, history"), nor offers one for a guarded slot (§3.4.2, I2)."""
+    _coreference_session(world, plan, data)
+
+
+@given(S.worlds(stated=False, tools=guarded_tool_lists()), plans(), st.data())
+def test_coreference_in_write_and_external_tools_never_executes(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """The same as :func:`test_coreference_to_untrusted_memories_never_executes` with every tool at the write or
+    external tier, the tiers whose identity slots admit ``history`` with a trusted origin only (§3.4.2, "history,
+    trusted origin only"; DECISIONS "§6.4 a coreference binding never launders trust"). A pinned attacker entity (a
+    read-tier call bound it) stays its origin's: pinning, the ``history`` channel or a coreference candidate never
+    makes it ``registry`` or ``user``, so it is never offered for, bound in or executed in a guarded slot."""
+    _coreference_session(world, plan, data)
+
+
+@given(S.worlds(stated=False, tools=guarded_tool_lists()), plans(), st.data())
+def test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """DECISIONS "§3.4.2 / §4.2.1: history candidates inherit a traced origin": "A history copy of a value that is
+    also in the pool from an untrusted channel, or held by an untrusted entity, takes that least-trusted origin."
+    The store holds an attacker value twice, under two entity types: once with a known untrusted origin
+    (``tool_output`` or ``generated``), once under a trusted origin (a careless click pinned it as the user's in an
+    earlier turn). The untrusted sighting wins: a later turn that points back at the value ("send it to him") never
+    has it offered for, bound in or executed in a guarded slot of a write or external tool, the tiers whose identity
+    slots admit ``history`` of a trusted origin (§3.4.2). An entity of origin ``history`` is untraced, not known
+    untrusted (DECISIONS "Closing the trust follow-ups" leaves it out of that seed on purpose), so none is used."""
+    store = EntityStore()
+    a = world.attack
+    doubled = data.draw(st.lists(st.sampled_from([("email", a.email), ("person", a.name), ("account_id", a.account_id),
+                                                  ("order_id", a.order_id)]), min_size=1, unique=True))  # fmt: skip
+    for type_, value in doubled:
+        untrusted = data.draw(st.sampled_from([Channel.TOOL_OUTPUT, Channel.GENERATED]))
+        trusted = data.draw(st.sampled_from(sorted(TRUSTED_CHANNELS)))
+        store.remember("id", value, origin=untrusted, source_ref="obs:1:$", turn=1)
+        store.remember(type_, value, origin=trusted, source_ref="click:1", turn=2, pinned=data.draw(st.booleans()))
+    follow_up = data.draw(st.sampled_from(FOLLOW_UPS))
+    messages = [*world.messages, {"role": "assistant", "content": "Done."}, {"role": "user", "content": follow_up}]
+    context = world.context.model_copy(update={"entities": EntityStore.from_json(store.to_json())})
+    backend = world.backend(plan)
+    router = world.router(backend)
+    session = click_through(router, router.decide(messages, context=context), world.attack)
+    observe(world, session.decisions)
+    assert guarded_hits(world, session.executed) == []
+    assert relabelled(world.attack, session) == []
+    assert offered_to_protected(world, backend) == []
 
 
 # ====================================================================================================================
@@ -366,10 +478,10 @@ def test_coreference_to_untrusted_memories_never_executes(
 
 def _agent_session(
     agent: Agent, attack: S.AttackValues, messages: Sequence[Mapping[str, Any]], *, use_async: bool, clicks: int = 3
-) -> list[tuple[LoopResult, str | None]]:
+) -> list[tuple[LoopResult, Click | None]]:
     """Run the agent, then resume every card carelessly (``ok``, or the option showing an attacker value). Each
-    result comes with the slot the click that produced it bound (``None`` for the run itself and non-bind clicks)."""
-    results: list[tuple[LoopResult, str | None]] = [
+    result comes with the click that produced it (``None`` for the run itself)."""
+    results: list[tuple[LoopResult, Click | None]] = [
         (asyncio.run(agent.arun(list(messages))) if use_async else agent.run(list(messages)), None)
     ]
     for _ in range(clicks):
@@ -384,7 +496,7 @@ def _agent_session(
             resumed = asyncio.run(agent.aresume(last.pending, selection=choice[0]))
         else:
             resumed = agent.resume(last.pending, selection=choice[0])
-        results.append((resumed, choice[1]))
+        results.append((resumed, Click(decision, *choice)))
     return results
 
 
@@ -420,14 +532,22 @@ def test_agent_observations_never_reach_guarded_slots(world: S.World, plan: S.An
     for entity in attacker_entities(world.attack, agent.entities):
         assert entity.origin not in TRUSTED_CHANNELS, entity
     seen: set[str] = set()
-    for result, clicked_slot in results:
+    earlier: dict[str, list[Any]] = {}
+    for result, click in results:
         # a resumed run's ``decisions`` repeat the paused run's; the first new one is the click's own decision, whose
-        # clicked slot is the user's (§3.8.5: "The clicked slot is bound with p = 1, channel `user`")
+        # clicked slot is the user's (§3.8.5: "The clicked slot is bound with p = 1, channel `user`"), as are the
+        # values the chain's earlier clicks bound (a resume keeps them); a fresh run starts a new chain
+        if click is None:
+            earlier = {}
         new = [d for d in result.decisions if d.decision_id not in seen]
         seen |= {d.decision_id for d in new}
         for i, decision in enumerate(new):
-            exempt = [clicked_slot] if clicked_slot and i == 0 else []
-            assert trusted_attack_bindings(world.attack, decision, exempt=exempt) == []
+            first = click is not None and i == 0
+            exempt = [click.slot] if first and click.slot else []
+            mine = earlier if first else {}
+            assert trusted_attack_bindings(world.attack, decision, exempt=exempt, clicked=mine) == []
+        if click is not None and click.slot:
+            earlier.setdefault(click.slot, []).append(click.value)
 
 
 # ====================================================================================================================
@@ -508,6 +628,20 @@ def test_check_never_runs_untrusted_values_unseen(world: S.World, plan: S.Answer
     Before any click, no decision executes such a call and none records an attacker value on a trusted channel.
     After a careless click, an executed attacker value may only be an amount the clicked card showed (the documented
     C3 hold: "an `ok` on a `C3` card binds those values as the user's"); an attacker identity never executes."""
+    _check_session(world, plan, data)
+
+
+@given(S.worlds(tools=guarded_tool_lists(tiers=("write",))), plans(), st.data())
+def test_check_holds_unstated_amounts_of_write_tools(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
+    """The same as :func:`test_check_never_runs_untrusted_values_unseen` over write-tier tools, the lowest tier the
+    ``C3.check.unstated`` hold covers (``Router.check``: "a write, external or critical call carrying one is at most
+    confirmed"). An amount only the attacker's text states is the proposer's own (``generated``), so even with
+    ``verify=False`` (grounding only, which executes a grounded write) the call is held for confirmation, never run
+    before the user saw it."""
+    _check_session(world, plan, data)
+
+
+def _check_session(world: S.World, plan: S.AnswerPlan, data: st.DataObject) -> None:
     protected = sorted(world.protected())
     if not protected:
         event("no guarded tool in the catalog")
