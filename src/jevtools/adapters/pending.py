@@ -21,6 +21,11 @@ resumes (:meth:`Router.resume <jevtools.router.Router.resume>` with the reply) w
 restart, another process) simply compiles a fresh turn: the history then holds the card and the reply as
 ``user``-channel evidence, so the result is still correct at the cost of one round.
 
+A handle is consumed by the reply that resumes it (a click, a cancel or a free-text round), whichever key found it:
+:func:`forget` deletes it under **every** key :func:`remember` stored it under (the handle records them), before the
+resume runs. A request that found the card by ``pending_id`` behind another assistant turn therefore leaves no prefix
+entry behind that an echo of the card text could resume a second time.
+
 Messages are hashed in a normalized form (``role``, text ``content``, tool calls with parsed arguments,
 ``tool_call_id``) so that extra fields a client adds or drops (``x_jev``, ``refusal: null``, content-part lists)
 never change the key.
@@ -202,6 +207,10 @@ def pending_key(pending_id: str, scope: str | None = None) -> str:
 SCOPE_STATE = "adapter_scope"
 """``Pending.state`` key of the scope a stored handle belongs to (written by :func:`remember`)."""
 
+KEYS_STATE = "adapter_keys"
+"""``Pending.state`` key of the store keys a handle was stored under (written by :func:`remember`, deleted together by
+:func:`forget` once the handle is consumed)."""
+
 
 def _source_identity(source: Any) -> str | None:
     """The content hash of a source whose rows are given (registries, files); ``None`` for a source that fetches
@@ -255,7 +264,8 @@ class PendingMatch:
     reply: str
     via: Literal["pending_id", "prefix"]
     prefix: str
-    """The prefix key of ``messages[0..k]`` (deleted together with the pending id once resumed)."""
+    """The prefix key of the request's ``messages[0..k]`` under its scope (the key the handle was found by when
+    ``via == "prefix"``; :func:`forget` deletes it only when it holds this handle)."""
 
 
 def split_reply(messages: Sequence[MessageLike]) -> tuple[int, str] | None:
@@ -305,22 +315,36 @@ def remember(
     store: PendingStore, messages: Sequence[MessageLike], decision: Decision, *, scope: str | None = None
 ) -> list[str]:
     """Store the decision's pending handle (if any) under its id and under the prefix key of ``messages`` plus the
-    assistant message the client will echo, bound to ``scope`` (:func:`pending_scope`). Returns the keys written."""
+    assistant message the client will echo, bound to ``scope`` (:func:`pending_scope`). The stored copy records the
+    scope (:data:`SCOPE_STATE`) and both keys (:data:`KEYS_STATE`), so that :func:`forget` reaches every one of them
+    whichever key the reply found it by. Returns the keys written."""
     pending = decision.pending
     if pending is None:
         return []
-    if scope is not None:
-        pending = pending.model_copy(update={"state": {**pending.state, SCOPE_STATE: scope}})
     keys = [pending_key(pending.pending_id, scope), prefix_key([*messages, decision.to_openai_message()], scope)]
+    state = {**pending.state, KEYS_STATE: keys}
+    if scope is not None:
+        state[SCOPE_STATE] = scope
+    pending = pending.model_copy(update={"state": state})
     for key in keys:
         store.put(key, pending)
     return keys
 
 
 def forget(store: PendingStore, match: PendingMatch) -> None:
-    """Delete a consumed handle (both keys of its own scope; another scope's entry under the same id stays)."""
-    store.delete(pending_key(match.pending.pending_id, match.pending.state.get(SCOPE_STATE)))
-    store.delete(match.prefix)
+    """Delete a consumed handle under every key it was stored under: its ``pending_id`` key and the prefix key
+    :func:`remember` recorded (not only the prefix of the request that consumed it, which differs when the reply
+    came by ``pending_id`` behind another assistant turn), and the request's own prefix key. A key is deleted only
+    while it holds this handle (same ``pending_id``, same scope): another scope's entry, or another card that a
+    request's prefix happens to point at, stays."""
+    pending = match.pending
+    scope = pending.state.get(SCOPE_STATE)
+    stored = pending.state.get(KEYS_STATE)
+    keys = [pending_key(pending.pending_id, scope), *(stored if isinstance(stored, list) else ()), match.prefix]
+    for key in dict.fromkeys(k for k in keys if isinstance(k, str)):
+        held = store.get(key)
+        if held is not None and held.pending_id == pending.pending_id and held.state.get(SCOPE_STATE) == scope:
+            store.delete(key)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -374,15 +398,17 @@ def decide_turn(
     default :func:`pending_scope` of ``router`` and ``context``) and ``tool_choice`` allows it (not ``none``; a
     named choice must name the pending tool), the reply resumes it (a click when it equals an option number or
     text, ``yes``/``ok``/``send`` or ``cancel``; else a free-text resume round); otherwise :meth:`Router.decide`
-    runs on the whole conversation with ``tool_choice``. A new pending handle is remembered under ``scope``.
+    runs on the whole conversation with ``tool_choice``. A resumed handle is consumed (:func:`forget`, every key)
+    before the resume runs, so it resumes at most once; a resume that raises leaves no card, and the next reply
+    compiles afresh. A new pending handle is remembered under ``scope``.
     """
     if store is not None and scope is None:
         scope = pending_scope(router, context)
     match = _match(router, messages, tool_choice, store, pending_id, scope)
     if match is not None:
         assert store is not None
+        forget(store, match)  # consumed before the resume runs: a concurrent replay finds no card
         decision = router.resume(match.pending, reply=match.reply, context=context)
-        forget(store, match)
     else:
         decision = router.decide(list(messages), context=context, tool_choice=tool_choice,
                                   parallel_tool_calls=parallel_tool_calls)  # fmt: skip
@@ -408,8 +434,8 @@ async def adecide_turn(
     match = _match(router, messages, tool_choice, store, pending_id, scope)
     if match is not None:
         assert store is not None
+        forget(store, match)  # consumed before the resume awaits Jev: a concurrent replay finds no card
         decision = await router.aresume(match.pending, reply=match.reply, context=context)
-        forget(store, match)
     else:
         decision = await router.adecide(list(messages), context=context, tool_choice=tool_choice,
                                         parallel_tool_calls=parallel_tool_calls)  # fmt: skip
@@ -420,6 +446,7 @@ async def adecide_turn(
 
 __all__ = [
     "SCOPE_STATE",
+    "KEYS_STATE",
     "InMemoryPendingStore",
     "MessageLike",
     "PendingMatch",

@@ -21,8 +21,9 @@ GET  /healthz
 - **Pending CONFIRM/CLARIFY** live server-side in a :class:`~jevtools.adapters.pending.PendingStore` (in memory by
   default, TTL 15 min), keyed by ``x_jev.pending_id`` and by the prefix hash of the conversation up to the prompt.
   The next request resumes it (a click — ``yes``, an option number or text — costs no Jev call; free text runs a
-  resume round). A miss (expiry, restart, another worker) compiles a fresh turn, which is still correct at the cost
-  of one round.
+  resume round). A card resumes once: the reply that resumes it (a click, a cancel, free text) deletes it under both
+  keys before the resume runs, whichever key found it. A miss (expiry, restart, another worker, a consumed card)
+  compiles a fresh turn, which is still correct at the cost of one round.
 - **Graceful degradation**: with ``fallback_llm`` configured, a request jevtools cannot serve — a bad tool schema,
   Jev failure (P0), or a decision the policy would escalate while no escalator is configured (``UNSUPPORTED``, a
   diffuse tool or slot) — is forwarded to it with ``x-jev`` stripped; the answer is marked
