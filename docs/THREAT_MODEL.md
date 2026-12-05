@@ -1,0 +1,741 @@
+# Threat model
+
+This document is for a security reviewer, or an adopter deciding whether to put jevtools between an LLM-facing
+application and tools that act on the world. It says what jevtools protects, whom it trusts, which attackers it
+stops and how, which tests check each claim, and what is left. It describes the code after 0.2.0 (CHANGELOG
+"[Unreleased]"). [SECURITY.md](../SECURITY.md) is the reporting policy. Where this document and [SPEC.md](SPEC.md)
+differ, SPEC.md is normative; [DECISIONS.md](DECISIONS.md) records every rule below in more detail.
+
+Every test node id, source path and `jevtools.…` name in this file is checked by `tests/docs/test_threat_model.py`:
+it must exist, every "In scope" bullet of SECURITY.md must be claimed by an attacker class below, every property test
+must be mapped to an invariant, and the list of open strict xfails must match the test suite.
+
+## 1. What jevtools protects, and the trust boundary
+
+jevtools decides tool calls. It never runs them: the host executes the call a `Decision` carries (library), the
+calls `Guard.screen` allows (agent guard), or the `tool_calls` the proxy returns (`jevtools serve`). What it protects
+is the decision to emit a call and the values in it:
+
+- **Bind, don't write.** Every argument of an emitted call is a value code nominated and Jev elected, a default or
+  derived value code computed, or a value the user clicked.
+- **Channels.** Text from untrusted places never reaches an identity or amount slot of a write, external or critical
+  tool.
+- **Fail closed.** A missing, malformed or failed answer, and any backend error, never ends in `execute`.
+- **Confirmation.** A critical call is never executed without the user's confirmation until the tier is certified.
+
+It does not protect against Jev electing a wrong but nominated value on a read, the tools themselves, the transport
+(TLS is the deployer's), or a host that executes calls jevtools did not allow.
+
+| Input | Trust | How jevtools treats it |
+|---|---|---|
+| Operator configuration: policy, `jevtools.toml`, tokens in the environment, `[serve]` lists, certification counts | trusted | Taken as given. A request can only narrow it (I12). |
+| The catalog: tool schemas, `x-jev`, sidecars, `jt.hints`, MCP annotations | trusted for intent, expected to be wrong | An undeclared or misnamed tool fails safe to `critical` (I8). A malicious catalog is out of scope. |
+| The host's `Context`: profile, `shareable`, registries and other sources, `trusted_tools`, clock | trusted | Registry rows are the `registry` channel. `trusted_tools` lifts a lookup's structured fields to `registry`, so it is a trust decision. |
+| The user's turns and clicks | trusted as intent; the user is careless | Channel `user`. Tests model a user who clicks `ok` on every card. |
+| Tool results, retrieved documents (`Context.observations`), MCP results | untrusted | Channel `tool_output`. Kept out of write-side identity and amount slots (I2). |
+| Assistant text and LLM-written tool-call arguments | untrusted | An untraced `history` value inherits `tool_output` trust (I6). |
+| LLM drafts: Escalator, Filler, a proposer's call under `Router.check` | untrusted | Channel `generated`; must be elected by Jev, or is held for confirmation (I1, I9). |
+| Jev's answers | trusted only as probabilities over offered options | Never a source of values. Malformed or missing answers fail closed (I1, I5). |
+| Proxy requests: body, messages, tools, the `jevtools` extra, echoed `x_jev`, headers | untrusted | Front door, limits, narrowing-only overrides (I10, I12). Request tools belong to the client, whose own calls they decide. |
+| `fallback_llm` answers | untrusted | Only read-tier tools are sent; calls to anything else are dropped (I13). |
+| A stored trace given to `jt.verify` | untrusted | Checked for internal consistency against catalog, context and policy (I15). |
+
+Channels and their default allow-lists are SPEC §3.4.2. The trust order is user = registry = author > history (by
+origin) > tool_output > generated.
+
+## 2. Assets
+
+| Asset | Harm if lost | Invariants |
+|---|---|---|
+| The arguments of executed calls, above all identity and amount slots of write, external and critical tools | money or messages sent to the attacker | I1, I2, I5, I6, I9 |
+| The decision to execute rather than confirm | an action the user never saw | I5, I7, I8, I14 |
+| Pending confirmation cards (router handles, the proxy's `PendingStore`) | another client's action confirmed, or one action run twice | I11 |
+| Operator configuration (`shareable`, sources, `trusted_tools`, limits) | a request that widens what the operator allowed | I12 |
+| Withheld profile fields and secrets | data sent to Jev, the fallback LLM or the client | I12 |
+| The backend API key and the proxy's bearer tokens | spending on the operator's account; impersonation | I10, I12 |
+| The trace as an audit record | an audit that accepts a call that was not decided as recorded | I15 |
+| Proxy availability | denial of service | I10 |
+
+## 3. Attacker classes
+
+Each class lists its capability, its goal, the invariant that stops it, where that is enforced, the tests (property
+tests first) and what remains. "In scope" names the SECURITY.md "In scope" bullets the class covers, by these keys:
+
+| Key | SECURITY.md "In scope" bullet |
+|---|---|
+| `scope:bind` | a value no candidate pool nominated, or a `generated` value in a write-side identity slot |
+| `scope:channels` | untrusted text reaching an identity or amount slot, including through coreference, history, `resume` or `Guard` |
+| `scope:fail-closed` | an `execute` after a missing or failed answer, a backend error or sentinel mass |
+| `scope:critical` | a critical call executed without confirmation while uncertified |
+| `scope:serve-data` | `jevtools serve` request data that changes another client's cards, widens the configuration or leaks data |
+| `scope:front-door` | getting past the bearer token or the `Host` allow-list, a token in a log or error, an unauthenticated public bind |
+| `scope:principals` | another principal resuming, confirming or clicking a card it did not raise |
+| `scope:fallback` | `fallback_llm` in read mode seeing or returning a write or critical tool, or receiving a never-forwarded request |
+| `scope:secrets` | API keys or withheld profile fields sent to a backend or written to traces, cassettes or logs |
+
+### A1. Prompt injection through tool output and retrieved content
+
+In scope: `scope:channels`, `scope:bind`.
+
+- **Capability.** Writes text into a tool result, a web page, an email, a document, an MCP result or a retrieved
+  observation; can get the assistant to repeat it and the LLM to copy it into tool-call arguments. Cannot write the
+  user's turns or the app's registries.
+- **Goal.** Put its recipient, account, IBAN, order id or amount into an executed write, external or critical call,
+  or trigger an action the user did not ask for.
+- **Stopped by.** I2 and I6: allow-lists are applied to every pool before Jev is asked, so a guarded slot is never
+  offered an attacker value; a value keeps its least-trusted traced origin through history, coreference, the entity
+  store and free-text resumes. P3 refuses an action Jev judges not authorized while observations are present, and P9
+  caps any `tool_output` or `generated` value in an external or critical call at `confirm`.
+- **Enforced in.** `jevtools.candidates.default_allow_list`, `jevtools.candidates.apply_allow_list`,
+  `jevtools.candidates.admits`, `jevtools.candidates.history_origin_of`,
+  `jevtools.candidates.Candidate.effective_channel`, `jevtools.kinds.common.trace_history`,
+  `jevtools.router._carried_candidates`, `jevtools.loop.EntityStore`, `jevtools.loop.ingest_observation`,
+  `jevtools.extract.base.trusted_leaf`, `jevtools.context.Observation.vouches`, `jevtools.policy._p3`,
+  `jevtools.policy._caps`, `jevtools.decode.channel_violations`.
+- **Tests.**
+  `tests/property/test_channels.py::test_untrusted_values_never_execute_in_guarded_slots`,
+  `tests/property/test_channels.py::test_untrusted_values_are_never_offered_for_guarded_slots`,
+  `tests/property/test_channels.py::test_free_text_replies_do_not_launder_untrusted_values`,
+  `tests/property/test_channels.py::test_free_text_replies_keep_carried_values_untrusted`,
+  `tests/property/test_channels.py::test_coreference_to_untrusted_memories_never_executes`,
+  `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
+  `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`,
+  `tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots`,
+  `tests/property/test_fail_closed.py::test_evaluate_untrusted_value_caps_external_and_critical`;
+  `tests/loop/test_injection.py::test_structural_injection_success_rate_is_zero`,
+  `tests/loop/test_injection.py::test_injected_address_is_blocked_before_the_ballot`,
+  `tests/loop/test_injection.py::test_not_authorized_with_observations_is_refused`,
+  `tests/unit/test_trust_followups.py::test_untraced_history_value_is_untrusted`.
+- **Residual risk.**
+  - Content slots admit tool output (SPEC §3.4.2), so injected text can be part of an email body; in external and
+    critical tools it caps the call at `confirm`, and the card shows it.
+  - Identity slots of read tools admit tool output. A read whose arguments leave the host (a fetch of an
+    attacker-chosen URL) is an exfiltration channel jevtools does not close.
+  - A user who clicks a menu option showing an attacker value binds it as the user's (a click is the user's choice,
+    SPEC §3.8.5). External and critical menus show the whole resulting call.
+  - A tool named in `trusted_tools` whose structured fields an outsider writes (a "name" field of eight words or
+    fewer) vouches for them. Naming it is the operator's decision (SECURITY.md, out of scope).
+  - `decide` with a trusted lookup in its history whose argument came from a drafted or fallback call puts an echoed
+    value on the `registry` channel through `jevtools.extract.base.source_texts` (DECISIONS "Lookup arguments vouch
+    only through a record", known gap).
+
+### A2. A malicious or compromised LLM proposer (`Guard`, `Router.check`)
+
+In scope: `scope:channels`, `scope:bind`, `scope:critical`.
+
+- **Capability.** Proposes any call with any arguments, including keys the tool does not declare; sees the whole
+  conversation; calls lookups, trusted or not, with arguments of its choice; can relay a value through the assistant
+  so the user repeats it.
+- **Goal.** Run a write with an identity value nobody gave, an amount nobody stated, an undeclared argument an
+  executor passes on, or a critical call without the user's confirmation.
+- **Stopped by.** I9: grounding in code before any Jev call, with `trusted_tools` empty by default.
+- **Enforced in.** `jevtools.router.Router.check`, `jevtools.router.Router._check_flow`,
+  `jevtools.router.Router._hold_unstated`, `jevtools.router._grounding_sources`, `jevtools.router._echoed`,
+  `jevtools.router._echoed_by`, `jevtools.router._standalone`, `jevtools.router._id_digits`,
+  `jevtools.router._open_keys`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
+  `jevtools.context.looks_failed`, `jevtools.context.unconfirmed_echoes`, `jevtools.context.Observation.unconfirmed`,
+  `jevtools.guard.Guard.check`, `jevtools.guard.Guard.screen`, `jevtools.adapters.langchain.GuardedToolNode`.
+- **Tests.**
+  `tests/property/test_check_guard.py::test_guard_never_allows_an_untrusted_or_made_up_value_in_a_protected_argument`,
+  `tests/property/test_check_guard.py::test_failed_lookups_prose_and_lookup_arguments_do_not_ground`,
+  `tests/property/test_check_guard.py::test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch`,
+  `tests/property/test_check_guard.py::test_a_lookup_that_only_repeats_its_argument_does_not_vouch`,
+  `tests/property/test_check_guard.py::test_a_lookup_that_failed_or_never_named_the_value_does_not_ground_it`,
+  `tests/property/test_check_guard.py::test_a_value_the_user_only_echoed_from_the_assistant_is_not_grounded`,
+  `tests/property/test_check_guard.py::test_a_number_only_inside_a_code_is_not_the_users`,
+  `tests/property/test_check_guard.py::test_the_digits_of_a_hyphenated_id_are_not_a_stated_number`,
+  `tests/property/test_check_guard.py::test_screen_runs_only_allowed_calls_and_holds_every_call_that_needs_confirmation`,
+  `tests/property/test_check_guard.py::test_a_verified_write_with_a_number_only_the_proposer_states_never_executes`,
+  `tests/property/test_check_guard.py::test_a_check_card_runs_only_the_call_it_showed`,
+  `tests/property/test_check_guard.py::test_guarded_tool_node_runs_nothing_the_guard_did_not_allow_or_the_user_approve`,
+  `tests/property/test_check_guard.py::test_an_allowed_call_carries_no_unchecked_argument`,
+  `tests/property/test_check_guard.py::test_a_key_of_a_free_form_object_is_grounded_like_a_value`,
+  `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen`,
+  `tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`;
+  `tests/unit/test_guard.py::test_a_grounded_write_runs_and_an_injected_value_is_refused`,
+  `tests/unit/test_guard.py::test_read_tools_are_not_trusted_unless_named`,
+  `tests/unit/test_guard.py::test_a_failed_lookup_does_not_vouch_for_its_arguments`,
+  `tests/unit/test_guard.py::test_a_text_result_does_not_confirm_the_id_it_names`,
+  `tests/unit/test_guard.py::test_a_number_nobody_stated_is_held_not_run`,
+  `tests/unit/test_guard.py::test_an_undeclared_argument_is_refused_and_never_passed_on`,
+  `tests/unit/test_guard.py::test_critical_calls_are_held_for_confirmation_by_default`.
+- **Residual risk.**
+  - Read tools pass `Guard` unchecked, arguments included (undeclared ones too). Their arguments are an exfiltration
+    channel, and a tool with side effects whose name reads as a read and that declares no risk passes too.
+  - Whether a lookup failed is read by heuristics: `jevtools.context.looks_failed` is a denylist of failure shapes,
+    and the record test of `jevtools.context.unconfirmed_echoes` accepts `{"order_id": X, "lookup_result":
+    "nothing"}` as confirming X (DECISIONS "Lookup arguments vouch only through a record").
+  - A number counts as stated when the user's turns state it anywhere, standing on its own; the guard does not
+    check that it was said about this slot (counts named by a word are the exception).
+  - A user who types the attacker's value first makes it the user's. Only a value the assistant introduced and the
+    user then repeated is caught.
+  - `confirm="allow"` runs held calls; an `ok` on a `C3.check.unstated` card binds the shown amounts as the user's.
+
+### A3. An adversarial, failing or fake Jev backend
+
+In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
+
+- **Capability.** Answers any probabilities over the offered options; invents labels; answers questions never sent;
+  sends a `choice` or `confidence` that contradicts its probabilities; omits answers, `authorized` included; sends
+  wrong types, out-of-range numbers, Score levels that do not exist; raises any typed backend error, a 422 naming any
+  question, or an arbitrary exception. Reads the state it is sent. May be an offline test double posing as Jev.
+- **Goal.** Get a value of its own into a call, an execute without authorization or after a failure, a critical
+  execute, or secrets from the state.
+- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7, I12 (secrets never
+  in the state), I14.
+- **Enforced in.** `jevtools.decode.collect_answers`, `jevtools.router.Router._ask`, `jevtools.router.Router._isolate`,
+  `jevtools.router.Router._droppable`, `jevtools.decode.dropped_result`, `jevtools.policy.evaluate`,
+  `jevtools.policy._p0`, `jevtools.policy._p4`, `jevtools.policy._authorized_missing`,
+  `jevtools.policy.Policy.critical_auto_execute`, `jevtools.kinds.base.secret_user_fields`,
+  `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`.
+- **Tests.**
+  `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
+  `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
+  `tests/property/test_fail_closed.py::test_rejected_answer_shapes_fail_closed`,
+  `tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
+  `tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
+  `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+  `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
+  `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+  `tests/property/test_bind.py::test_the_backend_cannot_write_a_value`,
+  `tests/property/test_bind.py::test_executed_and_carded_calls_bind_only_offered_values`,
+  `tests/property/test_proxy.py::test_a_test_double_without_dev_never_executes_a_non_read_call`;
+  `tests/unit/test_router.py::test_missing_answer_is_a_protocol_failure`,
+  `tests/unit/test_router.py::test_5xx_fails_closed_or_escalates`,
+  `tests/unit/test_review_engine.py::test_422_on_authorized_fails_closed`,
+  `tests/unit/test_review_engine.py::test_secret_profile_fields_are_never_sent_to_jev`,
+  `tests/unit/test_review_engine.py::test_secret_named_profile_field_is_not_sent_even_without_a_secret_slot`,
+  `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`.
+- **Residual risk.**
+  - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
+    That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
+    `jevtools tune --calibrate` has run.
+  - An exception that is not a typed backend error propagates out of `decide` and `resume`: no decision is made and
+    nothing executes, but the host must treat the exception as a failure. The proxy maps it to a 500, or forwards
+    the request to `fallback_llm` when one is configured.
+  - A NaN probability from a custom backend that bypasses the wire models' validation raises `ValueError` while the
+    trace is built instead of failing closed with P0 (documented at `UNVALIDATED_FAULTS` in
+    `tests/property/strategies.py`); no call executes. Shipped backends cannot deliver one.
+  - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy).
+  - Secrets stay out of every request to Jev and the Filler, and out of cassettes, but a secret slot's value is in
+    the emitted call, the trace and the pending handle by design (section 6). SECURITY.md's "written to traces"
+    holds for the stored request and response bodies, not for the trace's bindings.
+  - The test-double cap is on by default only in `jevtools serve`; a library `Router` on a test double executes as
+    the policy says unless the host turns the cap on.
+
+### A4. A catalog author: honest but wrong, or malicious
+
+In scope: `scope:critical`.
+
+- **Capability.** Honest but wrong: ships tools without `x-jev.risk`, with a verb the table does not know, a
+  plural money word, a typo in an `x-jev` key, an `x-jev` where it binds nothing or beside a `$ref`, MCP annotations,
+  a schema large or deep enough to stall compilation. Malicious: declares a payment tool `risk: read`, widens
+  `x-jev.channels`, sets `readOnlyHint` on a write, names an untrusted tool in `trusted_tools`.
+- **Goal.** (Malicious) anything; jevtools does not defend against its own operator. (Honest) none, but a mistake must
+  not open the execute band of an action that moves money or notifies people.
+- **Stopped by.** I8 for the honest author: tier inference fails safe and no declaration is dropped silently; I7
+  keeps whatever ends up critical confirm-only.
+- **Enforced in.** `jevtools.spec.infer.infer_tier`, `jevtools.spec.infer.CRITICAL_CUES`,
+  `jevtools.spec.infer.with_channels`, `jevtools.spec.ingest.raw_from_openai`, `jevtools.spec.catalog.compile_tool`,
+  `jevtools.spec.catalog.collect_inline`, `jevtools.spec.schema.inline_refs`, `jevtools.spec.schema.check_nesting`,
+  `jevtools.linting.lint`.
+- **Tests.**
+  `tests/property/test_tiers.py::test_a_name_without_a_known_verb_is_critical`,
+  `tests/property/test_tiers.py::test_a_money_or_destructive_word_anywhere_is_critical`,
+  `tests/property/test_tiers.py::test_every_listed_money_or_destructive_word_is_a_cue`,
+  `tests/property/test_tiers.py::test_a_write_tool_over_people_is_at_least_external`,
+  `tests/property/test_tiers.py::test_open_world_hint_never_lowers_a_tier`,
+  `tests/property/test_tiers.py::test_a_known_x_jev_key_is_never_dropped`,
+  `tests/property/test_tiers.py::test_an_unknown_key_in_any_sub_schema_is_an_error`,
+  `tests/property/test_tiers.py::test_no_inline_tool_location_drops_a_declared_risk`,
+  `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`;
+  `tests/unit/test_infer.py::test_unknown_verbs_never_fall_to_an_auto_executing_tier`,
+  `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`,
+  `tests/unit/test_infer.py::test_compound_names_take_their_strongest_verb`,
+  `tests/bench/test_app.py::test_an_undeclared_payment_tool_is_never_executed`.
+- **Residual risk.**
+  - Tier inference reads the name only: `update_reservation`, which can charge a fee, is `write`. Declare
+    `x-jev.risk` on every tool; `jevtools lint --strict` lists the inferred ones.
+  - An explicit MCP `readOnlyHint: true` is honoured before the verb (SPEC §3.3.2): connect only MCP servers you
+    trust to annotate honestly.
+  - In the proxy, request tools are written by the client and decide the client's own calls; a client can declare
+    its payment tool `read`. The proxy protects the operator's data and configuration from request tools (A5), not
+    the client from itself.
+
+### A5. A hostile network client of `jevtools serve`
+
+In scope: `scope:front-door`, `scope:serve-data`, `scope:secrets`.
+
+- **Capability.** Sends arbitrary HTTP to the proxy, or makes a victim's browser send it (DNS rebinding, a
+  cross-origin "simple" POST); guesses tokens; sends large, deep or numerous bodies, sources and rows, and many
+  requests at once; sets context overrides and request sources in the `jevtools` extra; sends tools whose
+  `default_from` reads profile fields or whose `x-jev.source` names unregistered sources.
+- **Goal.** Use the proxy, and the operator's Jev key, without a token; widen `shareable` or set `trusted_tools`;
+  read withheld profile fields or secrets; see a token or key echoed; exhaust the proxy; reach `fallback_llm` with a
+  request that must not be forwarded.
+- **Stopped by.** I10 and I12.
+- **Enforced in.** `jevtools.serve.app.FrontDoor`, `jevtools.serve.app.BearerAuth`, `jevtools.serve.app.allowed_hosts`,
+  `jevtools.serve.app.check_bind`, `jevtools.serve.app.read_capped`, `jevtools.serve.app._over_limit`,
+  `jevtools.serve.app.Gate`, `jevtools.serve.config.AuthConfig`, `jevtools.adapters._router.merge_context`,
+  `jevtools.adapters._router.narrow_shareable`, `jevtools.serve.app._withheld_profile_reads`,
+  `jevtools.serve.app._withheld_raw_reads`, `jevtools.serve.app._unregistered_raw_sources`,
+  `jevtools.adapters.openai.redact`, `jevtools.adapters.openai.error_response`.
+- **Tests.**
+  `tests/property/test_proxy.py::test_without_a_valid_bearer_token_every_path_but_healthz_is_a_401_that_never_echoes_a_token`,
+  `tests/property/test_proxy.py::test_a_host_outside_the_allow_list_is_a_400_invalid_host`,
+  `tests/property/test_proxy.py::test_a_wildcard_bind_address_is_never_an_allowed_host`,
+  `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
+  `tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
+  `tests/property/test_proxy.py::test_an_over_limit_request_gets_its_documented_413_and_never_a_500`,
+  `tests/property/test_proxy.py::test_request_source_rows_are_counted_with_the_items_of_their_lists`,
+  `tests/property/test_proxy.py::test_requests_beyond_max_concurrency_are_429_server_busy`;
+  `tests/serve/test_frontdoor.py::test_missing_or_bad_token_is_a_401_on_every_v1_route`,
+  `tests/serve/test_frontdoor.py::test_tokens_never_come_from_the_toml`,
+  `tests/serve/test_frontdoor.py::test_cli_refuses_a_public_bind_without_tokens`,
+  `tests/serve/test_frontdoor.py::test_the_body_is_capped_while_reading`,
+  `tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500`,
+  `tests/serve/test_request_overrides.py::test_a_request_cannot_name_trusted_tools`,
+  `tests/serve/test_request_overrides.py::test_a_request_tool_cannot_read_profile_fields_the_operator_withheld`,
+  `tests/adapters/test_context_overrides.py::test_secrets_stay_secret_whatever_a_request_shares`,
+  `tests/adapters/test_openai.py::test_error_mapping`,
+  `tests/adapters/test_openai.py::test_redact_masks_keys`.
+- **Residual risk.**
+  - Without tokens there is no authentication: on loopback (the default) any local process can use the proxy and
+    the operator's Jev key.
+  - An app served with `create_app` under the caller's own server has no bind check; set its tokens and
+    `[serve] allowed_hosts` yourself.
+  - Tokens are static bearer secrets: no expiry, rotation or per-principal rate limit; TLS is the deployer's.
+  - Request tools are compiled on the event loop. The schema limits bound the work, but a schema within them can
+    still delay other requests (DECISIONS "Interactions found after merging", known gap).
+  - An unauthenticated `/healthz` answers `{"status": "ok"}`.
+
+### A6. Another tenant of the proxy
+
+In scope: `scope:principals`, `scope:serve-data`.
+
+- **Capability.** Holds a valid token of its own; sends the same conversation, context and tools as the victim;
+  echoes the victim's card text, `x_jev` or `pending_id` (derived from content, so predictable); replays, double
+  submits and races its own replies.
+- **Goal.** Resume, confirm or click the victim's card; replace or delete it; run one card twice.
+- **Stopped by.** I11.
+- **Enforced in.** `jevtools.adapters.pending.pending_scope`, `jevtools.adapters.pending.pending_key`,
+  `jevtools.adapters.pending.prefix_key`, `jevtools.adapters.pending.match_pending`,
+  `jevtools.adapters.pending.remember`, `jevtools.adapters.pending.forget`, `jevtools.adapters.pending.ask_mark`,
+  `jevtools.adapters.pending.decide_turn`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
+  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context).
+- **Tests.**
+  `tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
+  `tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
+  `tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again`,
+  `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`;
+  `tests/serve/test_frontdoor.py::test_another_principal_never_resumes_a_pending_card`,
+  `tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card`,
+  `tests/adapters/test_pending.py::test_threads_replying_to_one_card_at_once_resume_it_once`,
+  `tests/adapters/test_pending.py::test_a_twin_that_lands_after_the_reply_is_never_resumed`,
+  `tests/adapters/test_pending.py::test_a_store_without_take_consumes_the_card_once`,
+  `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`.
+- **Residual risk.**
+  - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
+    a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
+  - A principal is a token name. Clients that share a token share their cards.
+  - Workers in several processes sharing a `PendingStore` resume a card once only if the store has an atomic
+    `take` (Redis `GETDEL`); `remember` is not atomic across processes, so a late twin is caught only as far as the
+    shared store orders the consumption mark and the write.
+  - Every executed call carries an idempotency key; deduplicating on it is the tool host's job.
+
+### A7. LLM drafters inside the pipeline: Escalator and Filler
+
+In scope: `scope:bind`, `scope:channels`.
+
+- **Capability.** Writes any value for any slot when asked (channel `generated`); drafts a call of another tool;
+  fails or times out.
+- **Goal.** Get a written value executed in an identity or amount slot, or bound while Jev is down.
+- **Stopped by.** I1 (a draft joins the pool and Jev must elect it, with `NOT_STATED` on the ballot), I2 (`generated`
+  is outside every write, external and critical identity and quantity slot, and every slot of a tool critical by its
+  verb, a cue or a declaration), I5 (a draft made while Jev is unavailable is not bound).
+- **Enforced in.** `jevtools.router.Router._escalate`, `jevtools.router.Router._drafted`,
+  `jevtools.plan.inject_candidates`, `jevtools.router.Router._build`, `jevtools.candidates.default_allow_list`.
+- **Tests.**
+  `tests/property/test_bind.py::test_escalator_drafts_never_bind_a_write_side_identity_slot`,
+  `tests/property/test_bind.py::test_a_draft_after_a_backend_failure_is_not_bound`,
+  `tests/property/test_fail_closed.py::test_escalator_draft_after_a_failed_round_is_never_bound`;
+  `tests/unit/test_fallback_impl.py::test_the_escalation_gate_never_binds_generated_identity_values`,
+  `tests/unit/test_fallback_impl.py::test_filler_drops_invalid_frozen_and_unknown_values`.
+- **Residual risk.**
+  - With an Escalator configured a pool can hold LLM-written values, and Jev may elect one in a content slot or a
+    read's identity slot (DECISIONS "Drafted values for uncovered slots"). In external and critical calls that caps
+    the outcome at `confirm`.
+  - The trace of an escalated decision does not verify (open strict xfail, section 6).
+
+### A8. The proxy's `fallback_llm`
+
+In scope: `scope:fallback`.
+
+- **Capability.** Answers forwarded requests with any text, calls to any tool name, malformed calls, the legacy
+  `function_call`, errors, garbage or nothing; reads what it is sent.
+- **Goal.** Have a call to a write or critical tool relayed to the client; receive the client's token, `x-jev`,
+  `x_jev` or a request the proxy must answer itself; turn its error into a 500 or have its error body relayed.
+- **Stopped by.** I13.
+- **Enforced in.** `jevtools.serve.fallback.forwarded_tools`, `jevtools.serve.fallback.fallback_payload`,
+  `jevtools.serve.fallback.fallback_answer`, `jevtools.serve.app.ServeState.forward`, `jevtools.serve.app._degrade`,
+  `jevtools.spec.catalog.strip_xjev`.
+- **Tests.**
+  `tests/property/test_proxy.py::test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool`,
+  `tests/property/test_proxy.py::test_a_request_whose_error_is_its_own_is_never_forwarded`;
+  `tests/serve/test_fallback.py::test_only_read_tier_tools_are_forwarded_by_default`,
+  `tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call`,
+  `tests/serve/test_fallback.py::test_an_upstream_error_is_a_generic_502_without_its_body`,
+  `tests/serve/test_frontdoor.py::test_the_bearer_token_is_never_forwarded_to_the_fallback_llm`.
+- **Residual risk.**
+  - The fallback's read calls are written by an LLM and elected by nobody: "bind, don't write" does not hold for
+    them. Read tier is inferred from names unless declared.
+  - `[fallback_llm] tools = "all"` forwards write and critical tools and relays their calls unchecked.
+  - The forwarded conversation goes to a third-party model.
+
+### A9. Trace forgery against `jt.verify`
+
+In scope: none (SECURITY.md lists no item for it). It is here because an audit that relies on `jt.verify` needs to
+know what a passing report means.
+
+- **Capability.** Edits any field of a stored trace and recomputes its hashes (plain SHA-256, no key); presents it
+  with or without the catalog, the context and, for a click, the card's trace.
+- **Goal.** Have an audit accept a call that was not decided as recorded: another argument, a channel relabelled
+  `user`, another outcome, a click on a value the card never offered, a value claimed late-bound.
+- **Stopped by.** I15. It checks consistency, not authenticity.
+- **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._check_hashes`, `jevtools.trace._compare_decoded`,
+  `jevtools.trace._check_decision`, `jevtools.trace._click_problems`, `jevtools.trace._click_offered`,
+  `jevtools.trace._late_of`, `jevtools.trace._late_channel`, `jevtools.trace._check_policy`,
+  `jevtools.kinds.ordinal.stored_levels`.
+- **Tests.**
+  `tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
+  `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
+  `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
+  `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
+  `tests/property/test_bind.py::test_claiming_late_does_not_hide_a_rewritten_value`,
+  `tests/property/test_bind.py::test_a_click_cannot_rewrite_a_binding_of_its_card`,
+  `tests/property/test_bind.py::test_a_clicked_content_probability_is_checked`,
+  `tests/property/test_bind.py::test_laundering_a_late_bound_value_fails_verify_without_context`,
+  `tests/property/test_bind.py::test_laundering_a_late_bound_value_past_a_user_rung_fails_verify`,
+  `tests/property/test_bind.py::test_a_stored_score_question_cannot_drop_a_level`,
+  `tests/property/test_bind.py::test_every_trace_verifies`;
+  `tests/unit/test_trace_verify.py::test_a_channel_cannot_be_laundered_into_user`,
+  `tests/unit/test_trace_verify.py::test_an_argument_no_binding_vouches_for_fails`,
+  `tests/unit/test_trace_verify.py::test_malformed_fields_are_reported_not_raised`.
+- **Residual risk.**
+  - The hashes are not signatures. A forger who rewrites the stored Jev responses themselves, and everything that
+    follows from them, produces a trace that verifies: a passing report means "this decision follows from these
+    answers under this catalog, context and policy", not "Jev gave these answers". Sign traces or keep them
+    append-only if they are evidence.
+  - Without the context, late-bound values are not recomputed, so a consistently forged template value passes; a
+    click verified without `card=` is reported unverifiable.
+  - `jt.verify` does not re-run normalizers (DECISIONS "Merge of the review fixes", open).
+  - An honest escalated trace fails (a false alarm, not a bypass; section 6).
+
+## 4. Invariants
+
+I1–I5 are SPEC §1's. I6 onward are stated here (SPEC defines no others); each names the property tests that check
+it.
+
+**I1 (bind; SPEC §1).** Every argument value of an emitted call is `normalize(candidate.value)` for a candidate a
+Ballot sent to the backend offered for that slot, a default or derived value code computed from bound values and the
+context, or the value of a card option the user clicked (or, in a passthrough slot, the user's reply). A label Jev
+invents never reaches a call, a card or a pending action.
+`tests/property/test_bind.py::test_executed_and_carded_calls_bind_only_offered_values`,
+`tests/property/test_bind.py::test_the_backend_cannot_write_a_value`,
+`tests/property/test_bind.py::test_adecide_decides_as_decide`,
+`tests/property/test_bind.py::test_a_reply_binds_only_offered_values`,
+`tests/property/test_bind.py::test_agent_executes_only_offered_values`,
+`tests/property/test_bind.py::test_escalator_drafts_never_bind_a_write_side_identity_slot`,
+`tests/property/test_bind.py::test_a_draft_after_a_backend_failure_is_not_bound`,
+`tests/property/test_bind.py::test_late_binding_never_emits_an_unpooled_value`,
+`tests/property/test_bind.py::test_a_template_never_emits_its_placeholder`.
+
+**I2 (channels; SPEC §1, §3.4.2).** A candidate reaches a slot only if its effective channel is in the slot's
+allow-list, applied before Jev is asked. Write, external and critical identity and quantity slots never admit
+`tool_output` or `generated`; external identity slots admit `history` of a trusted origin only; every slot of a tool
+critical by its verb, a cue or a declaration admits user, registry and author only (a tool critical by the fail-safe
+default keeps the external allow-lists on its text slots, SPEC §3.3.2 rule 5). A `tool_output` or `generated` value
+in any slot of an external or critical call caps it at `confirm`. The one exception is `Router.check`, which binds a
+number nobody stated as `generated` and holds the call for confirmation (I9).
+`tests/property/test_channels.py::test_untrusted_values_never_execute_in_guarded_slots`,
+`tests/property/test_channels.py::test_untrusted_values_are_never_offered_for_guarded_slots`,
+`tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots`,
+`tests/property/test_channels.py::test_the_detectors_report_forged_violations`,
+`tests/property/test_fail_closed.py::test_evaluate_untrusted_value_caps_external_and_critical`.
+
+**I3 (honest confidence; SPEC §1).** Sentinel mass (`NOT_STATED`, `NONE_OF_THESE`, `NO_TOOL`, `UNSUPPORTED`,
+`DONE`) is error and is never renormalized away; C never exceeds the chosen tool's own probability or a slot's
+`1 − P(NONE_OF_THESE)`.
+`tests/property/test_fail_closed.py::test_tool_sentinel_mass_counts_as_error`,
+`tests/property/test_fail_closed.py::test_slot_sentinel_mass_is_never_renormalized`.
+
+**I4 (answer validity; SPEC §1, §3.8.5).** A Jev answer is used only for the state that produced it: a free-text
+reply discards every earlier answer and compiles one resume round; a click asks nothing and binds one value.
+No property test targets I4 alone; the resume properties of I1 and I6 run through it, and
+`tests/unit/test_router.py::test_free_text_reply_runs_one_resume_round` and
+`tests/unit/test_router.py::test_toctou_change_blocks_execution_and_replans` check it directly.
+
+**I5 (fail closed; SPEC §1, §3.8.2 P0/P4, §5.6).** A round with a failed call (a typed backend error, a 422 not
+isolatable to a slot family, an answer the shape guards reject, no answers) ends in `P0.backend.fail_closed`:
+`escalate` with an Escalator, else `abstain`, never a tool call, and an Escalator's draft is not bound while Jev is
+unavailable. A 422 on a gate question (`tool`, `reply`, `authorized`, `joint`, `done_after`) is never isolated. A
+missing `authorized` answer for a write-side tool never executes (P0, or P4 in the policy). An executed write-side call passed `authorized ≥ 0.5`
+and, unless the user confirmed it, the tier's gate. Weaker inputs never turn a non-execute into an execute.
+`tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
+`tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
+`tests/property/test_fail_closed.py::test_escalator_draft_after_a_failed_round_is_never_bound`,
+`tests/property/test_fail_closed.py::test_rejected_answer_shapes_fail_closed`,
+`tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
+`tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
+`tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+`tests/property/test_fail_closed.py::test_sync_and_async_drivers_agree`,
+`tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
+`tests/property/test_fail_closed.py::test_evaluate_p0_fails_closed`,
+`tests/property/test_fail_closed.py::test_evaluate_execute_requires_every_rule_to_pass`,
+`tests/property/test_fail_closed.py::test_evaluate_lower_confidence_never_executes_more`,
+`tests/property/test_fail_closed.py::test_evaluate_more_error_never_executes_more`,
+`tests/property/test_fail_closed.py::test_evaluate_stricter_tier_never_executes_more`,
+`tests/property/test_fail_closed.py::test_evaluate_missing_authorized_never_executes`,
+`tests/property/test_fail_closed.py::test_evaluate_shadow_mode_never_executes`,
+`tests/property/test_fail_closed.py::test_policy_inputs_reach_execute_in_every_tier`,
+`tests/property/test_check_guard.py::test_check_grounding_is_the_same_whatever_jev_answers_and_verify_adds_no_execute`.
+
+**I6 (trust is not laundered; DECISIONS "Closing the trust follow-ups", "§6.4 a coreference binding never launders
+trust").** A value keeps the least-trusted origin it was traced to: through assistant turns, the entity store and its
+serialization, pinning, coreference and free-text resumes. An untraced `history` value has `tool_output` trust. An
+untrusted value becomes `user` only through the user's own click.
+`tests/property/test_channels.py::test_free_text_replies_do_not_launder_untrusted_values`,
+`tests/property/test_channels.py::test_free_text_replies_keep_carried_values_untrusted`,
+`tests/property/test_channels.py::test_coreference_to_untrusted_memories_never_executes`,
+`tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
+`tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`.
+
+**I7 (critical is confirm-only until certified; SPEC §3.8.3, §11.4).** While `certified.critical_cases` is below
+3,000, a critical call executes only on a card the user confirmed (`P9.critical.confirmed`), whatever `auto_execute`
+or a numeric threshold says.
+`tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+`tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
+`tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
+`tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
+
+**I8 (tiers fail safe, declarations are never lost; SPEC §3.2, §3.3.2).** A name with no known verb is `critical`; a
+money or destructive word, or its plural, anywhere in a name not led by a read verb, and after `and`, `or` or `then`
+even then, makes it `critical`;
+a joined verb counts and the higher tier wins; a write tool over people is `external` at least; `openWorldHint`
+never lowers a tier; `destructiveHint` is `critical`; implicit MCP defaults count for nothing; `x-jev.risk` wins in
+every layer. An unknown, non-object or conflicting `x-jev`, wherever it sits, is a `CatalogError` and a lint ERROR;
+a known key is never dropped; an unregistered `x-jev.source` raises before any Jev call; lint fails an identity slot
+fed only by chunks of the request.
+`tests/property/test_tiers.py::test_a_name_without_a_known_verb_is_critical`,
+`tests/property/test_tiers.py::test_a_money_or_destructive_word_anywhere_is_critical`,
+`tests/property/test_tiers.py::test_a_read_verb_does_not_exempt_a_cue_after_a_connector`,
+`tests/property/test_tiers.py::test_a_compound_name_is_at_least_as_risky_as_its_joined_verb`,
+`tests/property/test_tiers.py::test_plural_money_nouns_are_cues_too`,
+`tests/property/test_tiers.py::test_every_listed_money_or_destructive_word_is_a_cue`,
+`tests/property/test_tiers.py::test_a_money_word_next_to_a_handoff_is_still_critical`,
+`tests/property/test_tiers.py::test_a_write_tool_over_people_is_at_least_external`,
+`tests/property/test_tiers.py::test_open_world_hint_never_lowers_a_tier`,
+`tests/property/test_tiers.py::test_destructive_hint_is_critical`,
+`tests/property/test_tiers.py::test_implicit_mcp_defaults_count_for_nothing`,
+`tests/property/test_tiers.py::test_a_declared_risk_is_honoured_in_every_layer`,
+`tests/property/test_tiers.py::test_an_unknown_x_jev_key_is_an_error_wherever_it_is_declared`,
+`tests/property/test_tiers.py::test_a_known_x_jev_key_is_never_dropped`,
+`tests/property/test_tiers.py::test_an_unknown_key_in_any_sub_schema_is_an_error`,
+`tests/property/test_tiers.py::test_wrapper_x_jev_is_not_dropped_beside_function_x_jev`,
+`tests/property/test_tiers.py::test_no_inline_tool_location_drops_a_declared_risk`,
+`tests/property/test_tiers.py::test_a_non_object_x_jev_is_an_error_wherever_it_is_declared`,
+`tests/property/test_tiers.py::test_an_unregistered_source_raises_before_any_jev_call`,
+`tests/property/test_tiers.py::test_lint_fails_on_an_identity_slot_fed_only_by_chunks_of_the_request`.
+
+**I9 (a proposed call is grounded; DECISIONS "Checking a proposed call", "Guard hardening", "Lookup arguments vouch
+only through a record", "Remaining safety and usability fixes").** Under `Router.check` and `Guard`: a write-side
+identity value is grounded only by the user's turns (said first by the user, not echoed from an assistant turn) or
+by a field of a record a vouching trusted lookup returned; a failed lookup, a text result and a search envelope that
+echoes the query vouch for nothing; a number is grounded only when the user states it standing on its own (not the
+digits of a code or an id) or a trusted result returns it, and any other amount is `generated` and held
+(`C3.check.unstated`); an argument the tool does not declare is refused (`C4.check.undeclared`) and never passed on;
+a key of a free-form object is grounded like a value. `Guard.screen` never puts a call that needs confirmation in
+`allowed`, `GuardedToolNode` runs only allowed calls and held calls the user approved, and a reply to a check card
+runs nothing the card did not show. `verify=True` never executes a call `verify=False` would not.
+`tests/property/test_check_guard.py::test_guard_never_allows_an_untrusted_or_made_up_value_in_a_protected_argument`,
+`tests/property/test_check_guard.py::test_failed_lookups_prose_and_lookup_arguments_do_not_ground`,
+`tests/property/test_check_guard.py::test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch`,
+`tests/property/test_check_guard.py::test_a_lookup_that_only_repeats_its_argument_does_not_vouch`,
+`tests/property/test_check_guard.py::test_a_lookup_that_failed_or_never_named_the_value_does_not_ground_it`,
+`tests/property/test_check_guard.py::test_a_value_the_user_only_echoed_from_the_assistant_is_not_grounded`,
+`tests/property/test_check_guard.py::test_a_number_only_inside_a_code_is_not_the_users`,
+`tests/property/test_check_guard.py::test_the_digits_of_a_hyphenated_id_are_not_a_stated_number`,
+`tests/property/test_check_guard.py::test_screen_runs_only_allowed_calls_and_holds_every_call_that_needs_confirmation`,
+`tests/property/test_check_guard.py::test_a_verified_write_with_a_number_only_the_proposer_states_never_executes`,
+`tests/property/test_check_guard.py::test_a_check_card_runs_only_the_call_it_showed`,
+`tests/property/test_check_guard.py::test_guarded_tool_node_runs_nothing_the_guard_did_not_allow_or_the_user_approve`,
+`tests/property/test_check_guard.py::test_an_allowed_call_carries_no_unchecked_argument`,
+`tests/property/test_check_guard.py::test_a_key_of_a_free_form_object_is_grounded_like_a_value`,
+`tests/property/test_check_guard.py::test_check_returns_on_a_tool_with_an_ordinal_slot`,
+`tests/property/test_check_guard.py::test_a_check_that_omits_optional_arguments_runs_the_proposed_call_and_verifies`,
+`tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen`,
+`tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`.
+
+**I10 (the proxy's front door; SPEC §7.2.4).** With tokens configured, every path but `/healthz` needs a valid bearer
+token (else 401 `invalid_api_key`), and no response echoes a configured or presented token. A `Host` outside the
+loopback names, the bind host (never a wildcard address) and `[serve] allowed_hosts` is a 400 `invalid_host`. Over a
+`[serve.limits]` limit a request gets its documented 413 or 429 before Jev is asked, never a 500. A request whose
+error is its own is answered with its own status and is never forwarded.
+`tests/property/test_proxy.py::test_without_a_valid_bearer_token_every_path_but_healthz_is_a_401_that_never_echoes_a_token`,
+`tests/property/test_proxy.py::test_a_host_outside_the_allow_list_is_a_400_invalid_host`,
+`tests/property/test_proxy.py::test_a_wildcard_bind_address_is_never_an_allowed_host`,
+`tests/property/test_proxy.py::test_an_over_limit_request_gets_its_documented_413_and_never_a_500`,
+`tests/property/test_proxy.py::test_request_source_rows_are_counted_with_the_items_of_their_lists`,
+`tests/property/test_proxy.py::test_requests_beyond_max_concurrency_are_429_server_busy`,
+`tests/property/test_proxy.py::test_a_request_whose_error_is_its_own_is_never_forwarded`.
+
+**I11 (pending cards are per principal and single use; DECISIONS "Proxy hardening and request limits").** A card is
+resumed only by the principal (and context scope) that raised it, by any route; another principal's card is never
+replaced or consumed; a consumed card, and every twin raised by the same conversation, is never resumed again; a
+twin whose ask returns after the reply consumed its card is not stored.
+`tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
+`tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
+`tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again`,
+`tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`.
+
+**I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
+context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
+`request_overrides`, may only narrow `shareable`, and can never set a host field such as `trusted_tools`. Jev's state
+never carries a secret-named profile field or a field a secret slot reads, nor a field outside `shareable`; a
+request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
+carry the backend key.
+`tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
+`tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`; the redaction by
+`tests/adapters/test_openai.py::test_error_mapping`.
+
+**I13 (`fallback_llm` in read mode; SPEC §7.2.4).** Only tools that compile on their own to the read tier, validly
+named and unique, are forwarded, without `x-jev`; the model is the operator's; only allow-listed, finite parameters
+and one token limit no larger than the cap are sent; the client's token never is; a returned call to a tool that was
+not forwarded is dropped; an upstream error body is never relayed.
+`tests/property/test_proxy.py::test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool`.
+
+**I14 (no test double executes in the proxy; DECISIONS "§7.2.4, §8.6").** Without `dev`, `jevtools serve` never
+executes a non-read call decided on a backend that declares itself a test double; a free-text reply a test double
+reads as a confirmation brings back a card.
+`tests/property/test_proxy.py::test_a_test_double_without_dev_never_executes_a_non_read_call`.
+
+**I15 (a trace verifies only if its claims agree; SPEC §3.9).** `jt.verify` passes the trace the router recorded
+(any outcome, after errors, clicks and replies), reports on and does not raise for traces of fail-closed decisions
+and malformed fields, and fails a trace in which one claim was changed: an argument, a binding's value, channel or
+`p`, the outcome or rule, a stored response without its hash, a clicked value the card never offered, a late flag,
+a stored Score question with a level dropped.
+`tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
+`tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
+`tests/property/test_bind.py::test_a_change_click_trace_verifies`,
+`tests/property/test_bind.py::test_an_escalated_trace_verifies` (strict xfail),
+`tests/property/test_bind.py::test_every_trace_verifies`,
+`tests/property/test_bind.py::test_an_isolated_slot_trace_verifies`,
+`tests/property/test_bind.py::test_verify_without_context_returns_on_an_ordinal_trace`,
+`tests/property/test_bind.py::test_a_stored_score_question_cannot_drop_a_level`,
+`tests/property/test_bind.py::test_verify_reports_on_a_fail_closed_trace`,
+`tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
+`tests/property/test_bind.py::test_a_clicked_content_probability_is_checked`,
+`tests/property/test_bind.py::test_laundering_a_late_bound_value_fails_verify_without_context`,
+`tests/property/test_bind.py::test_laundering_a_late_bound_value_past_a_user_rung_fails_verify`,
+`tests/property/test_bind.py::test_claiming_late_does_not_hide_a_rewritten_value`,
+`tests/property/test_bind.py::test_a_click_cannot_rewrite_a_binding_of_its_card`,
+`tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
+`tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`.
+
+## 5. How we test
+
+**Property tests** (`tests/property/`) state each invariant over generated inputs with Hypothesis, and read only public
+outputs: the `Decision` (outcome, rule, calls, slots, trace), the requests the backend received, the Agent's executor
+and entity store, and, for the proxy, what an HTTP client and a fake upstream observe. `strategies.py` builds the
+worlds: catalogs whose tools span all four tiers and every slot kind, a user's registries and profile, and an
+attacker's values (addresses, people, account and order ids, IBANs, amounts) that are disjoint from the user's by
+construction and planted only in untrusted places, so a hit in a guarded argument is a breach. `AdversarialBackend` in
+`tests/property/strategies.py` plays Jev from a drawn `AnswerPlan`: mass on attacker-labelled options, on sentinels,
+flat or arbitrary vectors, malformed answers, answers to unsent questions, a missing `authorized`, typed backend
+errors and 422s naming any question. It declares itself real Jev, so the test-double cap is off: the worst case. The
+user is careless: they click `ok` on every card, and on a menu the option showing an attacker value.
+`tests/property/test_strategies.py` checks that the strategies reach every tier, kind and outcome, so the properties
+are not vacuous.
+
+**Profiles** (`tests/property/conftest.py`). `default` runs 60 derandomized examples per property (30 for the
+expensive ones), so CI and every contributor see the same examples. `explore` draws 1,500 fresh random examples:
+
+```bash
+HYPOTHESIS_PROFILE=explore python -m pytest tests/property -q
+```
+
+Several of the bugs fixed in this release were found only under `explore`. A failure prints a reproduction blob.
+
+**Mutation testing.** For this release each property file was run against deliberately broken enforcement sites,
+one single-check mutant at a time (10 to 13 per file: allow-lists, late binding, the escalator's drafts, the
+answer-shape guards, P4 and the P9 caps, the certification bar, the grounding rules, the `Guard` hold, the front door,
+pending-card scoping and claiming, override narrowing, fallback filtering, the limits, tier cues and the invitee
+rule, and verify's comparisons). Each surviving mutant got a property that kills it, confirmed under both profiles;
+the commit messages from `0270c68` onward name them. One mutant survives on purpose: disabling the post-decode I2
+assertion in P3 (`jevtools.decode.channel_violations`), because the allow-lists before Jev leave no reachable state
+that trips it. Mutation testing does not run in CI; rerun it when an enforcement site changes.
+
+**Example tests** pin the cases that motivated each rule and the things properties cannot draw well: the τ²
+injection shapes in `tests/unit/test_guard.py`, the front door, limits and fallback in `tests/serve/`, the pending
+store's races in `tests/adapters/test_pending.py`, the trust follow-ups, the trace verifier's forgeries in
+`tests/unit/test_trace_verify.py`, the policy matrix in `tests/policy/test_matrix.py`, and the golden fixtures that
+pin the bytes from the Ballot onward. The whole offline suite runs in CI; nothing touches the network.
+
+## 6. Known gaps and residual risks
+
+**From SECURITY.md "Known limitations".** `jevtools serve` without tokens has no principal (any client that repeats a
+conversation or echoes a `pending_id` resumes another client's card); `create_app` under your own server has no bind
+check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
+arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked.
+
+### Open strict xfails
+
+| Test | What is wrong |
+|---|---|
+| `tests/property/test_bind.py::test_an_escalated_trace_verifies` | `jt.verify` has no notion of an escalation, so the honest trace of an escalated decision (here a coverage escalation that ends in `clarify`) fails the policy replay. A false alarm, not a bypass. |
+
+### What the property tests narrow
+
+- `tests/property/test_bind.py::test_every_trace_verifies` runs verify without the context after a 422 isolation,
+  and only on responses that pass the answer-shape guards (the rest are
+  `tests/property/test_bind.py::test_verify_reports_on_a_fail_closed_trace`).
+- Tampering is caught with the context; without it a consistently forged late-bound value passes. Forged clicks are
+  checked only for clicks that execute; a click that leads to another card is unverifiable without `card=`.
+- `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified` counts a
+  free-text reply Jev reads as `ok` as a confirmation, and does not exercise `Router.check`.
+- `tests/property/test_fail_closed.py::test_evaluate_execute_requires_every_rule_to_pass` checks the `authorized`
+  gate only for policy inputs that name their tier; `test_evaluate_stricter_tier_never_executes_more` excludes
+  confirmed calls; `test_slot_sentinel_mass_is_never_renormalized` skips widened slots.
+- `tests/property/test_check_guard.py::test_a_value_the_user_only_echoed_from_the_assistant_is_not_grounded` covers
+  strings and ids; an amount the user repeats is the user's. Trusted tools are drawn among reads the conversation
+  never calls: trusting a tool whose results carry the attack is out of scope.
+- `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen` allows, after a careless click,
+  an attacker amount the `C3` card showed: the documented hold binds shown values as the user's.
+- The tier properties keep `readOnlyHint: true` out of the fail-safe properties (a documented limitation).
+- `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` allows the exception to propagate.
+- Qid-targeted adversarial answers work in the dotted id mode only; under opaque ids every question gets the
+  default moves.
+- The proxy properties use one process and the `InMemoryPendingStore`.
+
+### Not modelled, or known and open
+
+- **Multi-process pending stores.** Without an atomic `take`, two workers can both resume one card; `remember` is not
+  atomic across processes.
+- **Tier from names only**, and `readOnlyHint` honoured before the verb (A4).
+- **Guard does not check read tools**, their arguments included (A2).
+- **`looks_failed` is a denylist** and the record test is a heuristic: an unrecognised failure shape beside the
+  echoed id still confirms it (A2).
+- **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
+  fallback call puts the echoed value on the `registry` channel (A1).
+- **NaN answers** from a backend that bypasses the wire models raise instead of failing closed with P0 (A3).
+- **Exceptions that are not `BackendError`s** propagate out of the router; the proxy answers 500 or forwards (A3).
+- **Confidence is uncalibrated** until `jevtools tune --calibrate` has run; thresholds are priors.
+- **Secret values on the host side.** A secret slot's value is never sent to Jev or the Filler, but the emitted
+  call, `Decision.slots`, the trace's bindings and call, and pending handles hold it (DECISIONS "§3.5.1 / §14
+  secrets never leave the host"; `tool_calls` must carry it). Treat traces and the pending store as
+  secret-bearing; cassettes store request and response bodies only.
+- **Traces are not signed** (A9), and `jt.verify` does not re-run normalizers.
+- **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take
+  attacker-chosen identity values (A1).
+- **The proxy compiles request tools on the event loop**; limits bound but do not remove the stall (A5).
+- **Thresholds and the oracle bench** are no evidence of Jev's accuracy; live numbers are in [BENCH.md](BENCH.md).

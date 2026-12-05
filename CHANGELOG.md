@@ -94,6 +94,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Added
 
+- `docs/THREAT_MODEL.md`: the trust boundary, the attacker classes, invariants I1–I15 with the property tests that
+  check each, and the known gaps; `tests/docs/test_threat_model.py` fails when a name it cites no longer exists, a
+  SECURITY.md "In scope" bullet or a property test is not covered, or its list of open xfails is out of date.
 - `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
 - `Observation.repeats`, `Observation.confirmed`, `Observation.echoes`, `jevtools.context.search_echo_key` and
   `jevtools.context.TOO_DEEP`.

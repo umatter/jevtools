@@ -2,7 +2,8 @@
 
 This document is a map of the `jevtools` package. The protocol itself is specified in [SPEC.md](SPEC.md), and the
 places where the implementation settles an ambiguity or departs from the spec are listed in
-[DECISIONS.md](DECISIONS.md). Section numbers (§) refer to the spec.
+[DECISIONS.md](DECISIONS.md). Who jevtools trusts, the attackers it stops and the tests that check each invariant
+are in [THREAT_MODEL.md](THREAT_MODEL.md). Section numbers (§) refer to the spec.
 
 ## Data flow
 
