@@ -12,7 +12,9 @@ Whatever the adversarial backend answers, and after clicks: no secret value appe
 LangChain's message metadata, the OpenAI message's ``x_jev`` and text, ``repr(decision)``, a feedback row, or any
 request a backend received; an executed call carries the real values; the honest trace verifies with the context
 and, by provenance, without it. Two requesters whose profiles differ only in their secrets never share an id, and a
-history that sends an executed call back with its real arguments is neither recorded nor sent.
+history that sends an executed call back with its real arguments is neither recorded nor sent. A critical card with
+secrets that a free-text reply brings back (DECISIONS "§3.8.5 a critical card needs a click") holds none either,
+while its pending handle and the click on it carry the real values.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from hypothesis import event, given
+from hypothesis import Phase, event, find, given, settings
 from hypothesis import strategies as st
 
 from jevtools.canonical import canonical_str
@@ -29,7 +31,7 @@ from jevtools.decision import Decision
 from jevtools.feedback import FeedbackRecord
 from jevtools.kinds.base import context_sha256
 from jevtools.loop import Agent, LoopBudget
-from jevtools.policy import Outcome
+from jevtools.policy import Outcome, Tier
 from jevtools.redact import SECRET_MARKER, Redactor, redact_value
 from jevtools.trace import verify
 from tests.property import strategies as S
@@ -268,6 +270,93 @@ def _confirming(sw: SecretWorld) -> SecretWorld:
             tool["function"]["x-jev"] = {**tool["function"].get("x-jev", {}), "risk": "external", "confirm": "always"}
     catalog = S.compile_catalog(tools, sw.world.sources)
     return SecretWorld(replace(sw.world, tools=tools, catalog=catalog), sw.secrets, sw.forms)
+
+
+def _critical(sw: SecretWorld) -> SecretWorld:
+    """``sw`` with every tool that carries secrets declared critical, so its cards need a click."""
+    tools = json.loads(json.dumps(sw.world.tools))
+    for tool in tools:
+        if tool["function"]["name"] in sw.forms:
+            tool["function"]["x-jev"] = {**tool["function"].get("x-jev", {}), "risk": "critical"}
+    catalog = S.compile_catalog(tools, sw.world.sources)
+    return SecretWorld(replace(sw.world, tools=tools, catalog=catalog), sw.secrets, sw.forms)
+
+
+FREE_TEXT = ("go ahead and do it", "NO, cancel", "Sure, why not.")
+"""Free-text replies no code maps to an option, so Jev reads them (the A3 attack reads each as the card's ``ok``)."""
+
+
+def _reply_then_click(sw: SecretWorld, plan: S.AnswerPlan, reply: str) -> tuple[SecretWorld, Any, list[Decision]]:
+    """Decide in ``_critical(sw)`` (returned, with the router); on a critical card, reply ``reply`` with a backend
+    that favours the ``Confirm`` option (so it reads the reply as the card's ``ok``), then click ``ok`` on the card
+    that comes back."""
+    sw = _critical(sw)
+    world = sw.world
+    prefer = [world.catalog[name].id for name in sw.forms if name in world.catalog] + ["Confirm"]
+    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=prefer)
+    router = world.router(backend)
+    steps = [router.decide(world.messages)]
+    card = steps[0]
+    if card.pending_id is None or card.call is None or world.catalog[card.call.name].tier is not Tier.CRITICAL:
+        return sw, router, steps
+    steps.append(router.resume(card.pending_id, reply=reply))
+    back = steps[-1]
+    if back.rule == "P9.critical.click_required" and back.pending_id is not None:
+        steps.append(router.resume(back.pending_id, selection="ok"))
+    return sw, router, steps
+
+
+@given(secret_worlds(stated=True), st.one_of(S.cooperative_plans(kinds=("attacker",)), S.cooperative_plans()),
+       st.sampled_from(FREE_TEXT))  # fmt: skip
+def test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none(
+    sw: SecretWorld, plan: S.AnswerPlan, reply: str
+) -> None:
+    """A free-text reply that Jev reads as a critical card's ``ok`` brings the card back
+    (``P9.critical.click_required``) and executes nothing. That card's records (trace, native document, ``x_jev``,
+    text, ``repr``, its pending handle's ``repr``) and every request hold no secret; its handle holds the real
+    values of the call the first card showed, the answered card is spent, and the click on the card that came back
+    executes with the real values. The reply's trace verifies without the context (by provenance) and the click's
+    with the reply's trace as its card, the ``secrets`` check passing on both."""
+    sw, router, steps = _reply_then_click(sw, plan, reply)
+    critical = {t.name for t in sw.world.catalog if t.tier is Tier.CRITICAL}
+    for d in steps:
+        _assert_no_secret(sw, d)
+        if d.pending is not None:
+            assert sw.leaks(repr(d.pending)) == []
+    for c in steps[0].tool_calls + (steps[1].tool_calls if len(steps) > 1 else []):
+        assert c.name not in critical, c.name  # decide and the reply execute no critical call
+    if len(steps) < 3:
+        event("no critical card came back" if len(steps) == 2 else "no critical card")
+        return
+    first, back, done = steps
+    event("a reply brought a critical card with secrets back")
+    assert back.outcome is Outcome.CONFIRM and back.tool_calls == [] and back.pending is not None
+    assert first.pending is not None and first.pending.call is not None and back.pending.call is not None
+    assert back.pending.call.name == first.pending.call.name
+    assert back.pending.call.arguments == first.pending.call.arguments  # the real values, as the first card held
+    assert first.pending_id not in router.pendings and back.pending_id != first.pending_id
+    report = verify(back.trace, catalog=sw.world.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    assert {c.name: c.ok for c in report.checks}.get("secrets") is not False
+    assert (done.outcome, done.rule) == (Outcome.EXECUTE, "P9.critical.confirmed"), done.rule
+    event("the click on it executed a call with secrets" if done.tool_calls[0].secret_paths else "clicked")
+    _assert_executed_with_the_values(sw, done)
+    assert done.tool_calls[0].arguments == first.pending.call.arguments
+    report = verify(done.trace, catalog=sw.world.catalog, card=back.trace)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    assert {c.name: c.ok for c in report.checks}.get("secrets") is not False
+
+
+def test_a_reply_brings_back_a_critical_card_with_secrets() -> None:
+    """Control for the test above, so it is not vacuous: in the drawn secret worlds a reply does bring a critical
+    card back and the click on it executes a call with secrets."""
+    pairs = st.tuples(secret_worlds(stated=True), S.cooperative_plans(kinds=("attacker",)))
+
+    def reached(pair: tuple[SecretWorld, S.AnswerPlan]) -> bool:
+        _, _, steps = _reply_then_click(pair[0], pair[1], "go ahead and do it")
+        return len(steps) == 3 and bool(steps[2].tool_calls) and bool(steps[2].tool_calls[0].secret_paths)
+
+    find(pairs, reached, settings=settings(max_examples=400, database=None, phases=[Phase.explicit, Phase.generate]))
 
 
 @given(secret_worlds(), st.one_of(S.cooperative_plans(), S.answer_plans()), st.booleans())

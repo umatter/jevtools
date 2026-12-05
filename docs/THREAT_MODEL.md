@@ -276,6 +276,7 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
   `tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
   `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
+  `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
   `tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`;
   `tests/unit/test_router.py::test_missing_answer_is_a_protocol_failure`,
   `tests/unit/test_router.py::test_5xx_fails_closed_or_escalates`,
@@ -300,7 +301,9 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/unit/test_secret_redaction.py::test_a_menu_on_a_record_with_a_secret_leaf_shows_the_marker_and_a_click_executes`,
   `tests/unit/test_secret_redaction.py::test_a_menu_on_a_whole_secret_slot_names_the_default_and_hides_the_rest`,
   `tests/unit/test_secret_redaction.py::test_the_adapters_metadata_holds_no_secret`,
-  `tests/unit/test_secret_redaction.py::test_a_guard_refusal_never_echoes_a_secret`.
+  `tests/unit/test_secret_redaction.py::test_a_guard_refusal_never_echoes_a_secret`,
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_card_with_secrets_comes_back_redacted`,
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
     That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
@@ -746,6 +749,7 @@ needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a ground
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
 `tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
+`tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
 `tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
@@ -862,12 +866,16 @@ a stored Ballot, a feedback row, a loop observation, a progress line and `repr` 
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
 requester's call; a history that sends an executed call back with its secrets moves no hash and reaches no record.
+A critical card that a free-text reply brings back (I7) is such a record too; its pending handle and the click on
+it carry the real values.
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
 `tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
 `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
 `tests/property/test_secrets.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`,
 `tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
 `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
+`tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
+`tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
 `tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
