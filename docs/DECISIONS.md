@@ -2496,7 +2496,8 @@ all of these too.
   `{"order_id": X, "info": "does not exist"}`, `{"order_id": X, "found": "nope"}` and `{"order_id": X, "status":
   "missing"}` do not. What the search did find (Anna) still vouches.
 - What this rule does not decide: a record that holds the echoed id beside a field of its own that is really an
-  unrecognised failure (`{"order_id": X, "lookup_result": "nothing"}`) still confirms X. The record test is a
+  unrecognised failure (`{"order_id": X, "lookup_result": "nothing"}`; narrowed on 2026-12-05, below) still confirms
+  X. The record test is a
   heuristic too, but a narrower one than failure prose: the tool must return the id as a field next to data that does
   not read as a failure. `looks_failed` is unchanged (so `decide`, the pools and the golden bytes are), and only
   `Router.check` reads `unconfirmed`. Known gap, not closed here: `decide` binds its own calls' arguments from
@@ -2518,6 +2519,50 @@ all of these too.
   raise (an `Observation`'s arguments are a dict), so every later check crashed → its observation has no arguments,
   as for arguments that are no JSON. `Guard.check` refuses a proposed call whose arguments are no JSON object
   (`"the arguments of … are not a JSON object"`, no decision), a read included, instead of raising `TypeError`.
+
+### Echoes inside longer arguments, unreadable arguments, deep content (2026-12-05)
+
+A review of the rule above found it held only for arguments the LLM wrote as the bare value.
+
+- `Router.check`: an echo was withheld only when it equalled a whole argument, so `get_order_details(order_id="order
+  for X")` answered by "We have no record of X." (or `{"order_id": X, "info": "does not exist"}`, or a search
+  `{"query": "to:X", "terms": {"to": X}, …}`) grounded a refund or an email to X, with both `Guard` defaults. → A value
+  is the call's own when its normalized text is one of the call's values **or a word-bounded part of one**
+  (`context._echoed`: `" X "` in `" order for X "`), and the result does not confirm it (`Observation.repeats`, which
+  `_grounding_sources`, `_echoed_by` and `failed_lookup` read; `Observation.confirmed` lists what the result holds as
+  data). The record test (`_own_data`, `_confirmed`) reads parts the same way. A record holding the value beside data
+  of its own still confirms it, so `search_contacts(query="email anna.keller@…")` answered by Anna's record grounds
+  her address.
+- Fields that repeat the call ground nothing, whatever they hold, not only the exact echo: in `Router.check` no leaf
+  or key under `query`, `q`, `params`, `parameters`, `filters`, `sort`, `searched_for`, `terms`, `request`, `input`,
+  `args`, `criteria`, … (`context.search_echo_key`), nor under a key whose first word is `input`, `request`,
+  `requested`, `searched` or `queried` (`input_order_id`, `requestOrderId`, `requested_at`; not `requester` or
+  `requests`, and not a name run together such as `requestorderid`, which may be a record's), vouches, and a pooled
+  candidate mentioned under one is not grounded by it. Counters and envelope keys (`total`, `count`, `timestamp`)
+  still vouch for what is no echo: an order's `total` is data.
+- The record test also reads as no data of a record's own: a status word under a key ending in `status` or `state`
+  (`order_status: "not_found"`), a type tag (`object`, `type`, `kind`), a counter (a key ending in `count`, `total`,
+  `hits`, `matches`) or the number 0, a flag as text (`"true"`, `"no"`), a date or timestamp, and text under a wrapper
+  key (`result`, `response`, `lookup_result`). So `{"order_id": X, "lookup_result": "nothing"}`, listed above as a
+  known gap, no longer confirms X. Still a gap: a record of the echoed id and one stray field that reads as data
+  (`{"order_id": X, "region": "EU"}`) confirms it; no field-level test tells a stray field from a record's.
+- An earlier call whose arguments did not read as an object (JSON that does not parse, `"[X]"`, nesting deeper than
+  `MAX_NESTING`) had no arguments, so its result repeating X confirmed X, though a lenient host had run the call with
+  it. → `Context.all_observations` keeps the words of such arguments (`Observation._call_echoes`, normalized; a
+  private attribute, so documents and equality are unchanged) and they count as the call's values.
+- `Guard.check`, proposed calls: arguments that do not parse were checked as `{}` and so allowed for a tool with no
+  required argument, and `screen` handed back the raw call, which a lenient parser in the host reads with its
+  ungrounded values. → They are refused as "not a JSON object", as are arguments (text or already parsed) nested
+  deeper than `MAX_NESTING`. `None`, `""` or whitespace is still a call without arguments.
+- Deep nesting: an earlier call's arguments of 1,200 levels (they parse on 3.12) crashed every blocked check
+  (`failed_lookup` walked them), and so did tool content a host passed already parsed (a list or a mapping) past the
+  recursion limit. → Such arguments are unreadable as above; such content is read as the text `context.TOO_DEEP`
+  (an error text, so it vouches for nothing), in `Turn.from_message` and `all_observations`; a history call whose
+  arguments were passed parsed and too deep keeps only their words.
+- `Observation`'s memo was shared by its copies and keyed by `id()` of the content, which the interpreter reuses →
+  each copy (`model_copy`, `copy.copy`, `copy.deepcopy`) starts an empty memo, keyed by name. Content changed in
+  place after `vouches` was read is still not seen: an observation's `content` and `arguments` must not be mutated
+  (the fields are frozen, their containers are not; `all_observations` builds observations afresh on every call).
 
 ## Remaining safety and usability fixes (2026-12-03)
 

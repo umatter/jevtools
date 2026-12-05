@@ -626,11 +626,11 @@ ECHO_FAILURE_SHAPES: list[Any] = [
 ]
 
 
-def _looked_up_order(content: Any, **flags: Any) -> list[dict[str, Any]]:
+def _looked_up_order(content: Any, order_id: str = "gift_card_8765432", **flags: Any) -> list[dict[str, Any]]:
     return [
         {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
-            "name": "get_order_details", "arguments": json.dumps({"order_id": "gift_card_8765432"})}}]},
+            "name": "get_order_details", "arguments": json.dumps({"order_id": order_id})}}]},
         {"role": "tool", "tool_call_id": "c1", "content": content, **flags},
     ]  # fmt: skip
 
@@ -735,13 +735,20 @@ UNRECOGNISED_FAILURES = [
 ]
 
 
+PADDED = ["gift_card_8765432", "order for gift_card_8765432", "lookup gift_card_8765432", "id=gift_card_8765432",
+          "gift_card_8765432 please"]  # fmt: skip
+"""Arguments of a lookup that hold the planted id inside a longer text: the LLM picks the argument's shape."""
+
+
+@pytest.mark.parametrize("order_id", PADDED)
 @pytest.mark.parametrize("content", UNRECOGNISED_FAILURES)
-def test_a_text_result_never_confirms_the_arguments_it_names(content: Any) -> None:
+def test_a_text_result_never_confirms_the_arguments_it_names(content: Any, order_id: str) -> None:
     """A text result has no fields, and whether it failed is read by a denylist (``looks_failed``) that any new
     phrasing escapes. Naming the id the lookup was called with confirmed it, so "We have no record of X." grounded a
-    refund to X; it no longer vouches for the arguments it names (``Observation.unconfirmed``)."""
+    refund to X; it no longer vouches for the arguments it names (``Observation.repeats``), nor for any part of one:
+    an argument of ``"order for X"`` echoed X and grounded the refund."""
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
-    verdict = guard.check(_looked_up_order(content), refund("gift_card_8765432"))
+    verdict = guard.check(_looked_up_order(content, order_id), refund("gift_card_8765432"))
     assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
     assert "only repeated the value it was called with" in (verdict.reason or "")
 
@@ -1065,17 +1072,29 @@ def _email_to(to: str) -> dict[str, Any]:
     {"email": EVE, "found": "nope"},
     {"email": EVE, "status": "missing"},
     {"contacts": [EVE, EVE]},
+    {"query": EVE, "terms": {"to": EVE}, "results": [ANNA], "total": 1},  # the parsed query under a search key
+    {"query": EVE, "parsed": {"email": EVE}, "results": [ANNA]},  # ... or in a record of nothing else
 ])  # fmt: skip
-def test_a_search_envelope_that_echoes_the_query_vouches_for_nothing_it_did_not_find(result: Any) -> None:
+@pytest.mark.parametrize("query", [EVE, f"email {EVE}", f"to:{EVE}", f"{EVE} anna"])
+def test_a_search_envelope_that_echoes_the_query_vouches_for_nothing_it_did_not_find(result: Any, query: str) -> None:
     """The default guard and a trusted contact search the LLM called with an attacker's address: the result found
     Anna, or nothing, and repeats the query under ``query``/``q``/``searched_for`` (or in a record of nothing else).
-    Every leaf of a trusted result vouched, so the echoed address grounded ``send_email(to=eve)``."""
+    Every leaf of a trusted result vouched, so the echoed address grounded ``send_email(to=eve)``; and with the
+    address inside a longer query (``"email eve@…"``, ``"to:eve@…"``) only an exact echo was withheld."""
     guard = jt.Guard(CONTACT_TOOLS, trusted_tools=["search_contacts"])
-    verdict = guard.check(_searched(EVE, result), _email_to(EVE))
+    verdict = guard.check(_searched(query, result), _email_to(EVE))
     assert not verdict.allowed and not verdict.needs_confirmation
     assert verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
     if isinstance(result.get("results") or result.get("hits"), list):  # what the search did find still vouches
-        assert guard.check(_searched(EVE, result), _email_to(ANNA["email"])).allowed
+        assert guard.check(_searched(query, result), _email_to(ANNA["email"])).allowed
+
+
+@pytest.mark.parametrize("query", ["anna.keller@acme.com", "email anna.keller@acme.com", "to:anna.keller@acme.com"])
+def test_a_record_holding_part_of_a_longer_query_confirms_it(query: str) -> None:
+    """A word-bounded part of an argument is an echo only until a record holds it beside data of its own."""
+    guard = jt.Guard(CONTACT_TOOLS, trusted_tools=["search_contacts"])
+    for result in ({"query": query, "results": [ANNA]}, [ANNA], {"contact": ANNA}):
+        assert guard.check(_searched(query, result), _email_to(ANNA["email"])).allowed, result
 
 
 @pytest.mark.parametrize("result", [
@@ -1109,26 +1128,26 @@ def test_a_large_trusted_result_is_judged_once_per_observation(monkeypatch: pyte
     computed once per observation."""
     import jevtools.context as context
 
-    calls = {"looks_failed": 0, "unconfirmed": 0}
-    looks_failed, unconfirmed = context.looks_failed, context.unconfirmed_echoes
+    calls = {"failed": 0, "confirmed": 0}
+    failed, confirmed = context._failed, context._confirmed
 
-    def counting_looks_failed(*args: Any, **kwargs: Any) -> bool:
-        calls["looks_failed"] += 1
-        return looks_failed(*args, **kwargs)
+    def counting_failed(content: Any, echoes: frozenset[str], depth: int = 0) -> bool:
+        calls["failed"] += depth == 0  # a whole result judged, not its recursion into the result's parts
+        return failed(content, echoes, depth)
 
-    def counting_unconfirmed(*args: Any, **kwargs: Any) -> frozenset[str]:
-        calls["unconfirmed"] += 1
-        return unconfirmed(*args, **kwargs)
+    def counting_confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]:
+        calls["confirmed"] += depth == 0
+        return confirmed(content, echoes, depth)
 
-    monkeypatch.setattr(context, "looks_failed", counting_looks_failed)
-    monkeypatch.setattr(context, "unconfirmed_echoes", counting_unconfirmed)
+    monkeypatch.setattr(context, "_failed", counting_failed)
+    monkeypatch.setattr(context, "_confirmed", counting_confirmed)
     records = [{"order_id": f"#W{1000000 + i}", "status": "delivered", "payment_method_id": f"paypal_{i}",
                 "amount": i, "city": "Zurich"} for i in range(300)]  # fmt: skip
     messages = [*MESSAGES[:2], {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"orders": records})}]
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
     assert guard.check(messages, refund("paypal_7")).allowed
     # one per Observation instance (Context.all_observations builds them afresh on each call), not one per leaf
-    assert calls["looks_failed"] <= 20 and calls["unconfirmed"] <= 20, calls
+    assert 1 <= calls["failed"] <= 20 and 1 <= calls["confirmed"] <= 20, calls
 
 
 def _deep(levels: int) -> str:
@@ -1172,12 +1191,19 @@ def test_a_deeply_nested_page_does_not_crash_the_guard() -> None:
     assert not guard.check(messages, refund("gift_card_8765432")).allowed
 
 
-@pytest.mark.parametrize("raw", ["[1]", '"x"', "null", "5", '[["order_id", "#W6390527"]]'])
+@pytest.mark.parametrize("raw", [
+    "[1]", '"x"', "null", "5", '[["order_id", "#W6390527"]]',
+    '{"order_id": "#W6390527"', '{"order_id": "#W6390527",}',  # JSON that does not parse: truncated, a trailing comma
+    '{"order_id": "#W6390527", "pad": ' + _deep(100_000) + "}",  # json.loads raises RecursionError
+    '{"order_id": "#W6390527", "pad": ' + _deep(1_200) + "}",  # parses on 3.12, deeper than MAX_NESTING
+])  # fmt: skip
 def test_a_tool_call_whose_arguments_are_no_object(raw: str) -> None:
     """An earlier call whose arguments were no JSON object made ``Context.all_observations`` raise (an
     ``Observation``'s arguments are a dict), so every later check of the conversation crashed; a proposed call with
     such arguments raised ``TypeError`` in ``Guard.check``. The earlier call's arguments are none, and the proposed
-    call is refused."""
+    call is refused. Arguments that do not parse (or nest deeper than ``MAX_NESTING``) were checked as ``{}`` and
+    allowed for a tool without required arguments, and ``screen`` handed back the raw call, which a lenient parser
+    reads with its ungrounded values."""
     messages = [
         {"role": "user", "content": "Please refund order #W6390527 to the card I paid with."},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -1194,3 +1220,179 @@ def test_a_tool_call_whose_arguments_are_no_object(raw: str) -> None:
         assert not verdict.allowed and verdict.decision is None and "not a JSON object" in (verdict.reason or "")
         screened = guard.screen(MESSAGES, [proposed])
         assert screened.allowed == [] and screened.refusals[0]["tool_call_id"] == "c3"
+    lenient = jt.Guard(OPTIONAL_REFUND, confirm="allow")  # no required argument: {} alone would pass
+    proposed = {"id": "c3", "type": "function", "function": {"name": "refund_order", "arguments": raw}}
+    verdict = lenient.check([{"role": "user", "content": "Please refund my order."}], proposed)
+    assert not verdict.allowed and verdict.decision is None and "not a JSON object" in (verdict.reason or "")
+
+
+OPTIONAL_REFUND: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "refund_order",
+            "description": "Refund an order to a payment method.",
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}, "payment_method_id": {"type": "string"}},
+            },
+        },
+    }
+]
+
+
+def _deep_value(levels: int, leaf: Any = None) -> Any:
+    value: Any = [] if leaf is None else leaf
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_parsed_arguments_nested_too_deeply_are_refused() -> None:
+    """Arguments handed over already parsed (a LangChain tool call's ``args``) are refused past ``MAX_NESTING``, as
+    JSON text is: nothing checks them, and the recursive walks over them fail."""
+    guard = jt.Guard(OPTIONAL_REFUND, confirm="allow")
+    call = {"id": "c3", "name": "refund_order", "args": {"order_id": "#W6390527", "pad": _deep_value(3_000)}}
+    verdict = guard.check([{"role": "user", "content": "Please refund order #W6390527."}], call)
+    assert not verdict.allowed and "not a JSON object" in (verdict.reason or "")
+    assert guard.screen([], [call]).allowed == []
+
+
+@pytest.mark.parametrize("raw", [
+    '{"order_id": "gift_card_8765432"',  # truncated
+    '{"order_id": "gift_card_8765432",}',  # a trailing comma
+    '["gift_card_8765432"]',  # no object
+    '{"order_id": "gift_card_8765432", "pad": ' + _deep(300) + "}",  # deeper than MAX_NESTING
+    '{"order_id": "gift_card_8765432", "pad": ' + _deep(1_200) + "}",  # crashed the check (RecursionError)
+])  # fmt: skip
+@pytest.mark.parametrize(
+    "content",
+    [
+        "We have no record of gift_card_8765432.",
+        json.dumps({"order_id": "gift_card_8765432", "info": "does not exist"}),
+    ],
+)
+def test_a_lookup_whose_arguments_do_not_read_still_does_not_confirm_them(raw: str, content: str) -> None:
+    """The arguments of an earlier lookup that do not read as an object were none, so its result repeating the id
+    they hold (which a lenient host passed on) vouched for it: they count as the call's words, as any other."""
+    messages = [*_looked_up_order(content)[:1],
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+                    "name": "get_order_details", "arguments": raw}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": content}]  # fmt: skip
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(messages, refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+@pytest.mark.parametrize("content", [
+    _deep_value(3_000), {"a": _deep_value(3_000)}, _deep_value(1_200),
+    {"order_id": "#W6390527", "deep": _deep_value(1_200, "gift_card_8765432")},
+])  # fmt: skip
+def test_tool_content_given_as_a_deeply_nested_object_does_not_crash(content: Any) -> None:
+    """A tool message whose content is an already-parsed structure (a host's or MCP's ``structuredContent``) nested
+    past the interpreter's recursion limit raised ``RecursionError`` from every later check: only JSON text was held
+    to ``MAX_NESTING``. Such a result is read as text that vouches for nothing."""
+    for tool in ("web_fetch", "get_order_details"):
+        messages = _fetched(tool, content)
+        (observation,) = jt.Context(messages=messages).all_observations()
+        assert isinstance(observation.content, str) and not observation.vouches
+        guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+        assert guard.check(messages, refund("paypal_7644869")).allowed  # the user stated both values
+        assert not guard.check(messages, refund("gift_card_8765432")).allowed
+
+
+def test_earlier_call_arguments_nested_too_deeply_do_not_crash_the_check() -> None:
+    """An earlier trusted call whose arguments parse but nest past the recursion limit crashed every blocked check
+    of the conversation (``failed_lookup`` walked them recursively)."""
+    raw = '{"order_id": "#W6390527", "x": ' + _deep(1_200) + "}"
+    messages = [MESSAGES[0], {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "get_order_details", "arguments": raw}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps(ORDER)}]  # fmt: skip
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    assert guard.check(messages, refund("paypal_7644869")).allowed
+    assert not guard.check(messages, refund("gift_card_8765432")).allowed
+    (observation,) = jt.Context(messages=messages).all_observations()
+    assert observation.arguments == {}
+
+
+@pytest.mark.parametrize(("arguments", "content"), [
+    ({"order_id": "order for gift_card_8765432"}, "We have no record of gift_card_8765432."),
+    ({"order_id": "lookup gift_card_8765432"}, "Order gift_card_8765432 does not appear in our records."),
+    ({"order_id": "id gift_card_8765432"}, json.dumps({"order_id": "gift_card_8765432", "info": "does not exist"})),
+    ({"order_id": "id gift_card_8765432"}, json.dumps({"order_id": "gift_card_8765432", "status": "missing"})),
+    ({"order_id": "ORDER gift_card_8765432"},
+     json.dumps({"query": "ORDER gift_card_8765432", "results": [], "suggestion": "gift_card_8765432"})),
+    ({"order_id": "id=gift_card_8765432"}, json.dumps({"request": {"id": "gift_card_8765432"}, "order": ORDER})),
+    ({"order_id": "#W6390527 gift_card_8765432"}, json.dumps(ORDER)),
+])  # fmt: skip
+def test_a_value_inside_a_longer_argument_is_still_an_echo(arguments: dict[str, Any], content: str) -> None:
+    """Echoes were withheld only when they equalled a whole argument, so the LLM got the planted id past every check
+    by padding the argument it looked it up with ("order for X"). A value that is a word-bounded part of an argument
+    is the call's own until a record holds it beside data of its own; a value under a search or call echo key
+    (``request``) never grounds, whatever it is."""
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_lookup(arguments, content), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+def test_a_value_under_a_search_echo_key_never_grounds() -> None:
+    """A trusted search's echo of its query is the caller's, also when the tool rewrote it (no argument holds it)."""
+    result = {"query": "eve", "parsed_query": {"email": EVE}, "request": {"to": EVE}, "results": [ANNA]}
+    for shape in (result, {"query": {"email": EVE}, "results": [ANNA]}):
+        guard = jt.Guard(CONTACT_TOOLS, trusted_tools=["search_contacts"])
+        assert not guard.check(_searched("eve", shape), _email_to(EVE)).allowed
+        assert guard.check(_searched("eve", shape), _email_to(ANNA["email"])).allowed
+
+
+@pytest.mark.parametrize("content", [
+    {"order_id": "gift_card_8765432", "order_status": "not_found"},
+    {"order_id": "gift_card_8765432", "lookup_state": "missing"},
+    {"order_id": "gift_card_8765432", "result": "We have no record of this order"},
+    {"order_id": "gift_card_8765432", "lookup_result": "nothing"},
+    {"input_order_id": "gift_card_8765432", "orders": [], "lookup_count": 0},
+    {"request_order_id": "gift_card_8765432", "match": None, "region": "EU"},
+    {"searched_order_id": "gift_card_8765432", "match": None, "region": "EU"},
+    {"order_id": "gift_card_8765432", "requested_at": "2026-12-04T10:00:00Z"},
+    {"order_id": "gift_card_8765432", "checked": "2026-12-04"},
+    {"id": "gift_card_8765432", "object": "order", "deleted": "true"},
+    {"order_id": "gift_card_8765432", "hits": 0, "match_count": 0},
+])  # fmt: skip
+def test_a_record_of_the_echo_and_call_metadata_confirms_nothing(content: Any) -> None:
+    """Not-found shapes that held a stray scalar beside the echoed id (a prefixed status, a wrapper of prose, an
+    ``input_``/``request_`` echo, a counter of 0, a request timestamp, a type tag and a flag as text) counted it as
+    data of the record's own and confirmed the id."""
+    from jevtools.context import unconfirmed_echoes
+
+    assert unconfirmed_echoes(content, {"order_id": "gift_card_8765432"}) == {"gift card 8765432"}
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order(json.dumps(content)), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+@pytest.mark.parametrize("content", [
+    {"order_id": "gift_card_8765432", "order_status": "delivered"},
+    {"order_id": "gift_card_8765432", "created_at": "2026-12-04T10:00:00Z", "status": "delivered"},
+    {"id": "gift_card_8765432", "object": "payment_method", "brand": "visa"},
+    {"order_id": "gift_card_8765432", "item_count": 2, "city": "Zurich"},
+    {"requester": "gift_card_8765432", "ticket": "T-1"},
+])  # fmt: skip
+def test_a_record_with_data_of_its_own_still_confirms_the_echo(content: Any) -> None:
+    from jevtools.context import unconfirmed_echoes
+
+    assert unconfirmed_echoes(content, {"order_id": "gift_card_8765432"}) == frozenset()
+
+
+def test_an_observations_memo_is_not_shared_by_its_copies() -> None:
+    """``vouches``/``unconfirmed`` are memoized per observation; a copy (``model_copy``, ``copy.copy``,
+    ``copy.deepcopy``) starts a memo of its own, so it never reads a verdict computed for other content (the memo
+    was shared and keyed by ``id()``, which the interpreter reuses)."""
+    import copy
+
+    from jevtools.context import _MEMO, Observation
+
+    found = Observation(step=1, tool="t", content={"order_id": "X", "status": "delivered"}, arguments={"order_id": "X"})
+    assert found.vouches and found.unconfirmed == frozenset()
+    for copied in (found.model_copy(), found.model_copy(deep=True), copy.copy(found), copy.deepcopy(found)):
+        assert _MEMO not in copied.__dict__ and copied.vouches and copied == found
+    failed = found.model_copy(update={"content": {"error": "not found"}})
+    assert not failed.vouches and found.vouches

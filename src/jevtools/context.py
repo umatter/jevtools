@@ -12,13 +12,24 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from jevtools.canonical import canonical_str, jsonable, sha256_of
 from jevtools.preview import PREVIEW_CHARS, text_preview
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 Role = Literal["user", "assistant", "system", "tool"]
 Mode = Literal["turn", "loop", "widen", "resume", "fill", "verify"]
@@ -81,12 +92,14 @@ class Turn(BaseModel):
         if role == "developer":
             role = "system"
         content = message.get("content")
+        if not isinstance(content, str) and _nested_deeper(content, MAX_NESTING):
+            content = TOO_DEEP  # parsed already and too deep for any recursive walk (documents, jsonable, leaves)
         return cls(
             role=role,
             text=_text_of(content),
             name=message.get("name"),
             tool_call_id=message.get("tool_call_id"),
-            tool_calls=tuple(message.get("tool_calls") or ()),
+            tool_calls=tuple(_readable_call(call) for call in message.get("tool_calls") or ()),
             content=content,
             failed=role == "tool" and _flagged_failed(message),
         )
@@ -94,6 +107,18 @@ class Turn(BaseModel):
     def to_state(self) -> dict[str, str]:
         """The ``history`` entry: ``{"role", "text"}``."""
         return {"role": self.role, "text": self.text}
+
+
+def _readable_call(call: Any) -> Any:
+    """A tool call whose arguments were handed over parsed and nest deeper than :data:`MAX_NESTING`, with its
+    arguments as the words they hold (``Observation._call_echoes`` reads them); any other call unchanged."""
+    function = call.get("function") if isinstance(call, Mapping) else None
+    if not isinstance(function, Mapping):
+        return call
+    arguments = function.get("arguments")
+    if arguments is None or isinstance(arguments, str) or not _nested_deeper(arguments, MAX_NESTING):
+        return call
+    return {**call, "function": {**function, "arguments": " ".join(sorted(_echo_texts(arguments)))}}
 
 
 def _text_of(content: Any) -> str:
@@ -104,7 +129,7 @@ def _text_of(content: Any) -> str:
     if isinstance(content, list):
         parts = [p.get("text", "") for p in content if isinstance(p, Mapping) and p.get("type", "text") == "text"]
         return "\n".join(part for part in parts if part)
-    return canonical_str(content)
+    return TOO_DEEP if _nested_deeper(content, MAX_NESTING) else canonical_str(content)
 
 
 def parse_messages(messages: str | Turn | Iterable[Message | Turn]) -> list[Turn]:
@@ -139,16 +164,37 @@ class Observation(BaseModel):
     """Short progress summary (``"1,412 words"``); defaults to a word count for text."""
     call_id: str | None = None
 
+    _call_echoes: frozenset[str] = PrivateAttr(default=frozenset())
+    """The words of the call's arguments when they did not read as a JSON object (``Context.all_observations``: JSON
+    that does not parse, an array, or nesting deeper than :data:`MAX_NESTING`). ``arguments`` is then empty, but a
+    host may still have run the call with them, so its result repeating them confirms nothing either."""
+
     def _memoized(self, name: str, compute: Callable[[], Any]) -> Any:
         """``compute()`` once per result: callers read :attr:`vouches` once per leaf of a large result. The memo sits
-        in ``__dict__`` beside the fields, as a ``cached_property`` would, so equality, dumps and documents ignore it;
-        its key holds the identity of the content and the arguments, so a ``model_copy`` that replaces them (and
-        shares the memo) computes afresh."""
-        memo: dict[Any, Any] = self.__dict__.setdefault(_MEMO, {})
-        key = (name, self.status, id(self.content), id(self.arguments))
-        if key not in memo:
-            memo[key] = compute()
-        return memo[key]
+        in ``__dict__`` beside the fields, as a ``cached_property`` would, so equality, dumps and documents ignore it.
+        A copy starts a memo of its own (:meth:`__copy__`, :meth:`__deepcopy__`, so ``model_copy`` too). The fields
+        are frozen but ``content`` and ``arguments`` may be mutable containers: they must not be changed in place
+        once an observation exists (``Context.all_observations`` builds its observations afresh on every call)."""
+        memo: dict[str, Any] = self.__dict__.setdefault(_MEMO, {})
+        if name not in memo:
+            memo[name] = compute()
+        return memo[name]
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied.__dict__.pop(_MEMO, None)
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied.__dict__.pop(_MEMO, None)
+        return copied
+
+    @property
+    def echoes(self) -> frozenset[str]:
+        """The strings and numbers the call was made with, normalized like ``router._norm`` (:func:`_echo_texts`)."""
+        found: frozenset[str] = self._memoized("echoes", lambda: _echo_texts(self.arguments) | self._call_echoes)
+        return found
 
     @property
     def vouches(self) -> bool:
@@ -156,18 +202,33 @@ class Observation(BaseModel):
         not one that reports a failure or found nothing (:func:`looks_failed`, given the call's arguments: a value
         only echoed back is no finding). A failed lookup vouches neither for its fields nor for the arguments the LLM
         wrote for it; its text stays ``tool_output``."""
-        return bool(
-            self._memoized("vouches", lambda: self.status == "ok" and not looks_failed(self.content, self.arguments))
-        )
+        return bool(self._memoized("vouches", lambda: self.status == "ok" and not _failed(self.content, self.echoes)))
+
+    @property
+    def confirmed(self) -> frozenset[str]:
+        """The call's values (or word-bounded parts of them) that the result holds the way it holds data
+        (:func:`_confirmed`): as a field of a record that holds data of its own, a record's key, or among other items
+        of a list."""
+        found: frozenset[str] = self._memoized("confirmed", lambda: frozenset(_confirmed(self.content, self.echoes)))
+        return found
 
     @property
     def unconfirmed(self) -> frozenset[str]:
         """The values the call was made with (normalized like ``router._norm``) that its result does not confirm
         (:func:`unconfirmed_echoes`): the result names them only in prose, under a search or call envelope key
         (``query``, ``q``, ``params``, ``requestId``, …) or in a record holding nothing else of its own. The LLM wrote
-        them, so where the result repeats them it vouches for nothing (``Router.check``)."""
-        found: frozenset[str] = self._memoized("unconfirmed", lambda: unconfirmed_echoes(self.content, self.arguments))
+        them, so where the result repeats them it vouches for nothing (``Router.check``; :meth:`repeats` also reads a
+        part of one)."""
+        found: frozenset[str] = self._memoized("unconfirmed", lambda: self.echoes - self.confirmed)
         return found
+
+    def repeats(self, value: Any) -> bool:
+        """Whether the result only repeats ``value`` from the call: its normalized text is one of the call's values,
+        or a word-bounded part of one (``X`` in ``"order for X"``, ``"to:X"``), and the result does not confirm it
+        (:attr:`confirmed`). The LLM chooses a lookup's arguments, and the shape of each, so such a value is its own
+        and vouches for nothing (``Router.check``)."""
+        text = _echo_norm(value)
+        return bool(text) and text not in self.confirmed and _echoed(text, self.echoes)
 
     def preview_text(self) -> str:
         """The preview shown to Jev."""
@@ -384,7 +445,7 @@ class Context(BaseModel):
         """Declared observations followed by observations parsed from ``role: tool`` messages (drop-in loops),
         whose previews are the chunks BM25 ranks highest against the request (§6.2, as for ingested results)."""
         observations = list(self.observations)
-        calls: dict[str, tuple[str, dict[str, Any]]] = {}
+        calls: dict[str, tuple[str, dict[str, Any], frozenset[str]]] = {}
         step = max((o.step for o in observations), default=0)
         request = self.request
         for turn in self.messages:
@@ -392,23 +453,25 @@ class Context(BaseModel):
             if turn.role != "tool":
                 continue
             step += 1
-            name, arguments = calls.get(turn.tool_call_id or "", (turn.name or "tool", {}))
+            name, arguments, unread = calls.get(turn.tool_call_id or "", (turn.name or "tool", {}, frozenset()))
             content = turn.content if turn.content is not None else turn.text
+            if not isinstance(content, str) and _nested_deeper(content, MAX_NESTING):
+                content = TOO_DEEP  # no recursive walk reads it (jsonable, the leaves of a result)
             text = content if isinstance(content, str) else canonical_str(jsonable(content))
             content = _structured(content)  # a JSON result keeps its fields: trust is judged per field (trusted_leaf)
             # an error the message or an MCP result flags is an error observation, as the loop's own (mcp_is_error)
             flagged = turn.failed or (isinstance(content, Mapping) and _error_flag(content))
-            observations.append(
-                Observation(
-                    step=step,
-                    tool=turn.name or name,
-                    status="error" if flagged else "ok",
-                    content=content,
-                    preview=text_preview(text, request, PREVIEW_CHARS),
-                    arguments=arguments,
-                    call_id=turn.tool_call_id,
-                )
+            observation = Observation(
+                step=step,
+                tool=turn.name or name,
+                status="error" if flagged else "ok",
+                content=content,
+                preview=text_preview(text, request, PREVIEW_CHARS),
+                arguments=arguments,
+                call_id=turn.tool_call_id,
             )
+            observation._call_echoes = unread
+            observations.append(observation)
         return observations
 
     # -- user profile -------------------------------------------------------------------------------------------
@@ -485,8 +548,13 @@ class Context(BaseModel):
                           "sources": sorted(self.sources)})  # fmt: skip
 
 
-def _tool_calls_by_id(turns: Sequence[Turn]) -> dict[str, tuple[str, dict[str, Any]]]:
-    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+def _tool_calls_by_id(turns: Sequence[Turn]) -> dict[str, tuple[str, dict[str, Any], frozenset[str]]]:
+    """``{id: (name, arguments, unread words)}`` of the tool calls in ``turns``. Arguments that do not read as a JSON
+    object (JSON that does not parse, ``"[1]"``, ``"null"``, nesting deeper than :data:`MAX_NESTING`) are none, as
+    an ``Observation``'s arguments are a dict that the recursive walks over a result read; their words (normalized
+    like ``router._norm``) are kept apart, since a host may still have run the call with them
+    (``Observation._call_echoes``)."""
+    calls: dict[str, tuple[str, dict[str, Any], frozenset[str]]] = {}
     for turn in turns:
         for call in turn.tool_calls:
             function = call.get("function") or {}
@@ -495,9 +563,15 @@ def _tool_calls_by_id(turns: Sequence[Turn]) -> dict[str, tuple[str, dict[str, A
                 parsed = json.loads(raw) if isinstance(raw, str) else raw
             except (ValueError, RecursionError):
                 parsed = None
-            # arguments that are no JSON object ("[1]", "null", "5") are none: an Observation's arguments are a dict
-            arguments = dict(parsed) if isinstance(parsed, Mapping) else {}
-            calls[str(call.get("id", ""))] = (str(function.get("name", "tool")), arguments)
+            arguments: dict[str, Any] = {}
+            unread: frozenset[str] = frozenset()
+            if isinstance(parsed, Mapping) and not _nested_deeper(parsed, MAX_NESTING):
+                arguments = dict(parsed)
+            elif isinstance(raw, str):
+                unread = frozenset({_echo_norm(raw)} - {""})
+            else:
+                unread = _echo_texts(parsed)  # iterative: safe at any depth
+            calls[str(call.get("id", ""))] = (str(function.get("name", "tool")), arguments, unread)
     return calls
 
 
@@ -506,6 +580,9 @@ MAX_NESTING = 200
 ``RecursionError`` past its own limit (about 1,000 levels on Python 3.11, 8,000 on 3.12), and the recursive walks
 over a result (``jsonable``, the leaves of a result) fail past the interpreter's limit (1,000 frames), so one such
 tool result would crash every later check of the conversation."""
+TOO_DEEP = "Error: the tool result nests objects and arrays too deeply to be read."
+"""What a tool message's content reads as when the host passed it already parsed and nested deeper than
+:data:`MAX_NESTING` (JSON text that deep stays text): a failure, so it vouches for nothing."""
 
 
 def _nested_deeper(value: Any, limit: int) -> bool:
@@ -691,7 +768,7 @@ def _echo_norm(value: Any) -> str:
 
 
 def _echo_texts(arguments: Any) -> frozenset[str]:
-    """The strings and numbers a lookup was called with (normalized like ``router._norm``)."""
+    """The strings and numbers a lookup was called with (normalized like ``router._norm``; iterative)."""
     found: set[str] = set()
     stack = [arguments]
     while stack:
@@ -703,6 +780,18 @@ def _echo_texts(arguments: Any) -> frozenset[str]:
         elif value is not None and not isinstance(value, bool) and (text := _echo_norm(value)):
             found.add(text)
     return frozenset(found)
+
+
+def _echoed(text: str, echoes: frozenset[str]) -> bool:
+    """Whether a normalized text is one of the call's values (``echoes``) or a word-bounded part of one: the LLM
+    shapes a lookup's arguments as it likes ("order for X", "to:X", "id=X"), and a result that repeats X repeats the
+    call."""
+    if not text:
+        return False
+    if text in echoes:
+        return True
+    padded = f" {text} "
+    return any(padded in f" {echo} " for echo in echoes if len(echo) > len(text))
 
 
 def _flags_failure(keys: Mapping[str, Any]) -> bool:
@@ -922,27 +1011,85 @@ _PROSE_KEYS = frozenset({"note", "notes", "comment", "comments", "description", 
 """Fields of prose (``extract.base.FREE_TEXT_FIELDS`` and a few a failure is reported under): no record data."""
 
 
-def _own_data(keys: Mapping[str, Any], echoes: frozenset[str]) -> bool:
+_ECHO_WORDS = frozenset({"input", "inputs", "request", "requested", "searched", "queried"})
+"""First words of keys under which a result repeats the call (``input_order_id``, ``requestOrderId``,
+``requested_at``, ``searched_order_id``); not ``requester``/``requestor``, which name a record's person."""
+_SEARCH_ECHO_KEYS = frozenset({"query", "q", "params", "parameters", "filters", "sort", "searchedfor", "searchterm",
+                               "searchterms", "searchquery", "querystring", "term", "terms", "keyword", "keywords",
+                               "input", "inputs", "request", "args", "arguments", "criteria",
+                               "parsedquery"})  # fmt: skip
+"""Keys under which a result repeats the call it answers (the query, the parameters, the request): nothing under them
+is a finding of the result, whatever it is, and ``Router.check`` grounds nothing on it."""
+_TAG_KEYS = frozenset({"object", "type", "kind", "objecttype", "resourcetype"})
+"""Keys of a type tag (Stripe's ``"object": "order"``): no data of a record's own."""
+_COUNTER_SUFFIXES = ("count", "total", "hits", "matches")
+_WRAPPER_SUFFIXES = ("result", "response", "output", "answer")
+_FLAG_TEXT = frozenset({"true", "false", "yes", "no", "y", "n", "1", "0", "none", "null", "nil"})
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:z|[+-]\d{2}:?\d{2})?")
+"""A date or a timestamp (``2026-12-04``, ``2026-12-04T10:00:00Z``): when a call was made or checked, as often as
+when a record was."""
+
+
+def _call_echo_key(name: Any) -> bool:
+    """Whether a field holds the call it answers or says how it went (:data:`_CALL_ECHO_KEYS`,
+    :func:`search_echo_key`)."""
+    return _key(name) in _CALL_ECHO_KEYS or search_echo_key(name)
+
+
+def _echo_prefixed(name: Any) -> bool:
+    """A field name whose first word is one of :data:`_ECHO_WORDS` (``request_order_id``, ``inputOrderId``,
+    ``looked_up_id``); a name of one word when it starts with a past tense (``requestedat``, ``searchedid``). A name
+    run together from several words (``requestorderid``) is not read: ``requests`` or ``requestor`` may be data."""
+    words = re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name)).lower())
+    if len(words) > 1:
+        return words[0] in _ECHO_WORDS or words[:2] == ["looked", "up"]
+    return bool(words) and words[0].startswith(("requested", "searched", "queried", "lookedup"))
+
+
+def search_echo_key(name: Any) -> bool:
+    """Whether a result's field (any case or separators) repeats the call it answers: ``query``, ``q``, ``params``,
+    ``searched_for``, ``terms``, ``request``, ``input_order_id``, … Nothing under it grounds a value."""
+    return _key(name) in _SEARCH_ECHO_KEYS or _echo_prefixed(name)
+
+
+def _own_data(record: Mapping[Any, Any], echoes: frozenset[str]) -> bool:
     """Whether a record holds a value of its own beside the values the call was made with: a scalar that is no echo
-    and that sits under no envelope, search, message or prose key, is no call status (``ok``, ``error``, ``404``) and
-    is no text that reads like a failure (``{"order_id": X, "info": "does not exist"}`` holds nothing of its own)."""
-    for key, value in keys.items():
-        if key in _CALL_ECHO_KEYS or key in _MESSAGE_KEYS or key in _PROSE_KEYS or not _scalar(value):
+    (nor part of one) and that sits under no envelope, search, message, prose or type-tag key, is no call status
+    (``ok``, ``error``, ``404``; also under ``order_status`` or ``lookup_state``), no counter (``lookup_count``) or
+    number 0, no flag as text (``"true"``), no date or timestamp, no text under a wrapper key (``result``,
+    ``lookup_result``) and no text that reads like a failure (``{"order_id": X, "info": "does not exist"}`` holds
+    nothing of its own)."""
+    for name, value in record.items():
+        key = _key(name)
+        if _call_echo_key(name) or key in _MESSAGE_KEYS or key in _PROSE_KEYS or not _scalar(value):
             continue
-        if key in _OK_FLAGS or key in _ERROR_FLAGS:  # how the call went, in any value ("found": "nope")
+        if key in _OK_FLAGS or key in _ERROR_FLAGS or key in _TAG_KEYS:  # how the call went ("found": "nope")
             continue
-        if key in _STATUS_KEYS and (_flag_word(value) in _CALL_STATUS or not isinstance(value, str)):
+        if (key in _STATUS_KEYS or key.endswith(("status", "state"))) and (
+            _flag_word(value) in _CALL_STATUS or not isinstance(value, str)
+        ):
             continue
-        if _echo_norm(value) in echoes or (isinstance(value, str) and _text_failed(value, echoes, _DEPTH)):
+        if key.endswith(_COUNTER_SUFFIXES) or (isinstance(value, (int, float)) and value == 0):
+            continue
+        if isinstance(value, str) and (
+            key in _WRAPPER_KEYS
+            or key.endswith(_WRAPPER_SUFFIXES)
+            or _flag_word(value) in _FLAG_TEXT
+            or _TIMESTAMP.fullmatch(value.strip().lower())
+            or _text_failed(value, echoes, _DEPTH)
+        ):
+            continue
+        if _echoed(_echo_norm(value), echoes):
             continue
         return True
     return False
 
 
 def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]:
-    """The echoes (normalized values the call was made with) that a result holds as a record's field, beside data of
-    the record's own (:func:`_own_data`), as a key of a record (a profile keyed by ids) or as an item of a list that
-    holds other values too. Prose never confirms, nor does anything under a call-echo key (:data:`_CALL_ECHO_KEYS`)."""
+    """The echoes (normalized values the call was made with, or word-bounded parts of them: :func:`_echoed`) that a
+    result holds as a record's field, beside data of the record's own (:func:`_own_data`), as a key of a record (a
+    profile keyed by ids) or as an item of a list that holds other values too. Prose never confirms, nor does anything
+    under a call-echo key (:func:`_call_echo_key`)."""
     if depth > _ECHO_DEPTH:
         return set()
     content = _structured(content)
@@ -953,31 +1100,28 @@ def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]
             found |= _confirmed(part, echoes, depth + 1) if part is not _DATA else set()
         return found
     if isinstance(content, Mapping):
-        keys: dict[str, Any] = {}
-        for k, v in content.items():
-            keys.setdefault(_key(k), v)
-        own = _own_data(keys, echoes)
+        own = _own_data(content, echoes)
         for k, v in content.items():
             key = _key(k)
-            if key in _CALL_ECHO_KEYS:
+            if _call_echo_key(k):
                 continue
             if isinstance(v, (Mapping, list)):
                 found |= _confirmed(v, echoes, depth + 1)
                 inner = v if isinstance(v, Mapping) else {}
-                if (name := _echo_norm(k)) in echoes and _own_data({_key(i): x for i, x in inner.items()}, echoes):
+                if _echoed(name := _echo_norm(k), echoes) and _own_data(inner, echoes):
                     found.add(name)  # a record keyed by the id (a profile's payment methods)
             elif isinstance(v, str) and _structured(v) is not v:
                 found |= _confirmed(v, echoes, depth + 1)  # JSON text in a field (an API Gateway body)
             elif (own and key not in _MESSAGE_KEYS and key not in _PROSE_KEYS and key not in _OK_FLAGS
-                  and _scalar(v) and (name := _echo_norm(v)) in echoes):  # fmt: skip
+                  and _scalar(v) and _echoed(name := _echo_norm(v), echoes)):  # fmt: skip
                 found.add(name)
     elif isinstance(content, (list, tuple)):
         scalars = [_echo_norm(item) for item in content if _scalar(item)]
-        others = any(text not in echoes for text in scalars)
+        others = any(not _echoed(text, echoes) for text in scalars)
         for item in content:
             if isinstance(item, (Mapping, list, tuple)) or (isinstance(item, str) and _structured(item) is not item):
                 found |= _confirmed(item, echoes, depth + 1)
-            elif others and _scalar(item) and (name := _echo_norm(item)) in echoes:
+            elif others and _scalar(item) and _echoed(name := _echo_norm(item), echoes):
                 found.add(name)
     return found
 
