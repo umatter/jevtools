@@ -18,6 +18,7 @@ from jevtools.canonical import canonical_json, canonical_str, jsonable, sha256_o
 from jevtools.context import Mode
 from jevtools.policy import Tier
 from jevtools.qid import is_valid_qid, make_qid, opaque_ids
+from jevtools.redact import SECRET_MARKER
 from jevtools.wire import (
     ChoiceQuestion,
     DecisionRequest,
@@ -93,14 +94,21 @@ class SentinelSpec(BaseModel):
     """Channel of the default value (``author`` for schema defaults, ``registry`` for context defaults)."""
     display: str | None = None
     """Display form of the default."""
+    secret: bool = False
+    """The default is a secret profile field's (:mod:`jevtools.redact`): the document, and so the Ballot's hash and
+    every stored Ballot, holds the marker in place of ``value``. Decoding the object binds the value; decoding a
+    stored document binds the marker, as the trace's bindings hold it."""
 
     def to_doc(self) -> dict[str, Any]:
-        """Ballot-document form: ``decodes_to`` and ``text`` always, the rest only when set."""
+        """Ballot-document form: ``decodes_to`` and ``text`` always, the rest only when set (``secret``: the value is
+        the marker)."""
         doc: dict[str, Any] = {"decodes_to": self.decodes_to, "text": self.text}
         for key in ("value", "late", "channel", "display"):
             value = getattr(self, key)
             if value is not None:
-                doc[key] = jsonable(value)
+                doc[key] = SECRET_MARKER if key == "value" and self.secret else jsonable(value)
+        if self.secret:
+            doc["secret"] = True
         return doc
 
 

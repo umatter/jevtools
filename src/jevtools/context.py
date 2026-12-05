@@ -259,9 +259,10 @@ class Observation(BaseModel):
         """The ``observations`` entry: ``{"step", "tool", "status", "preview"}``."""
         return {"step": self.step, "tool": self.tool, "status": self.status, "preview": self.preview_text()}
 
-    def progress_line(self) -> str:
-        """``Step k: tool(arg="…") → status, summary``."""
-        args = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in self.arguments.items())
+    def progress_line(self, redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None) -> str:
+        """``Step k: tool(arg="…") → status, summary`` (``redact(tool, arguments)``: the arguments shown)."""
+        shown = redact(self.tool, self.arguments) if redact is not None else self.arguments
+        args = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in shown.items())
         summary = self.summary
         if summary is None and isinstance(self.content, str):
             summary = f"{len(self.content.split()):,} words"
@@ -555,8 +556,24 @@ class Context(BaseModel):
 
     @property
     def sha256(self) -> str:
-        """``context_sha256``: digest of :meth:`to_doc`."""
-        return sha256_of(self.to_doc())
+        """``context_sha256``: digest of :meth:`to_doc` with every secret-named profile field's value replaced by the
+        marker (:meth:`digest`; records use ``kinds.base.context_sha256``, which also redacts the fields a secret slot
+        of the catalog reads)."""
+        return self.digest()
+
+    def digest(self, secret_fields: Collection[str] = ()) -> str:
+        """Digest of :meth:`to_doc` with the value of every top-level profile field that is secret-named
+        (``kinds.base.secret_named``) or in ``secret_fields`` replaced by :data:`~jevtools.redact.SECRET_MARKER`: a
+        hash over a low-entropy secret (a PIN) would let anyone holding it try every value. Without such a field the
+        digest is the plain document's."""
+        from jevtools.kinds.base import secret_named
+        from jevtools.redact import SECRET_MARKER
+
+        doc = self.to_doc()
+        user = doc.get("user")
+        if isinstance(user, dict) and any(k in secret_fields or secret_named(k) for k in user):
+            doc["user"] = {k: SECRET_MARKER if k in secret_fields or secret_named(k) else v for k, v in user.items()}
+        return sha256_of(doc)
 
     @property
     def requester_sha256(self) -> str:
@@ -1413,12 +1430,20 @@ def is_loop(ctx: Context, mode: str = "turn") -> bool:
     return mode == "loop" or bool(ctx.all_observations())
 
 
-def build_state(ctx: Context, mode: str = "turn", *, secret_fields: Collection[str] = ()) -> dict[str, Any]:
+def build_state(
+    ctx: Context,
+    mode: str = "turn",
+    *,
+    secret_fields: Collection[str] = (),
+    redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """The data-only Jev state in normative key order (spec §3.5.1).
 
     ``request``, ``history`` (always present), ``now``, ``user`` (omitted when empty; never the ``secret_fields``),
     ``system`` (only with ``include_system``), then ``progress`` and ``observations`` in loop mode. Widen/fill/resume
     rounds of a loop step see the same state because loop sections follow the observations, not the mode alone.
+    ``redact(tool, arguments)``: the arguments a ``progress`` line shows (``jevtools.redact.Redactor.arguments``: an
+    executed call's secrets, which the host's history may carry, never reach Jev).
     """
     state: dict[str, Any] = {
         "request": ctx.request,
@@ -1432,7 +1457,7 @@ def build_state(ctx: Context, mode: str = "turn", *, secret_fields: Collection[s
         state["system"] = ctx.system
     if is_loop(ctx, mode):
         observations = ctx.all_observations()
-        state["progress"] = [o.progress_line() for o in observations]
+        state["progress"] = [o.progress_line(redact) for o in observations]
         state["observations"] = [o.to_state() for o in observations]
     return state
 

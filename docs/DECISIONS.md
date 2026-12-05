@@ -1105,10 +1105,53 @@ also withheld when its name holds a secret word or pair (`kinds.base.secret_name
 passphrase, pwd, token(s), secret(s), credential(s), apikey, pin, otp, cvv, cvc; api/private/access/secret/auth key,
 client secret; snake, kebab and camel case). Top-level names only: a secret nested in a shared object is sent unless
 `shareable` leaves the object out. Slot-kind inference (§3.3.1 row 1) keeps the exact names. FILL's `FillRequest.frozen`
-leaves out secret arguments (kind `secret` or `prov.secret`). The call, `Decision.slots`, the trace and the pending
-handle still hold the real value (host side; `tool_calls` must carry it). Still open (kinds area):
+leaves out secret arguments (kind `secret` or `prov.secret`). Amended (secret redaction): the records no longer hold
+the real value; see the next paragraphs. Still open (kinds area):
 `kinds/text.py::_profile_inputs` reads `ctx.user_state()` without these exclusions, so an author template that
 names `{user.<secret field>}` could still put the secret into an accept-Noul candidate.
+
+Amended (secret redaction): a secret value is in no record. **Which values are secret** is a property of the catalog
+alone (`jevtools.redact`), so the router and `jt.verify` find the same slots: a slot of kind `secret`; a slot whose
+`default_from` is `user` (the whole profile) or `user.<field>…` with a secret field (a name `secret_named` matches, or
+one a `secret` slot of the catalog reads), whatever its kind (a `derived` copy, a span slot that defaults to it); a
+slot whose `default_from` names a secret sibling. A secret slot may be a record leaf or a list item; its path is
+recorded (`ToolCall.secret_paths`, `[]` for a list item). A withheld profile default (`DefaultInfo.secret`) and a
+derived copy (`prov.secret`) are marked at the source too.
+
+- **The marker.** Every record holds `‹secret›` (U+2039 `secret` U+203A, `jevtools.redact.SECRET_MARKER`) at a secret
+  path instead of the value, recursively inside records and lists; `None` stays `None` (an omitted argument is not a
+  secret). The records: the trace's bindings (`value`; `display` is `""`) and `call`, `Decision.slots` (values and
+  alternatives), `str`/`repr` of a `ToolCall` and a `Decision`, the native document and `x_jev` but for the
+  executable call, a `NOT_STATED` sentinel's default in a Ballot (`"value": "‹secret›", "secret": true`, so neither
+  the stored Ballot nor the request carries it), the confirm card's text and bindings (`value_text` leaves the marker
+  out), `Router.check` notes, TOCTOU notes, `FeedbackLog` rows (also with `keep_arguments=True`), loop observations,
+  the `progress` line of a later round's state (host history included), and pinned entities (a secret argument is
+  never pinned). Cassettes store only wire bodies, which never held a secret.
+- **Where the real value stays.** Only in `Decision.call` / `Decision.tool_calls` (so the native document's `call` and
+  `tool_calls` and the OpenAI and Anthropic messages' tool calls, which a client must run), the calls an `Agent` ran
+  (`LoopStep.call`, `LoopResult.executed`: they are `Decision.call`), and the pending handle (`Pending.call` and its
+  options' values, in the router's and `InMemoryPendingStore`'s memory; its `repr` shows the marker and only the
+  keys of `state`). A `PendingStore` that persists handles (Redis, a database) holds the real values and must store
+  them as secrets: encrypted at rest, out of logs and backups that are not, deleted with the card's ttl.
+- **Hashes and ids are over the redacted documents.** The trace's hashes are over the documents it stores. The
+  context hash (`context_sha256`, written into the Ballot, the trace and the `decision_id`) hashes the context with
+  every secret profile field (`secret_user_fields`) replaced by the marker (`kinds.base.context_sha256`,
+  `Context.digest`). A call's `id` and `idempotency_key` are `sha256(trace_id ‖ name ‖ canonical(arguments))` over
+  the **redacted** arguments. Reason: the trace stores both, a hash of the real arguments would let anyone holding
+  the trace confirm a guessed secret offline (a 4-digit PIN in 10,000 tries), and `jt.verify` can recompute the key
+  only from what the trace holds. Consequence: two calls that differ only in a secret share their key, so a tool host
+  that deduplicates on it treats a retry after rotating a credential as a duplicate within its window; a host that
+  needs to tell them apart must key on its own. A catalog without secret slots hashes exactly as before (the golden
+  fixtures do not move; `secret_paths` is left out of a call's dump when empty).
+- **Verify by provenance.** `jt.verify` redacts what it recomputes before comparing (re-decoded values, option
+  values, clicked values): with the context a redacted binding verifies when the real value re-decodes from its
+  source; without the context the profile holds the marker at every secret source (`trace._secret_profile`), so a
+  binding that copies or defaults to one re-decodes to the marker. With a catalog, the new `secrets` check fails a
+  trace whose secret slot holds anything but the marker (a value recorded where the marker belongs) or whose
+  non-secret slot holds the marker (a value hidden behind it).
+- **TOCTOU** (`default_revalidate`, fixed alongside): a `derived` or `secret` slot is never checked against the
+  sources (it was reported "no longer available", which re-planned a confirmed card forever); a record or union slot
+  is checked leaf by leaf; a secret slot's problem text never quotes the value.
 
 #### §6.2 one preview implementation (review #14)
 

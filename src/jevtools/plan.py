@@ -41,10 +41,11 @@ from jevtools.candidates import (
 )
 from jevtools.canonical import canonical_str
 from jevtools.context import Context, Mode, build_state, is_loop
-from jevtools.kinds.base import ResolveContext, get_resolver, resolve_default, secret_user_fields
+from jevtools.kinds.base import ResolveContext, context_sha256, get_resolver, resolve_default, secret_user_fields
 from jevtools.policy import Policy, Tier
 from jevtools.prompts import Binding, render_call
 from jevtools.qid import TOOL_QID
+from jevtools.redact import Redactor
 from jevtools.sources.retrieval import BM25
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.constraints import ConstraintContext
@@ -140,7 +141,8 @@ def compile_round(
     policy = policy or Policy()
     limits = (limits or Limits()).within_budget(policy.budget)
     choice, named = parse_tool_choice(tool_choice, catalog)
-    state, notes = cut_state(build_state(ctx, mode, secret_fields=secret_user_fields(catalog, ctx)), limits,
+    state, notes = cut_state(build_state(ctx, mode, secret_fields=secret_user_fields(catalog, ctx),
+                                         redact=Redactor(catalog).arguments), limits,
                              keep=pinned_mentions(ctx))  # fmt: skip
     rc = ResolveContext(
         ctx=ctx, catalog=catalog, policy=policy, limits=limits, mode=mode, state=state, round=round,
@@ -169,7 +171,8 @@ def compile_round(
         questions.append(reply_question(reply_options))
     questions, tools, cut_notes = _apply_budget(builder, questions, tools, state, limits, policy)
     ballot = Ballot(
-        catalog_sha256=catalog.sha256, context_sha256=ctx.sha256, policy_version=policy.version, mode=mode,
+        catalog_sha256=catalog.sha256, context_sha256=context_sha256(ctx, catalog), policy_version=policy.version,
+        mode=mode,
         state=state, tools=tools, questions=questions, calls=split_calls(questions, state, limits),
     )  # fmt: skip
     preflight(ballot, limits, catalog=catalog)

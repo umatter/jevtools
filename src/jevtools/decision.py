@@ -8,14 +8,16 @@ message and to Anthropic ``tool_use`` blocks.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from jevtools._version import SPEC_VERSION
 from jevtools.canonical import canonical_json, canonical_str, jsonable, round4, sha256_hex, short_id
 from jevtools.policy import Outcome
+from jevtools.redact import redact_value
 
 PENDING_TTL = timedelta(minutes=15)
 """How long a pending confirm/clarify stays resumable (spec §7.2.4)."""
@@ -71,26 +73,62 @@ class _Doc(BaseModel):
 
 
 class ToolCall(_Doc):
-    """A concrete call: name, validated arguments, deterministic id and idempotency key."""
+    """A concrete call: name, validated arguments, deterministic id and idempotency key.
+
+    ``secret_paths`` are the argument paths of the tool's secret slots (:mod:`jevtools.redact`): ``arguments`` holds
+    their real values, for the executor, while the ids derive from :attr:`redacted_arguments` and ``str``/``repr``
+    show those. :meth:`redacted` is the copy records keep."""
 
     name: str
     arguments: dict[str, Any]
     id: str
     idempotency_key: str
+    secret_paths: tuple[tuple[str, ...], ...] = ()
 
     @classmethod
-    def build(cls, name: str, arguments: dict[str, Any], *, trace_id: str) -> ToolCall:
-        """A call whose ids derive from ``(trace_id, name, arguments)``."""
+    def build(cls, name: str, arguments: dict[str, Any], *, trace_id: str,
+              secret_paths: Sequence[Sequence[str]] = ()) -> ToolCall:  # fmt: skip
+        """A call whose ids derive from ``(trace_id, name, arguments)`` with its secrets (``secret_paths``) replaced
+        by the marker: a hash of the real values would let anyone holding the key try every PIN."""
+        paths = tuple(tuple(p) for p in secret_paths)
+        hashed = redact_value(arguments, paths) if paths else arguments
         return cls(
             name=name,
             arguments=arguments,
-            id=call_id(trace_id, name, arguments),
-            idempotency_key=idempotency_key(trace_id, name, arguments),
+            id=call_id(trace_id, name, hashed),
+            idempotency_key=idempotency_key(trace_id, name, hashed),
+            secret_paths=paths,
         )
 
+    @property
+    def redacted_arguments(self) -> dict[str, Any]:
+        """The arguments with every secret replaced by :data:`~jevtools.redact.SECRET_MARKER`."""
+        return dict(redact_value(self.arguments, self.secret_paths)) if self.secret_paths else dict(self.arguments)
+
+    def redacted(self) -> ToolCall:
+        """This call as records keep it: the same name and ids, the secrets replaced by the marker."""
+        if not self.secret_paths:
+            return self
+        return self.model_copy(update={"arguments": self.redacted_arguments})
+
     def __str__(self) -> str:
-        """Python-call form for logs and the quickstart: ``get_weather(city='Zurich', unit='fahrenheit')``."""
-        return f"{self.name}({', '.join(f'{key}={value!r}' for key, value in self.arguments.items())})"
+        """Python-call form for logs and the quickstart: ``get_weather(city='Zurich', unit='fahrenheit')`` (secrets
+        shown as the marker)."""
+        shown = self.redacted_arguments
+        return f"{self.name}({', '.join(f'{key}={value!r}' for key, value in shown.items())})"
+
+    @model_serializer(mode="wrap")
+    def _dump(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """``secret_paths`` is dumped only when the tool has secrets: a dump of any other call is unchanged."""
+        data: dict[str, Any] = handler(self)
+        if not self.secret_paths:
+            data.pop("secret_paths", None)
+        return data
+
+    def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
+        """``repr`` shows the redacted arguments, as ``str`` does."""
+        for key, value in super().__repr_args__():
+            yield key, (self.redacted_arguments if key == "arguments" else value)
 
     def arguments_json(self) -> str:
         """Canonical JSON of the arguments (what OpenAI's ``function.arguments`` carries)."""
@@ -143,6 +181,13 @@ class PendingAction(_Doc):
     tool: str | None = None
 
 
+def _redacted_action(action: PendingAction, paths: Sequence[Sequence[str]]) -> PendingAction:
+    """``action`` with the value it binds redacted at the call's secret ``paths``."""
+    if action.slot is None or action.value is None:
+        return action
+    return action.model_copy(update={"value": redact_value({action.slot: action.value}, paths)[action.slot]})
+
+
 class Pending(_Doc):
     """Resumable handle of a confirm/clarify (§3.8.5, §9.1). ``state`` holds router-private resume data
     (factors and bindings to reuse on a click, the conversation, the entity store)."""
@@ -168,6 +213,18 @@ class Pending(_Doc):
     def expired(self, now: datetime | None = None) -> bool:
         """Whether the handle can no longer be resumed."""
         return (now or datetime.now(timezone.utc)) >= self.expires_at
+
+    def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
+        """The handle holds a secret's real value to resume with (DECISIONS "§3.5.1 / §14 secrets never leave the
+        host"), so ``repr`` (and with it ``repr`` of the decision) shows the options' values redacted at the call's
+        secret paths, and only the keys of the router-private ``state``."""
+        paths = self.call.secret_paths if self.call is not None else ()
+        for key, value in super().__repr_args__():
+            if key == "options" and paths:
+                value = {k: _redacted_action(a, paths) for k, a in self.options.items()}
+            elif key == "state":
+                value = sorted(self.state)
+            yield key, value
 
 
 class Confidence(_Doc):

@@ -26,7 +26,7 @@ from jevtools.canonical import canonical_json, jsonable, round4, sha256_of
 from jevtools.confidence import Composition, compose, prior_of
 from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall, idempotency_key
-from jevtools.kinds.base import ResolveContext, SlotResult
+from jevtools.kinds.base import ResolveContext, SlotResult, context_sha256
 from jevtools.policy import (
     RULE_SLOT_SHAPE,
     TEST_DOUBLE_BAND,
@@ -39,6 +39,7 @@ from jevtools.policy import (
     tier_rule,
 )
 from jevtools.qid import TOOL_QID
+from jevtools.redact import SECRET_MARKER, Redactor, is_secret_slot, marker_paths, under
 from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
@@ -202,6 +203,20 @@ def binding_doc(result: SlotResult, ballot: Ballot | None) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def redacted_binding(binding: Mapping[str, Any], redactor: Redactor, tool: ToolSpec | str, name: str) -> dict[str, Any]:
+    """A binding document with the slot's secrets replaced by the marker (:mod:`jevtools.redact`)."""
+    if binding.get("value") is None or not redactor.holds(tool, name):
+        return dict(binding)
+    return {**binding, "value": redactor.value(tool, name, binding["value"])}
+
+
+def _redacted_call(call: ToolCall, redactor: Redactor) -> ToolCall:
+    """The call as the trace keeps it: its own secret paths, else the catalog's (a call built without them)."""
+    if call.secret_paths:
+        return call.redacted()
+    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.arguments)})
+
+
 def composition_doc(comp: Composition | None) -> dict[str, Any] | None:
     """``{W, PI, L, J, tier, rule, calibrator, C}``."""
     return comp.to_doc() if comp is not None else None
@@ -266,18 +281,22 @@ def build_trace(
         tool = {"chosen": decoded.chosen, "p": decoded.tool_dist.get(decoded.chosen, 0.0),
                 "alternatives": alternatives, "call_map": decoded.call_map.call_map}  # fmt: skip
     executed = call is not None and result.outcome is Outcome.EXECUTE
+    redactor = Redactor(catalog)
+    bindings = {}
+    if td is not None:
+        bindings = {n: redacted_binding(binding_doc(r, ballot), redactor, td.tool, n) for n, r in td.slots.items()}
     return Trace(
         trace_id=ids.trace_id, decision_id=ids.decision_id,
         policy={"version": policy.version, "sha256": policy.sha256}, catalog_sha256=catalog.sha256,
-        context={"sha256": context.sha256, "sources": context.source_hashes(),
+        context={"sha256": context_sha256(context, catalog), "sources": context.source_hashes(),
                  "now": context.current_time().isoformat(), "tz": context.timezone_name},
         ballot_sha256=rounds[0].ballot_sha256 if rounds else None, rounds=[*(card_rounds or ()), *rounds], tool=tool,
-        bindings={n: binding_doc(r, ballot) for n, r in td.slots.items()} if td is not None else {},
+        bindings=bindings,
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
         composition=composition_doc(comp), flags=list(flags),
         outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds),
                             gate_rounds=gate_rounds),
-        call=call.to_doc(with_ids=False) if call is not None else None,
+        call=_redacted_call(call, redactor).to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
         resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
         policy_input=inp.model_dump(mode="json") if inp is not None else None,
@@ -337,7 +356,9 @@ def verify(
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
     allowed, (5) the composition recomputes, (6) the decision's own claims agree with each other (the policy input
     with the tool, bindings and composition; the call with the tool and bindings; an execute has a call and its
-    idempotency key), (7) the policy (same version) yields the same rule and outcome.
+    idempotency key), (7) the policy (same version) yields the same rule and outcome, (8) with a ``catalog``, every
+    secret slot holds the marker and no other slot does (``secrets``; DECISIONS "§3.5.1 / §14 secrets never leave the
+    host"): a redacted secret binding is re-checked by provenance, with or without the ``context``.
 
     Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. Without
     one, the text of a late-bound value (filled from rows or an observation) is not compared, and ``redecode`` is
@@ -394,11 +415,13 @@ def _checks(
     else:
         checks += _check_redecode(trace, ballots, catalog, context, policy)[0]
     rounds = _card_rounds(trace)
-    checks.append(_check_values(trace, ballots[:rounds] if rounds is not None else ballots))
+    checks.append(_check_values(trace, ballots[:rounds] if rounds is not None else ballots, catalog))
     checks.append(_check_channels(trace, catalog))
     checks.append(_check_composition(trace, policy))
     checks.append(_check_decision(trace, catalog))
     checks.append(_check_policy(trace, policy, catalog))
+    if catalog is not None:
+        checks.append(_check_secrets(trace, catalog))
     return checks
 
 
@@ -679,7 +702,7 @@ def _check_click(
     if shown is None:
         return Check(name="redecode", ok=None, detail=f"a click on {trace.resumed_from} has no rounds of its own: "
                                                       f"unverifiable without its card's trace (card=)")  # fmt: skip
-    context = _card_context(shown, context)
+    context = _card_context(shown, context, catalog)
     if (trace.tool or {}).get("chosen") == NO_TOOL:
         problems, unchecked = _cancel_problems(trace, shown), ""
     elif _tool_clicked(trace, shown, policy):
@@ -907,7 +930,7 @@ def _replayed_click(
         if result is None or (result.is_bottom and stored.get("value") is not None):
             skipped.append(name)
             continue
-        value = None if result.is_bottom else jsonable(result.value)
+        value = None if result.is_bottom else Redactor(rc.catalog).value(td.tool, name, jsonable(result.value))
         p = result.factor if result.factor is not None else result.p
         channel = result.channel.value if result.channel is not None else None
         if value_key(value) != value_key(stored.get("value")) or channel != stored.get("channel") \
@@ -962,9 +985,11 @@ def _click_offered(
                     late += [(entry.label, value)] if entry is not None and entry.late is not None else []
             first = next((entry for entry in _stored_ballots(shown) if entry is not None), None)
             if first is not None:
-                rc = ResolveContext(ctx=_minimal_context(shown, first[0]), catalog=catalog, policy=policy)
+                rc = ResolveContext(ctx=_minimal_context(shown, first[0], catalog), catalog=catalog, policy=policy)
                 offered += _offered(tool, name, (), rc, None)[0]
     key, label = value_key(binding.get("value")), binding.get("label")
+    redactor = Redactor(catalog)
+    offered = [(redactor.value(tool, name, jsonable(v)), lb) for v, lb in offered]
     if not any(value_key(v) == key and (not lb or lb == label) for v, lb in offered):
         if context is None and _names_late(binding, late):  # the card's late offers that its menu showed
             return "", f"{name}: the click picked a late-bound offer, which is filled only with the card's context"
@@ -990,10 +1015,12 @@ def _card_problems(trace: Trace, shown: Trace) -> list[str]:
     return problems
 
 
-def _card_context(shown: Trace, context: Context | None) -> Context | None:
+def _card_context(shown: Trace, context: Context | None, catalog: Catalog | None) -> Context | None:
     """The context a click was verified with is the card's when its hash is the one the card recorded (a click
     resumes in the card's context): the card is then verified, and re-decoded, with it."""
-    return context if context is not None and context.sha256 == shown.context.get("sha256") else None
+    if context is None or context_sha256(context, catalog) != shown.context.get("sha256"):
+        return None
+    return context
 
 
 NO_CATALOG = "needs a catalog to re-decode the card's rounds"
@@ -1089,7 +1116,7 @@ def _check_open_click(
         offered.add(None)
     if trace.outcome.get("bottleneck") not in offered:
         problems.append(f"opened {trace.outcome.get('bottleneck')}, a slot the card offered no open option for")
-    card_problems, unchecked = _card_verifies(shown, catalog, policy, _card_context(shown, context), earlier)
+    card_problems, unchecked = _card_verifies(shown, catalog, policy, _card_context(shown, context, catalog), earlier)
     problems += card_problems
     if not problems and (catalog is None or unchecked):
         return Check(name="redecode", ok=None, detail=unchecked or NO_CATALOG)
@@ -1125,7 +1152,7 @@ def _redecode_tail(
     checks: list[Check] = []
     policy = policy or Policy()
     pools = {}
-    ctx = context or _minimal_context(trace, stored[0][0])  # type: ignore[index]
+    ctx = context or _minimal_context(trace, stored[0][0], catalog)  # type: ignore[index]
     first_mode = trace.rounds[tail[0]].mode
     if context is not None and not confirmed and tail[0] == 0 and first_mode in ("turn", "loop"):
         # only a decision's first round is a plain compile (later ones: re-plans, escalation gates, resumes)
@@ -1663,14 +1690,41 @@ def _decode_tail(trace: Trace, end: int | None = None) -> list[int]:
     return tail
 
 
-def _minimal_context(trace: Trace, ballot: Ballot) -> Context:
+def _minimal_context(trace: Trace, ballot: Ballot, catalog: Catalog | None = None) -> Context:
+    """The context re-decoding runs in without the decision's: the stored request, ``now`` and ``tz``, and a profile
+    whose secret fields (every ``user.<path>`` a secret slot of the catalog reads, :mod:`jevtools.redact`) hold the
+    marker the trace holds, so a secret binding re-decodes to what was recorded: verified by provenance (the slot's
+    kind and source, the marker, its channel) rather than by value."""
     state = ballot.state if isinstance(ballot.state, dict) else {}
     now = trace.context.get("now")
     moment = datetime.fromisoformat(now) if now else None
     tz = trace.context.get("tz")
     if moment is not None and not tz:
         moment, tz = moment.astimezone(timezone.utc), "UTC"
-    return Context(messages=str(state.get("request", "")), now=moment, tz=tz)
+    return Context(messages=str(state.get("request", "")), now=moment, tz=tz, user=_secret_profile(trace, catalog))
+
+
+def _secret_profile(trace: Trace, catalog: Catalog | None) -> dict[str, Any]:
+    """A profile holding the marker at every ``user.<path>`` a secret slot of the trace's tool reads."""
+    chosen = (trace.tool or {}).get("chosen") or (trace.call or {}).get("name")
+    if catalog is None or not isinstance(chosen, str) or chosen not in catalog:
+        return {}
+    tool = catalog.get(chosen)
+    fields = Redactor(catalog).fields
+    user: dict[str, Any] = {}
+    for slot in tool.walk():
+        head, _, rest = (slot.default_from or "").partition(".")
+        if head != "user" or not rest or head in tool.slot_names or not is_secret_slot(tool, slot, fields):
+            continue
+        *parents, leaf = rest.split(".")
+        node = user
+        for part in parents:
+            child = node.get(part)
+            if not isinstance(child, dict):
+                child = node[part] = {}
+            node = child
+        node.setdefault(leaf, SECRET_MARKER)
+    return user
 
 
 def _proposed(
@@ -1739,6 +1793,7 @@ def _compare_decoded(
     td = decoded.decision
     if td is None:
         return problems, unchecked
+    redactor = Redactor(rc.catalog if rc is not None else (td.tool,))
     for name, binding in trace.bindings.items():
         if name in unrowed:
             if problem := _unrowed_problem(trace, td.tool, name, binding):
@@ -1778,7 +1833,7 @@ def _compare_decoded(
                 unchecked.append(f"{name}: a late-bound value, filled from rows or observations the re-decode does "
                                  "not have (pass the context): its text is not compared")  # fmt: skip
             continue
-        value = None if result.is_bottom else jsonable(result.value)
+        value = None if result.is_bottom else redactor.value(td.tool, name, jsonable(result.value))
         if value_key(value) != value_key(binding.get("value")):
             problems.append(f"{name}: value differs")
         p = result.factor if result.factor is not None else result.p
@@ -1876,19 +1931,59 @@ def _elected_late(tool: ToolSpec, name: str, binding: Mapping[str, Any], rc: Res
     return None
 
 
-def _check_values(trace: Trace, ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None]) -> Check:
+def _check_values(
+    trace: Trace, ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None], catalog: Catalog | None = None
+) -> Check:
     questions = {q.qid: q for entry in ballots if entry is not None for q in entry[0].questions}
     if not questions:
         return Check(name="values", ok=None, detail="no stored Ballot")
     problems = []
+    redactor = Redactor(catalog)
     for name, binding in trace.bindings.items():
         question = questions.get(binding.get("qid") or "")
         option = next((o for o in question.options if o.label == binding.get("label")), None) if question else None
-        if option is None or option.late is not None or binding.get("value") is None:
+        if question is None or option is None or option.late is not None or binding.get("value") is None:
             continue
-        if value_key(option.value) != value_key(binding["value"]) and not (binding.get("prov") or {}).get("late"):
+        expected = redactor.value(question.tool, name, jsonable(option.value))
+        if value_key(expected) != value_key(binding["value"]) and not (binding.get("prov") or {}).get("late"):
             problems.append(f"{name}: value is not its option's value")
     return Check(name="values", ok=not problems, detail="; ".join(problems))
+
+
+def _check_secrets(trace: Trace, catalog: Catalog) -> Check:
+    """Secrets are recorded as the marker, and only secrets (:mod:`jevtools.redact`; DECISIONS "§3.5.1 / §14 secrets
+    never leave the host"): in each binding and in the call's arguments, every secret path of the tool (which the
+    catalog alone says) that holds a value holds :data:`~jevtools.redact.SECRET_MARKER`, and the marker appears at no
+    other path. A trace that records a secret's value, or claims a slot that is not secret is one, fails."""
+    call = trace.call or {}
+    name = call.get("name") or (trace.tool or {}).get("chosen")
+    if not isinstance(name, str) or name not in catalog:
+        return Check(name="secrets", ok=None, detail="no tool of the catalog to read the secret slots of")
+    paths = Redactor(catalog).paths(catalog.get(name))
+    problems: list[str] = []
+    values = [(slot, b.get("value")) for slot, b in trace.bindings.items()]
+    values += [(f"call: {slot}", v) for slot, v in (call.get("arguments") or {}).items()]
+    for where, value in values:
+        slot = where.removeprefix("call: ")
+        if value is None:
+            continue
+        if any(_holds_value(value, p[1:]) for p in paths if p[:1] == (slot,)):
+            problems.append(f"{where}: a secret recorded as its value")
+        if any(not under((slot, *p), paths) for p in marker_paths(value)):
+            problems.append(f"{where}: the secret marker in a slot that is not secret")
+    return Check(name="secrets", ok=not problems, detail="; ".join(problems))
+
+
+def _holds_value(value: Any, path: Sequence[str]) -> bool:
+    """Whether ``value`` holds something other than the marker (or ``None``) at ``path`` (``[]``: any item)."""
+    if value is None:
+        return False
+    if not path:
+        return bool(value != SECRET_MARKER)
+    head, rest = path[0], path[1:]
+    if head == "[]":
+        return isinstance(value, list) and any(_holds_value(item, rest) for item in value)
+    return isinstance(value, Mapping) and head in value and _holds_value(value[head], rest)
 
 
 def _check_channels(trace: Trace, catalog: Catalog | None) -> Check:

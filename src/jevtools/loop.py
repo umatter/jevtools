@@ -522,6 +522,8 @@ class EntityStore:
             slot = next((s for s in tool.slots if s.name == name), None) if tool is not None else None
             if slot is not None and (slot.stakes != "identity" or slot.kind in ("text", "secret", "derived")):
                 continue
+            if any(path[:1] == (name,) for path in call.secret_paths):
+                continue  # a secret, or a value holding one (jevtools.redact): never an entity, never sent to Jev
             binding = bindings.get(name, {})
             channel = self._bound_origin(binding)
             type_ = _slot_type(slot, name)
@@ -1194,7 +1196,7 @@ class Agent:
                 attempts += 1
                 result, error = yield _Invoke(call)
                 observation = ingest_observation(
-                    result, tool if tool is not None else call.name, step, arguments=call.arguments,
+                    result, tool if tool is not None else call.name, step, arguments=call.redacted_arguments,
                     call_id=call.id, request=request, error=error, preview_chars=self.preview_chars,
                 )  # fmt: skip
                 if observation.status == "ok" or attempts > retries:

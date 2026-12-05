@@ -7,7 +7,30 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Breaking
+
+- Secret values are redacted in every record (DECISIONS "§3.5.1 / §14 secrets never leave the host"). For a tool with
+  a secret slot (kind `secret`, or a slot that copies or defaults to a secret profile field): `Decision.slots` values
+  and alternatives, the trace's bindings and `call`, and a stored `NOT_STATED` default hold `‹secret›`
+  (`jevtools.redact.SECRET_MARKER`) instead of the value, and the call's `id` and `idempotency_key` are computed
+  from the redacted arguments, so they change, and two calls that differ only in a secret now share them.
+  `ToolCall` gains `secret_paths` (dumped only when non-empty). A context whose profile has a secret field hashes
+  with the marker in its place: its `context_sha256`, and with it the `decision_id` and `trace_id`, change, and
+  `jt.verify` with the context reports a `context` mismatch on a trace recorded before this release. Decisions,
+  traces and ids without secrets are byte for byte as before (the golden fixtures do not move).
+
 ### Security
+
+- A secret slot's value no longer appears in any record a host keeps or prints: the trace (bindings, call, hashes,
+  notes), `Decision.slots`, `str`/`repr` of a call or decision, `x_jev` and the card's text, stored Ballots,
+  `FeedbackLog` rows (also with `keep_arguments=True`), the `Agent` loop's observations, progress lines and pinned
+  entities, and `jevtools explain` / `jevtools verify` output. Only the executable call (`Decision.call`,
+  `Decision.tool_calls`) and a card's pending handle hold it; a `PendingStore` that persists handles must store them
+  as secrets. The context hash and the call's idempotency key no longer let a holder of the trace confirm a guessed
+  secret. A `derived` copy of a secret, and a slot of another kind that defaults to one, are treated as secret too
+  (a derived copy was shown on confirm cards; a `NOT_STATED` default carried the secret in the Ballot sent to Jev).
+  `jt.verify` checks a redacted binding by provenance, with or without the context, and its new `secrets` check
+  fails a trace that records a secret slot's value or hides a non-secret value behind the marker.
 
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
@@ -160,6 +183,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Fixed
 
+- Confirming a card whose call holds a `derived` or `secret` value no longer re-plans forever: the TOCTOU
+  revalidation (`default_revalidate`) reported such a value "no longer available" because no source lists it, so
+  every `ok` raised the card again. It now skips derived and secret slots and checks record and union slots leaf by
+  leaf.
 - `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
   such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
   ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the levels

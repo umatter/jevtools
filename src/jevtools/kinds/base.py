@@ -54,6 +54,7 @@ from jevtools.candidates import (
 )
 from jevtools.context import Context, build_state
 from jevtools.policy import Policy
+from jevtools.redact import Redactor, secret_slot_fields
 from jevtools.spec.infer import SECRET_NAMES
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.validate import Limits
@@ -148,7 +149,8 @@ class ResolveContext:
         """The round state (built once from ``ctx`` and ``mode`` when not supplied). An extension convenience for
         resolvers registered with :func:`register_resolver` (public API); the built-in resolvers do not read it."""
         if self.state is None:
-            self.state = build_state(self.ctx, self.mode)
+            self.state = build_state(self.ctx, self.mode, secret_fields=secret_user_fields(self.catalog, self.ctx),
+                                     redact=Redactor(self.catalog).arguments)  # fmt: skip
         return self.state
 
     @staticmethod
@@ -396,6 +398,8 @@ class DefaultInfo:
     channel: Channel | None = None
     omit: bool = False
     """A ``null`` default on an optional slot: omitting the argument is equivalent."""
+    secret: bool = False
+    """The value is a secret profile field's (:func:`secret_user_fields`): a stored Ballot holds the marker."""
 
 
 _SECRET_WORDS = frozenset({"password", "passwords", "passwd", "passphrase", "pwd", "token", "tokens", "secret",
@@ -420,14 +424,14 @@ def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> froz
     holds a secret name (:func:`secret_named`: ``password``, ``stripe_api_key``, ``access_token``, ``credentials``…).
     Only top-level names are read: a secret nested in a shared object (``bank.pin``) is sent unless ``shareable``
     leaves the object out."""
-    fields = {key for key in ctx.user if secret_named(key)}
-    for tool in catalog or ():
-        for top in tool.slots:
-            for slot in top.walk():
-                head, _, rest = (slot.default_from or "").partition(".")
-                if slot.kind == "secret" and head == "user" and rest:
-                    fields.add(rest.split(".", 1)[0])
-    return frozenset(fields)
+    return frozenset({key for key in ctx.user if secret_named(key)} | secret_slot_fields(catalog))
+
+
+def context_sha256(ctx: Context, catalog: Iterable[ToolSpec] | None) -> str:
+    """The ``context_sha256`` a Ballot, a trace and the decision ids record: the context document's digest with every
+    secret profile field (:func:`secret_user_fields`) replaced by the marker (:meth:`Context.digest`), so no record
+    holds a hash a low-entropy secret could be recovered from."""
+    return ctx.digest(secret_user_fields(catalog, ctx))
 
 
 def resolve_default(
@@ -455,9 +459,11 @@ def resolve_default(
             gloss = templates.context_gloss(slot.default_from)
             if head == "user":
                 top = attr.split(".", 1)[0]
-                shared = ctx.user_state(exclude=secret_user_fields(catalog if catalog is not None else (tool,), ctx))
+                secret = secret_user_fields(catalog if catalog is not None else (tool,), ctx)
+                shared = ctx.user_state(exclude=secret)
                 if not top or top not in shared:
-                    return DefaultInfo(display=gloss or "the user's profile", value=value, channel=Channel.REGISTRY)
+                    return DefaultInfo(display=gloss or "the user's profile", value=value, channel=Channel.REGISTRY,
+                                       secret=not top or top in secret)  # fmt: skip
             shown = templates.default_display(display_value(value), gloss=gloss)
             return DefaultInfo(display=shown, value=value, channel=Channel.REGISTRY)
     return declared_default(slot)
@@ -479,7 +485,7 @@ def not_stated_spec(slot: SlotSpec, default: DefaultInfo | None, *, probe: bool 
         text = templates.probe_not_stated_text(default.display) if probe else templates.not_stated_text(default.display)
         return SentinelSpec(
             decodes_to="default", text=text, value=default.value, late=default.late, channel=default.channel,
-            display=default.display,
+            display=default.display, secret=default.secret,
         )  # fmt: skip
     text = templates.NOT_STATED_TEXT
     return SentinelSpec(decodes_to="omit" if not slot.required else "missing", text=text)
@@ -745,6 +751,8 @@ __all__ = [
     "probe_question",
     "register_resolver",
     "resolve_default",
+    "context_sha256",
+    "secret_named",
     "secret_user_fields",
     "slot_question",
     "slot_sentinels",

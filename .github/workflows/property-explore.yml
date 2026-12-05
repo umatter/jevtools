@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        file: [test_strategies, test_bind, test_channels, test_fail_closed, test_check_guard, test_tiers, test_proxy, test_pending_store]
+        file: [test_strategies, test_bind, test_channels, test_fail_closed, test_check_guard, test_tiers, test_proxy, test_pending_store, test_secrets]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
