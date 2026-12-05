@@ -57,9 +57,11 @@ from jevtools.decision import Decision, ToolCall, idempotency_key
 from jevtools.fallback import ProposedCall
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome, Tier
+from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.infer import FAIL_SAFE_REASON
 from jevtools.trace import Trace, verify
+from jevtools.validate import Limits
 from tests.property import strategies as S
 
 VERIFY_SECONDS = 2.0
@@ -932,7 +934,8 @@ def test_verify_without_context_returns_on_an_ordinal_trace(world: S.World, plan
     the empty pool decoded to a ``value=None`` that was no bottom, and ``decode.late_bind`` retried it forever (one tool
     ``rate_order(rating: integer 1..5, required)``, any answers). ``verify(click_trace, card=…)`` verifies the card
     without a context too, and a resume round's trace re-decodes the same way: :func:`test_every_trace_verifies`
-    covers those, now on catalogs with ordinal slots."""
+    covers those, now on catalogs with ordinal slots. :func:`test_a_capped_score_trace_verifies_without_context`
+    covers a router whose option cap cuts the levels."""
     backend = world.backend(plan)
     for d in world.decide_and_click(backend, clicks=0):
         with bounded("verify(trace, catalog=…)"):
@@ -997,6 +1000,110 @@ def test_a_stored_score_question_cannot_drop_a_level(world: S.World, plan: S.Ans
     with bounded("verify(forged ordinal trace)"):
         report = verify(Trace.from_doc(doc), catalog=world.catalog)
     assert not report.ok, "a dropped Score level went unnoticed"
+
+
+def _cut_score_levels(doc: dict[str, Any], name: str, keep: int) -> Any:
+    """Forge ``doc`` as a careful forger would: keep only the first ``keep`` levels of every stored Score question
+    about slot ``name`` (Ballot and request criteria; the leading part a capped pool asks), recompute the hashes, and
+    rebind the slot, its ``p`` and the call to the level a decode of the cut question elects from Jev's stored answer.
+    Returns that value (``None``: nothing to forge, the cut keeps Jev's choice)."""
+    from jevtools.ballot import Ballot
+
+    forged: Any = None
+    p = 0.0
+    for rnd in doc["rounds"]:
+        ballot = rnd.get("ballot")
+        questions = [q for q in (ballot or {}).get("questions", []) if q.get("primitive") == "score"
+                     and q.get("path") == [name]]  # fmt: skip
+        if not questions:
+            continue
+        for q in questions:
+            values = q["meta"]["values"]
+            index = [value_key(v) for v in values].index(value_key(doc["bindings"][name]["value"]))
+            if not 1 <= keep <= index:
+                return None
+            q["levels"] = q["levels"][:keep]
+            q["meta"]["values"] = values[:keep]
+            for call in rnd["calls"]:
+                wire = (call.get("request") or {}).get("questions", {}).get(q["qid"])
+                if wire is not None:
+                    wire["criteria"] = wire["criteria"][:keep]
+                    call["request_sha256"] = sha256_of(call["request"])
+                answer = ((call.get("response") or {}).get("answers") or {}).get(q["qid"]) or {}
+                probs = {int(k): float(v) for k, v in (answer.get("probabilities") or {}).items()}
+                best = max(range(keep), key=lambda i: (probs.get(i, 0.0), -i))
+                forged, p = values[best], probs.get(best, 0.0)
+        digest = Ballot.from_doc({k: v for k, v in ballot.items() if k != "ballot_sha256"}).sha256
+        if doc.get("ballot_sha256") == rnd.get("ballot_sha256"):
+            doc["ballot_sha256"] = digest
+        ballot["ballot_sha256"] = rnd["ballot_sha256"] = digest
+    if forged is None:
+        return None
+    doc["bindings"][name].update({"value": forged, "label": str(forged), "p": p})
+    for state in (doc.get("policy_input") or {}).get("slots") or []:
+        if state.get("name") == name:
+            state["factor"] = p
+    doc["call"]["arguments"][name] = forged
+    if doc.get("idempotency_key"):
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    return forged
+
+
+RATED_TICKET = {"type": "function", "function": {"name": "update_ticket", "description": "Update a ticket.",
+                "x-jev": {"risk": "read"},
+                "parameters": {"type": "object", "required": ["ticket_id", "rating"], "properties": {
+                    "ticket_id": {"type": "string", "description": "The ticket id"},
+                    "rating": {"type": "integer", "minimum": 1, "maximum": 5,
+                               "description": "The rating"}}}}}  # fmt: skip
+SCORES = st.dictionaries(st.integers(0, 4), st.floats(0.01, 1.0), min_size=1, max_size=5)
+"""Jev's Score over the five levels (index → weight; the scripted backend normalizes it over the levels it is sent)."""
+
+
+def _rated(score: Mapping[int, float], cap: int | None) -> tuple[Router, Decision]:
+    from jevtools.backends.scripted import ScriptedBackend
+
+    backend = ScriptedBackend({"update_ticket.rating": dict(score), "update_ticket.ticket_id": {"T-AB": 0.97},
+                               "update_ticket.authorized": 0.99, "tool": {"update_ticket": 0.98}})  # fmt: skip
+    limits = Limits() if cap is None else Limits(max_real_options=cap)
+    router = Router([RATED_TICKET], backend=backend, limits=limits)
+    return router, router.decide([{"role": "user", "content": "Rate ticket T-AB with 2."}])
+
+
+@given(SCORES, st.sampled_from([None, 2, 3, 4, 5]))
+def test_a_capped_score_trace_verifies_without_context(score: dict[int, float], cap: int | None) -> None:
+    """SPEC §3.9 and DECISIONS §4.2.10: the trace of a router whose ``Limits.max_real_options`` (``cap``) is below the
+    level count verifies with the catalog alone. The round asks only the first ``cap`` levels (``finalize_pool``
+    cuts the pool to a leading part, so no index shifts).
+
+    Was a bug (review of the "stored levels" fix): ``stored_levels`` required the stored question to ask every level
+    the default limits keep. Minimal: ``update_ticket(rating: integer 1..5)``, ``cap=3``, Jev's Score ``{1: 0.97}``
+    → ``rating=2`` executed; ``verify(trace, catalog=…)`` failed ``rating: value differs; rating: p differs``."""
+    router, d = _rated(score, cap)
+    with bounded("verify(capped ordinal trace)"):
+        report = verify(d.trace, catalog=router.catalog)
+    assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
+    event(f"cap={cap}: {d.outcome.value}")
+
+
+@given(SCORES, st.sampled_from([None, 3, 4]), st.integers(1, 4))
+def test_a_stored_score_question_cannot_be_cut_before_jevs_choice(
+    score: dict[int, float], cap: int | None, keep: int
+) -> None:
+    """DECISIONS §4.2.10: a stored Score question may be a leading part of the slot's levels (what a capped router
+    asks, :func:`test_a_capped_score_trace_verifies_without_context`), but a forger who cuts it before the level Jev
+    chose (Ballot and request, hashes recomputed) and rebinds the slot, its ``p`` and the call to the best of the kept
+    levels must not verify: Jev's stored answer weighs levels the cut question does not have, so ``redecode`` fails
+    (the answer-shape guard catches an expected level past the cut; ``kinds.ordinal`` the rest: Jev's Score
+    ``{0: 0.3, 1: 0.3, 4: 0.4}``, cut to 3 levels, would elect ``1`` at ``p=0.3``)."""
+    router, d = _rated(score, cap)
+    binding = d.trace.bindings.get("rating") or {}
+    assume(binding.get("value") is not None and d.trace.call is not None)
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    assume(_cut_score_levels(doc, "rating", keep) is not None)
+    with bounded("verify(cut ordinal trace)"):
+        report = verify(Trace.from_doc(doc), catalog=router.catalog)
+    assert any(c.name == "redecode" and c.ok is False for c in report.checks), (
+        [(c.name, c.detail) for c in report.failures])  # fmt: skip
 
 
 @given(S.worlds(),

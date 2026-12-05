@@ -37,6 +37,7 @@ from jevtools.kinds.base import (
     ResolveContext,
     SlotResult,
     ValueEntry,
+    declared_default,
     elect,
     get_resolver,
     resolve_default,
@@ -856,6 +857,7 @@ def bind_value(
     label: str | None = None,
     prov: Mapping[str, Any] | None = None,
     normalizer: str | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ) -> ToolDecode:
     """Bind a user-supplied value (a click: ``p = 1``; a reply Choice: ``p = P(reply)``) to a top-level slot and
     recompute the arguments, constraints and factors; the other slots are reused unchanged.
@@ -863,13 +865,17 @@ def bind_value(
     The result's channel is ``channel`` (``user``: the user bound it, §3.8.5). When the value was an offered pool
     entry, the result's entry keeps that entry's channel as the value's *origin* (:func:`value_origin`): TOCTOU
     re-resolves a registry value the user picked, and a slot narrowed to ``["registry"]`` still admits a click on a
-    registry value it offered (:func:`channel_violations`)."""
+    registry value it offered (:func:`channel_violations`).
+
+    ``attrs``: the value's row attributes when the caller holds the candidate it matched (``Router.check``: the slot
+    was never asked, so its decoded entries need not carry the row), so a ``default_from <name>.<attr>`` resolves
+    against them; else the offered entry's."""
     old = td.slots[name]
     key = value_key(value)
     known = old.entries.get(key)
     display = known.display if known is not None else display_value(value)
     label = label or (known.label if known is not None else None)
-    attrs = dict(known.attrs) if known is not None else {}
+    attrs = dict(attrs) if attrs is not None else dict(known.attrs) if known is not None else {}
     origin = known.channel if known is not None and known.channel is not None else channel
     entry = ValueEntry(display=display, label=label, channel=origin, prov=dict(prov or {}), attrs=attrs, p=p)
     result = SlotResult(
@@ -887,9 +893,11 @@ def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> To
 
     ``Router.check`` asks no slot question, so a slot the proposed call leaves out is the proposer's omission, not
     an unanswered question: it is bound the way an unasked slot is, never to a value no one proposed or declared
-    (``prov["omitted"]`` marks it for :func:`~jevtools.trace.verify`). A default taken from a sibling slot's row is
-    resolved against that sibling's bound value; when it does not resolve, the slot is omitted if optional (the
-    proposer left it out), else ``⊥missing``."""
+    (``prov["omitted"]`` marks it for :func:`~jevtools.trace.verify`). A default taken from a sibling slot's row
+    (``default_from <sibling>.<attr>``) comes first and is resolved against the sibling's bound value and its row
+    (``bind_value(attrs=…)``). When it does not resolve (the sibling is left out too, or its value has no such
+    attribute), an optional slot takes its declared default, else is omitted; a required slot, or one whose sibling
+    is a list (a proposed list carries no rows), stays ``⊥missing`` (fail closed)."""
     names = list(names)
     slots = dict(td.slots)
     for name in names:
@@ -899,11 +907,13 @@ def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> To
     late = {n: src for n in names if (src := sibling_source(td.tool, td.tool.slot(n))) is not None
             and LATE_DEFAULT in slots[n].dist}  # fmt: skip
     slots = _resolve_late(slots, late, rc.policy.shapes.out_of_pool)
-    for name in late:
-        slot = td.tool.slot(name)
-        if not slot.required and slots[name].value is Bottom.MISSING:
-            unresolved = unasked_result(slot, None, note="not proposed; late default unresolved")
-            slots[name] = unresolved.with_(normalizer=slots[name].normalizer)
+    for name, (head, _) in late.items():
+        slot, sibling = td.tool.slot(name), slots[head]
+        listed = not sibling.is_bottom and isinstance(sibling.value, list)
+        if slot.required or listed or slots[name].value is not Bottom.MISSING:
+            continue
+        fallback = unasked_result(slot, declared_default(slot), note="not proposed; late default unresolved")
+        slots[name] = fallback.with_(normalizer=slots[name].normalizer)
     for name in names:
         slots[name] = slots[name].with_(prov={**slots[name].prov, "omitted": True})
     return rebuild_tool(td, slots, rc)

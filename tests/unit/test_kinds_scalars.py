@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -275,11 +276,17 @@ def test_a_stored_score_question_cannot_drop_levels() -> None:
     _, (q,) = resolve(tool, slot, rc)
     empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
     answer = score_answer(q.levels, {1: 0.97})  # Jev's index 1 is the level "2"
-    for kept in ([2, 3, 4, 5], [2, 4], [1, 2, 3, 4]):
+    for kept in ([2, 3, 4, 5], [2, 4], [1, 3, 4, 5]):
         shifted = q.model_copy(update={"levels": [str(v) for v in kept], "meta": {"values": kept}})
         assert stored_levels(tool, slot, shifted, rc) == []
         rc.questions = {q.qid: shifted}
         assert decode(tool, slot, empty, {q.qid: answer}, rc).value is Bottom.MISSING
+    # the levels from Jev's choice on cut off ([1]): stored_levels accepts a leading part (a capped pool), but Jev's
+    # answer weighs levels the stored question does not have, so it fails closed
+    cut = q.model_copy(update={"levels": ["1"], "meta": {"values": [1]}})
+    assert [c.value for c in stored_levels(tool, slot, cut, rc)] == [1]
+    rc.questions = {q.qid: cut}
+    assert decode(tool, slot, empty, {q.qid: answer}, rc).value is Bottom.MISSING
     relabelled = q.model_copy(update={"levels": ["1", "2", "3", "4", "5: top"]})
     assert stored_levels(tool, slot, relabelled, rc) == []
     # a subset the pool itself keeps (a unary constraint) still decodes on its own
@@ -290,6 +297,31 @@ def test_a_stored_score_question_cannot_drop_levels() -> None:
     assert [(c.label, c.value) for c in stored_levels(tool, slot, q, rc)] == [("2", 2), ("3", 3), ("4", 4), ("5", 5)]
     rc.questions = {q.qid: q}
     assert decode(tool, slot, empty, {q.qid: score_answer(q.levels, {0: 0.97})}, rc).value == 2
+
+
+def test_a_stored_score_question_cut_by_the_option_cap_decodes_on_its_own() -> None:
+    """Review of the "stored levels" fix: a router whose ``Limits.max_real_options`` is below the level count asks
+    only the first levels (``finalize_pool`` cuts the pool to a leading part, so no index shifts). Requiring the
+    stored question to ask every level the default limits keep made such a trace fail ``verify`` without a context
+    (``rating: value differs``): ``update_ticket(rating: integer 1..5)``, ``Limits(max_real_options=3)``, Jev's
+    Score ``{1: 0.97}`` → ``rating=2``. A leading part decodes, as long as Jev's answer is about those levels only:
+    one that weighs a level past them (a stored question cut after the answer) fails closed."""
+    from jevtools.kinds.ordinal import stored_levels
+    from jevtools.validate import Limits
+
+    props = {"priority": {"type": "integer", "minimum": 1, "maximum": 5}}
+    tool, rc = custom("create_task", props, "a task")
+    slot = tool.slot("priority")
+    pool, (q,) = resolve(tool, slot, replace(rc, limits=Limits(max_real_options=3)))
+    assert q.meta["values"] == [1, 2, 3] and [c.value for c in pool.candidates] == [1, 2, 3]
+    assert [c.value for c in stored_levels(tool, slot, q, rc)] == [1, 2, 3]
+    empty = Pool(tool=tool.name, path=slot.path, kind=slot.kind)
+    rc.questions = {q.qid: q}
+    result = decode(tool, slot, empty, {q.qid: score_answer(q.levels, {1: 0.97})}, rc)
+    assert (result.value, result.p) == (2, pytest.approx(1.0))
+    # an answer about a 5-level Score read against the 3 stored levels: fail closed, never the best of the first 3
+    full = score_answer(["1", "2", "3", "4", "5"], {4: 0.6, 1: 0.4})
+    assert decode(tool, slot, empty, {q.qid: full}, rc).value is Bottom.MISSING
 
 
 def test_a_score_whose_probabilities_sum_past_one_fails_closed() -> None:

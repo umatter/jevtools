@@ -48,20 +48,31 @@ def levels_of(slot: SlotSpec) -> list[tuple[Any, str | None]]:
 def stored_levels(tool: ToolSpec, slot: SlotSpec, question: BallotQuestion, rc: ResolveContext) -> list[Candidate]:
     """The level candidates a stored Score question asked about, for decoding without the round's pool: the pool
     :class:`OrdinalResolver` builds for the slot from the catalog and ``rc`` (:func:`levels_of`, less the levels a
-    unary constraint drops), provided the stored question asked exactly those levels, in that order (its
-    ``meta["values"]`` and its level texts). Otherwise none, so the slot is ``⊥missing``. A stored question cannot
-    relabel, reorder or drop the levels Jev's index refers to: dropping one shifts every index after it, so Jev's
-    ``1`` (meaning ``2``) would read as ``3``. A pool that differs from the rebuilt one (a round's injected values)
-    does not decode without its pools (fail closed)."""
+    unary constraint drops), or a leading part of it, provided the stored question asked exactly those levels, in that
+    order (its ``meta["values"]`` and its level texts). Otherwise none, so the slot is ``⊥missing``. A stored question
+    cannot relabel, reorder or drop a level before another it keeps: that shifts every index after it, so Jev's ``1``
+    (meaning ``2``) would read as ``3``. A leading part is what a router whose ``Limits.max_real_options`` is below
+    the level count asked (``finalize_pool`` cuts the pool to its first levels, so no index shifts); ``decode`` holds
+    Jev's answer to it (an answer about a level past the stored ones fails closed). A pool that differs from the
+    rebuilt one (a round's injected values) does not decode without its pools (fail closed)."""
     resolver = OrdinalResolver()
     pool = resolver.pool(tool, slot, rc)
     expected = resolver.questions(tool, slot, pool, rc)
     values = question.meta.get("values")
-    if not expected or not isinstance(values, list) or list(question.levels or []) != list(expected[0].levels or []):
+    if not expected or not isinstance(values, list) or not values or len(values) > len(pool.candidates):
         return []
-    if [value_key(v) for v in values] != [value_key(c.value) for c in pool.candidates]:
+    kept = pool.candidates[: len(values)]
+    if list(question.levels or []) != list(expected[0].levels or [])[: len(values)]:
         return []
-    return list(pool.candidates)
+    if [value_key(v) for v in values] != [value_key(c.value) for c in kept]:
+        return []
+    return list(kept)
+
+
+def _beyond(answer: ScoreAnswer, n: int) -> bool:
+    """The answer gives a probability or a legend entry for a level index outside ``0 .. n-1``: it answered a Score
+    with more levels than the ``n`` the stored question asks."""
+    return any(not 0 <= int(k) < n for k in (*answer.probabilities, *answer.legend))
 
 
 class OrdinalResolver:
@@ -110,11 +121,13 @@ class OrdinalResolver:
         candidates = list(pool.candidates) or stored_levels(tool, slot, question, rc)
         values = [c.value for c in candidates]
         answer = answers.get(qid)
-        if not isinstance(answer, ScoreAnswer) or not values:
+        # decoded from the stored question: Jev's answer must be about its levels (a stored question cut after the
+        # answer was given, with levels Jev weighed dropped, would elect a value Jev did not choose)
+        cut = not pool.candidates and isinstance(answer, ScoreAnswer) and _beyond(answer, len(values))
+        if not isinstance(answer, ScoreAnswer) or not values or cut:
             # fail closed (I5): ⊥missing with factor 0, never a value of its own
-            return _no_answer(slot.path, slot.kind, slot.stakes, (qid,), "no score answer").with_(
-                normalizer=self.normalizer
-            )
+            note = "score answer about levels the stored question does not ask" if cut else "no score answer"
+            return _no_answer(slot.path, slot.kind, slot.stakes, (qid,), note).with_(normalizer=self.normalizer)
         probs = {int(k): float(p) for k, p in answer.probabilities.items() if 0 <= int(k) < len(values)}
         total = sum(probs.values())
         if total > 1.0 + SUM_TOLERANCE:  # no distribution: fail closed, as a Choice does (decode_choice)

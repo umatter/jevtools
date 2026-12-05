@@ -42,7 +42,9 @@ from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
 if TYPE_CHECKING:
+    from jevtools.candidates import Pool
     from jevtools.decode import Decoded, ToolDecode
+    from jevtools.plan import PoolKey
     from jevtools.spec.models import ToolSpec
 
 StoreBodies = Literal["full", "hash_only"]
@@ -951,7 +953,8 @@ def _redecode_tail(
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
                         else None, mode=merged.mode)  # fmt: skip
     decoded = decode_answers(merged, answers, rc, pools=pools, dropped=_dropped_families(trace, catalog, merged))
-    decoded = _with_omitted(trace, decoded, merged, rc)
+    proposed = _proposed(trace, merged, answers, confirmed=confirmed)
+    decoded, unrowed = _with_omitted(trace, decoded, merged, rc, pools, proposed)
     problems = _misplaced_replies(trace, ballots[:end])
     reply = _reply_reading(trace, ballots)
     rc = replace(rc, questions=merged.by_qid)
@@ -960,9 +963,8 @@ def _redecode_tail(
     problems += replayed
     if (trace.policy_input or {}).get("confirmed") and not (confirmed or reply_confirmed):
         problems.append("policy_input: confirmed, but no reply confirmed the card's call")
-    proposed = _proposed(trace, merged, answers, confirmed=confirmed)
     problems += _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed,
-                                 rows_known=bool(pools), questions=merged.by_qid, rc=rc)  # fmt: skip
+                                 rows_known=bool(pools), questions=merged.by_qid, rc=rc, unrowed=unrowed)  # fmt: skip
     if problems or not unchecked:
         checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
     else:
@@ -1321,23 +1323,60 @@ def _yes_no_slot(tool: ToolSpec, ballot: Ballot) -> str | None:
     return flags[0].name if asked is None and len(flags) == 1 else None
 
 
-def _with_omitted(trace: Trace, decoded: Decoded, ballot: Ballot, rc: ResolveContext) -> Decoded:
+def _with_omitted(
+    trace: Trace,
+    decoded: Decoded,
+    ballot: Ballot,
+    rc: ResolveContext,
+    pools: Mapping[PoolKey, Pool],
+    proposed: Mapping[str, tuple[Any, float, bool]],
+) -> tuple[Decoded, frozenset[str]]:
     """Replay ``Router.check``'s rule for an argument the proposed call left out (:func:`~jevtools.decode.bind_unasked`:
     the default, else omitted): only on a check round, whose questions about the call's tool are its ``authorized``
     and ``verify`` Nouls, and only for a slot no stored question asks about. The expected binding is computed from the
-    catalog and the context, never taken from the trace."""
-    from jevtools.decode import bind_unasked, with_decision
+    catalog and the context, never taken from the trace.
+
+    A ``default_from <sibling>.<attr>`` is resolved, as the router resolved it, against the sibling's proposed value
+    (:func:`_proposed`, the call's argument), bound first with its row's attributes from the rebuilt ``pools``.
+    Without them (no context) a scalar value's row is unknown: those slots are returned as ``unrowed`` and, like
+    late-bound values, not compared (:func:`_compare_decoded`)."""
+    from jevtools.decode import bind_unasked, bind_value, with_decision
+    from jevtools.plan import sibling_source
 
     td = decoded.decision
     name = (trace.call or {}).get("name")
     if td is None or td.tool.name != name:
-        return decoded
+        return decoded, frozenset()
     asked = [q for q in ballot.questions if q.tool == name]
     if any(q.family not in ("authorized", "verify") for q in asked):
-        return decoded
+        return decoded, frozenset()
     omitted = [n for n, b in trace.bindings.items() if (b.get("prov") or {}).get("omitted") and n in td.slots
                and not any(q.path == (n,) for q in asked)]  # fmt: skip
-    return with_decision(decoded, bind_unasked(td, omitted, rc)) if omitted else decoded
+    if not omitted:
+        return decoded, frozenset()
+    unrowed: set[str] = set()
+    rc = replace(rc, questions=ballot.by_qid)
+    bound: set[str] = set()
+    for slot_name in omitted:
+        source = sibling_source(td.tool, td.tool.slot(slot_name))
+        if source is None or source[0] not in proposed or source[0] in omitted:
+            continue
+        head = source[0]
+        value, p, _ = proposed[head]
+        slot = td.tool.slot(head)
+        scalar = slot.kind != "list" and not isinstance(value, (list, Mapping))
+        pool = pools.get((td.tool.name, slot.path))
+        rows = [c for c in (pool.candidates if pool is not None else []) if value_key(c.value) == value_key(value)]
+        if scalar and pool is None:
+            unrowed.add(slot_name)
+        if head in bound:
+            continue
+        bound.add(head)
+        recorded = trace.bindings[head].get("channel")
+        channel = Channel(recorded) if recorded in {c.value for c in Channel} else Channel.GENERATED
+        attrs = rows[-1].attrs if scalar and rows else None  # Router.check's admitted pool keeps the last match
+        td = bind_value(td, head, value, rc, p=p, channel=channel, attrs=attrs)
+    return with_decision(decoded, bind_unasked(td, omitted, rc)), frozenset(unrowed)
 
 
 def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:
@@ -1413,6 +1452,7 @@ def _compare_decoded(
     rows_known: bool = True,
     questions: Mapping[str, Any] | None = None,
     rc: ResolveContext | None = None,
+    unrowed: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Differences between the stored and the re-decoded tool and bindings (value, ``p``, and the channel of a
     value). Without a context (``with_rows`` false) registry attributes are unknown, so late-bound values
@@ -1423,7 +1463,8 @@ def _compare_decoded(
     it is a late-bound offer of the re-decode or the stored questions about its slot, filled (:func:`_late_of`),
     never because it says so. The channel of a late-bound value that is not compared is still checked
     (:func:`_late_channel`). A proposed binding (:func:`_proposed`) is compared with the call's argument and its
-    ``verify`` answers instead."""
+    ``verify`` answers instead. An omitted argument whose sibling default needs a row the replay does not have
+    (``unrowed``, :func:`_with_omitted`: no rebuilt pools) is not compared either; only its channel is checked."""
     problems: list[str] = []
     if trace.tool is not None:
         chosen = decoded.chosen
@@ -1435,6 +1476,9 @@ def _compare_decoded(
     if td is None:
         return problems
     for name, binding in trace.bindings.items():
+        if name in unrowed:  # its default needs a row the replay does not have (no rebuilt pools)
+            problems += _late_channel(name, binding, td.slots.get(name), questions, td.tool)
+            continue
         late = name in td.tool.slot_names and _late_of(td.tool, name, binding, rc, questions)
         if not with_rows and (late or _trimmed(trace, td.tool, name, binding)):
             problems += _late_channel(name, binding, td.slots.get(name), questions, td.tool) if late else []

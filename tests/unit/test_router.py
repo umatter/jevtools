@@ -751,6 +751,115 @@ def test_check_keeps_a_required_argument_whose_sibling_default_does_not_resolve_
         assert d.outcome is not Outcome.EXECUTE and not d.tool_calls, d.rule
 
 
+def _summary_router(required: list[str]) -> tuple[Router, Any]:
+    """The §13 demo catalog plus ``account_summary`` (a write): ``from_account`` (an account) and ``currency``
+    (``default_from: from_account.currency``, the account row's)."""
+    from jevtools.demo.scenario import default_sources, scenario_context, scenario_tools
+
+    tools = [*scenario_tools(), {"type": "function", "function": {
+        "name": "account_summary", "description": "Show an account summary.", "x-jev": {"risk": "write"},
+        "parameters": {"type": "object", "required": required, "properties": {
+            "from_account": {"type": "string", "description": "The account"},
+            "currency": {"type": "string", "pattern": "^[A-Z]{3}$", "description": "The currency",
+                         "x-jev": {"default_from": "from_account.currency"}}}}}}]  # fmt: skip
+    ctx = scenario_context("Show me my Savings account summary")
+    backend = ScriptedBackend({"account_summary.from_account.verify.*": 0.99, "account_summary.authorized": 0.99},
+                              model=SCENARIO_MODEL)  # fmt: skip
+    return Router(Catalog.from_openai(tools, sources=list(default_sources())), backend=backend, context=ctx), ctx
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("required", [["from_account"], ["from_account", "currency"]])
+def test_check_resolves_an_omitted_default_from_the_proposed_rows_attribute(
+    verified: bool, required: list[str]
+) -> None:
+    """Review of the "unresolved sibling default" fix: ``check({from_account: "acc_7731"})`` leaves out ``currency``,
+    whose ``default_from`` is ``from_account.currency``. ``bind_value`` took the row's attributes only from the slot's
+    decoded entries, and in a check the slot was never asked, so the lookup found nothing: an optional ``currency``
+    was omitted and the write ran without the currency the catalog derives from the row (``C2.check.grounded`` /
+    ``P9.write.execute``), a required one was ``⊥missing``. The matched candidate's row now goes with the proposed
+    value, so ``currency`` is the row's ``CHF`` (as ``decide`` binds it), and the trace verifies: without a context
+    the row is unknown and the value is not compared; with it, a forged currency fails ``redecode``."""
+    jt_router, ctx = _summary_router(required)
+    d = jt_router.check(ctx.messages, {"name": "account_summary", "arguments": {"from_account": "acc_7731"}},
+                        verify=verified)  # fmt: skip
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {"from_account": "acc_7731", "currency": "CHF"}
+    assert d.trace.bindings["currency"]["prov"] == {"default": True, "omitted": True}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    if verified:
+        doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+        doc["bindings"]["currency"]["value"] = doc["call"]["arguments"]["currency"] = "USD"
+        report = verify(Trace.from_doc(doc), catalog=jt_router.catalog, context=ctx)
+        assert any(c.name == "redecode" and "currency: value differs" in c.detail for c in report.failures)
+
+
+def test_check_keeps_an_unresolved_default_from_a_proposed_list_missing() -> None:
+    """A proposed list binding carries no rows for its elements (``decide`` reads a shared attribute from the elected
+    elements, or derives one such as an address's domain), so a sibling default over it that does not resolve is not
+    taken as absent: the omitted argument stays ``⊥missing`` (fail closed), even when it is optional."""
+    tool = {"type": "function", "function": {"name": "invite", "description": "Invite people.",
+            "x-jev": {"risk": "read"}, "parameters": {"type": "object", "required": ["emails"], "properties": {
+                "emails": {"type": "array", "items": {"type": "string", "format": "email"}, "description": "Invitees"},
+                "domain": {"type": "string", "description": "The domain",
+                           "x-jev": {"default_from": "emails.domain"}}}}}}  # fmt: skip
+    jt_router = Router([tool], backend=ScriptedBackend({}))
+    messages = [{"role": "user", "content": "Invite anna@acme.com and bob@acme.com."}]
+    d = jt_router.check(messages, {"name": "invite", "arguments": {"emails": ["anna@acme.com", "bob@acme.com"]}},
+                        verify=False)  # fmt: skip
+    assert d.trace.bindings["domain"]["bottom"] == "⊥missing"
+    assert d.outcome is not Outcome.EXECUTE and not d.tool_calls, d.rule
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_check_falls_back_to_the_declared_default_when_a_sibling_default_does_not_resolve(verified: bool) -> None:
+    """Review of the "unresolved sibling default" fix: ``color`` declares ``default: "yellow"`` and ``default_from:
+    folder.color``; the call leaves out both. The sibling default comes first and does not resolve, and the slot was
+    omitted, although DECISIONS and the CHANGELOG said an omitted argument takes its declared default. An optional
+    argument now falls back to its declared default (``prov.default``, as a context ``default_from`` that does not
+    resolve does), and the trace verifies; a required one stays ``⊥missing``."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["properties"]["color"]["default"] = "yellow"
+    jt_router = Router([tool], backend=ScriptedBackend({"note.authorized": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk."}]
+    d = jt_router.check(messages, {"name": "note", "arguments": {"text": "buy milk"}}, verify=verified)
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {"text": "buy milk", "color": "yellow"}
+    color = d.trace.bindings["color"]
+    assert (color["value"], color["channel"], color["prov"]) == ("yellow", "author", {"default": True, "omitted": True})
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    tool["function"]["parameters"]["required"] = ["text", "color"]
+    d = Router([tool], backend=ScriptedBackend({})).check(messages, {"name": "note", "arguments": {"text": "buy milk"}},
+                                                         verify=verified)  # fmt: skip
+    assert d.trace.bindings["color"]["bottom"] == "⊥missing" and not d.tool_calls
+
+
+def test_a_verified_check_resolving_an_omitted_default_from_a_proposed_object_verifies() -> None:
+    """Review of the "unresolved sibling default" fix (an earlier gap): ``check(verify=True)`` with ``folder`` an
+    object ``{name: "Work", color: "red"}`` and ``color`` (``default_from: folder.color``) left out ran with
+    ``color="red"``, but its trace failed ``verify`` (``color: value differs``): the replay resolved the default
+    against the re-decoded ``folder``, not the proposed one. It now binds the proposed value first, as the router
+    did; a forged ``color`` still fails."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["properties"]["folder"] = {
+        "type": "object", "description": "The folder", "properties": {"name": {"type": "string"},
+                                                                      "color": {"type": "string"}}}  # fmt: skip
+    jt_router = Router([tool], backend=ScriptedBackend({"note.folder.verify.*": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk in folder Work, color red."}]
+    arguments = {"text": "buy milk", "folder": {"name": "Work", "color": "red"}}
+    d = jt_router.check(messages, {"name": "note", "arguments": arguments}, verify=True)
+    assert d.trace.rounds and d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {**arguments, "color": "red"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    doc["bindings"]["color"]["value"] = doc["call"]["arguments"]["color"] = "blue"
+    report = verify(Trace.from_doc(doc), catalog=jt_router.catalog)
+    assert any(c.name == "redecode" and "color: value differs" in c.detail for c in report.failures)
+
+
 def test_a_verified_check_that_asks_nothing_is_the_grounded_check() -> None:
     """Review of the "omitted argument" fix: ``check(verify=True)`` on a read tool whose omitted arguments all have
     defaults asked Jev nothing (no ``authorized`` for a read, no identity argument to verify), yet executed under the
