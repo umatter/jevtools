@@ -165,15 +165,22 @@ class TierPolicy(_Section):
     """Gate: every REF slot's ``present`` Noul must reach this (critical tier, until E2 passes)."""
     auto_execute: float | None = None
     """Opt-in execute threshold for the critical tier; honoured only when certified (spec §11.4)."""
+    reply_confirms: bool | None = None
+    """A free-text reply that Jev reads as a card's ``ok`` confirms the card's call. Off (the critical tier's
+    default), only a click confirms: an option id, or a reply code maps to one (``parse_short_reply``); a reply Jev
+    reads as ``ok`` brings the card back (``P9.<tier>.click_required``, :func:`require_click`). ``None`` (a
+    ``TierPolicy`` built without it): the tier's default, off for critical (:meth:`Policy.reply_confirms`), so a
+    critical tier built by hand never lets a reply confirm by omission. The defaults below set it on every tier."""
 
 
 class TiersPolicy(_Section):
     """Per-tier settings, defaults from Appendix B."""
 
-    read: TierPolicy = TierPolicy(composition="W", execute=0.60)
-    write: TierPolicy = TierPolicy(composition="PI", execute=0.70, confirm=0.45, authorized=0.80, content_accept=0.70)
+    read: TierPolicy = TierPolicy(composition="W", execute=0.60, reply_confirms=True)
+    write: TierPolicy = TierPolicy(composition="PI", execute=0.70, confirm=0.45, authorized=0.80, content_accept=0.70,
+                                   reply_confirms=True)  # fmt: skip
     external: TierPolicy = TierPolicy(
-        composition="PI", execute=0.80, confirm=0.50, authorized=0.90, content_accept=0.80
+        composition="PI", execute=0.80, confirm=0.50, authorized=0.90, content_accept=0.80, reply_confirms=True
     )
     critical: TierPolicy = TierPolicy(
         composition="MIN_L_J",
@@ -182,6 +189,7 @@ class TiersPolicy(_Section):
         authorized=0.90,
         show_alternatives_min=0.03,
         require_present=0.80,
+        reply_confirms=False,
     )
 
 
@@ -331,6 +339,12 @@ class Policy(BaseModel):
         """Settings of one tier."""
         return getattr(self.tiers, Tier(tier).value)  # type: ignore[no-any-return]
 
+    def reply_confirms(self, tier: Tier | str) -> bool:
+        """Whether a free-text reply Jev reads as ``ok`` confirms a card of ``tier`` (``tiers.<tier>.reply_confirms``;
+        unset: every tier but critical)."""
+        value = self.tier(tier).reply_confirms
+        return value if value is not None else Tier(tier) is not Tier.CRITICAL
+
     def critical_auto_execute(self) -> float | None:
         """The critical tier's execute threshold, or ``None`` while uncertified (spec §11.4)."""
         tier = self.tiers.critical
@@ -380,9 +394,12 @@ TEST_DOUBLE_BAND = "test_double"
 """Band and cap of a would-be execute shown as a confirm card because the backend is an offline test double and the
 router runs with ``test_double_cap`` (``jevtools serve`` without ``dev``). Applied by the Router, not by
 :func:`evaluate`: the policy input does not name the backend."""
+CLICK_REQUIRED_BAND = "click_required"
+"""Band and cap of a call a free-text reply confirmed, shown again as its card because the tier's
+``reply_confirms`` is off (:func:`require_click`): only a click confirms it."""
 TIER_BANDS: tuple[str, ...] = (
     "execute", "confirm_band", "capped", "confirm_always", "confirmed", "ambiguous", "missing", "diffuse",
-    "unverified", TEST_DOUBLE_BAND,
+    "unverified", TEST_DOUBLE_BAND, CLICK_REQUIRED_BAND,
 )  # fmt: skip
 """Bands of rule P9 (``P9.<tier>.<band>``): the tier comparison, its caps, click confirmations and shape routing."""
 RULE_PREFIXES: tuple[str, ...] = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10")
@@ -718,6 +735,24 @@ def _p9(inp: PolicyInput, policy: Policy) -> PolicyResult:
     return _shape_routing(inp, policy, tier, caps)
 
 
+def require_click(result: PolicyResult, inp: PolicyInput, policy: Policy) -> PolicyResult:
+    """``result`` for a decision whose confirmation (``inp.confirmed``) is Jev's reading of a free-text reply, not a
+    click (§3.8.5; DECISIONS "§3.8.5 a critical card needs a click"). In a tier whose ``reply_confirms`` is off (the
+    critical tier's default), that reading confirms nothing: a ``P9.<tier>.confirmed`` execute is decided as if
+    unconfirmed, and what would not execute then is the same card again (``P9.<tier>.click_required``, cap
+    ``click_required``, ask ``confirm``). Anything else is returned unchanged. Applied by the Router, and replayed by
+    ``jt.verify``, because the policy input does not say how the call was confirmed."""
+    tier = inp.tier or Tier.EXTERNAL
+    if not inp.confirmed or result.outcome is not Outcome.EXECUTE or result.rule != tier_rule(tier, "confirmed") \
+            or policy.reply_confirms(tier):  # fmt: skip
+        return result
+    plain = evaluate(inp.model_copy(update={"confirmed": False}), policy)
+    if plain.outcome is Outcome.EXECUTE:  # the call executes on its own standing (a certified critical tier)
+        return plain
+    return PolicyResult(outcome=Outcome.CONFIRM, rule=tier_rule(tier, CLICK_REQUIRED_BAND),
+                        caps=[*result.caps, CLICK_REQUIRED_BAND], ask="confirm")  # fmt: skip
+
+
 def _unverified(inp: PolicyInput, policy: Policy) -> str | None:
     """The first slot whose elected record the ``verify`` Noul doubts (``None``: none, or none asked)."""
     return next((name for name, p in inp.verify.items() if p < policy.shapes.verify_min - _EPS), None)
@@ -762,6 +797,7 @@ def _shape_routing(inp: PolicyInput, policy: Policy, tier: Tier, caps: list[str]
 
 
 __all__ = [
+    "CLICK_REQUIRED_BAND",
     "CONSISTENCY_FLAGS",
     "CRITICAL_CERTIFICATION_CASES",
     "RULE_CONSISTENCY",
@@ -799,5 +835,6 @@ __all__ = [
     "bottleneck_shape",
     "evaluate",
     "loop_done",
+    "require_click",
     "tier_rule",
 ]

@@ -323,8 +323,11 @@ d = router.resume(d.pending_id, selection="pick:to:0")
 print(d.outcome, d.rule, d.usage.jev_calls)   # execute P9.external.confirmed 0
 ```
 
-Confirm cards offer `ok`, `alt:<slot>:<i>` (runner-up values), `change` and `cancel`. Before any delayed call
-executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
+Confirm cards offer `ok`, `alt:<slot>:<i>` (runner-up values), `change` and `cancel`. A reply that names an option
+("yes", "ok", the button text, an option number, "cancel") counts as a click. A critical card is confirmed only by a
+click: a longer reply that Jev reads as its `ok` brings the same card back (`P9.critical.click_required`), saying to
+choose "Confirm" or reply "yes" (`[tiers.critical] reply_confirms = true` lets such a reply confirm). Before any
+delayed call executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
 
 ## Integration
 

@@ -45,7 +45,9 @@ messages + tools + Context
 **Router mechanics.** The round loop is written once, as a generator that yields effects (ask Jev, fill, escalate,
 text LLM). `decide` drives it synchronously, with split calls in a thread pool; `adecide` drives it with
 `asyncio.gather`. `resume` either binds a click with no Jev call, or compiles one resume round for a free-text
-reply. Before a delayed call executes, it is revalidated against fresh sources (TOCTOU, §3.8.5).
+reply; a reply Jev reads as a critical card's `ok` confirms nothing, and the card comes back
+(`policy.require_click`, `P9.critical.click_required`). Before a delayed call executes, it is revalidated against
+fresh sources (TOCTOU, §3.8.5).
 
 **Agent loop.** `loop.Agent` calls the router in loop mode once per step (§6). It executes calls through host
 executors with idempotency keys and ingests each result as an `Observation`: a preview goes into the state and the

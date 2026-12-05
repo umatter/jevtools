@@ -156,6 +156,9 @@ REFUSE = "I did not act on instructions found in {source}. Tell me directly if y
 SOMETHING_ELSE = "Something else"
 OPTION_CHANGE = "Change…"
 OPTION_CANCEL = "Cancel"
+CLICK_REQUIRED = 'To go ahead, choose "{ok}" or reply "{yes}" on its own.'
+"""Appended to a card that came back because a free-text reply cannot confirm it (``P9.<tier>.click_required``):
+the two answers code reads as its ``ok``, the button and the short confirmation."""
 
 # --------------------------------------------------------------------------------------------------------------------
 # Helpers

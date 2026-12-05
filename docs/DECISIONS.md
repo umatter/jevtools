@@ -95,7 +95,8 @@ behaviour and records it here. Format: `§section: issue → decision`.
   `P4.safety.not_authorized`, `P5.tool.ambiguous`, `P6.tool.not_speculated`, `P7.slot.shape`, `P8.consistency`,
   `P10.loop.done`, and `P9.<tier>.<band>` (as in the spec's `P9.external.confirm_band`) with bands `execute`,
   `confirm_band`, `capped` (a gate or cap kept an execute-level C at confirm), `confirm_always`, `confirmed` (user
-  confirmation, §3.8.5) and the shape-routing bands `ambiguous`, `missing`, `diffuse`.
+  confirmation, §3.8.5) and the shape-routing bands `ambiguous`, `missing`, `diffuse`. (Amended: the Router's bands
+  `test_double` and `click_required`, "§3.8.5 a critical card needs a click" below.)
 - §3.8.2 P10: `DONE ≥ 0.5` is checked right after P2 (P3–P9 presuppose a tool, and P5 would otherwise turn a
   confident DONE with a close runner-up into a tool menu). The post-execute `done_after ≥ 0.8` check belongs to the
   loop (`policy.loop_done`); `done_after` is exposed in `Decision.gates`.
@@ -146,7 +147,95 @@ behaviour and records it here. Format: `§section: issue → decision`.
   `P1.tool.no_tool`, reason `cancelled`); an option `≥ 0.5` binds its value with `p = P(reply)` (or confirms / picks
   the tool). A passthrough slot is bound verbatim after decoding (its questions are still asked in the resume round).
   (Amended: a confirmation holds only for the confirmed call — Review fixes; a reply read as CANCEL is terminal —
-  "§3.8.5/§3.9 a reply read as CANCEL" in "Check cards and the rest of the router".)
+  "§3.8.5/§3.9 a reply read as CANCEL" in "Check cards and the rest of the router"; a reply read as `ok` does not
+  confirm a critical card — "§3.8.5 a critical card needs a click" below.)
+- §3.8.5 a critical card needs a click (2026-12-05; the owner's decision): a free-text reply that the `reply` Choice
+  reads as a critical card's `ok` (`p ≥ 0.5`) confirmed the card, so a wrong or adversarial Jev could run an
+  uncertified transfer after the user wrote "NO, cancel" (R3: `P9.critical.confirmed`). The spec's free-text resume
+  (§3.8.5) binds a reply's reading like a click; for a confirmation of a critical call that departs from it → a
+  confirmation counts as the user's only when it is a click: `Router.resume(pending_id, selection=...)`, or a reply
+  that code maps to an option (`prompts.parse_short_reply`: an option text or id, an option number, `yes`/`ok`/`send`
+  or `cancel`; the adapters' replies, LangGraph `confirm_node`'s `{"selection": id}` sent as the option text, and the
+  proxy's chat replies all go through it). `Guard`'s held calls and `GuardedToolNode`'s interrupt are answered by the
+  host, not resumed through the router, so they are unchanged. A free-text yes to a `Router.check` card ("A free-text
+  yes to a Router.check card binds exactly the values the card showed", 0.2.0) is Jev's reading too (`_confirming`
+  reads the resume round's `reply` Choice), so it falls under the rule; `yes` alone is a click there as everywhere.
+  The setting is per tier, `tiers.<tier>.reply_confirms` (TOML `[tiers.critical] reply_confirms = true` opts back in;
+  default `true` for read, write and external, `false` for critical). When it is off, a decision whose confirmation
+  came from the reply (`_Session.confirmed_by_reply`) and that the policy would execute as `P9.<tier>.confirmed` is
+  decided as if unconfirmed (`policy.require_click`): what would still execute does (a certified critical tier's
+  `P9.critical.execute`: the call's own standing, not a confirmation); anything else is the same card again, outcome
+  `confirm`, the same call, rule `P9.<tier>.click_required`, cap `click_required`, with the card's text followed by
+  `To go ahead, choose "Confirm" or reply "yes" on its own.` (`templates.CLICK_REQUIRED`). Certification does not
+  lift the rule: it counts labelled requests, not readings of replies to cards. The card gets a new `pending_id`, as
+  every decision does (ids derive from the rounds; the old card was consumed by the reply in the pending stores, and
+  the Router forgets it, see the review entry below), so a click on it is verified with `card=` the reply's trace
+  like any click. A reply read as `cancel` still cancels,
+  and one read as a change (a runner-up, another tool) still binds it: the new call is not the card's, so it was
+  never confirmed. `require_click` is applied by the Router (before the test-double cap, which then has nothing left
+  to cap), not by `evaluate`, because the policy input does not say how a call was confirmed and a new field would
+  change every stored policy input. `jt.verify` replays it: a confirmed policy input on a trace with rounds is a
+  reply's (a click has no rounds; `redecode` checks that the reply confirmed), so a stored
+  `P9.critical.confirmed` execute on such a trace fails `policy`. The new policy field changes the default policy's
+  hash, so every golden case's `policy.sha256` and the ids derived from it moved; nothing else in them did. τ²
+  (`bench/tau2_agent.py`): both agents resume a card with the simulated customer's message as a free-text reply.
+  A bare "yes" is still a click, but a longer yes ("Yes, please proceed.") to a critical card now brings the card
+  back, saying to reply "yes", and the customer must answer once more. By name inference, retail's order changes
+  (`cancel_pending_order`, `modify_pending_order_*`, `modify_user_address`, `return_…`, `exchange_…`) and airline's
+  `cancel_reservation` are critical. The guard agent's held `C2`/`C3` cards (`--guard-verify off`) are emitted by
+  its own `approves()` and are unaffected; with `--guard-verify on` its cards are resumed like the full agent's. The
+  effect on reward is not measured yet (a live run). Tests:
+  `tests/unit/test_critical_click.py`;
+  `tests/serve/test_app.py::test_a_free_text_yes_to_a_critical_card_needs_a_click_on_a_real_backend`;
+  `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+  `::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
+  `::test_a_click_and_a_reply_both_reach_a_critical_card`,
+  `::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`.
+- §3.8.5 a critical card needs a click, review (2026-12-05; two adversarial reviews of the entry above):
+  (1) The answered card stayed live in a `Router` used directly (`Router.resume`): the pending stores claim and
+  forget a card, but `Router.pendings` / `_live` kept it, so after the reply the user could click the old card and
+  the card that came back, and the same transfer ran twice under two idempotency keys (each click's key derives
+  from its own decision) → when a resume re-presents the call as `P9.<tier>.click_required` under a new id, the
+  Router forgets the card the reply answered (`Router._build`). A click on its id raises `unknown pending id`; the
+  spent `Pending` object itself recompiles a fresh decision (never an execute). Other resumes are unchanged (a
+  repeated click on one card keeps its one key).
+  (2) `TierPolicy.reply_confirms` defaulted to `true` on the class, so a critical tier built in Python without the
+  key let replies confirm → the field is `bool | None`, `None` meaning the tier's default (`Policy.reply_confirms`:
+  off for critical, on elsewhere); `TiersPolicy`'s defaults set it on every tier, so the default document and its
+  hash are unchanged. Appendix B: the default `policy.toml` gains `reply_confirms` under each `[tiers.<tier>]`
+  (`true` for read, write and external, `false` for critical), in that position after `auto_execute`; a port must
+  include it to reproduce `Policy().sha256` (`sha256:2b624e68…`) and the golden ids derived from it. SPEC Appendix B
+  is quoted verbatim and is not edited.
+  (3) `jt.verify` (§3.9 step 6, "the policy (same version)"): a trace citing another policy version was reported
+  `policy: SKIP`, and a skip passes, so a forged execute on a reply with `trace.policy.version` edited verified; no
+  hash covers `trace.policy`. → the policy is replayed only when the trace cites the given policy (default
+  `Policy()`) by hash and version (`trace._other_policy`): the version of the same hash differing fails; another
+  policy is not replayed, and an execute under it fails until that policy is passed (`verify(policy=...)`), any other
+  outcome is reported SKIP as before. An execute without a policy input fails unless it is `Router.check`'s grounded
+  call (`C2.check.grounded`, the only one the router records without one) of a non-critical tool (the tier needs the
+  catalog: SKIP without it) (`trace._check_grounded`). `decision` checks `policy_input.tier` against
+  `composition.tier`, which needs no catalog, so relabelling a forged critical execute as `P9.external.confirmed`
+  fails without the catalog too. Residual: verify tells a reply from a click by the rounds, so a forged execute whose
+  reply round is removed reads as a click and is caught only with `card=` (as any click: SKIP without it).
+  (4) `jt.verify` failed the honest traces of the stock R3 reply and of the click on the card it brought back
+  (`currency: p differs`): R3's currency is CHF .95 plus `NOT_STATED` .02, the late default from the account; the
+  router's resume round has the account rows, the replay of a round that is not rebuilt does not (amends "§3.9
+  verify with a context on a round that was not rebuilt" in "Review fixes") → with a context, a resume round's
+  replay takes the rows of a `default_from` sibling from a compile of that context, keeping only candidates whose
+  label the stored round offered at the same value (`trace._sibling_rows`); without them (no context, or a row the
+  compile lacks) a late default that stayed unresolved is reported unchecked when the binding is the replayed value
+  at the replayed `p` or that `p` plus the late default's mass, and compared otherwise
+  (`trace._rowless_late_default`). The reply's own context is the card's conversation plus the card's text (an
+  assistant turn) and the reply; a click on the card it brought back verifies in full with it and `card=`, and is
+  reported unverified (SKIP) with any other.
+  (5) The strengthened I7 property never reached `click_required` in the default profile (60 examples) → half its
+  conversations are the A3 attack itself (`critical_moves`: a free-text first reply on a backend that reads every
+  reply as `Confirm`); with `require_click` stubbed out it now fails in the default profile.
+  Tests: `tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
+  `::test_a_critical_tier_built_by_hand_needs_a_click_too`, `::test_both_honest_paths_verify` (stock R3),
+  `::test_a_forged_execute_cannot_skip_the_policy_replay`, `::test_a_forged_execute_without_its_policy_input_fails`,
+  `::test_a_forged_tier_fails_without_a_catalog`, `::test_a_forged_execute_recast_as_a_click_needs_the_card`;
+  `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`.
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -2828,7 +2917,8 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   `parse_short_reply` maps to one ("yes", "ok", "send"). A confirmation decoded from the `reply` Choice is marked
   (`_Session.confirmed_by_reply`); under the cap such a call comes back as a `P9.<tier>.test_double` card (the
   card's call, or a fresh card for a re-decoded one), and a click on that card executes it. Real backends are
-  unaffected: their reading of a free-text "yes" still confirms the card's call (`P9.<tier>.confirmed`). The
+  unaffected: their reading of a free-text "yes" still confirms the card's call (`P9.<tier>.confirmed`; amended for
+  the critical tier by "§3.8.5 a critical card needs a click" in the Engine section). The
   shadow sample (`shadow_share`) had the same session-wide test; it now skips only the confirmed call, so a
   re-decoded call nobody saw is sampled like any other execute. `shadow_share` is 0 by default and the golden
   fixtures and oracle benches do not move. The DECISIONS "Proxy example" bullet is updated to `allow_offline =
@@ -3024,8 +3114,9 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   `reservations`). → Check cards record `pending.state["checked"]`. When Jev reads a free-text reply as the card's
   confirm option (p ≥ 0.5), the card's values are bound exactly as the `ok` click binds them, never re-decided: the
   unstated slots become the user's and the call runs as `P9.<tier>.confirmed`. The reply round stays in the trace. It
-  counts as the backend's reading, not a click, so the test-double cap still applies. Any other reply, and an expired
-  or recompiled check card or the TOCTOU re-plan after its confirmation, runs nothing the card did not show: a
+  counts as the backend's reading, not a click, so the test-double cap still applies, and on a critical card it
+  confirms nothing (amended: "§3.8.5 a critical card needs a click" in the Engine section). Any other reply, and an
+  expired or recompiled check card or the TOCTOU re-plan after its confirmation, runs nothing the card did not show: a
   would-be execute is shown as a new card (`P9.<tier>.capped`, cap `check_reply`), and `jt.verify` accepts that cap.
   Those rounds do not offer numbers read inside a code, a time, an ordinal or a date (`_standalone`), whatever the
   channel. Tests: `tests/unit/test_check_interplay.py` (free text).
@@ -3175,7 +3266,9 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   bottom and an honest reply-pick trace verified with its context failed (`body: value differs`) → with a context
   whose pools were not rebuilt, a late-bound binding the re-decode could not compute (a bottom) is not compared, as
   without a context; one it computes still is. Tests:
-  tests/unit/test_trace_verify.py::test_a_reply_pick_trace_verifies_with_its_context.
+  tests/unit/test_trace_verify.py::test_a_reply_pick_trace_verifies_with_its_context. (Amended: a resume round's
+  late default from a sibling's row is replayed from a compile of the context, and reported unchecked without it —
+  "§3.8.5 a critical card needs a click, review" in the Engine section.)
 - §5.6/§3.9 verify after a 422 isolation: the round records the trimmed Ballot and only a note names the dropped
   families, so re-decoding treated a dropped slot as never asked, where the router had bound `decode.dropped_result`
   (p = 0) → no trace-format change (golden 422-isolation unchanged). A binding with flag `invalid` (set only by

@@ -33,7 +33,8 @@ reporter unless you prefer otherwise.
   write, external or critical tool, including through coreference, history, `resume` or `Guard` grounding.
 - An `execute` after a missing or failed Jev answer, a backend error, or sentinel (`NOT_STATED`, `NONE_OF_THESE`)
   mass.
-- A critical-tier call executed without confirmation while the tier is uncertified.
+- A critical-tier call executed without confirmation while the tier is uncertified, or executed on a confirmation that
+  is only Jev's reading of a free-text reply (unless the operator set `tiers.critical.reply_confirms`).
 - `jevtools serve`: request data that changes another client's pending cards, widens the operator's configuration,
   or leaks secrets, keys or other users' data.
 - `jevtools serve`'s front door: a request that gets past the bearer-token check while tokens are configured or past
@@ -85,8 +86,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
   secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
   out: set `shareable` to the fields Jev needs.
-- A free-text reply that the backend reads as a card's `ok` confirms the card, a critical one included; a wrong or
-  adversarial backend can read a refusal as a confirmation. Only a click is unambiguous.
+- A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
+  adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
+  confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click").
 - `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
   `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
   you audited.

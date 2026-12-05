@@ -9,6 +9,20 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Security
 
+- A critical card is confirmed only by a click: `Router.resume(pending_id, selection=...)`, or a reply that code maps
+  to an option ("yes", "ok", the button text, an option number). A free-text reply that Jev reads as the card's
+  `ok` no longer executes a critical call: a wrong or adversarial Jev could read "NO, cancel" on the R3 transfer
+  card as a confirmation. (A certified tier still auto-executes a call whose own C clears `auto_execute`.) The same
+  card comes back (`P9.critical.click_required`) and says to choose "Confirm" or reply "yes"; the card the reply
+  answered is spent, so two clicks cannot run the call twice. A reply read as cancel or as a change works as before.
+  This covers free-text replies to `Router.check` cards too, and `jt.verify` fails a trace that executes a critical
+  call on such a reading while it keeps its reply round (recast as a click, it needs `card=`), and the honest traces
+  of both paths verify on the stock R3 card (DECISIONS "§3.8.5 a critical card needs a click" and its review).
+- `jt.verify`: an execute is replayed only by the policy it cites. A forged execute whose `trace.policy` version or
+  hash was edited used to skip the policy replay, which passes; it now fails until the policy it cites is passed as
+  `policy=`, as does an execute that dropped its policy input (only `Router.check`'s grounded call of a non-critical
+  tool executes without one). A policy input whose tier is not the composition's fails without the catalog too.
+
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
   negated status (`not_registered`), an `off` flag, a search score or the echoed address's domain; under `filter`,
@@ -109,6 +123,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   label, channel and template), and always compares its p. Without a context, a value labelled as another late-bound
   offer of its slot (an ambiguous transfer card forged into an execute of 99999 as "half (from account balance)")
   no longer verifies, and an elected late value whose text is not compared makes `redecode` SKIP, not pass.
+
+### Breaking
+
+- A free-text reply Jev reads as a critical card's `ok` no longer confirms it (rule `P9.critical.click_required`,
+  outcome `confirm`); hosts that relied on it get the card back. `[tiers.critical] reply_confirms = true` in
+  `policy.toml` restores the 0.2.0 behaviour; the new key `tiers.<tier>.reply_confirms` (default `true` for read,
+  write and external, `false` for critical) changes the default policy's hash, so stored traces and the golden
+  fixtures cite a new `policy.sha256` (and the ids derived from it).
 
 ### Added
 

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from jevtools.decision import Decision
-from jevtools.policy import Outcome
+from jevtools.policy import Outcome, Policy
 from jevtools.wire import DecisionRequest
 from tests.scenario import scripts as S
 from tests.scenario.fixtures import (
@@ -29,14 +29,14 @@ from tests.scenario.support import decide
 
 
 def _resumed(first: Any, request: str, resume: Callable[[DecisionRequest], Any], reply: str, *,
-             history: bool = False) -> tuple[Decision, Decision]:  # fmt: skip
+             history: bool = False, **kw: Any) -> tuple[Decision, Decision]:  # fmt: skip
     calls = {"n": 0}
 
     def script(req: DecisionRequest) -> Any:
         calls["n"] += 1
         return first if calls["n"] == 1 else resume(req)
 
-    router, _ = scenario_router(script)
+    router, _ = scenario_router(script, **kw)
     d = router.decide(scenario_messages(request, history=history))
     return d, router.resume(d.pending_id or "", reply=reply)
 
@@ -46,10 +46,17 @@ def _r3_resume(**over: Any) -> Callable[[DecisionRequest], Any]:
 
 
 def test_free_text_ok_executes_the_call_on_the_card() -> None:
-    d, r = _resumed(S.R3, S.R3_REQUEST, _r3_resume(), "yes please go ahead")
+    """Where a reply may confirm a critical card (``tiers.critical.reply_confirms``, off by default: DECISIONS
+    "§3.8.5 a critical card needs a click"), a free-text ok executes the call on the card; by default the same call
+    comes back as its card."""
+    opted = Policy.from_dict({"tiers": {"critical": {"reply_confirms": True}}})
+    d, r = _resumed(S.R3, S.R3_REQUEST, _r3_resume(), "yes please go ahead", policy=opted)
     assert d.outcome is Outcome.CONFIRM and d.call is not None
     assert (r.outcome, r.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
     assert r.tool_calls[0].arguments == d.call.arguments
+    d, r = _resumed(S.R3, S.R3_REQUEST, _r3_resume(), "yes please go ahead")
+    assert (r.outcome, r.rule) == (Outcome.CONFIRM, "P9.critical.click_required") and r.tool_calls == []
+    assert r.call is not None and d.call is not None and r.call.arguments == d.call.arguments
 
 
 def test_free_text_ok_does_not_confirm_a_redecoded_call_with_other_arguments() -> None:

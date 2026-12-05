@@ -64,7 +64,9 @@ The simulator is a lexical test double, not a model: its answers are never evide
 it cannot send an email or move money by itself, the proxy never executes a non-read call on a test double. Such a
 call comes back as a confirm card (rule `P9.<tier>.test_double`), and only the user's click runs it: choosing an
 option, or a short reply such as "yes" or "send" that names one. Free text the test double reads as a confirmation,
-or as a change, brings back a card and runs nothing. Reads still execute. Every answer's `x_jev` carries `backend` and `test_double`, and `/healthz` reports both plus `dev` (with
+or as a change, brings back a card and runs nothing (on a critical card, rule `P9.critical.click_required`: on any
+backend, only a click confirms a critical card).
+Reads still execute. Every answer's `x_jev` carries `backend` and `test_double`, and `/healthz` reports both plus `dev` (with
 tokens configured, only to a request that sends a valid one), so a client can tell what answered. `--dev` (or `dev = true` in the TOML) lets a test double execute non-read calls; use
 it for development only.
 
