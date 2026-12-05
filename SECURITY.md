@@ -22,7 +22,8 @@ reporter unless you prefer otherwise.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | yes |
+| 0.2.x | yes |
+| 0.1.x | no |
 
 ## In scope
 
@@ -43,7 +44,9 @@ reporter unless you prefer otherwise.
 - `fallback_llm` with `tools = "read"` (the default): a write or critical tool sent to the fallback LLM, a call to
   one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
   reaching it.
-- Secrets (API keys, profile fields outside `shareable`) sent to a backend or written to traces, cassettes or logs.
+- Secrets (API keys, profile fields outside `shareable`, the value of a `kind: secret` slot) sent to a backend or
+  written to cassettes or logs. Traces, decisions and pending handles holding a secret slot's value are expected
+  (see "Known limitations").
 
 ## Out of scope
 
@@ -73,3 +76,7 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
   and critical tools too, and their calls then reach the client unchecked.
+- A `kind: secret` slot's real value is never sent to Jev or the Filler, so it is in no cassette, but the host side
+  keeps it: the emitted call (`tool_calls` must carry it to run), `Decision.slots`, the trace's bindings and call,
+  and the pending handle of a card. Store traces, decisions and the pending store as you store secrets, and keep them
+  out of logs. Redacting secret bindings in traces is on the roadmap.
