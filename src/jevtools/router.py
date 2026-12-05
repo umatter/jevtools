@@ -44,10 +44,10 @@ from jevtools.context import (
     Observation,
     Turn,
     _number_key,
-    _redacted_turn,
     _text_number,
     call_arguments,
     parse_arguments,
+    redacted_turn,
     result_text,
     search_echo_key,
 )
@@ -133,7 +133,7 @@ from jevtools.prompts import (
     yes_no_menu,
 )
 from jevtools.qid import TOOL_QID
-from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_pattern, secret_tag
+from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_pattern, secret_tag, strong_secret
 from jevtools.spec.catalog import Catalog, ToolLike, strip_xjev
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -376,6 +376,11 @@ class Router:
         """Cards a reply brought back under a new id (``P9.<tier>.click_required``): the answered id → the new one.
         A kept handle of an answered card is refused (:meth:`_resume_flow`); at most :data:`LIVE_MAX`, oldest out.
         A card raised again under an answered id spends the card it came back as (:meth:`_remember`)."""
+        self._call_of: dict[str, tuple[str, str, str]] = {}
+        """The call each live card shows, by pending id: ``(requester_sha256, tool, arguments digest)``. Resuming a
+        card spends every other live card of the same call (:meth:`_claimed`), so of two cards of one call (a reply
+        read as neither ok nor cancel, a reply turn sent again) only the first answered can run it. In memory only (it
+        hashes the real arguments)."""
         self._resuming: set[str] = set()
         """Pending ids a resume is running for (:meth:`_claimed`): a second resume of one id meanwhile is refused."""
         self._claims = threading.Lock()
@@ -506,6 +511,16 @@ class Router:
             refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_UNDECLARED, bottleneck=undeclared[0],
                                    shape="undeclared", reason="undeclared")  # fmt: skip
             return (yield from self._finish(s, None, refused, None, proposed=proposed))
+        copied = _secret_copies(tool, proposed.arguments, s.ctx, self.catalog)
+        if copied:
+            # a profile secret the proposer wrote into an argument that is not secret (an injected host LLM sending
+            # an API key out in a message body): refused, and the call is not recorded, since only its secret paths
+            # would be redacted and the trace, x_jev and explain would keep the secret in clear
+            s.notes.append(f"check: a secret value of the profile in an argument that is not secret: "
+                           f"{', '.join(copied)}")  # fmt: skip
+            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_SECRET, bottleneck=copied[0],
+                                   shape="secret", reason="secret")  # fmt: skip
+            return (yield from self._finish(s, None, refused, None))
         plan = self._compile(s, tool_choice=s.tool_choice, extra_candidates=self._drafted(proposed))
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
@@ -673,12 +688,23 @@ class Router:
         """Hold ``pending``'s id while a resume runs. Two replies to one card resumed at once each awaited Jev and
         brought the card back under its own id; both stayed live, and a click on each ran the call twice under two
         idempotency keys. The second resume is refused instead (``KeyError``), before it asks anything; once the
-        first has finished, a card it brought back has spent the id (:attr:`_spent`)."""
+        first has finished, a card it brought back has spent the id (:attr:`_spent`). Claiming a card spends every
+        other live card of the same call, and a resume of one is refused while another card of its call is being
+        resumed (:attr:`_call_of`)."""
         pending_id = pending.pending_id if isinstance(pending, Pending) else str(pending)
         with self._claims:
             if pending_id in self._resuming:
                 raise KeyError(f"pending {pending_id!r} is being resumed; resume the decision that resume returns")
+            call = self._call_of.get(pending_id)
+            if call is not None and any(self._call_of.get(other) == call for other in self._resuming):
+                raise KeyError(f"another card of the call {pending_id!r} shows is being resumed")
             self._resuming.add(pending_id)
+            if call is not None:
+                # one call has one live card: answering this one spends every other card of the call (a card a reply
+                # read as neither ok nor cancel brought back, one a reply turn sent again raised), so two clicks
+                # cannot run the call under two idempotency keys
+                for other in [i for i, c in self._call_of.items() if c == call and i != pending_id]:
+                    self._spend(other, pending_id)
         try:
             yield
         finally:
@@ -1206,10 +1232,11 @@ class Router:
     ) -> Flow:
         handle = self._pending(pending)
         if handle.pending_id in self._spent and handle.pending_id not in self.pendings:
-            # the kept handle of a card a reply brought back: its own id is refused, and so is the object (a click
-            # or a reply on it would raise a second live card, and two clicks would run the call twice)
-            raise KeyError(f"pending {handle.pending_id!r} was answered and its card came back as "
-                           f"{self._spent[handle.pending_id]!r}; resume that one")  # fmt: skip
+            # the kept handle of a card a reply brought back, or of a card of a call another card of which was
+            # answered: its own id is refused, and so is the object (a click or a reply on it would raise a second
+            # live card, and two clicks would run the call twice)
+            raise KeyError(f"pending {handle.pending_id!r} was answered, or another card of its call was: the call's "
+                           f"card is {self._spent[handle.pending_id]!r}")  # fmt: skip
         messages = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
         live = self._live.get(handle.pending_id)
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
@@ -1488,10 +1515,14 @@ class Router:
             self._remember(pending, _Live(session=s, state=state, tool=td.tool.name if td else None))
             if self.feedback is not None and result.outcome is Outcome.CONFIRM and call is not None:
                 self._cards[pending.pending_id] = decision
-        if CLICK_REQUIRED_BAND in result.caps and s.resumed_from is not None and s.resumed_from != decision.pending_id:
+        came_back = s.resumed_from is not None and pending is not None and pending.call is not None \
+            and self._call_of.get(s.resumed_from, ("",))[1:] == _call_key(pending.call)  # fmt: skip
+        if s.resumed_from is not None and s.resumed_from != decision.pending_id and (
+                CLICK_REQUIRED_BAND in result.caps or came_back):  # fmt: skip
             # the card came back under a new id: the answered one is spent, so one call has one live card, and a
             # click on each cannot run it twice under two idempotency keys (nor a kept handle of it: ``_spent``)
-            # another reply's card for the same answered one (and any card it came back as) is spent too
+            # another reply's card for the same answered one (and any card it came back as) is spent too; so is a card
+            # a reply read as neither ok nor cancel brought back for the same call (``came_back``)
             self._spend(s.resumed_from, decision.pending_id or "")
         return decision
 
@@ -1552,12 +1583,15 @@ class Router:
             # an answered card raised again (the same request sent again): the card a reply brought it back as is
             # spent, so one call has one live card, never two whose clicks would run it under two keys
             self._spend(came_back, pending.pending_id)
+        if pending.call is not None:
+            self._call_of[pending.pending_id] = (live.session.ctx.requester_sha256, *_call_key(pending.call))
         self.pendings[pending.pending_id] = pending
         self._live[pending.pending_id] = live
         while len(self.pendings) > LIVE_MAX:
             self._forget(next(iter(self.pendings)))
 
     def _forget(self, pending_id: str) -> None:
+        self._call_of.pop(pending_id, None)
         self.pendings.pop(pending_id, None)
         self._live.pop(pending_id, None)
         self._cards.pop(pending_id, None)
@@ -1603,7 +1637,7 @@ class Router:
             return (refuse_notice(tool, _source(state, result)), {}) if tool is not None else (None, {})
         slot = self._slot_spec(state, td, result.bottleneck)
         if ask == "confirm" and td is not None:
-            return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td, s.ctx),
+            return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td, s.ctx, state),
                                 bottleneck=_weakest(inp),
                                 click_required=CLICK_REQUIRED_BAND in result.caps)  # fmt: skip
         if ask == "yes_no" and td is not None and slot is not None:
@@ -1614,7 +1648,8 @@ class Router:
                 rc = replace(state.plan.rc, questions=state.ballot.by_qid) if state is not None else None
                 rebound = [_bindings(bind_value(td, slot.name, c.value, rc), self.catalog)
                            for c in choices] if rc else None  # fmt: skip
-                menu = clarify_menu(td.tool, slot, self._shown_choices(td.tool, slot, choices, s.ctx),
+                pool = state.pools.get((td.tool.name, slot.path)) if state is not None else None
+                menu = clarify_menu(td.tool, slot, self._shown_choices(td.tool, slot, choices, s.ctx, pool),
                                     bindings=_bindings(td, self.catalog), choice_bindings=rebound,
                                     complete_call=td.tool.tier >= Tier.EXTERNAL)  # fmt: skip
                 return _with_real_values(menu, slot, choices)
@@ -1637,7 +1672,7 @@ class Router:
         if not values:
             return None
         choices = [Binding.of(c) for c in values]
-        shown = self._shown_choices(tool, slot, choices, rc.ctx)
+        shown = self._shown_choices(tool, slot, choices, rc.ctx, state.pools.get((tool.name, slot.path)))
         if td is not None and slot.name in td.slots:
             rebound = [_bindings(bind_value(td, slot.name, c.value, rc), self.catalog) for c in values]
             menu = grid_menu(tool, slot, shown, bindings=_bindings(td, self.catalog), choice_bindings=rebound,
@@ -1645,13 +1680,14 @@ class Router:
             return _with_real_values(menu, slot, choices)
         return _with_real_values(grid_menu(tool, slot, shown), slot, choices)
 
-    def _shown_choices(self, tool: ToolSpec, slot: SlotSpec, choices: Sequence[Binding], ctx: Context
-                       ) -> list[Binding]:  # fmt: skip
+    def _shown_choices(self, tool: ToolSpec, slot: SlotSpec, choices: Sequence[Binding], ctx: Context,
+                       pool: Pool | None = None) -> list[Binding]:  # fmt: skip
         """Menu choices as the prompt renders them: a slot holding a secret (:mod:`jevtools.redact`) shows the
         marker in its place (a record) or, for a whole secret, the gloss of the profile default it is (``the
         user's password``) or :data:`~jevtools.kinds.derived.SECRET_DISPLAY`. Two or more choices that would all
-        show ``[secret]`` are told apart without their values (:func:`_told_apart`). The pending actions keep the
-        real values (:func:`_with_real_values`)."""
+        show ``[secret]`` are told apart without their values (:func:`_told_apart`: a typed one by its place among
+        every value of the slot's ``pool`` the user typed). The pending actions keep the real values
+        (:func:`_with_real_values`)."""
         redactor = Redactor(self.catalog)
         if not redactor.holds(tool, slot.name):
             return list(choices)
@@ -1670,7 +1706,9 @@ class Router:
                     hidden.append(len(shown))
                 shown.append(Binding.of_value(text, display=text))
         if len(hidden) > 1:
-            for index, text in zip(hidden, _told_apart([choices[i].value for i in hidden], ctx), strict=True):
+            typed = [c.value for c in (pool.candidates if pool is not None else ()) if c.channel is Channel.USER]
+            told = _told_apart([choices[i].value for i in hidden], ctx, among=typed)
+            for index, text in zip(hidden, told, strict=True):
                 shown[index] = Binding.of_value(text, display=text)
         return shown
 
@@ -1684,12 +1722,12 @@ class Router:
             return None
         return tool.slot(name)
 
-    def _alternatives(self, td: ToolDecode, ctx: Context) -> list[AltChoice]:
+    def _alternatives(self, td: ToolDecode, ctx: Context, state: _State | None = None) -> list[AltChoice]:
         """Runner-ups for the confirm card: per non-cosmetic slot, its first whole-value runner-up with
         ``p ≥ alternatives_min(tier)``, shown by its label; at most 3. Text slots offer none: their accept Nouls
         are independent judgments, not a distribution with a runner-up (the §13.3 R2 card shows no body). A whole
         secret's runner-up is named as a menu names it (:meth:`_shown_choices`: the profile default's gloss, or its
-        place among the bound value and itself in the user's messages), never by its value, and is left out when it
+        place among the values of the slot's pool the user typed), never by its value, and is left out when it
         could only read ``[secret]``; the pending action keeps the value."""
         threshold = self.policy.alternatives_min(td.tool.tier)
         redactor = Redactor(self.catalog)
@@ -1703,7 +1741,9 @@ class Router:
             display = runner.label or runner.display
             if redactor.whole(td.tool, name):
                 pair = [Binding.of_value(result.value), Binding.of_value(runner.value)]
-                display = self._shown_choices(td.tool, td.tool.slot(name), pair, ctx)[1].display
+                spec = td.tool.slot(name)
+                pool = state.pools.get((td.tool.name, spec.path)) if state is not None else None
+                display = self._shown_choices(td.tool, spec, pair, ctx, pool)[1].display
                 if display == SECRET_DISPLAY or display.startswith(templates.SECRET_NTH.split("{", 1)[0]):
                     continue  # ``[secret]`` or ``[secret 2]`` would name nothing on a card that shows one value
             alts.append(AltChoice(slot=name, index=1, value=runner.value, display=display, p=runner.p,
@@ -1788,7 +1828,7 @@ def _messages(ctx: Context, catalog: Catalog | None = None) -> list[dict[str, An
             message["tool_calls"] = list(turn.tool_calls)
         if turn.tool_call_id:
             message["tool_call_id"] = turn.tool_call_id
-        out.append(_redacted_turn(message, redact) if redact is not None else message)
+        out.append(redacted_turn(message, redact) if redact is not None else message)
     return out
 
 
@@ -1796,20 +1836,33 @@ def _ordinal(n: int) -> str:
     return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
 
 
-def _told_apart(values: Sequence[Any], ctx: Context) -> list[str]:
+def _told_apart(values: Sequence[Any], ctx: Context, among: Sequence[Any] = ()) -> list[str]:
     """Texts for menu choices of a whole-secret slot that would all read ``[secret]``, none showing a value: a value
-    the user typed is named by its place among these choices in the user's messages (``templates.SECRET_TYPED``),
-    one they did not by a number (``templates.SECRET_NTH``)."""
+    the user typed is named by its place in the user's messages (``templates.SECRET_TYPED``), one they did not type
+    by a number (``templates.SECRET_NTH``). The place counts every secret-like value the user typed, not only the
+    ones shown (a menu or a card shows some of them): the values of ``values`` and those of ``among`` (the slot's
+    pool candidates from the user's text) that are one token and a strong secret (:func:`~jevtools.redact.
+    strong_secret`; never a word such as ``Sign`` or a span of several words the extractor also proposed)."""
     typed = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
-    spans: dict[int, tuple[int, int]] = {}
-    for i, v in enumerate(values):  # the first whole-token occurrence: never a value found inside a longer one
+
+    def first(v: Any) -> tuple[int, int] | None:  # the first whole-token occurrence, never one inside a longer value
         match = secret_pattern(v).search(typed) if isinstance(v, str) and v else None
-        if match is not None:
-            spans[i] = match.span()
-    # two values whose occurrences overlap (one a prefix of the other, ``abc`` and ``abc-1``) have no place apart
-    found = {i: start for i, (start, end) in spans.items()
-             if not any(j != i and start < b and a < end for j, (a, b) in spans.items())}  # fmt: skip
-    places = {i: rank for rank, i in enumerate(sorted(found, key=lambda i: (found[i], i)), start=1)}
+        return match.span() if match is not None else None
+
+    def apart(spans: Mapping[int, tuple[int, int]], others: Sequence[tuple[int, int]] = ()) -> dict[int, int]:
+        # two values whose occurrences overlap (one a prefix of the other, ``abc`` and ``abc-1``) have no place apart
+        return {i: start for i, (start, end) in spans.items()
+                if not any(j != i and start < b and a < end for j, (a, b) in spans.items())
+                and not any(start < b and a < end for a, b in others)}  # fmt: skip
+
+    spans = {i: span for i, v in enumerate(values) if (span := first(v)) is not None}
+    found = apart(spans)
+    shown = {value_key(v) for v in values}
+    extra = [v for v in among if isinstance(v, str) and value_key(v) not in shown and not any(c.isspace() for c in v)
+             and strong_secret(v)]  # fmt: skip
+    extra_spans = {i: span for i, v in enumerate(extra) if (span := first(v)) is not None}
+    starts = sorted([*found.values(), *apart(extra_spans, list(spans.values())).values()])
+    places = {i: starts.index(start) + 1 for i, start in found.items()}
     numbers = {i: n for n, i in enumerate((i for i in range(len(values)) if i not in found), start=1)}
     return [templates.SECRET_TYPED.format(nth=_ordinal(places[i])) if i in places
             else templates.SECRET_NTH.format(n=numbers[i]) for i in range(len(values))]  # fmt: skip
@@ -2366,6 +2419,11 @@ RULE_CHECK_GROUNDED = "C2.check.grounded"
 RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
+RULE_CHECK_SECRET = "C5.check.secret"
+"""``Router.check``: an argument that is not secret (no secret slot's path) holds a strong secret value of the
+requester's profile (:func:`jevtools.redact.strong_secret`) as a whole token, the shape of a proposer sending a
+credential out. The call is refused and not recorded (bottleneck: the argument, shape ``secret``); the decision has
+no call, so no record holds the value (:func:`_secret_copies`)."""
 RULE_CHECK_UNDECLARED = "C4.check.undeclared"
 """``Router.check``: the call carries an argument the tool does not declare (a top-level key that is no slot, or a
 field a declared object schema does not list). Nothing grounds it, so the call is refused (bottleneck: its path,
@@ -2487,6 +2545,33 @@ def _sampled(decision_id: str, share: float) -> bool:
     if share <= 0:
         return False
     return int(hashlib.sha256(decision_id.encode()).hexdigest()[:8], 16) / 0x1_0000_0000 < share
+
+
+def _secret_copies(tool: ToolSpec, arguments: Mapping[str, Any], ctx: Context, catalog: Catalog) -> list[str]:
+    """The top-level arguments of a proposed call of ``tool`` that hold a strong secret value of ``ctx``'s profile
+    (:func:`jevtools.redact.strong_secret`) as a whole token in a string or a key, outside the tool's secret paths. A
+    value the user typed in the conversation is theirs to send and is not counted."""
+    redactor = Redactor.of(catalog, ctx.user)
+    said = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
+    patterns = [p for t in sorted(redactor.secrets) if strong_secret(t) and not (p := secret_pattern(t)).search(said)]
+    if not patterns:
+        return []
+    shown = redactor.arguments(tool, arguments)  # a catalog tool: its secret paths hold the marker
+    return [name for name, value in shown.items()
+            if any(p.search(text) for text in (name, *_texts_of(value)) for p in patterns)]  # fmt: skip
+
+
+def _texts_of(value: Any) -> Iterator[str]:
+    """The string leaves and the keys of a JSON value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            yield str(k)
+            yield from _texts_of(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _texts_of(v)
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:

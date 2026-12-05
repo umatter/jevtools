@@ -49,6 +49,7 @@ from jevtools.redact import (
     profile_secrets,
     secret_field,
     secret_pattern,
+    strong_secret,
     under,
 )
 from jevtools.spec.catalog import Catalog
@@ -2140,51 +2141,87 @@ def _string_leaves(value: Any) -> Iterator[str]:
 
 _ID_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
     (): frozenset({"trace_id", "decision_id", "idempotency_key", "catalog_sha256", "ballot_sha256", "resumed_from"}),
-    ("context",): frozenset({"sha256", "sources"}),
+    ("context",): frozenset({"sha256"}),
+    ("context", "sources"): frozenset({"*"}),
     ("rounds", "[]"): frozenset({"ballot_sha256"}),
     ("rounds", "[]", "calls", "[]"): frozenset({"request_sha256", "response_sha256"}),
 }
-"""The trace's own digests and ids (by where they sit in the document), which the profile scan does not read: a
-slot or argument whose name ends in ``_id`` is read like any other."""
+"""The trace's own digests and ids (by where they sit in the document; ``*``: every key of that mapping), which the
+profile scan does not read when they have the form of an id or a digest (:data:`_ID_FORM`): a slot or argument whose
+name ends in ``_id`` is read like any other, and so is an id field holding anything else."""
+
+_ID_FORM = re.compile(r"[a-z]+_[0-9a-f]{8,64}|sha256:[0-9a-f]{64}")
+"""An id the router derives (``tr_…``, ``pnd_…``, ``idem_…``) or a digest (``sha256:<hex>``)."""
+
+_CLOCK_FIELDS = frozenset({("created_at",), ("context", "now")})
+"""Where the trace records the clock (read like any other string when it is no ISO timestamp)."""
 
 _ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?")
 """A string that is a date or an ISO timestamp (``created_at``, the clock in ``context.now`` and every state)."""
+
+_BOUND_FIELDS = frozenset({"value", "label", "alternatives"})
+"""The fields of a binding that hold the bound value or its rivals."""
 
 
 def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) -> list[str]:
     """Where the trace document holds a secret value of ``context``'s profile (:func:`jevtools.redact.profile_secrets`
     over the redactor's catalog: the leaves a secret slot reads, or that sit under a secret name) of at least
     :data:`~jevtools.redact.MIN_SECRET_TEXT` characters, as a whole token (:func:`~jevtools.redact.secret_pattern`)
-    in any string but the trace's own digests and ids and the clock (an ISO timestamp, a ``now`` or ``created_at``
-    field). An all-digit secret (a PIN) is not searched for in the stored rounds, whose requests carry the host's
-    own numbers (amounts, years, registry rows); what the router puts there is checked by :func:`_ballot_secrets`.
-    A value that also appears in the conversation's own text was typed there (the user's words, recorded as the
-    request) and is not searched for."""
+    in any string, number or mapping key but the trace's own digests and ids in their form (:data:`_ID_FIELDS`) and
+    the clock at its two places. A strong secret (:func:`~jevtools.redact.strong_secret`) is searched everywhere
+    else. A weak one (a PIN, a date, a short word) can equal an honest value, so it is not searched for in the stored
+    rounds (whose requests carry the host's own numbers: amounts, years, registry rows; what the router puts there is
+    checked by :func:`_ballot_secrets`), in a date or timestamp, nor in the bound value, label and alternatives of a
+    slot that is not secret and was bound from another channel than the user's (an enum member, a registry row, a
+    tool result). A value that also appears in the conversation's own text was typed there (the user's words,
+    recorded as the request) and is not searched for."""
     said = "\n".join(turn.text for turn in context.messages if turn.text)
     values = profile_secrets(context.user, redactor.tools)
-    patterns = [(v.isdigit(), pattern) for v in sorted(values) if len(v) >= MIN_SECRET_TEXT
+    patterns = [(strong_secret(v), pattern) for v in sorted(values) if len(v) >= MIN_SECRET_TEXT
                 and not (pattern := secret_pattern(v)).search(said)]  # fmt: skip
     if not patterns:
         return []
+    tool = (trace.call or {}).get("name") or (trace.tool or {}).get("chosen")
+    honest = {  # slots whose bound value may equal a weak secret by chance
+        str(name) for name, b in trace.bindings.items()
+        if isinstance(b, Mapping) and b.get("channel") not in (None, Channel.USER.value)
+        and not (isinstance(tool, str) and redactor.holds(tool, str(name)))
+    }  # fmt: skip
     found: list[str] = []
 
+    def weak_here(where: tuple[str, ...], text: str) -> bool:
+        if where[:1] == ("rounds",) or _ISO_TIME.fullmatch(text):
+            return False
+        if len(where) >= 3 and where[0] == "bindings" and where[1] in honest and where[2] in _BOUND_FIELDS:
+            return False
+        return not (len(where) >= 3 and where[:2] == ("call", "arguments") and where[2] in honest)
+
+    def leaks(where: tuple[str, ...], text: str) -> bool:
+        weak = weak_here(where, text)
+        return any(p.search(text) for strong, p in patterns if strong or weak)
+
     def walk(node: Any, path: str, where: tuple[str, ...]) -> None:
-        if isinstance(node, str):
-            stored = where[:1] == ("rounds",)
-            if not _ISO_TIME.fullmatch(node) and where[-1:] not in (("now",), ("created_at",)) \
-                    and any(p.search(node) for digits, p in patterns if not (digits and stored)):  # fmt: skip
-                found.append(path or "(root)")
-        elif isinstance(node, Mapping):
+        if isinstance(node, Mapping):
             skipped = _ID_FIELDS.get(where, frozenset())
             for k, v in node.items():
-                if str(k) not in skipped:
-                    walk(v, f"{path}.{k}" if path else str(k), (*where, str(k)))
+                key, here = str(k), f"{path}.{k}" if path else str(k)
+                if leaks((*where, key), key):
+                    found.append(f"a key of {path or '(root)'}")
+                if (key in skipped or "*" in skipped) and (v is None or isinstance(v, str) and _ID_FORM.fullmatch(v)):
+                    continue
+                walk(v, here, (*where, key))
         elif isinstance(node, (list, tuple)):
             for i, v in enumerate(node):
                 walk(v, f"{path}[{i}]", (*where, "[]"))
+        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            text = node if isinstance(node, str) else str(node)
+            if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(text):
+                return
+            if leaks(where, text):
+                found.append(path or "(root)")
 
     walk(trace.to_doc(), "", ())
-    return [f"{where}: holds a secret value of the profile" for where in found]
+    return [f"{where}: holds a secret value of the profile" for where in dict.fromkeys(found)]
 
 
 def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Catalog) -> list[str]:
@@ -2283,7 +2320,9 @@ def _check_composition(
     """W, Π and L recompute from the factors, and C from them, the tier's composition rule and, when the trace names
     a calibrator, that calibrator (``calibrators``, by tier, as the router was given them; ``confidence.finalize``).
     A calibrated C is never above W (the coherence cap). Without the named calibrator C is not recomputed: an
-    execute then fails (its C, which the policy replays, would be free), any other outcome is reported unchecked."""
+    execute then fails (its C, which the policy replays, would be free), any other outcome is reported unchecked.
+    With ``calibrators`` fitted for the composition's tier, the composition must name that calibrator: the router
+    always applies it, so one that names none (C back at the uncalibrated prior) or another one fails."""
     comp = trace.composition
     if comp is None or not trace.factors:
         return Check(name="composition", ok=None, detail="no composition recorded")
@@ -2298,12 +2337,16 @@ def _check_composition(
     if comp.get("tier"):
         prior = prior_of(recomputed, policy.tier(Tier(comp["tier"])).composition)
         fitted = (calibrators or {}).get(str(comp["tier"]))
-        if name is None:
-            c: float | None = min(prior, recomputed.W)
+        c: float | None = None
+        if fitted is not None and fitted.fitted and fitted.name != name:
+            # the router applies a fitted calibrator of the tier whenever it has one (confidence.finalize): a
+            # composition naming none, or another one, was not made with these calibrators
+            problems.append(f"C was calibrated by {name!r}, but {fitted.name!r} is fitted for its tier")
+        elif name is None:
+            c = min(prior, recomputed.W)
         elif fitted is not None and fitted.fitted and fitted.name == name:
             c = min(fitted.predict(prior), recomputed.W)
         else:
-            c = None
             unchecked = f"C was calibrated by {name!r}, which verify was not given (pass calibrators)"
         if c is not None and not math.isclose(c, comp["C"], abs_tol=TOLERANCE):
             problems.append("C differs")
@@ -2346,6 +2389,10 @@ def _check_decision(trace: Trace, catalog: Catalog | None) -> Check:
                 problems.append(f"call: {name} is not the bound value")
     if trace.policy_input is not None:
         problems += _policy_input_problems(trace, PolicyInput.model_validate(trace.policy_input), catalog)
+    if catalog is not None and trace.catalog_sha256 != catalog.sha256:
+        # the tiers, channels and secret paths verify reads are this catalog's: a trace of another tool list (or one
+        # whose digest field was edited) is not checked against it
+        problems.append("catalog_sha256 is not the catalog's")
     return Check(name="decision", ok=not problems, detail="; ".join(problems))
 
 
@@ -2460,9 +2507,17 @@ def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
         return Check(name="policy", ok=False, detail=f"an execute ({rule}) without a policy input: only "
                                                      f"{RULE_CHECK_GROUNDED} executes without one")  # fmt: skip
     name = (trace.call or {}).get("name")
+    if str((trace.composition or {}).get("tier")) == Tier.CRITICAL.value:
+        # the trace's own record of the tier: a grounded critical call is a confirm card, catalog or not
+        return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a tool its composition "
+                                                     "records as critical: a grounded critical call is a confirm "
+                                                     "card")  # fmt: skip
     if catalog is None or name not in catalog:
-        return Check(name="policy", ok=None, detail=f"{RULE_CHECK_GROUNDED}: no policy input; the tool's tier needs "
-                                                    "the catalog")  # fmt: skip
+        # only the catalog ties the tier to the tool: a forged grounded execute relabelled to a lower tier (or with
+        # no composition) is otherwise self-consistent, so it fails without the catalog, as an execute with a policy
+        # input does (_check_policy)
+        return Check(name="policy", ok=False, detail=f"an execute of {name} ({RULE_CHECK_GROUNDED}): its tier needs "
+                                                     "the catalog (pass catalog)")  # fmt: skip
     if catalog.get(str(name)).tier >= Tier.CRITICAL:
         return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a critical tool: a grounded "
                                                      "critical call is a confirm card")  # fmt: skip

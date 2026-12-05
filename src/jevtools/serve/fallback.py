@@ -35,7 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from jevtools.context import Redact, _redacted_turn
+from jevtools.context import Redact, redacted_turn
 from jevtools.policy import Tier
 from jevtools.spec.catalog import Catalog, strip_xjev, to_raw
 from jevtools.spec.schema import InlineBudget
@@ -213,7 +213,7 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
     payload: dict[str, Any] = {"model": model}
     messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
                 for m in body.get("messages") or []]  # fmt: skip
-    payload["messages"] = [_redacted_turn(m, redact) for m in messages] if redact is not None else messages
+    payload["messages"] = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
     for key, valid in FORWARDED_PARAMS.items():
         if key in body and valid(body[key]):
             payload[key] = body[key]

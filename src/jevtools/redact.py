@@ -248,16 +248,58 @@ def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]
     return value
 
 
+_NUMERIC_TEXT = re.compile(r"[0-9\s.,:/+\-]+")
+"""Text made of digits and the separators of numbers, dates and times (``4321``, ``12.50``, ``2026-01-15``)."""
+
+
+def strong_secret(text: str) -> bool:
+    """Whether a profile secret value is distinctive enough to be looked for in values the catalog does not mark
+    (:meth:`Redactor.arguments` on a tool the catalog lacks): at least :data:`MIN_SECRET_TEXT` characters, not made
+    of digits and number separators only (a PIN, a date, an amount), and either at least eight characters long or
+    not letters only (``hunter22``, ``pdf-export``, an API key; not ``email``). Replacing a value only because it
+    equals a weak secret would tell whoever reads the record that the value is the secret (an honest invoice number
+    equal to a PIN), so a weak one is never looked for there."""
+    return len(text) >= MIN_SECRET_TEXT and not _NUMERIC_TEXT.fullmatch(text) and (len(text) >= 8 or not text.isalpha())
+
+
+def _foreign(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]]) -> Any:
+    """The arguments of a call to a tool the catalog lacks (:meth:`Redactor.arguments`): the value under a key with a
+    secret name replaced by the marker whatever it is (no record then says which value was a secret), and each
+    strong profile secret (``exact``, :func:`strong_secret`) replaced where a string equals it or holds it as a whole
+    token. A number is never replaced, nor its type changed."""
+    from jevtools.kinds.base import secret_named
+
+    if isinstance(value, str):
+        if value in exact:
+            return SECRET_MARKER
+        for pattern in patterns:
+            value = pattern.sub(SECRET_MARKER, value)
+        return value
+    if isinstance(value, Mapping):
+        return {k: (SECRET_MARKER if v is not None and secret_named(str(k)) else _foreign(v, exact, patterns))
+                for k, v in value.items()}  # fmt: skip
+    if isinstance(value, (list, tuple)):
+        return [_foreign(v, exact, patterns) for v in value]
+    return value
+
+
 class Redactor:
     """The secret paths of a catalog's tools, and the redaction of their values (module docstring). ``secrets``: the
-    profile's secret values (:func:`profile_secrets`), which :meth:`arguments` also replaces wherever they stand, so a
-    call to a tool the catalog lacks (a host's history) shows none either."""
+    profile's secret values (:func:`profile_secrets`; ``None``: no profile is known). With them, :meth:`arguments`
+    also redacts a call to a tool the catalog lacks (a host's history), whose secret paths no schema names: the value
+    under any key with a secret name, and each strong secret (:func:`strong_secret`) wherever it stands. A call to a
+    catalog tool is redacted at its secret paths only, so no ordinary value of it is replaced because it happens to
+    equal a secret (which would show the secret)."""
 
-    def __init__(self, catalog: Iterable[ToolSpec] | None, secrets: Iterable[str] = ()) -> None:
+    def __init__(self, catalog: Iterable[ToolSpec] | None, secrets: Iterable[str] | None = None) -> None:
         self._tools = {tool.name: tool for tool in catalog or ()}
         self.fields = secret_slot_fields(self._tools.values())
         self._paths: dict[str, tuple[Path, ...]] = {}
-        self.secrets = frozenset(secrets)
+        self.profile = secrets is not None
+        """A profile's secrets were given (:meth:`of`): calls to tools the catalog lacks are redacted too."""
+        self.secrets = frozenset(secrets or ())
+        strong = sorted((t for t in self.secrets if strong_secret(t)), key=len, reverse=True)
+        self._strong = (frozenset(strong), [secret_pattern(t) for t in strong])
 
     @classmethod
     def of(cls, catalog: Iterable[ToolSpec] | None, user: Mapping[str, Any] | None) -> Redactor:
@@ -298,10 +340,13 @@ class Redactor:
         return bool(self.slot_paths(tool, name))
 
     def arguments(self, tool: ToolSpec | str | None, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """``arguments`` of a call of ``tool`` with every secret replaced by the marker (and, with :attr:`secrets`,
-        every profile secret value wherever it stands)."""
-        shown = dict(redact_value(dict(arguments), self.paths(tool)))
-        return dict(scrub(shown, self.secrets)) if self.secrets else shown
+        """``arguments`` of a call of ``tool`` with every secret replaced by the marker: a catalog tool's at its secret
+        paths; with a profile (:attr:`profile`), a tool the catalog lacks as the class docstring says."""
+        spec = self.tool(tool)
+        shown = dict(redact_value(dict(arguments), self.paths(spec)))
+        if spec is not None or not self.profile:
+            return shown
+        return dict(_foreign(shown, *self._strong))
 
     def value(self, tool: ToolSpec | str | None, name: str, value: Any) -> Any:
         """The value of top-level slot ``name`` with its secrets replaced by the marker."""
@@ -332,5 +377,6 @@ __all__ = [
     "secret_pattern",
     "secret_slot_fields",
     "secret_tag",
+    "strong_secret",
     "under",
 ]

@@ -196,6 +196,24 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `policy.toml` restores the 0.2.0 behaviour; the new key `tiers.<tier>.reply_confirms` (default `true` for read,
   write and external, `false` for critical) changes the default policy's hash, so stored traces and the golden
   fixtures cite a new `policy.sha256` (and the ids derived from it).
+- `jt.verify` and `jevtools verify` without a catalog fail every execute of a tool (`policy`: only the catalog ties
+  the tier, and so the rule replayed, to the tool), `Router.check`'s grounded call (`C2.check.grounded`) included;
+  a trace of another catalog than the one given (`catalog_sha256`) fails `decision`. A golden trace that verified
+  with the trace file alone (R1, R2-click) now needs `--catalog`.
+- An execute whose composition names a calibrator fails `composition` unless verify is given the calibrators
+  (`calibrators=`, `jevtools verify --calibrators`); given calibrators fitted for a tier, a composition of that tier
+  must name the fitted one.
+- `Router.resume`/`aresume` raise `KeyError` for a second resume of a pending id while one runs (a click as well as
+  a reply), and for a card spent because another card of the same call was answered (resuming a card spends every
+  other live card of its call and requester) or because a reply brought the same call back as a new card.
+- `jevtools.templates.SECRET_TYPED` reads "[secret, the 2nd you typed]", counted over the secret-like values of the
+  slot's pool the user typed, not "of these in your messages" over the choices shown.
+- History calls to catalog tools are redacted at their secret paths only (no profile value is scrubbed from them);
+  calls to tools the catalog lacks have values under secret-named keys and strong profile secrets replaced, and
+  arguments that do not read as a JSON object replaced whole: such contexts hash differently than in 0.3 previews.
+- `adapters.pending.pending_scope` hashes the profile with its secret fields as the marker plus an HMAC of them under
+  the router's `id_key`: stored cards of a requester with a secret field are misses for workers that do not share
+  the key.
 
 ### Added
 
@@ -212,7 +230,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `Router(id_key=...)`, `ToolCall.secret_paths` and `ToolCall.redacted()`, `Decision.to_doc(redacted=True)`,
   `Context.redacted_doc`, `jevtools.kinds.base.context_digests`, the `redact=` keyword of
   `jevtools.context.build_state` and `Observation.progress_line`, `jevtools.templates.SECRET_TYPED` and
-  `SECRET_NTH`, and `[serve] id_key_env` (`FrontDoorConfig.load_id_key`).
+  `SECRET_NTH`, and `[serve] id_key_env` (`FrontDoorConfig.load_id_key`). Also `jevtools.redact.profile_secrets`,
+  `strong_secret`, `scrub`, `secret_pattern` and `MIN_SECRET_TEXT`, `Redactor.of(catalog, user)`, `Redactor(secrets=)`
+  with `Redactor.secrets`, `Redactor.profile` and `Redactor.tools`, `jevtools.context.redacted_turn`, the
+  `calibrators=` keyword of `jt.verify` and `jevtools verify --calibrators`, the `redact=` keyword of
+  `jevtools.serve.fallback.fallback_payload`, and `RULE_CHECK_SECRET` (`C5.check.secret`: `Router.check` refuses a
+  proposal that copies a strong profile secret into an argument that is not secret, and records no call).
 - `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
   `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
   `jevtools.context.looks_failed`.

@@ -595,7 +595,7 @@ class Context(BaseModel):
         if isinstance(user, dict) and any(k in secret_fields or secret_named(k) for k in user):
             doc["user"] = {k: SECRET_MARKER if k in secret_fields or secret_named(k) else v for k, v in user.items()}
         if redact is not None:
-            doc["messages"] = [_redacted_turn(turn, redact) for turn in doc["messages"]]
+            doc["messages"] = [redacted_turn(turn, redact) for turn in doc["messages"]]
             doc["observations"] = [_redacted_observation(o, redact) for o in doc["observations"]]
         return doc
 
@@ -633,8 +633,11 @@ Redact = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
 """``redact(tool, arguments)``: the arguments with the tool's secrets replaced by the marker."""
 
 
-def _redacted_turn(turn: Any, redact: Redact) -> Any:
-    """A message document whose tool calls hold their arguments with the secrets redacted (unchanged otherwise)."""
+def redacted_turn(turn: Any, redact: Redact) -> Any:
+    """A message document whose tool calls hold their arguments with the secrets redacted (unchanged otherwise):
+    ``redact(tool, arguments)`` (:meth:`jevtools.redact.Redactor.arguments`) on each call whose arguments read as a
+    JSON object, and the marker in place of arguments that do not (what the Escalator, the text LLM and the
+    proxy's ``fallback_llm`` get)."""
     if not isinstance(turn, dict) or not turn.get("tool_calls"):
         return turn
     calls = [_redacted_call(call, redact) for call in turn["tool_calls"]]
@@ -648,22 +651,36 @@ def _redacted_call(call: Any, redact: Redact) -> Any:
         return call
     name, raw = call_arguments(call)
     parsed = parse_arguments(raw)
-    if not parsed or not isinstance(name, str):
+    shown: Any
+    if parsed is None or (parsed and not isinstance(name, str)):
+        # arguments that do not read as a JSON object (a duplicate key, double-encoded or trailing text, an array),
+        # or a call without a name: no path can be found in them, so the whole field is the marker, whatever it holds
+        from jevtools.redact import SECRET_MARKER
+
+        shown = SECRET_MARKER
+    elif not parsed:
         return call
-    shown = dict(redact(name, parsed))
-    if shown == parsed:
-        return call
+    else:
+        assert isinstance(name, str)
+        shown = dict(redact(name, parsed))
+        if shown == parsed:
+            return call
+        shown = canonical_str(shown) if isinstance(raw, str) else shown
     function = call.get("function")
     holder: Mapping[str, Any] = function if isinstance(function, Mapping) else call
     key = next(k for k in _ARGUMENT_FIELDS if holder.get(k) is not None)
-    replaced = {**holder, key: canonical_str(shown) if isinstance(holder[key], str) else shown}
+    replaced = {**holder, key: shown}
     return {**call, "function": replaced} if holder is function else replaced
 
 
 def _redacted_observation(observation: Any, redact: Redact) -> Any:
     """A declared observation document whose ``arguments`` hold the marker in place of the tool's secrets."""
-    if not isinstance(observation, dict) or not isinstance(observation.get("arguments"), Mapping):
+    if not isinstance(observation, dict) or observation.get("arguments") is None:
         return observation
+    if not isinstance(observation["arguments"], Mapping):
+        from jevtools.redact import SECRET_MARKER
+
+        return {**observation, "arguments": SECRET_MARKER}  # no path can be found in it (as _redacted_call)
     tool, arguments = observation.get("tool"), observation["arguments"]
     if not isinstance(tool, str) or not arguments:
         return observation
@@ -1542,5 +1559,6 @@ __all__ = [
     "build_state",
     "is_loop",
     "parse_messages",
+    "redacted_turn",
     "render_now",
 ]

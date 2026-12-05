@@ -151,7 +151,7 @@ class ResolveContext:
         resolvers registered with :func:`register_resolver` (public API); the built-in resolvers do not read it."""
         if self.state is None:
             self.state = build_state(self.ctx, self.mode, secret_fields=secret_user_fields(self.catalog, self.ctx),
-                                     redact=Redactor(self.catalog).arguments)  # fmt: skip
+                                     redact=Redactor.of(self.catalog, self.ctx.user).arguments)  # fmt: skip
         return self.state
 
     @staticmethod

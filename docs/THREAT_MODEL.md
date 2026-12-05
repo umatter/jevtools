@@ -880,8 +880,9 @@ nested secrets are not detected, A3) or a field a secret slot reads, nor a field
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
 carry the backend key. A secret slot's value (a `secret`-kind slot, a slot copying or defaulting to a secret profile
 field or a secret leaf of a sibling record, a record leaf holding one) appears in no record and no request (nor in
-the history the Escalator, the text LLM and `fallback_llm` get, nor, as a profile secret value, in a history call to a
-tool the catalog lacks): the trace, `Decision.slots`, the native
+the history the Escalator, the text LLM and `fallback_llm` get, nor, as a strong profile secret value or the value of
+a key with a secret name, in a history call to a tool the catalog lacks; a weak one there is passed on, section 6):
+the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
 a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
@@ -1100,24 +1101,47 @@ must be listed here, with what is wrong.
   (DECISIONS "§3.8.5 a critical card needs a click, review (3)").
 - **Menus between secrets the user did not type.** Choices of a whole-secret slot that would all read `[secret]`
   are named by their place in the user's messages when the user typed them; others get only a number
-  (`[secret 2]`), which tells them apart but does not say which value it is (I12).
+  (`[secret 2]`), which tells them apart but does not say which value it is (I12). The place counts the choices
+  shown and the slot's other pool values the user typed that are one token and a strong secret
+  (`jevtools.redact.strong_secret`); a weak one (a PIN, a word) the menu or card does not show is not counted, so
+  among typed PINs "the 2nd you typed" may skip one the menu left out.
 - **verify's secret scan needs the context, and has limits.** Without it, `jt.verify` finds a secret written into a
   binding bound from the profile (its label, alternatives, prov) but not one written into a note, a field of its own
   or a binding the user's text bound. With the context it searches every string but the trace's own digests and ids
   for the profile's secret values (`jevtools.redact.profile_secrets`: the leaves a secret slot reads, or that sit
-  under a secret name), except a value the conversation itself holds. It does not look for a secret shorter than four
-  characters, for one inside a timestamp or a `now` / `created_at` field, or for an all-digit secret (a PIN) in the
-  stored rounds, whose requests carry the host's own numbers; what the router puts there is checked structurally
-  (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks (`vault.region`) are
-  not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth review).
-- **Concurrent resumes are serialized per router.** A second resume of a pending id while one runs is refused
-  (`KeyError`) within one `Router`, and a card brought back by a reply is spent when the answered card is raised
-  again; routers in other processes share none of this (the pending stores' claim covers `decide_turn` and
-  `jevtools serve`). A host that answers a refused resume by retrying must retry with the decision the running
-  resume returns (DECISIONS "§3.8.5 a critical card needs a click, review (4)").
-- **A profile secret in tool results or free text.** Profile secret values are replaced in the arguments of the
-  history's tool calls and of declared observations, whatever the tool; a tool result or an assistant message that
-  quotes one is passed on as it is (A7).
+  under a secret name), except a value the conversation itself holds; it reads strings, numbers and mapping keys, and
+  skips only the trace's ids and digests in their own form and the clock at `created_at` and `context.now`. It does
+  not look for a secret shorter than four characters, nor for one written in another form (split, case-changed,
+  encoded). A weak secret (not `jevtools.redact.strong_secret`: a PIN, a date, a short word) is not looked for in
+  the stored rounds, whose requests carry the host's own numbers, in a date or timestamp, or in the bound value,
+  label and alternatives of a slot that is not secret and was bound from another channel than the user's (an enum
+  member, a registry row): there it can equal an honest value. What the router puts in a round is checked
+  structurally (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks
+  (`vault.region`) are not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth and fifth reviews).
+- **One live card per call is held per router.** A second resume of a pending id while one runs is refused
+  (`KeyError`) within one `Router`, a card brought back by a reply is spent when the answered card is raised again,
+  and answering one card of a call spends every other live card of the same call and requester (a card a reply read
+  as neither ok nor cancel brought back, one a reply turn sent again raised). Routers in other processes share none
+  of this: with several workers sharing a pending store, a reply turn sent again to another worker after its card
+  came back can leave two stored cards of one call, one per worker, whose `yes` replies each run it under its own
+  idempotency key. The store links cards by conversation and `pending_id`, not by call; route a conversation to one
+  worker, or deduplicate executions by the call on the host. A host that answers a refused resume by retrying must
+  retry with the decision the running resume returns (DECISIONS "§3.8.5 a critical card needs a click", reviews (4)
+  and (5)).
+- **A profile secret in tool results, free text or weak form.** A call of a catalog tool in the history is redacted
+  at its secret paths only. A call to a tool the catalog lacks has the value under any key with a secret name
+  replaced, whatever it is, and each strong profile secret (`jevtools.redact.strong_secret`: four characters or more,
+  not digits and separators only, and eight or more or not letters only) replaced wherever it stands. A weak secret
+  there (a PIN, a date, a word such as `email`, or an embedded secret under four characters) under a key without a
+  secret name is passed on and covered by the context hash: replacing a value because it equals a weak secret would
+  tell every reader which honest value (an invoice number, a year, an amount) is the secret, an oracle worse than
+  the leak. Arguments that do not read as a JSON object are replaced whole. A tool result or an assistant message
+  that quotes a profile secret is passed on as it is, to Jev (the state's `observations` previews and `history`)
+  and so into the trace's stored rounds, to the Escalator, the text LLM and `fallback_llm`; `jt.verify` does not
+  flag it, since the conversation holds it (A3, A7).
+- **`Router.check` refuses only strong copies.** A proposed call whose argument that is not secret holds a strong
+  profile secret is refused and not recorded (`C5.check.secret`); a weak one (a PIN in a note) is checked like any
+  other value and recorded as proposed (A2).
 - **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
   of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
   them (A7).

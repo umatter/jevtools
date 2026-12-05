@@ -399,7 +399,7 @@ def test_a_forged_execute_without_its_policy_input_fails() -> None:
     for kw in ({}, {"catalog": router.catalog, "context": ctx(router)}):
         assert _checks(verify(dropped, **kw))["policy"] is False, kw
     grounded = _edited(dropped, lambda doc: doc["outcome"].update(rule="C2.check.grounded"))
-    assert _checks(verify(grounded))["policy"] is None  # the tool's tier needs the catalog
+    assert _checks(verify(grounded))["policy"] is False  # fifth review: the composition records a critical tier
     assert _checks(verify(grounded, catalog=router.catalog))["policy"] is False
 
 
@@ -710,3 +710,129 @@ def test_a_resume_trace_is_re_decoded_only_with_its_own_context() -> None:
                                          text=d.prompt.text), {"role": "user", "content": reply}])  # fmt: skip
     report = verify(r.trace, catalog=router.catalog, context=replied)
     assert report.ok and _checks(report)["redecode"] is True, report.checks
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Fifth review
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _grounded(trace: Trace, tier: str | None = None) -> Trace:
+    """``trace`` forged into a ``C2.check.grounded`` execute: no rounds or policy input, every binding proposed at
+    ``p = 1``, the composition recomputed (for ``tier`` when given) and the idempotency key the call's."""
+    from jevtools.confidence import compose, prior_of
+
+    def edit(doc: dict[str, Any]) -> None:
+        doc["rounds"], doc["policy_input"], doc["gates"] = [], None, {}
+        doc["outcome"] = {"value": "execute", "rule": "C2.check.grounded", "bottleneck": None, "shape": None,
+                          "caps": []}  # fmt: skip
+        for binding in doc["bindings"].values():
+            binding.update(p=1.0, prov={"proposed": True}, alternatives=[])
+        doc["factors"] = {k: 1.0 for k in doc["factors"]}
+        comp = doc["composition"]
+        comp["tier"] = tier or comp["tier"]
+        composed = compose(doc["factors"], comp.get("J"))
+        rule = Policy().tier(Tier(comp["tier"])).composition
+        comp.update(W=composed.W, PI=composed.PI, L=composed.L, rule=rule, C=min(prior_of(composed, rule), composed.W))
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+
+    return _edited(trace, edit)
+
+
+@pytest.mark.parametrize("tier", [None, "external", "read"])
+def test_a_forged_grounded_execute_fails_without_the_catalog(tier: str | None) -> None:
+    """Fifth review: an execute forged into ``Router.check``'s grounded call (no rounds, no policy input) passed
+    ``jt.verify`` without a catalog, where the grounded path skipped the tier check, though its composition still
+    recorded the critical tier. A grounded execute now fails without the catalog, and one whose composition records
+    the critical tier fails with or without it."""
+    router, _, d = card(reading(READ_AS_OK))
+    assert d.trace is not None
+    forged = _grounded(d.trace, tier)
+    for kw in ({}, {"catalog": router.catalog}):
+        report = verify(forged, **kw)
+        assert not report.ok and _checks(report)["policy"] is False, (kw, report.checks)
+
+
+def test_verify_with_calibrators_fails_a_composition_that_drops_its_calibrator() -> None:
+    """Fifth review: a composition that names no calibrator recomputed C as the uncalibrated prior even when verify
+    was given a calibrator fitted for its tier, which the router always applies; a forged execute naming none passed
+    with the router's own calibrators. With a fitted calibrator for the tier the composition must name it."""
+    from jevtools.confidence import IsotonicCalibrator, compose, prior_of
+    from tests.adapters.support import WEATHER_REQUEST, weather_router
+
+    calibrators = {"read": IsotonicCalibrator("cal-read").fit([0.0, 1.0], [0.3, 0.3])}
+    router, _ = weather_router(calibrators=calibrators)
+    d = router.decide(WEATHER_REQUEST)
+    assert d.trace is not None and d.trace.composition is not None and d.trace.composition["calibrator"] == "cal-read"
+    context = router.context_for(WEATHER_REQUEST)
+    assert verify(d.trace, catalog=router.catalog, context=context, calibrators=calibrators).ok
+
+    def uncalibrated(name: str | None) -> Any:
+        def edit(doc: dict[str, Any]) -> None:
+            comp = doc["composition"]
+            composed = compose(doc["factors"], comp.get("J"))
+            c = min(prior_of(composed, Policy().tier(Tier(comp["tier"])).composition), composed.W)
+            comp["calibrator"], comp["C"] = name, c
+            doc["policy_input"]["C"] = c
+            result = evaluate(PolicyInput.model_validate(doc["policy_input"]), Policy())
+            doc["outcome"] = {**doc["outcome"], "value": result.outcome.value, "rule": result.rule}
+            if result.outcome is Outcome.EXECUTE:
+                doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"],
+                                                         doc["call"]["arguments"])  # fmt: skip
+
+        return edit
+
+    for name in (None, "another"):
+        forged = _edited(d.trace, uncalibrated(name))
+        if name is None:
+            assert forged.outcome["value"] == "execute"
+        for kw in ({}, {"context": context}):
+            report = verify(forged, catalog=router.catalog, calibrators=calibrators, **kw)
+            assert "composition" in {c.name for c in report.failures}, (name, kw, report.checks)
+
+
+@pytest.mark.parametrize("read", [{"Confirm": 0.02, "OTHER": 0.95, "CANCEL": 0.03},
+                                  {"Confirm": 0.45, "OTHER": 0.50, "CANCEL": 0.05}])  # fmt: skip
+def test_a_reply_read_as_neither_ok_nor_cancel_leaves_one_live_card(read: dict[str, float]) -> None:
+    """Fifth review: only a ``click_required`` card spent the answered one; a free-text reply read as neither ok nor
+    cancel brought the same critical call back as a new card while the answered card stayed live, and a click on each
+    ran the transfer under two idempotency keys. A card a reply brings back for the same call spends the answered
+    one."""
+    router, _, d = card(reading(read))
+    back = router.resume(d.pending_id or "", reply="hmm, let me think about it")
+    assert back.outcome is Outcome.CONFIRM and back.call is not None and back.call.arguments == ARGS
+    assert back.pending_id != d.pending_id and list(router.pendings) == [back.pending_id]
+    with pytest.raises(KeyError):
+        router.resume(d.pending_id or "", selection="ok")
+    assert len(_executed_keys(router, [d.pending, back.pending, d.pending_id, back.pending_id])) == 1
+
+
+def test_a_reply_turn_sent_again_through_a_pending_store_executes_once() -> None:
+    """Fifth review: the reply turn sent again after its card came back (``click_required``) found the answered card
+    consumed and decided the whole conversation afresh, so a second card of the same call stayed live beside the one
+    the reply brought back, and "yes" on each ran the transfer twice. Answering one card of a call spends every
+    other live card of it, so the second "yes" is refused."""
+    from jevtools.adapters.pending import InMemoryPendingStore, decide_turn
+
+    router = demo_router(LiveLike(reading(READ_AS_OK), model=MODEL))
+    store = InMemoryPendingStore()
+    request: list[dict[str, Any]] = [{"role": "user", "content": scripts.R3_REQUEST}]
+    context = ctx(router)
+    d = decide_turn(router, request, context=context, store=store)
+    assert d.prompt is not None
+    shown = [*request, {"role": "assistant", "content": d.prompt.text}, {"role": "user", "content": "sure, go ahead"}]
+    first = decide_turn(router, shown, context=context, store=store)
+    again = decide_turn(router, shown, context=context, store=store)
+    assert first.rule == "P9.critical.click_required" and first.prompt is not None and again.prompt is not None
+    assert first.pending_id != again.pending_id
+    executed: list[str] = []
+    yes = {"role": "user", "content": "yes"}
+    for card_ in (first, again):
+        assert card_.prompt is not None
+        try:
+            done = decide_turn(router, [*shown, {"role": "assistant", "content": card_.prompt.text}, yes],
+                               context=context, store=store)  # fmt: skip
+        except KeyError:
+            continue
+        executed += [call.idempotency_key or "" for call in done.tool_calls]
+    assert len(executed) == 1, executed

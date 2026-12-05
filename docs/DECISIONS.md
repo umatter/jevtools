@@ -295,6 +295,27 @@ behaviour and records it here. Format: `§section: issue → decision`.
   (the late value it would supply is reported unchecked, SKIP), as a click's card context already was
   (`_card_context`). `test_both_honest_paths_verify` now passes the reply's own context for the reply's trace.
   Tests: `tests/unit/test_critical_click.py` (the "fourth review" section).
+- §3.8.5 a critical card needs a click, review (5) (2026-12-05; the fifth review of 0.3):
+  (1) Only a `click_required` card spent the answered one: a reply Jev read as neither ok nor cancel (OTHER, or
+  `Confirm` below 0.5) brought the same critical call back as a new `confirm_band` card, the answered card stayed
+  live, and a click on each ran the transfer under two idempotency keys (on main too) → a card a reply resume raises
+  for the same call as the card it answered spends that card (`Router._build`, `came_back`). (2) The reply turn sent
+  again after its card came back found the answered card consumed and decided the conversation afresh, so a second
+  card of the call stayed live beside the first, and `yes` on each executed → the router keeps the call each live card
+  shows (`Router._call_of`: requester, tool, arguments digest; memory only), and claiming a card for a resume spends
+  every other live card of the same call and requester, while a resume of one is refused while another card of its
+  call is being resumed (`Router._claimed`). So of two cards of one call only the first answered runs it, whichever
+  path raised the second; the "conversation asked twice" twins the pending stores link are unchanged. Routers in
+  other processes share none of this (THREAT_MODEL §6): a pending store links cards by conversation and
+  `pending_id`, not by call, since a call key in the store changed every store's record layout. (3) Without a
+  catalog, `Router.check`'s grounded path (`C2.check.grounded`, no policy input) reported the tier unchecked and
+  passed, so a critical execute forged into a grounded call verified (its composition still recorded `critical`) → a
+  grounded execute whose composition records the critical tier fails `policy`, and any grounded execute fails without
+  the catalog, as one with a policy input does. (4) With `calibrators=`, a composition that named no calibrator was
+  recomputed as the uncalibrated prior, though `confidence.finalize` always applies a calibrator fitted for the tier:
+  a forged execute that dropped `composition.calibrator` passed with the router's own calibrators → given a calibrator
+  fitted for the composition's tier, the composition must name it (`composition` fails otherwise, whatever the
+  outcome). Tests: `tests/unit/test_critical_click.py` (the "Fifth review" section).
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -1383,6 +1404,38 @@ derived copy (`prov.secret`) are marked at the source too.
   verify's report quoted the first 40 characters of a note holding a secret → it names the note's index. Tests:
   `tests/unit/test_secret_redaction.py` (the "Fourth review" section),
   `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`.
+- **Fifth review (0.3).** (1) The fourth review's scrub replaced any value equal to a profile secret in every
+  history call, catalog tools included, so a progress line hid exactly the honest value that equalled a PIN (of three
+  invoices the user listed, the one shown as the marker was the PIN), in the Jev request, the stored trace and the
+  fallback; it also turned dates, enum members, page numbers and ints into the marker → a call of a catalog tool is
+  redacted at its secret paths only. A call to a tool the catalog lacks (no schema names its secret paths) has the
+  value under any key with a secret name replaced whatever it is (no record then says which value was secret), and
+  each strong profile secret (`redact.strong_secret`: at least four characters, not digits and number separators
+  only, and eight or more or not letters only) replaced where a string equals it or holds it as a whole token; a
+  number is never replaced. A weak secret (a PIN, a date, a word such as `email`) under another key is passed on:
+  replacing a value because it equals a weak secret is the oracle (THREAT_MODEL §6). (2) Arguments that do not read
+  as a JSON object (a duplicate key, double-encoded or trailing text, an array) were returned unchanged, so the
+  Escalator, the text LLM and `fallback_llm` got the secret and the context hash covered it → `context.redacted_turn`
+  (now public, for `serve.fallback`) replaces the whole field with the marker; a declared observation whose
+  `arguments` is not an object likewise. (3) `ResolveContext.get_state` still used `Redactor(catalog)` → `Redactor.of`.
+  (4) The profile scan failed an honest execute whose enum value (a tax year) equalled a PIN, and could be dodged
+  through the places it skipped → a strong secret is searched everywhere but the ids and digests in their own form
+  (`trace._ID_FORM`: `tr_…`, `pnd_…`, `sha256:<hex>`; `context.sources` included) and the clock at `created_at` and
+  `context.now`, in strings, numbers and mapping keys; a weak one also skips the stored rounds, dates and timestamps,
+  and the bound value, label and alternatives of a slot that is not secret and was bound from another channel than
+  the user's. `jt.verify` with a catalog fails `decision` when `catalog_sha256` is not the catalog's. (5)
+  `_told_apart` ranked a typed secret among the choices shown, so a card offering the third password typed as its
+  one alternative named it "the 2nd of these", which the user reads as the second they typed → the place counts the
+  shown values and the slot's pool values the user typed that are one token and strong secrets (never a word or a
+  multi-word span the extractor proposed), and `templates.SECRET_TYPED` reads "[secret, the 2nd you typed]". (6)
+  `Router.check` recorded a strong profile secret the proposer wrote into an argument that is not secret (an API key
+  in a note) in the trace, `x_jev`, the redacted document and `explain`, and the router's trace failed its own
+  verify → such a proposal is refused (`C5.check.secret`, shape `secret`) and the decision carries no call; a value
+  the user typed is theirs to send and does not count. (7) `adapters.pending.pending_scope` hashed the plain profile,
+  so a store key and the `x_jev` pending id gave a PIN in 10^4 tries → the profile enters with its secret fields
+  (`kinds.base.secret_user_fields`) as the marker, plus `secret_tag(router.id_key, …)` of them; a profile without
+  secret fields gives the same scope as before. Tests: `tests/unit/test_secret_redaction.py` (the "Fifth review"
+  section).
 
 #### §6.2 one preview implementation (review #14)
 
@@ -3544,6 +3597,13 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   rounds-less card is re-decoded as its own card's re-decode with its clicked values replayed, so the second click
   on a critical tool verifies. Tests: tests/unit/test_trace_verify.py::
   test_a_card_that_is_not_re_decoded_cannot_vouch_for_a_click.
+- §3.9 verify, what an execute needs (fourth and fifth reviews; the details are under "§3.8.5 a critical card needs
+  a click", reviews (4) and (5)): `catalog=None` stays the signature's default (SPEC §3.9), but without the catalog
+  every execute of a tool fails `policy`, `Router.check`'s grounded call included (a grounded execute whose
+  composition records the critical tier fails with or without it), so `jevtools verify` needs `--catalog` to pass an
+  execute; with it, a `catalog_sha256` that is not the catalog's fails `decision`. A calibrated `C` is recomputed
+  only with `calibrators=` (CLI `--calibrators`), and given a calibrator fitted for the composition's tier the
+  composition must name it.
 - §3.9 verify / §3.8.5 a click on a tool menu's `tool:<name>` option (third review): the click runs a fresh
   decision with the tool named; when that tool was not speculated the round asks nothing, the router recorded no
   round, and verify held the rounds-less trace to the card's tool and bindings: an honest P6 failed with its card. →

@@ -651,7 +651,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("verify", help="re-check a trace with the model out of the loop (§3.9)")
     p.add_argument("trace", help="trace JSON")
-    p.add_argument("--catalog", help="the catalog the decision used (enables re-decoding)")
+    p.add_argument(
+        "--catalog", help="the catalog the decision used (enables re-decoding; required for an execute to pass)"
+    )
     p.add_argument("--sidecar", help="sidecar of the catalog")
     p.add_argument("--sources", help="source registrations with data (rows/paths)")
     p.add_argument("--context", help="the decision's context (enables the Ballot rebuild)")

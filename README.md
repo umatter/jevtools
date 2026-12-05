@@ -760,7 +760,8 @@ These are condensed from SPEC §14.
   is not implemented). Planning is next-step only.
 - **Latency compounds.** A round costs about 0.4–2 s. Widen, fill, resume turns and loop steps each add one.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
-  sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secrets, are not.
+  sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secret slots and secret profile fields,
+  are not; a secret the user typed or a tool result quoted travels with that text (SECURITY.md).
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
   extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
   one card at once can both resume it.

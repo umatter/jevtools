@@ -159,9 +159,10 @@ OPTION_CANCEL = "Cancel"
 CLICK_REQUIRED = 'To go ahead, choose "{ok}" or reply "{yes}" on its own.'
 """Appended to a card that came back because a free-text reply cannot confirm it (``P9.<tier>.click_required``):
 the two answers code reads as its ``ok``, the button and the short confirmation."""
-SECRET_TYPED = "[secret, the {nth} of these in your messages]"
-"""A menu choice of a whole-secret slot, one of several that would all read ``[secret]``, that the user typed: its
-place among those choices in the user's own messages (``1st``, ``2nd``), never its value."""
+SECRET_TYPED = "[secret, the {nth} you typed]"
+"""A menu choice (or a card's alternative) of a whole-secret slot, one of several that would all read ``[secret]``,
+that the user typed: its place in the user's own messages among every value of the slot's pool they typed (``1st``,
+``2nd``), never its value. Counted over the pool, not the choices shown: a menu or a card shows only some."""
 SECRET_NTH = "[secret {n}]"
 """Such a choice the user did not type: only a number that tells the options apart."""
 
