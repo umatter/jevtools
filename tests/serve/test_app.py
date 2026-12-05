@@ -228,14 +228,21 @@ class Gated(ScriptedBackend):
         return await super().adecide(request)
 
 
+@pytest.mark.parametrize("slow", [False, True])
 @pytest.mark.parametrize("first_reply", ["yes", "cancel"])
-async def test_a_twin_that_lands_after_the_reply_is_never_resumed(first_reply: str) -> None:
+async def test_a_twin_that_lands_after_the_reply_is_never_resumed(first_reply: str, slow: bool) -> None:
     """A double submit whose second request is still waiting on Jev when the user answers the first card: the
     reply consumes card A, then the second request returns twin B with the same text. A retry of the reply (an SDK
     retry after a timeout) is a fresh turn. Before the fix, B was stored with nothing to link to and the retried
-    reply executed ``send_email`` a second time (or after a cancel) under another call id, with no Jev call."""
+    reply executed ``send_email`` a second time (or after a cancel) under another call id, with no Jev call.
+
+    ``slow``: the store's ttl is a short ``pending_ttl_s`` (60 s) and B's Jev call takes longer than that. Before the
+    second fix the consumption mark expired with the store's ttl, so B was stored after all and the retried reply
+    executed ``send_email`` again; the mark is now kept ``PENDING_TTL`` whatever the store's ttl."""
     backend = Gated(scripts.R2, model=MODEL)
-    app = create_app(scenario_config(), backend=backend)
+    clock = [datetime.now(timezone.utc)]
+    store = InMemoryPendingStore(ttl=timedelta(seconds=60), clock=lambda: clock[0]) if slow else None
+    app = create_app(scenario_config(), backend=backend, store=store)
     history = scenario_messages(scripts.R2_REQUEST, history=True)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
@@ -253,6 +260,7 @@ async def test_a_twin_that_lands_after_the_reply_is_never_resumed(first_reply: s
         click = [*history, {"role": "assistant", "content": card["content"]}, {"role": "user", "content": first_reply}]
         done = await post(click)
         assert done["x_jev"]["outcome"] == ("execute" if first_reply == "yes" else "abstain")
+        clock[0] += timedelta(seconds=61)  # B's Jev call (with ``slow``, longer than the store keeps a card)
         release.set()
         late = await twin
         assert late["content"] == card["content"] and late["x_jev"]["pending_id"] != card["x_jev"]["pending_id"]

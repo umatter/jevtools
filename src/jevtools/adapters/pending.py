@@ -30,8 +30,9 @@ under (the handle records them), the keys of the cards it replaced at one of the
 no prefix entry behind that an echo of the card text could resume a second time, and a conversation asked twice
 (two cards with the same text under one prefix key) resumes once, whichever card the reply names. The twin may also
 land after the reply: consuming a card leaves a consumption mark under the conversation it answered
-(:func:`asked_key`), and a turn on that conversation that was already deciding when the mark changed stores no card
-(:func:`remember`), so a retried reply compiles a fresh turn. Matching, the claim and remembering run under one lock
+(:func:`asked_key`) and under its ``pending_id`` (:func:`consumed_key`), and a turn that was already deciding when a
+mark of its conversation or of its card's ``pending_id`` was left stores no card (:func:`remember`), so a retried
+reply compiles a fresh turn. Matching, the claim and remembering run under one lock
 per store, so threads sharing a store never both resume a card; workers in several processes need a store with an
 atomic ``take`` (:class:`PendingStore`).
 
@@ -48,7 +49,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -79,6 +80,11 @@ class PendingStore(Protocol):
     ``DELETE … RETURNING``). A reply claims its card with it, so that of two workers answering the same card at once
     only one resumes it. Without ``take`` the claim is a ``get`` then a ``delete``, which is atomic only within one
     process (the adapters hold a lock per store across it).
+
+    A store must keep a consumption mark (an entry whose ``state`` holds :data:`CONSUMED_STATE`) until its
+    ``expires_at``, at least :data:`~jevtools.decision.PENDING_TTL` after it was put, whatever shorter lifetime it
+    gives cards: a store that drops a mark early lets a turn that was deciding when its twin was consumed store that
+    late twin (:func:`remember`).
     """
 
     def get(self, key: str) -> Pending | None: ...
@@ -91,8 +97,10 @@ class PendingStore(Protocol):
 class InMemoryPendingStore:
     """The default :class:`PendingStore`: a thread-safe in-process dict with a TTL (15 min) and a size bound.
 
-    An entry expires at the earlier of the handle's own ``expires_at`` and ``put`` time + ``ttl``. When more than
-    ``max_entries`` keys are held, the oldest are evicted first.
+    An entry expires at the earlier of the handle's own ``expires_at`` and ``put`` time + ``ttl``, except a
+    consumption mark (:data:`CONSUMED_STATE`), which is kept at least :data:`~jevtools.decision.PENDING_TTL` after
+    ``put`` whatever ``ttl`` (a late twin is recognized only while the mark lives). When more than ``max_entries``
+    keys are held, the oldest are evicted first.
     """
 
     def __init__(
@@ -122,7 +130,10 @@ class InMemoryPendingStore:
 
     def put(self, key: str, pending: Pending) -> None:
         """Store ``pending`` under ``key`` (replacing any previous entry)."""
-        deadline = min(pending.expires_at, self._clock() + self.ttl)
+        now = self._clock()
+        deadline = min(pending.expires_at, now + self.ttl)
+        if CONSUMED_STATE in pending.state:
+            deadline = max(deadline, now + PENDING_TTL)
         with self._lock:
             self._items.pop(key, None)
             self._items[key] = (pending, deadline)
@@ -249,23 +260,37 @@ def asked_key(messages: Sequence[MessageLike], scope: str | None = None) -> str:
     return sha256_of({"asked": [normalize_message(m) for m in messages], "scope": scope})
 
 
+def consumed_key(pending_id: str, scope: str | None = None) -> str:
+    """The store key of the consumption mark the cards with ``pending_id`` under ``scope`` leave:
+    ``sha256(canonical({"consumed", "scope"}))``, which no prefix, ``pending_id`` or :func:`asked_key` key equals. A
+    card with the same ``pending_id`` behind another conversation is a twin too, and a turn that raises one after the
+    first was consumed stores nothing (:func:`remember`)."""
+    return sha256_of({"consumed": pending_id, "scope": scope})
+
+
 SCOPE_STATE = "adapter_scope"
 """``Pending.state`` key of the scope a stored handle belongs to (written by :func:`remember`)."""
 
 KEYS_STATE = "adapter_keys"
 """``Pending.state`` key of the store keys a handle was stored under, followed by the keys that link it to the cards
 it replaced (written by :func:`remember`, deleted together by :func:`forget` once the handle is consumed). At most
-four: a card links to a replaced card where that card still lives, or takes over its links when it lives nowhere
-else."""
+four (:data:`MAX_LINKS` links): a card links to a replaced card where that card still lives, or takes over its
+links when it lives nowhere else, and drops the cards it cannot link to."""
+
+MAX_LINKS = 2
+"""The most links :func:`remember` records for a card besides its own two keys. A card that would need more (only
+when one ``pending_id`` is shared by cards of different conversations) drops the cards reachable only through the
+links beyond it: they are deleted, and a reply to one of them compiles a fresh turn."""
 
 ASKED_STATE = "adapter_asked"
 """``Pending.state`` key of the :func:`asked_key` of the conversation a handle answered (written by
 :func:`remember`). Consuming the handle leaves a consumption mark there (:data:`CONSUMED_STATE`)."""
 
 CONSUMED_STATE = "adapter_consumed"
-"""``Pending.state`` key of a consumption mark: an entry under an :func:`asked_key`, never resumable, whose value is
-a fresh token per consumption. A turn on that conversation that was already running when the mark changed raises a
-late twin of the consumed card, which :func:`remember` does not store."""
+"""``Pending.state`` key of a consumption mark: an entry under an :func:`asked_key` or a :func:`consumed_key`, never
+resumable, whose value is a fresh token per consumption and whose ``created_at`` is when the card was consumed. A turn
+that was already running when a mark of its conversation changed, or when a card with its card's ``pending_id`` was
+consumed, raises a late twin of the consumed card, which :func:`remember` does not store."""
 
 
 def _source_identity(source: Any) -> str | None:
@@ -386,26 +411,64 @@ def _keys_of(pending: Pending, scope: str | None) -> list[str]:
     return [pending_key(pending.pending_id, scope), *recorded]
 
 
-def _links(store: PendingStore, scope: str | None, held: Pending, own: Sequence[str]) -> list[str]:
-    """The keys a card stored under ``own`` records for ``held``, the card of its scope it replaces at one of them:
-    the keys where ``held`` itself still lives, so that consuming the new card reaches ``held`` and, through
-    ``held``'s own record, every card ``held`` links to; or, when ``held`` lives nowhere else, the keys of ``held``'s
-    record that still hold a card of the scope (its links, taken over). Either way the record stays short (two links
-    at most): a conversation asked N times gives each card four keys at most, not N."""
+def _links(store: PendingStore, scope: str | None, held: Pending, own: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The keys a card stored under ``own`` should record for ``held``, the card of its scope it replaces at one of
+    them, as ``(lives, taken)``: the keys where ``held`` itself still lives (at most one: ``held`` has two keys and
+    loses one), so that consuming the new card reaches ``held`` and, through ``held``'s own record, every card
+    ``held`` links to; or, when ``held`` lives nowhere else, the keys of ``held``'s record that still hold a card of
+    the scope (its links, taken over). A conversation asked N times links each card to the one before, so no record
+    grows with N; more than :data:`MAX_LINKS` arise only when cards of different conversations share a
+    ``pending_id``, and :func:`remember` then drops the cards behind the extra ones (:func:`_drop`)."""
     others = [k for k in dict.fromkeys(_keys_of(held, scope)) if k not in own]
     live = {k: card for k in others if (card := _card(store.get(k), scope)) is not None}
     lives = [k for k, card in live.items() if card == held]
-    return lives or list(live)
+    return (lives, []) if lives else ([], list(live))
+
+
+def _drop(store: PendingStore, scope: str | None, keys: Sequence[str], keep: set[str]) -> None:
+    """Delete the cards of ``scope`` reachable from ``keys``, transitively, without entering a key of ``keep``: the
+    cards a new card cannot link to within :data:`MAX_LINKS`. Every card that was reachable from the new card's keys
+    stays reachable through ``keep`` or is gone (fail closed: a reply to a dropped card compiles a fresh turn). No
+    consumption mark is left, since nobody replied to them."""
+    frontier = list(keys)
+    seen = set(keep)
+    while frontier:
+        key = frontier.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        held = _card(store.get(key), scope)
+        if held is None:
+            continue
+        store.delete(key)
+        frontier.extend(_keys_of(held, scope))
+
+
+_STAMP_LOCK = threading.Lock()
+_last_stamp = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _stamp() -> datetime:
+    """The current UTC time, strictly later than every earlier stamp of this process: a consumption and the start of
+    a turn (:class:`AskMark`) never share a stamp, so :func:`remember` orders them exactly within one process."""
+    global _last_stamp
+    with _STAMP_LOCK:
+        now = datetime.now(timezone.utc)
+        _last_stamp = now if now > _last_stamp else _last_stamp + timedelta(microseconds=1)
+        return _last_stamp
 
 
 @dataclass(frozen=True)
 class AskMark:
-    """Where a turn's conversation stood when the turn started: its :func:`asked_key` and the consumption mark found
-    there (``None``: no card of this conversation was consumed within the last :data:`PENDING_TTL`). Taken by
-    :func:`ask_mark` before the turn runs Jev, and checked by :func:`remember` after."""
+    """Where a turn's conversation stood when the turn started: its :func:`asked_key`, the consumption mark found
+    there (``None``: no card of this conversation was consumed within the last :data:`PENDING_TTL`) and when it was
+    taken. Taken by :func:`ask_mark` before the turn runs Jev, and checked by :func:`remember` after."""
 
     key: str
     consumed: str | None
+    taken_at: datetime = field(default_factory=_stamp)
+    """When the turn started. A card whose ``pending_id`` was consumed at or after it is a late twin, and a turn that
+    ran :data:`PENDING_TTL` or longer may have outlived a mark, so it stores nothing either."""
 
 
 def _consumed_at(store: PendingStore, key: str, scope: str | None) -> str | None:
@@ -419,13 +482,29 @@ def _consumed_at(store: PendingStore, key: str, scope: str | None) -> str | None
 def ask_mark(store: PendingStore, messages: Sequence[MessageLike], scope: str | None = None) -> AskMark:
     """The :class:`AskMark` of ``messages`` under ``scope`` now (:func:`decide_turn` takes it before deciding)."""
     key = asked_key(messages, scope)
-    return AskMark(key=key, consumed=_consumed_at(store, key, scope))
+    taken_at = _stamp()
+    return AskMark(key=key, consumed=_consumed_at(store, key, scope), taken_at=taken_at)
 
 
-def _consumption_mark(held: Pending, scope: str | None) -> Pending:
-    """The entry a consumed card leaves under its :func:`asked_key`: a fresh token, kept at least
-    :data:`PENDING_TTL` (a turn on the conversation still deciding when the card was consumed ends within it)."""
-    now = datetime.now(timezone.utc)
+def _late(store: PendingStore, mark: AskMark, pending_id: str, scope: str | None) -> bool:
+    """Whether a card with ``pending_id`` raised by the turn ``mark`` started is a late twin, or may be one: the mark
+    of its conversation changed while it ran, a card with its ``pending_id`` was consumed since it started, or it ran
+    :data:`PENDING_TTL` or longer (longer than a mark is sure to be kept, so a missing mark proves nothing)."""
+    if datetime.now(timezone.utc) - mark.taken_at >= PENDING_TTL:
+        return True
+    if _consumed_at(store, mark.key, scope) != mark.consumed:
+        return True
+    held = store.get(consumed_key(pending_id, scope))
+    return (
+        held is not None and held.state.get(SCOPE_STATE) == scope and CONSUMED_STATE in held.state
+        and held.created_at >= mark.taken_at
+    )  # fmt: skip
+
+
+def _consumption_mark(held: Pending, scope: str | None, now: datetime) -> Pending:
+    """The entry a card consumed at ``now`` leaves under its :func:`asked_key` and its :func:`consumed_key`: a fresh
+    token, kept at least :data:`PENDING_TTL` (:class:`PendingStore`); a turn still deciding when the card was consumed
+    that outlives the mark stores nothing anyway (:func:`remember`)."""
     state: dict[str, Any] = {CONSUMED_STATE: secrets.token_hex(8)}
     if scope is not None:
         state[SCOPE_STATE] = scope
@@ -449,22 +528,34 @@ def remember(
     ``pending_id`` behind another conversation; :func:`_links`). :func:`forget` then reaches every one of them
     whichever key the reply found the card by, and a reply to either card consumes both.
 
-    With ``mark`` (the :func:`ask_mark` taken when the turn started), a card of this conversation consumed while the
-    turn ran makes this card a late twin of it (a double submit whose second ask returned after the reply to the
-    first card): nothing is stored, and a reply to it compiles a fresh turn. Returns the keys written (``[]`` then)."""
+    A card that would need more than :data:`MAX_LINKS` links (cards of different conversations sharing a
+    ``pending_id``) keeps the first and drops the cards reachable only through the others (:func:`_drop`), so no
+    record exceeds four keys.
+
+    With ``mark`` (the :func:`ask_mark` taken when the turn started), a card of this conversation, or a card with
+    this card's ``pending_id``, consumed while the turn ran makes this card a late twin of it (a double submit whose
+    second ask returned after the reply to the first card): nothing is stored, and a reply to it compiles a fresh
+    turn. So does a turn that ran :data:`PENDING_TTL` or longer, which may have outlived the mark. Returns the keys
+    written (``[]`` then)."""
     pending = decision.pending
     if pending is None:
         return []
     keys = [pending_key(pending.pending_id, scope), prefix_key([*messages, decision.to_openai_message()], scope)]
     with _claim_lock(store):
-        if mark is not None and _consumed_at(store, mark.key, scope) != mark.consumed:
+        if mark is not None and _late(store, mark, pending.pending_id, scope):
             return []
-        recorded = list(keys)
+        lives: list[str] = []
+        taken: list[str] = []
         for key in keys:
             held = _card(store.get(key), scope)
             if held is not None:
-                recorded.extend(_links(store, scope, held, keys))
-        state = {**pending.state, KEYS_STATE: list(dict.fromkeys(recorded)),
+                found = _links(store, scope, held, keys)
+                lives += found[0]
+                taken += found[1]
+        links = list(dict.fromkeys([*lives, *taken]))
+        if len(links) > MAX_LINKS:
+            _drop(store, scope, links[MAX_LINKS:], keep={*keys, *links[:MAX_LINKS]})
+        state = {**pending.state, KEYS_STATE: list(dict.fromkeys([*keys, *links[:MAX_LINKS]])),
                  ASKED_STATE: mark.key if mark is not None else asked_key(messages, scope)}  # fmt: skip
         if scope is not None:
             state[SCOPE_STATE] = scope
@@ -481,20 +572,21 @@ def forget(store: PendingStore, match: PendingMatch) -> None:
     request that resumed the card by ``pending_id`` behind another assistant turn leaves no prefix entry to echo,
     and a card asked twice (two ``pending_id``s, one card text) goes with its twin. Keys are scoped, and an entry
     of another scope is never deleted: one requester never consumes another's card. Each consumed card's
-    conversation gets a fresh consumption mark (:data:`CONSUMED_STATE`), so that a turn on it still deciding stores
-    no late twin (:func:`remember`)."""
+    conversation and ``pending_id`` get a fresh consumption mark (:data:`CONSUMED_STATE`), so that a turn still
+    deciding stores no late twin of it (:func:`remember`)."""
     scope = match.pending.state.get(SCOPE_STATE)
     with _claim_lock(store):
         _consume(store, scope, [*_keys_of(match.pending, scope), match.prefix, *match.keys], [match.pending])
 
 
 def _consume(store: PendingStore, scope: str | None, keys: Sequence[str], consumed: Sequence[Pending] = ()) -> None:
-    """Delete the cards of ``scope`` reachable from ``keys``, transitively, and mark the conversation of each of them
-    and of the ``consumed`` handles consumed."""
+    """Delete the cards of ``scope`` reachable from ``keys``, transitively, and mark the conversation and the
+    ``pending_id`` of each of them and of the ``consumed`` handles consumed."""
     frontier = list(keys)
     seen: set[str] = set()
     asked: dict[str, Pending] = {}
     for handle in consumed:
+        asked.setdefault(consumed_key(handle.pending_id, scope), handle)
         where = handle.state.get(ASKED_STATE)
         if isinstance(where, str):
             asked.setdefault(where, handle)
@@ -508,11 +600,13 @@ def _consume(store: PendingStore, scope: str | None, keys: Sequence[str], consum
             continue
         store.delete(key)
         frontier.extend(_keys_of(held, scope))
+        asked.setdefault(consumed_key(held.pending_id, scope), held)
         where = held.state.get(ASKED_STATE)
         if isinstance(where, str):
             asked.setdefault(where, held)
+    now = _stamp()
     for where, held in asked.items():
-        store.put(where, _consumption_mark(held, scope))
+        store.put(where, _consumption_mark(held, scope, now))
 
 
 def _claim(store: PendingStore, match: PendingMatch) -> bool:
@@ -598,9 +692,10 @@ def decide_turn(
     runs on the whole conversation with ``tool_choice``. A resumed handle is claimed and consumed (:func:`forget`)
     before the resume runs, under the store's lock, so it resumes at most once whatever the threads; a request that
     loses the claim compiles a fresh turn, and a resume that raises leaves no card, so the next reply compiles
-    afresh. A new pending handle is remembered under ``scope``, unless a card of the same conversation was consumed
-    while this turn decided (a double submit whose second ask lands after the reply to the first card): that late twin
-    is not stored (:func:`ask_mark`, :func:`remember`), so no reply resumes it.
+    afresh. A new pending handle is remembered under ``scope``, unless a card of the same conversation, or one with
+    the same ``pending_id``, was consumed while this turn decided (a double submit whose second ask lands after the
+    reply to the first card): that late twin is not stored (:func:`ask_mark`, :func:`remember`), so no reply resumes
+    it.
     """
     if store is not None and scope is None:
         scope = pending_scope(router, context)
@@ -646,6 +741,7 @@ __all__ = [
     "ASKED_STATE",
     "CONSUMED_STATE",
     "KEYS_STATE",
+    "MAX_LINKS",
     "SCOPE_STATE",
     "AskMark",
     "InMemoryPendingStore",
@@ -655,6 +751,7 @@ __all__ = [
     "adecide_turn",
     "ask_mark",
     "asked_key",
+    "consumed_key",
     "decide_turn",
     "default_store",
     "forget",

@@ -12,11 +12,12 @@ import asyncio
 import json
 import string
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 import pytest
-from hypothesis import Phase, assume, event, given, note, settings
+from hypothesis import Phase, assume, event, example, given, note, settings
 from hypothesis import strategies as st
 
 pytest.importorskip("starlette")
@@ -598,6 +599,9 @@ class GatedR2(ScriptedBackend):
 TWIN_NOWS = (NOW, "2026-09-24T14:05:05+02:00")
 """Two clocks for the same ask: the same card text, two ``pending_id``s."""
 
+SHORT_TTL = timedelta(seconds=60)
+"""A store ttl shorter than a slow Jev call (``jevtools serve``'s ``pending_ttl_s`` set low)."""
+
 
 @st.composite
 def twin_events(draw: st.DrawFn) -> list[tuple[str, int, str, str, int]]:
@@ -612,9 +616,10 @@ def twin_events(draw: st.DrawFn) -> list[tuple[str, int, str, str, int]]:
 @settings(
     max_examples=examples(1 / 6), phases=[Phase.explicit, Phase.reuse, Phase.generate]
 )  # no shrinking: up to 10 requests each
-@given(st.one_of(st.none(), token_maps(max_size=1)), twin_events(), st.sampled_from(ROUTES))
+@given(st.one_of(st.none(), token_maps(max_size=1)), twin_events(), st.sampled_from(ROUTES), st.booleans())
+@example(None, [("ask", 0, "", "", 0), ("slow", 1, "", "", 0), ("reply", 0, "prefix", "yes", 0)], "prefix", True)
 def test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed(
-    configured: dict[str, str] | None, events: list[tuple[str, int, str, str, int]], last: str
+    configured: dict[str, str] | None, events: list[tuple[str, int, str, str, int]], last: str, short: bool
 ) -> None:
     """CHANGELOG Security ("A conversation asked twice raised two cards with one text, and a reply to one left the
     other to execute the call again"); DECISIONS "§7.2.4 consumed pending cards" and "§7.2.4 late twins".
@@ -624,11 +629,17 @@ def test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed(
     the conversation is open: one asked after the last reply that resumed a card, and returned. A reply by
     ``pending_id`` alone needs that card's own id. Every other reply is a fresh turn (one Jev call) that executes
     nothing. So the call runs at most once per round of asks, however the asks and replies interleave, and no
-    card's record of store keys grows with the number of asks (at most four)."""
+    card's record of store keys grows with the number of asks (at most four).
+
+    ``short``: the store keeps a card :data:`SHORT_TTL` (a host's short ``pending_ttl_s``), and each ask that waited
+    on Jev returns later than that, so the cards returned before it have expired (open only while the store keeps
+    them). The consumption marks must outlive that ttl: before the fix they expired with it, and a twin landing after
+    the reply was stored after all."""
     principal = next(iter(configured)) if configured else None
     headers = {"Authorization": f"Bearer {configured[principal]}"} if configured and principal else {}
     backend = GatedR2()
-    store = InMemoryPendingStore()
+    clock = [datetime.now(timezone.utc)]
+    store = InMemoryPendingStore(ttl=SHORT_TTL, clock=lambda: clock[0]) if short else InMemoryPendingStore()
     app = create_app(light_config(), backend=backend, tokens=configured, store=store)
     history = scenario_messages(scripts.R2_REQUEST, history=True)
 
@@ -645,17 +656,19 @@ def test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed(
 
             async def land() -> None:
                 task, release, asked = flying.pop(0)
+                if short:
+                    clock[0] += SHORT_TTL + timedelta(seconds=1)  # its Jev call outlasts the store's ttl
                 release.set()
                 got = await task
                 assert got["x_jev"]["outcome"] == "confirm", got
-                seen.append({"message": got, "asked": asked, "stored": asked == generation})
+                seen.append({"message": got, "asked": asked, "stored": asked == generation, "at": clock[0]})
 
             async def ask(now: int, slow: bool) -> None:
                 extra = {"jevtools": {"context": {"now": TWIN_NOWS[now]}}}
                 if not slow:
                     got = await post(history, **extra)
                     assert got["x_jev"]["outcome"] == "confirm", got
-                    seen.append({"message": got, "asked": generation, "stored": True})
+                    seen.append({"message": got, "asked": generation, "stored": True, "at": clock[0]})
                     return
                 release, entered = backend.hold(), backend.entered
                 flying.append((asyncio.create_task(post(history, **extra)), release, generation))
@@ -674,7 +687,8 @@ def test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed(
                     echoed = {"role": "assistant", "content": "(card)"}
                 if route in ("pending_id", "all"):
                     extra = {"jevtools": {"pending_id": pid}}
-                open_ = [s for s in seen if s["stored"] and s["asked"] == generation]
+                open_ = [s for s in seen if s["stored"] and s["asked"] == generation
+                         and (not short or clock[0] < s["at"] + SHORT_TTL)]  # fmt: skip
                 if route == "pending_id":
                     open_ = [s for s in open_ if s["message"]["x_jev"]["pending_id"] == pid]
                 calls = len(backend.requests)

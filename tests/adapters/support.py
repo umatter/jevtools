@@ -75,7 +75,8 @@ def weather_router(script: Any = None, **kw: Any) -> tuple[Router, ScriptedBacke
 
 def cards(store: Any) -> int:
     """The cards an ``InMemoryPendingStore`` (or a test store with an ``items`` dict) holds: its entries but the
-    consumption marks that consumed cards leave under their conversation (``pending.CONSUMED_STATE``)."""
+    consumption marks that consumed cards leave under their conversation and their ``pending_id``
+    (``pending.CONSUMED_STATE``)."""
     held = [p for p, _ in store._items.values()] if isinstance(store, InMemoryPendingStore) else store.items.values()
     return sum(CONSUMED_STATE not in p.state for p in held)
 

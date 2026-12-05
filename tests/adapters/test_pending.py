@@ -8,20 +8,26 @@ Answers are scripted: nothing here is evidence about Jev's accuracy."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 
 from jevtools.adapters import openai as jo
+from jevtools.adapters import pending as pending_module
 from jevtools.adapters.pending import (
     KEYS_STATE,
+    MAX_LINKS,
     InMemoryPendingStore,
     PendingMatch,
     adecide_turn,
+    ask_mark,
+    asked_key,
+    consumed_key,
     decide_turn,
     forget,
     match_pending,
@@ -30,7 +36,7 @@ from jevtools.adapters.pending import (
     prefix_key,
     remember,
 )
-from jevtools.decision import Pending
+from jevtools.decision import PENDING_TTL, Pending
 from jevtools.router import Router
 from tests.adapters.support import cards
 from tests.scenario import scripts
@@ -520,4 +526,108 @@ def test_a_card_that_lives_nowhere_else_hands_its_links_to_its_replacement() -> 
     held = store.get(n[1])
     assert held is not None and {g[0], h[0]} <= set(held.state[KEYS_STATE])
     forget(store, PendingMatch(pending=held, reply="yes", via="prefix", prefix=n[1]))
+    assert cards(store) == 0
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Consumption marks outlive the store's ttl; a twin behind another conversation; records keep four keys
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@functools.cache
+def _r2_card() -> Any:
+    """One R2 confirm decision, decided once (each test gives it its own ``pending_id`` with :func:`_with_id`)."""
+    router, _ = scenario_router(scripts.R2)
+    return _decision(router, "pnd_r2")
+
+
+def _resumed(
+    router: Router, store: InMemoryPendingStore, conversation: list[dict[str, Any]], *, pending_id: str | None = None
+) -> Pending | None:
+    """The card a reply to ``conversation`` (echoing the R2 card text, and naming ``pending_id`` when given) claims
+    and consumes, as :func:`decide_turn` does before it resumes; ``None`` when the reply would compile a fresh turn."""
+    text = _r2_card().to_openai_message()["content"]
+    messages = [*conversation, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+    match = pending_module._match(router, messages, "auto", store, pending_id, "me")
+    return None if match is None else match.pending
+
+
+def test_a_consumption_mark_outlives_a_store_ttl_shorter_than_the_turn() -> None:
+    """``jevtools serve`` builds its store with ``ttl = pending_ttl_s``. With a short one (here 1 s) and a twin whose
+    Jev call outlasts it, the twin still lands after the reply consumed card A and is not stored: the mark is kept
+    ``PENDING_TTL`` whatever the store's ttl. Before the fix the mark expired with the ttl, ``remember`` found no
+    mark, as when the turn started, and stored the twin, so a retried reply executed the call a second time."""
+    clock = [datetime.now(timezone.utc)]
+    store = InMemoryPendingStore(ttl=timedelta(seconds=1), clock=lambda: clock[0])
+    router, _ = scenario_router(scripts.R2)
+    conversation = [{"role": "user", "content": "one"}]
+    remember(store, conversation, _with_id(_r2_card(), "pnd_a"), scope="me", mark=ask_mark(store, conversation, "me"))
+    mark = ask_mark(store, conversation, "me")  # the twin's turn starts deciding
+    held = _resumed(router, store, conversation)
+    assert held is not None and held.pending_id == "pnd_a"
+    clock[0] += timedelta(seconds=2)  # the twin's Jev call outlasts the store's ttl
+    assert asked_key(conversation, "me") in store
+    assert remember(store, conversation, _with_id(_r2_card(), "pnd_b"), scope="me", mark=mark) == []
+    assert cards(store) == 0 and _resumed(router, store, conversation) is None
+    clock[0] += PENDING_TTL
+    assert asked_key(conversation, "me") not in store and consumed_key("pnd_a", "me") not in store
+
+
+def test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card() -> None:
+    """A turn that decided for ``PENDING_TTL`` or longer may have outlived the mark of a twin consumed meanwhile, so
+    a missing mark proves nothing: its card is not stored (fail closed; a reply compiles a fresh turn). A turn
+    shorter than that stores its card."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    conversation = [{"role": "user", "content": "one"}]
+    mark = ask_mark(store, conversation, "me")
+    long_ago = replace(mark, taken_at=mark.taken_at - PENDING_TTL)
+    assert remember(store, conversation, _with_id(_r2_card(), "pnd_a"), scope="me", mark=long_ago) == []
+    assert len(store) == 0
+    a_while_ago = replace(mark, taken_at=mark.taken_at - PENDING_TTL + timedelta(minutes=1))
+    assert len(remember(store, conversation, _with_id(_r2_card(), "pnd_a"), scope="me", mark=a_while_ago)) == 2
+
+
+@pytest.mark.parametrize("first", ["pending_id", "prefix"])
+def test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed(first: str) -> None:
+    """The other kind of twin: card B has card A's ``pending_id`` behind another conversation. When B's turn was
+    still deciding as the reply consumed A, B is not stored, so a retried reply naming that ``pending_id`` is a fresh
+    turn. Before the fix the mark sat under A's conversation only, B's turn checked its own, B was stored, and the
+    retried reply resumed it (the call a second time). B's conversation asked after the reply raises a card that
+    resumes once."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    one, two = [{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]
+    remember(store, one, _with_id(_r2_card(), "pnd_x"), scope="me", mark=ask_mark(store, one, "me"))
+    mark = ask_mark(store, two, "me")  # B's turn starts deciding
+    held = _resumed(router, store, one, pending_id="pnd_x" if first == "pending_id" else None)
+    assert held is not None and held.pending_id == "pnd_x"
+    assert remember(store, two, _with_id(_r2_card(), "pnd_x"), scope="me", mark=mark) == []
+    assert cards(store) == 0 and _resumed(router, store, one, pending_id="pnd_x") is None
+
+    later = ask_mark(store, two, "me")
+    assert len(remember(store, two, _with_id(_r2_card(), "pnd_x"), scope="me", mark=later)) == 2
+    again = _resumed(router, store, two, pending_id="pnd_x")
+    assert again is not None and again.state[pending_module.ASKED_STATE] == asked_key(two, "me")
+    assert _resumed(router, store, one, pending_id="pnd_x") is None and cards(store) == 0
+
+
+def test_cards_sharing_a_pending_id_across_conversations_keep_four_keys() -> None:
+    """Each round, a card of another conversation takes the main card's ``pending_id``, then the main conversation is
+    asked again (another ``pending_id``, the same text). The replaced main card lives nowhere else, so its
+    replacement takes over its links. Before the fix it took all of them plus one, so the record grew by one key a
+    round (N rounds: N + 2 keys, O(N^2) time in all). Now no record exceeds four keys and the store holds a few cards
+    whatever N: the cards beyond ``MAX_LINKS`` links are dropped, and one reply leaves no card of the chain."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    main = [{"role": "user", "content": "main"}]
+    keys = remember(store, main, _with_id(_r2_card(), "pnd_0"), scope="me")
+    for i in range(60):
+        remember(store, [{"role": "user", "content": f"other {i}"}], _with_id(_r2_card(), f"pnd_{i}"), scope="me")
+        keys = remember(store, main, _with_id(_r2_card(), f"pnd_{i + 1}"), scope="me")
+        assert max(len(p.state[KEYS_STATE]) for p, _ in store._items.values()) <= 2 + MAX_LINKS
+        assert cards(store) <= 7
+    held = store.get(keys[1])
+    assert held is not None and held.pending_id == "pnd_60"
+    forget(store, PendingMatch(pending=held, reply="yes", via="prefix", prefix=keys[1]))
     assert cards(store) == 0
