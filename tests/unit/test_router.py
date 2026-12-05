@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import signal
 from collections.abc import Iterator, Mapping, Sequence
@@ -15,6 +16,7 @@ import pytest
 import jevtools as jt
 from jevtools.backends.http import HTTPBackend
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.canonical import sha256_of
 from jevtools.decision import Decision
 from jevtools.demo.scenario import SCENARIO_MODEL, demo_router
 from jevtools.fallback import FillCandidate, FillRequest, ProposedCall
@@ -600,9 +602,97 @@ def test_a_two_stage_trace_verifies_with_its_context(tool_answer: dict[str, floa
     report = verify(d.trace, catalog=r.catalog, context=r.context_for(message))
     assert report.ok, [(c.name, c.detail) for c in report.failures]
     assert [c.ok for c in report.checks if c.name == "ballot_rebuild"] == [True]
-    # the rebuild still binds the trace to its context: another request does not rebuild round 1
+    # the rebuild binds round 1 to its context: another request does not rebuild it
     other = verify(d.trace, catalog=r.catalog, context=r.context_for("What's the weather in Rome?"))
     assert [(c.ok, c.detail) for c in other.checks if c.name == "ballot_rebuild"] == [(False, "rebuilt Ballot differs")]
+
+
+def _resealed_ballots(doc: dict[str, Any]) -> None:
+    """Recompute every stored Ballot's hash (a forger who keeps the hashes consistent with an edited Ballot)."""
+    from jevtools.ballot import Ballot
+
+    for rnd in doc["rounds"]:
+        if rnd.get("ballot") is not None:
+            sha = Ballot.from_doc({k: v for k, v in rnd["ballot"].items() if k != "ballot_sha256"}).sha256
+            rnd["ballot_sha256"] = rnd["ballot"]["ballot_sha256"] = sha
+    doc["ballot_sha256"] = doc["rounds"][0]["ballot_sha256"]
+
+
+def _send_email(i: int) -> dict[str, Any]:
+    return {"type": "function", "function": {
+        "name": f"send_email_{i}", "description": f"Send an email through account {i}.", "x-jev": {"risk": "write"},
+        "parameters": {"type": "object", "required": ["to", "body"], "properties": {
+            "to": {"type": "string", "format": "email"}, "body": {"type": "string"}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("tools", [4, 14])  # one stage (31 questions), two stages (over two_stage_min = 40)
+def test_a_forged_option_value_fails_ballot_rebuild_in_either_stage(tools: int) -> None:
+    """SPEC §3.9 step 2 (the Ballot is "rebuilt from catalog and context"), step 3 ("each value equals
+    normalizer(source item) … when a context is given") and §3.5.5 (two stages): with the context, every slot question
+    of a decision's first round is rebuilt, also when a two-stage decision asks them in its second round.
+
+    Was a bug (review of the two-stage rebuild, 66f7ce2): verify rebuilt only the first stage (the ``tool`` Choice),
+    so the stage-2 round, which holds every slot question with its options, values and channels, was checked only
+    against its own stored hash. Rewriting the option ``bob@example.com`` of ``send_email_3.to`` to
+    ``attacker@evil.example`` there, with the binding, call, idempotency key and hashes made consistent, passed every
+    check of a 14-tool decision; the same forgery of a 4-tool (single-stage) decision failed ``ballot_rebuild``."""
+    from jevtools.decision import idempotency_key
+
+    message = "Email bob@example.com saying the meeting moved to 3pm"
+    catalog = [_send_email(i) for i in range(tools)]
+    asked = [q for q in Router(catalog, backend=ScriptedBackend({})).compile(message).questions
+             if q.tool == "send_email_3"]  # fmt: skip
+    script: dict[str, Any] = {"tool": {"send_email_3": 0.97, "NO_TOOL": 0.03}, "send_email_3.authorized": 0.99}
+    for q in asked:
+        if q.qid.endswith(".accept.0"):
+            script[q.qid] = 0.99
+        elif q.options:
+            script[q.qid] = {q.options[0].label: 0.99, "NOT_STATED": 0.01}
+    r = Router(catalog, backend=ScriptedBackend(script))
+    d = r.decide(message)
+    assert d.outcome is Outcome.EXECUTE and d.call is not None and d.call.arguments["to"] == "bob@example.com"
+    assert len(d.trace.rounds) == (2 if tools > 4 else 1)
+    ctx = r.context_for(message)
+    assert verify(d.trace, catalog=r.catalog, context=ctx).ok
+
+    doc = copy.deepcopy(d.trace.model_dump(mode="json"))
+    for rnd in doc["rounds"]:
+        for q in rnd["ballot"]["questions"]:
+            for o in q["options"]:
+                if o["value"] == "bob@example.com":
+                    o["value"] = "attacker@evil.example"
+    doc["bindings"]["to"]["value"] = doc["call"]["arguments"]["to"] = "attacker@evil.example"
+    doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    _resealed_ballots(doc)
+    report = verify(Trace.from_doc(doc), catalog=r.catalog, context=ctx)
+    assert [c.name for c in report.failures] == ["ballot_rebuild"], report.checks
+    assert report.failures[0].detail == ("rebuilt Ballot differs" if tools == 4 else
+                                         "round 2: rebuilt second stage differs")  # fmt: skip
+
+
+@pytest.mark.parametrize("forgery", ["unasked", "dropped"])
+def test_a_second_stage_must_follow_the_stored_tool_answer(forgery: str) -> None:
+    """SPEC §3.5.5: the second stage asks the tools the round-1 ``tool`` answer gives at least ``tool.stage2_min``;
+    with the context, verify derives it from the stored answer. A stored answer that favours no tool cannot be
+    followed by a second stage (``unasked``: the first stage's answer lowered below ``stage2_min``, its hash
+    resealed), and one that favours a tool cannot lack it (``dropped``: the stage-2 round removed)."""
+    message = "Email bob@example.com saying the meeting moved to 3pm"
+    r = Router([_send_email(i) for i in range(14)],
+               backend=ScriptedBackend({"tool": {"send_email_3": 0.97, "NO_TOOL": 0.03}, "*": 0.9}))  # fmt: skip
+    d = r.decide(message)
+    assert len(d.trace.rounds) == 2 and d.trace.rounds[1].merged
+    doc = copy.deepcopy(d.trace.model_dump(mode="json"))
+    if forgery == "unasked":
+        call = doc["rounds"][0]["calls"][0]
+        answer = call["response"]["answers"]["tool"]
+        answer["probabilities"] = {label: 0.1 if p > 0.5 else p for label, p in answer["probabilities"].items()}
+        call["response_sha256"] = sha256_of(call["response"])
+        expected = "round 2: a second stage the first stage's tool answer does not ask"
+    else:
+        del doc["rounds"][1]
+        expected = "round 2: the second stage the first stage's tool answer asks is missing"
+    report = verify(Trace.from_doc(doc), catalog=r.catalog, context=r.context_for(message))
+    assert [(c.ok, c.detail) for c in report.checks if c.name == "ballot_rebuild"] == [(False, expected)]
 
 
 # --------------------------------------------------------------------------------------------------------------------

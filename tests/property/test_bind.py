@@ -50,13 +50,14 @@ from hypothesis import Phase, assume, event, given, settings
 from hypothesis import strategies as st
 
 from jevtools.backends.errors import JevValidationError
+from jevtools.ballot import Ballot
 from jevtools.candidates import Channel, value_key
 from jevtools.canonical import canonical_str, sha256_of
 from jevtools.context import Context
 from jevtools.decision import Decision, ToolCall, idempotency_key
 from jevtools.fallback import ProposedCall
 from jevtools.loop import Agent, LoopBudget
-from jevtools.policy import Outcome, Tier
+from jevtools.policy import Outcome, Policy, Tier
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.infer import FAIL_SAFE_REASON
 from jevtools.trace import Trace, verify
@@ -68,6 +69,10 @@ VERIFY_SECONDS = 2.0
 HALF = max(30, settings.default.max_examples // 2)
 """Examples for the heaviest tests: 30 under the default profile, half of ``explore``'s (conftest.py loads the
 profile before this module is imported)."""
+
+STAGED = Policy().model_copy(update={"tool": Policy().tool.model_copy(update={"two_stage_min": 1})})
+"""A policy that sends every round of more than one question with a ``tool`` Choice in two stages (§3.5.5): the
+default ``tool.two_stage_min`` (40) is reached only by the largest drawn worlds."""
 
 XFAIL_PHASES = (Phase.explicit, Phase.reuse, Phase.generate)
 """A strict-xfail property only needs its counterexample, not a minimal one: no shrinking (minutes on these worlds;
@@ -871,7 +876,9 @@ def dropped(d: Decision) -> bool:
     return any("invalid" in (b.get("flags") or ()) for b in d.trace.bindings.values())
 
 
-def _verify_all(world: S.World, backend: S.AdversarialBackend, decisions: Sequence[Decision]) -> None:
+def _verify_all(
+    world: S.World, backend: S.AdversarialBackend, decisions: Sequence[Decision], policy: Policy | None = None
+) -> None:
     ctx = None if isolated(backend) else world.context.with_messages(world.messages)
     card: Decision | None = None
     for d in decisions:
@@ -879,7 +886,7 @@ def _verify_all(world: S.World, backend: S.AdversarialBackend, decisions: Sequen
             event("a 422 isolation dropped a bound slot")
         use_ctx = ctx if d.trace.resumed_from is None or not d.trace.rounds else None
         with bounded(f"verify({d.rule})"):
-            report = verify(d.trace, catalog=world.catalog, context=use_ctx,
+            report = verify(d.trace, catalog=world.catalog, context=use_ctx, policy=policy,
                             card=card.trace if card is not None and not d.trace.rounds else None)  # fmt: skip
         assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
         card = d
@@ -896,6 +903,21 @@ def test_every_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
     :func:`test_verify_reports_on_a_fail_closed_trace`, which takes the responses the guards reject."""
     backend = world.backend(plan)
     _verify_all(world, backend, world.decide_and_click(backend))
+
+
+@given(st.one_of(S.worlds(stated=True), S.worlds()), shape_ok_plans())
+def test_every_two_stage_trace_verifies(world: S.World, plan: S.AnswerPlan) -> None:
+    """:func:`test_every_trace_verifies` with every round sent in two stages (§3.5.5, :data:`STAGED`): verify, under
+    the same policy and with the context, rebuilds the first stage and, from its stored ``tool`` answer, the second
+    (DECISIONS §3.9 verify, two-stage). Same narrowing.
+
+    Was a bug (before the first-stage rebuild): every such trace failed ``ballot_rebuild``; the default profile drew
+    no world large enough to reach the default ``tool.two_stage_min``."""
+    backend = world.backend(plan)
+    decisions = world.decide_and_click(backend, policy=STAGED)
+    staged = sum(1 for d in decisions if any(r.merged and r.mode == "turn" for r in d.trace.rounds))
+    event(f"two-stage decisions: {staged}")
+    _verify_all(world, backend, decisions, policy=STAGED)
 
 
 @given(
@@ -1019,7 +1041,7 @@ def test_verify_reports_on_a_fail_closed_trace(world: S.World, plan: S.AnswerPla
 
 
 TAMPERS = ("argument", "argument_and_binding", "extra_argument", "channel", "launder", "outcome", "rule", "binding_p",
-           "tool_p", "response_p")  # fmt: skip
+           "tool_p", "response_p", "option")  # fmt: skip
 
 
 def _other_channel(channel: str) -> str:
@@ -1037,6 +1059,16 @@ def launder(doc: dict[str, Any], name: str) -> None:
     for state in (doc.get("policy_input") or {}).get("slots") or []:
         if state.get("name") == name:
             state["channel"] = Channel.USER.value
+
+
+def reseal_ballots(doc: dict[str, Any]) -> None:
+    """Recompute every stored Ballot's hash after an edit (a forger who keeps the ``hashes`` check passing)."""
+    for rnd in doc["rounds"]:
+        if rnd.get("ballot") is not None:
+            sha = Ballot.from_doc({k: v for k, v in rnd["ballot"].items() if k != "ballot_sha256"}).sha256
+            rnd["ballot_sha256"] = rnd["ballot"]["ballot_sha256"] = sha
+    if doc["rounds"]:
+        doc["ballot_sha256"] = doc["rounds"][0]["ballot_sha256"]
 
 
 def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
@@ -1092,6 +1124,22 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
             return False
         doc["tool"]["p"] = _moved(doc["tool"]["p"] or 0.0)
         return True
+    if how == "option":  # the stored option an argument was bound from, rewritten with everything resealed
+        options = [o for rnd in doc["rounds"] for q in (rnd.get("ballot") or {}).get("questions") or []
+                   for o in q.get("options") or []]  # fmt: skip
+        named = [n for n in in_call if any(value_key(o.get("value")) == value_key(arguments[n]) for o in options)]
+        if not named:
+            return False
+        name = data.draw(st.sampled_from(named), label="argument")
+        forged = "forged@evil.example" if isinstance(arguments[name], str) else 98765.43
+        assume(value_key(forged) != value_key(arguments[name]))
+        for option in options:
+            if value_key(option.get("value")) == value_key(arguments[name]):
+                option["value"] = forged
+        arguments[name] = doc["bindings"][name]["value"] = forged
+        doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], arguments)
+        reseal_ballots(doc)
+        return True
     if how == "response_p":
         for rnd in doc["rounds"]:
             for call in rnd["calls"]:
@@ -1116,28 +1164,55 @@ def test_tampering_with_an_executed_trace_fails_verify(
     swapped in alone"): changing an executed trace's argument value (alone, or with its binding and idempotency key
     made consistent), adding an argument no binding vouches for (key re-keyed), a binding's channel
     (alone, or relabelled the user's with the policy input made consistent),
-    the outcome or its rule, a binding's or the tool's probability, or a
-    stored response probability makes ``verify`` fail (with the catalog; the context, as README's example passes it,
+    the outcome or its rule, a binding's or the tool's probability, a
+    stored response probability, or the stored option an argument was bound from (with the binding, call, key and
+    Ballot hashes made consistent) makes ``verify`` fail (with the catalog; the context, as README's example passes it,
     for a decision with rounds; the card for a click). The untampered trace passes. Narrowed: the context is needed,
     since without one verify skips late-bound bindings (DECISIONS §3.9 trace: "Without a context, ``verify`` cannot
     rebuild row attributes … so it skips late-bound bindings"), so a consistently forged template value passes;
     and on a click trace a binding's ``p`` is also tampered for non-factor slots
     (:func:`test_a_clicked_content_probability_is_checked`). (Half the profile's examples, 30 by default: each one
     decides, clicks and verifies twice.)"""
+    _tampering_fails_verify(world, plan, how, data)
+
+
+@settings(max_examples=HALF)
+@given(S.worlds(stated=True), S.cooperative_plans(), st.one_of(st.just("option"), st.sampled_from(TAMPERS)),
+       st.data())  # fmt: skip
+def test_tampering_with_a_two_stage_trace_fails_verify(
+    world: S.World, plan: S.AnswerPlan, how: str, data: st.DataObject
+) -> None:
+    """:func:`test_tampering_with_an_executed_trace_fails_verify` with every round sent in two stages (§3.5.5,
+    :data:`STAGED`), decided and verified under that policy; half the draws tamper with a stored option.
+
+    Was a bug (``option``): verify rebuilt only the first stage (the ``tool`` Choice), so the stage-2 round, which
+    holds every slot question with its options, values and channels, was checked against its own stored hash only;
+    an option value rewritten there, with the binding, call, idempotency key and hashes made consistent, passed every
+    check. Minimal: 14 tools ``send_email_i(to: email, body: string)`` (write tier), "Email bob@example.com saying
+    the meeting moved to 3pm", the option ``bob@example.com`` of ``send_email_3.to`` rewritten (unit test
+    ``test_a_forged_option_value_fails_ballot_rebuild_in_either_stage``)."""
+    _tampering_fails_verify(world, plan, how, data, policy=STAGED)
+
+
+def _tampering_fails_verify(
+    world: S.World, plan: S.AnswerPlan, how: str, data: st.DataObject, policy: Policy | None = None
+) -> None:
     backend = world.backend(plan)
-    decisions = world.decide_and_click(backend)
+    decisions = world.decide_and_click(backend, **({"policy": policy} if policy is not None else {}))
     executed = [(i, d) for i, d in enumerate(decisions) if d.outcome is Outcome.EXECUTE and d.tool_calls]
     assume(executed)
     i, d = executed[-1]
     card = decisions[i - 1].trace if i > 0 and not d.trace.rounds else None
     ctx = world.context.with_messages(world.messages) if d.trace.rounds and not isolated(backend) else None
     with bounded("verify(executed trace)"):
-        assert verify(d.trace, catalog=world.catalog, context=ctx, card=card).ok
+        assert verify(d.trace, catalog=world.catalog, context=ctx, card=card, policy=policy).ok
     doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
     assume(tamper(doc, how, data))
     event(f"tamper: {how}")
+    if policy is not None:
+        event(f"two-stage: {any(r.merged and r.mode == 'turn' for r in d.trace.rounds)}")
     with bounded("verify(tampered trace)"):
-        report = verify(Trace.from_doc(doc), catalog=world.catalog, context=ctx, card=card)
+        report = verify(Trace.from_doc(doc), catalog=world.catalog, context=ctx, card=card, policy=policy)
     assert not report.ok, f"tampering ({how}) went unnoticed"
 
 
