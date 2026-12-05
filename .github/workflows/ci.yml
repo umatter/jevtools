@@ -50,7 +50,27 @@ jobs:
           DESELECT: >-
             ${{ matrix.python == '3.12' && '--deselect tests/golden/test_golden.py::test_fixtures_are_up_to_date
             --deselect tests/golden/test_golden.py::test_cli_fixtures_update_and_check' || '' }}
-        run: uv run --no-sync python -m pytest -q $DESELECT
+        run: uv run --no-sync python -m pytest -q $DESELECT --ignore=tests/property
+
+  # The Hypothesis property tests of the safety invariants (docs/THREAT_MODEL.md), one job per file: each runs a full
+  # router pipeline per example, so together they take longer than the rest of the suite. The default profile is
+  # derandomized, so a failure here reproduces locally with the same command.
+  property:
+    name: property tests (${{ matrix.file }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [test_strategies, test_bind, test_channels, test_fail_closed, test_check_guard, test_tiers, test_proxy, test_pending_store]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Install
+        run: |
+          uv venv --python 3.11
+          uv pip install -e ".[all,dev]"
+      - run: uv run --no-sync python -m pytest -q tests/property/${{ matrix.file }}.py
 
   build:
     name: build sdist + wheel
