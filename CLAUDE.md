@@ -112,6 +112,9 @@ Invariants that live in several modules:
   lexical double, **not a model**), `Cassette` (record and replay) and the bench `OracleBackend` (perfect answers
   from a gold label, which measures coverage). Give a `Context` a fixed `now` for anything deterministic, because
   the state includes the current time.
+- `tests/property` checks the safety invariants with Hypothesis against an adversarial Jev; a real violation it finds
+  stays as `xfail(strict=True, reason="property-bug: …")` until fixed, and `docs/THREAT_MODEL.md` lists every such
+  xfail and maps every property test to an invariant (`tests/docs/test_threat_model.py` enforces both).
 - The §13 demo world (contacts, accounts, 3,000 paths, six tools) lives in `src/jevtools/demo/`.
   `tests/scenario/{fixtures,scripts}.py` and `tests/loop/support.py` are thin re-exports kept for older names.
 - A golden case's layout and manifest are documented in `tests/golden/README.md`, and the cases are defined in

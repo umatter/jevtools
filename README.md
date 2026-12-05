@@ -226,9 +226,10 @@ checks against a context's sources and returns the findings. MCP `tools/list` re
 
 ### `x-jev` hints
 
-Every key is optional. They can live inline (`function["x-jev"]` or on a property), in MCP `_meta["x-jev"]`, in a
-sidecar file (`jevtools.json`/`.yaml`), or in `jt.hints(...)`, so third-party schemas stay untouched. Unknown keys
-are an error. So is a `source` that the request's context does not register: `decide` raises `CatalogError` with the
+Every key is optional. They can live inline (`function["x-jev"]`, the wrapper's `tool["x-jev"]` or the parameters
+root, merged key by key, or on a property), in MCP `_meta["x-jev"]`, in a sidecar file (`jevtools.json`/`.yaml`), or
+in `jt.hints(...)`, so third-party schemas stay untouched. Unknown keys are an error, and so is a key declared twice
+with different values. So is a `source` that the request's context does not register: `decide` raises `CatalogError` with the
 tool, the slot and the closest registered name. Adapters call `jt.strip_xjev(tool)` before a schema reaches any LLM
 provider.
 

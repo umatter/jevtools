@@ -172,6 +172,10 @@ src/jevtools/
 - `tests/live` holds the live smoke suite of §10.7, marked `live` and skipped without a key: per HTTP backend whose
   key is set, the conformance probe, R1–R7 in turn mode, R6 as a loop and a cassette record/replay round trip. It
   asserts invariants only. Run it with `python -m pytest -m live`.
+- `tests/property` holds Hypothesis property tests of the safety invariants (docs/THREAT_MODEL.md §4). They drive
+  the public entry points with generated catalogs, conversations carrying attacker values, and an adversarial Jev
+  (`strategies.AdversarialBackend`: any answer, sentinel mass, malformed shapes, backend errors). The `default`
+  profile is derandomized (CI, one job per file); `HYPOTHESIS_PROFILE=explore` draws 1500 fresh examples per test.
 - `tests/examples` runs every example in scripted and simulator mode. These tests are marked `fast`.
 - `tests/bench` runs the BFCL checker port, the oracle, the runner and the `bench` command over a small vendored
   BFCL sample (`tests/bench/data`, Apache-2.0, see its NOTICE), and the app-domain benchmark over its bundled
