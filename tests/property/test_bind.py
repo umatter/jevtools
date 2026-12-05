@@ -1228,7 +1228,7 @@ def test_laundering_a_late_bound_value_fails_verify_without_context(
     ``user``, ``prov.user``, policy input made consistent — still fails ``verify(trace, catalog=…)``: the claim
     ``user`` must be a channel the stored question offered (``trace._late_channel``: "An observation's text
     relabelled the user's fails"). Narrowed to bindings whose named question offered no ``user`` value; the
-    complement is :func:`test_laundering_a_late_bound_value_past_a_user_rung_fails_verify` (xfail)."""
+    complement is :func:`test_laundering_a_late_bound_value_past_a_user_rung_fails_verify`."""
     late_launder_case(world, plan, data, user_offered=False)
 
 
@@ -1241,22 +1241,17 @@ def _with_body(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="property-bug: trace._late_channel holds a late-bound "
-                   "binding's claim 'user' to the stored question its qid names, and binding_doc records the slot's "
-                   "first qid (result.qids[0]): when an accept ladder's first rung is the user's own clause, an "
-                   "observation's text (obs:<step> handle, tool_output) relabelled the user's verifies without a "
-                   "context")  # fmt: skip
-@settings(phases=XFAIL_PHASES)
 @given(S.worlds(stated=True, tools=S.tool_lists(max_size=1).map(_with_body)), LATE_PLANS, st.data())
 def test_laundering_a_late_bound_value_past_a_user_rung_fails_verify(
     world: S.World, plan: S.AnswerPlan, data: st.DataObject
 ) -> None:
     """As :func:`test_laundering_a_late_bound_value_fails_verify_without_context`, for a binding whose named question
-    also offered a ``user`` value. Fails: a text slot elected by accept Nouls (``body``) whose ladder starts with the
-    user's clause (``accept.0``: "I'll be late.", channel ``user``) and binds an observation handle's text
-    (``prov: {"source": "obs:2", "handle": true}``, channel ``tool_output``, ``late``) records ``qid = accept.0``;
-    relabelling it the user's (channel, ``prov.user``, policy input) passes ``verify(trace, catalog=…)``, since
-    ``user`` is a channel that question offered. With the context, verify recomputes it and catches the launder.
+    also offered a ``user`` value: a text slot elected by accept Nouls (``body``) whose ladder starts with the user's
+    clause (``accept.0``: "I'll be late.", channel ``user``) and binds an observation handle's text (``prov:
+    {"source": "obs:2", "handle": true}``, channel ``tool_output``, ``late``) records ``qid = accept.0``. Relabelling
+    it the user's (channel, ``prov.user``, policy input) passed ``verify(trace, catalog=…)``, since ``user`` is a
+    channel that question offered; verify now takes lateness and the late channel from the stored offers
+    (``trace._late_of``), not from the binding's first qid.
     Drawn on that shape: one tool with a required ``body``, the untrusted turns of a world, and the request "Email
     <contact> that I'll be late." (the user's clause)."""
     request = f"Email {world.user.contact['name']} that I'll be late."
