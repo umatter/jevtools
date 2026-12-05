@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from jevtools.ballot import BallotQuestion
 from jevtools.candidates import Bottom, Channel, Pool, value_key
 from jevtools.kinds.base import ResolveContext, SlotResult, ValueEntry, register_resolver
+from jevtools.redact import is_secret_slot, secret_slot_fields
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.wire import Answer
 
@@ -62,8 +63,12 @@ class DerivedResolver:
                 notes=(f"{self.kind} value not supplied",),
             )
         key = value_key(value)
-        display = SECRET_DISPLAY if self.kind == "secret" else str(value)
-        prov = {"secret": True} if self.kind == "secret" else {"derived": True}
+        # a derived copy of a secret profile field (``default_from: user.password``) is shown and filled as a secret
+        secret = self.kind == "secret" or is_secret_slot(tool, slot, secret_slot_fields(rc.catalog or (tool,)))
+        display = SECRET_DISPLAY if secret else str(value)
+        prov: dict[str, bool] = {"secret": True} if self.kind == "secret" else {"derived": True}
+        if secret:
+            prov["secret"] = True
         return SlotResult(
             path=slot.path,
             kind=slot.kind,

@@ -82,7 +82,8 @@ from jevtools.extract.numbers import extract as extract_numbers
 from jevtools.extract.tokens import tokenize
 from jevtools.fallback import Escalator, FillCandidate, Filler, FillRequest, ObservationPreview, ProposedCall, TextLLM
 from jevtools.feedback import FeedbackLog, label_of
-from jevtools.kinds.base import ResolveContext, get_resolver, resolve_default
+from jevtools.kinds.base import ResolveContext, SlotResult, context_digests, get_resolver, resolve_default
+from jevtools.kinds.derived import SECRET_DISPLAY
 from jevtools.kinds.ref import RefResolver
 from jevtools.plan import (
     PoolKey,
@@ -128,6 +129,7 @@ from jevtools.prompts import (
     yes_no_menu,
 )
 from jevtools.qid import TOOL_QID
+from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_tag
 from jevtools.spec.catalog import Catalog, ToolLike, strip_xjev
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -318,6 +320,13 @@ class Router:
     double (:func:`~jevtools.backends.base.is_test_double`) and the tool is not read-tier; the user's click still
     executes it. ``Router.check(verify=False)`` asks the backend nothing, so it is not capped. Off by default, so
     examples and tests on the simulator or a script keep executing.
+
+    ``id_key`` keys the HMAC the decision ids mix in when a decision holds a secret (DECISIONS "§3.5.1 / §14
+    secrets never leave the host"): records hash only the redacted documents, so two requesters that differ only in
+    a secret still get different trace, pending and call ids and idempotency keys. Without it the process's random
+    key is used (:data:`jevtools.redact.ID_KEY`): the ids of a decision without a secret never depend on it, but
+    those of one with a secret differ between processes, so a host that dedupes on idempotency keys across restarts
+    sets the same ``id_key`` (32 random bytes kept as a secret) on every process.
     """
 
     def __init__(
@@ -338,6 +347,7 @@ class Router:
         store_bodies: StoreBodies = "full",
         feedback: FeedbackLog | None = None,
         test_double_cap: bool = False,
+        id_key: bytes | str | None = None,
     ) -> None:
         self.context = context or Context()
         sources = list(self.context.sources.values())
@@ -355,6 +365,7 @@ class Router:
         self.store_bodies = store_bodies
         self.feedback = feedback
         self.test_double_cap = test_double_cap
+        self.id_key = id_key.encode("utf-8") if isinstance(id_key, str) else id_key or ID_KEY
         self.pendings: dict[str, Pending] = {}
         self._live: dict[str, _Live] = {}
         self._cards: dict[str, Decision] = {}
@@ -522,9 +533,11 @@ class Router:
                 s.notes.append(f"check: {slot.name} has keys nothing supports: {', '.join(map(repr, loose[:6]))}")
             if fitted is None or loose or any(m is None for m in matched):
                 ungrounded.append(slot.name)
-                offered = [display_value(c.value) for c in (pool.candidates if pool else [])][:6]
-                s.notes.append(f"check: {slot.name} proposed {display_value(proposed.arguments[slot.name])!r}; "
-                               f"offered {offered}")  # fmt: skip
+                redactor = Redactor(self.catalog)
+                offered = [display_value(redactor.value(tool, slot.name, c.value))
+                           for c in (pool.candidates if pool else [])][:6]  # fmt: skip
+                shown = redactor.value(tool, slot.name, proposed.arguments[slot.name])
+                s.notes.append(f"check: {slot.name} proposed {display_value(shown)!r}; offered {offered}")
             else:
                 picks[slot.name] = (fitted, [m for m in matched if m is not None])
                 if any(_unstated(m) for m in matched if m is not None):
@@ -1057,7 +1070,7 @@ class Router:
         slot = td.tool.slot(slot_name)
         request = FillRequest(
             tool=td.tool.name, tool_description=td.tool.description, request=s.ctx.request, history=s.ctx.history,
-            frozen=_frozen_arguments(td, slot_name),
+            frozen=_frozen_arguments(td, slot_name, Redactor(self.catalog)),
             slots={slot_name: strip_xjev(slot.json_schema)},
             observations=[ObservationPreview.of(o) for o in s.ctx.all_observations()],
         )  # fmt: skip
@@ -1333,17 +1346,15 @@ class Router:
         ``user``, origin ``registry``) — still exist with the same label, constraints and ``@checks`` hold with fresh
         attributes and the current time, and the arguments still validate."""
         rc = ResolveContext(ctx=ctx, catalog=self.catalog, policy=self.policy, limits=self.limits)
+        redactor = Redactor(self.catalog)
         problems: list[str] = []
         attrs: dict[str, Mapping[str, Any]] = {}
         for slot in td.tool.slots:
             result = td.slots[slot.name]
             attrs[slot.name] = result.attrs
-            if result.is_bottom or value_origin(result) is not Channel.REGISTRY or result.prov.get("default"):
-                continue
-            pool = get_resolver(slot.kind).pool(td.tool, slot, rc)
-            fresh = _membership(pool, result.value, result.label)
-            if isinstance(fresh, str):
-                problems.append(f"{slot.name}: {fresh}")
+            fresh = _revalidated(td.tool, slot, result, rc, secret=redactor.slot_paths(td.tool, slot.name))
+            if isinstance(fresh, list):
+                problems += fresh
             elif fresh is not None:
                 attrs[slot.name] = fresh
         env = ConstraintContext(attrs=attrs, now=ctx.current_time(), context=ctx)
@@ -1392,12 +1403,15 @@ class Router:
     ) -> Decision:
         decoded = state.decoded if state is not None else None
         td = decoded.decision if decoded is not None else None
-        ids = self._ids(s)
+        ids = self._ids(s, td.tool if td is not None else proposed.name if proposed is not None else None)
         call = None
+        redactor = Redactor(self.catalog)
         if td is not None:
-            call = ToolCall.build(td.tool.name, jsonable(td.arguments), trace_id=ids.trace_id)
+            call = ToolCall.build(td.tool.name, jsonable(td.arguments), trace_id=ids.trace_id,
+                                  secret_paths=redactor.paths(td.tool))  # fmt: skip
         elif proposed is not None:
-            call = ToolCall.build(proposed.name, jsonable(proposed.arguments), trace_id=ids.trace_id)
+            call = ToolCall.build(proposed.name, jsonable(proposed.arguments), trace_id=ids.trace_id,
+                                  secret_paths=redactor.paths(proposed.name))  # fmt: skip
         if result.outcome is Outcome.EXECUTE and (td is None or not td.complete):
             result = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})  # defensive: never guess
         # Only the decoded call the user confirmed counts (``inp.confirmed``), never a confirmation of another call;
@@ -1428,7 +1442,7 @@ class Router:
             decision_id=ids.decision_id, trace_id=ids.trace_id, outcome=result.outcome, rule=result.rule, call=call,
             tool_calls=[call] if result.outcome is Outcome.EXECUTE and call is not None else [],
             confidence=self._confidence(td, comp), bottleneck=self._bottleneck(result, inp),
-            slots=_slot_reports(td), gates=dict(td.gates) if td is not None else {},
+            slots=_slot_reports(td, redactor), gates=dict(td.gates) if td is not None else {},
             flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=_asked(s.rounds), usage=s.usage.to_model(),
             content=content, trace=trace,
         )  # fmt: skip
@@ -1450,11 +1464,23 @@ class Router:
             return False
         return tier is not Tier.READ
 
-    def _ids(self, s: _Session) -> DecisionIds:
-        parts = [self.policy.sha256, s.ctx.sha256, s.resumed_from or ""]
+    def _ids(self, s: _Session, tool: ToolSpec | str | None = None) -> DecisionIds:
+        """The decision's ids: a digest of the redacted context, the rounds and the user bindings (``tool``: the one
+        they bind), so no id is a hash a secret's guess could be checked against. When the redacted documents hide a
+        secret, an HMAC of the real ones under :attr:`id_key` is mixed in, so decisions that differ only in a secret
+        (two requesters, a rotated credential) never share a pending handle, a trace id or an idempotency key."""
+        redactor = Redactor(self.catalog)
+        shown_ctx, real_ctx = context_digests(s.ctx, self.catalog)
+        parts = [self.policy.sha256, shown_ctx, s.resumed_from or ""]
         parts += [c.request_sha256 + (c.response_sha256 or "") for r in s.rounds for c in r.calls]
-        parts += [f"{k}={value_key(v[0])}" for k, v in sorted(s.bindings.items())]
+        bound = sorted(s.bindings.items())
+        real = [f"{k}={value_key(v[0])}" for k, v in bound]
+        shown = [f"{k}={value_key(redactor.value(tool, k, v[0]))}" if redactor.holds(tool, k) else line
+                 for (k, v), line in zip(bound, real, strict=True)]  # fmt: skip
+        parts += shown
         parts.append("confirmed" if s.confirmed_call is not None else "")
+        if real_ctx is not None or shown != real:
+            parts.append(secret_tag(self.id_key, real_ctx or shown_ctx, *real))
         return DecisionIds.derive(*parts)
 
     def _remember(self, pending: Pending, live: _Live) -> None:
@@ -1515,7 +1541,7 @@ class Router:
             return (refuse_notice(tool, _source(state, result)), {}) if tool is not None else (None, {})
         slot = self._slot_spec(state, td, result.bottleneck)
         if ask == "confirm" and td is not None:
-            return confirm_card(td.tool, _bindings(td), self._alternatives(td), bottleneck=_weakest(inp),
+            return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td), bottleneck=_weakest(inp),
                                 click_required=CLICK_REQUIRED_BAND in result.caps)  # fmt: skip
         if ask == "yes_no" and td is not None and slot is not None:
             return yes_no_menu(td.tool, slot)
@@ -1523,9 +1549,12 @@ class Router:
             choices = _menu_choices(td, slot.name, self.policy)
             if choices:
                 rc = replace(state.plan.rc, questions=state.ballot.by_qid) if state is not None else None
-                rebound = [_bindings(bind_value(td, slot.name, c.value, rc)) for c in choices] if rc else None
-                return clarify_menu(td.tool, slot, choices, bindings=_bindings(td), choice_bindings=rebound,
+                rebound = [_bindings(bind_value(td, slot.name, c.value, rc), self.catalog)
+                           for c in choices] if rc else None  # fmt: skip
+                menu = clarify_menu(td.tool, slot, self._shown_choices(td.tool, slot, choices, s.ctx),
+                                    bindings=_bindings(td, self.catalog), choice_bindings=rebound,
                                     complete_call=td.tool.tier >= Tier.EXTERNAL)  # fmt: skip
+                return _with_real_values(menu, slot, choices)
         if ask == "open" and slot is not None and result.reason != "change":
             grid = self._grid_menu(state, td, slot)
             if grid is not None:
@@ -1545,11 +1574,35 @@ class Router:
         if not values:
             return None
         choices = [Binding.of(c) for c in values]
+        shown = self._shown_choices(tool, slot, choices, rc.ctx)
         if td is not None and slot.name in td.slots:
-            rebound = [_bindings(bind_value(td, slot.name, c.value, rc)) for c in values]
-            return grid_menu(tool, slot, choices, bindings=_bindings(td), choice_bindings=rebound,
+            rebound = [_bindings(bind_value(td, slot.name, c.value, rc), self.catalog) for c in values]
+            menu = grid_menu(tool, slot, shown, bindings=_bindings(td, self.catalog), choice_bindings=rebound,
                              complete_call=tool.tier >= Tier.EXTERNAL)  # fmt: skip
-        return grid_menu(tool, slot, choices)
+            return _with_real_values(menu, slot, choices)
+        return _with_real_values(grid_menu(tool, slot, shown), slot, choices)
+
+    def _shown_choices(self, tool: ToolSpec, slot: SlotSpec, choices: Sequence[Binding], ctx: Context
+                       ) -> list[Binding]:  # fmt: skip
+        """Menu choices as the prompt renders them: a slot holding a secret (:mod:`jevtools.redact`) shows the
+        marker in its place (a record) or, for a whole secret, the gloss of the profile default it is (``the
+        user's password``) or :data:`~jevtools.kinds.derived.SECRET_DISPLAY`. The pending actions keep the real
+        values (:func:`_with_real_values`)."""
+        redactor = Redactor(self.catalog)
+        if not redactor.holds(tool, slot.name):
+            return list(choices)
+        default = resolve_default(tool, slot, ctx, self.catalog) if redactor.whole(tool, slot.name) else None
+        shown: list[Binding] = []
+        for choice in choices:
+            value = redactor.value(tool, slot.name, jsonable(choice.value))
+            if value != SECRET_MARKER:
+                shown.append(Binding.of_value(value))
+            else:  # the text stands in for the value, which a prompt would omit (the marker renders as nothing)
+                gloss = (default is not None and default.late is None and default.secret
+                         and value_key(default.value) == value_key(choice.value))  # fmt: skip
+                text = default.display if gloss and default is not None else SECRET_DISPLAY
+                shown.append(Binding.of_value(text, display=text))
+        return shown
 
     def _chosen_tool(self, state: _State | None) -> ToolSpec | None:
         chosen = state.decoded.chosen if state is not None and state.decoded is not None else None
@@ -1730,16 +1783,84 @@ def _group_mass(state: _State, tool: str, path: tuple[str, ...]) -> dict[str, fl
     return mass
 
 
-def _frozen_arguments(td: ToolDecode, slot_name: str) -> dict[str, Any]:
+def _frozen_arguments(td: ToolDecode, slot_name: str, redactor: Redactor) -> dict[str, Any]:
     """The decided arguments shown to the Filler, never a secret (§14: secrets are never sent; the Filler must not
-    change frozen arguments, so it gains nothing from one)."""
+    change frozen arguments, so it gains nothing from one): a secret slot, or one holding a secret leaf
+    (:mod:`jevtools.redact`), is left out."""
     return {name: value for name, value in td.arguments.items()
-            if name != slot_name and td.tool.slot(name).kind != "secret"
+            if name != slot_name and td.tool.slot(name).kind != "secret" and not redactor.holds(td.tool, name)
             and not (name in td.slots and td.slots[name].prov.get("secret"))}  # fmt: skip
 
 
 def _same_question(old: BallotQuestion | None, new: BallotQuestion) -> bool:
     return old is not None and old.to_wire() == new.to_wire()
+
+
+def _revalidated(
+    tool: ToolSpec, slot: SlotSpec, result: SlotResult, rc: ResolveContext, *, secret: Sequence[Sequence[str]] = ()
+) -> Mapping[str, Any] | list[str] | None:
+    """TOCTOU of one bound slot: its fresh row attributes, the problems found (``slot: problem``), or ``None``. Only a
+    registry row is re-checked: a value the context or the schema supplied (a ``derived`` or ``secret`` slot, a
+    default, the profile default a click bound) has no row; a record is re-checked leaf by leaf. ``secret``: the
+    secret paths inside the slot (:meth:`jevtools.redact.Redactor.slot_paths`); a problem with one never quotes the
+    value, and a clicked record holding one is re-checked leaf by leaf, its secret leaves against the profile."""
+    if result.is_bottom or value_origin(result) is not Channel.REGISTRY or result.prov.get("default"):
+        return None
+    if slot.kind in ("derived", "secret"):
+        return None
+    if slot.kind in ("record", "union") and result.parts:
+        specs = {child.key: child for child in slot.walk()}
+        problems: list[str] = []
+        for key, part in result.parts.items():
+            if key in specs and specs[key] is not slot:
+                rel = tuple(specs[key].path[len(slot.path) :])
+                found = _revalidated(tool, specs[key], part, rc, secret=_below(secret, rel))
+                problems += [f"{slot.name}.{p}" for p in found] if isinstance(found, list) else []
+        return problems
+    if secret and slot.kind == "record" and isinstance(result.value, Mapping):
+        return _record_leaves(tool, slot, result.value, rc, secret)
+    pool = get_resolver(slot.kind).pool(tool, slot, rc)
+    fresh = _membership(pool, result.value, result.label)
+    if isinstance(fresh, str):
+        if _is_default(tool, slot, rc, result.value):
+            return None
+        return [f"{slot.name}: {'a secret value no longer available' if secret else fresh}"]
+    return fresh
+
+
+def _record_leaves(tool: ToolSpec, slot: SlotSpec, value: Mapping[str, Any], rc: ResolveContext,
+                   secret: Sequence[Sequence[str]]) -> list[str]:  # fmt: skip
+    """TOCTOU of a record value that holds a secret and carries no parts (a click binds the whole value): each leaf
+    still offered by its own pool or equal to its default; a secret leaf is never quoted, and one under a list or a
+    union cannot be told apart from its row, so it is not re-checked."""
+    problems: list[str] = []
+    for child in slot.children:
+        leaf = value.get(child.name)
+        if leaf is None or child.kind in ("derived", "secret"):
+            continue
+        below = _below(secret, (child.name,))
+        if below and () not in below:
+            if child.kind == "record" and isinstance(leaf, Mapping):
+                problems += [f"{slot.name}.{p}" for p in _record_leaves(tool, child, leaf, rc, below)]
+            continue
+        fresh = _membership(get_resolver(child.kind).pool(tool, child, rc), leaf, None)
+        if isinstance(fresh, str) and not _is_default(tool, child, rc, leaf):
+            problems.append(f"{slot.name}.{child.name}: {'a secret value no longer available' if below else fresh}")
+    return problems
+
+
+def _below(paths: Sequence[Sequence[str]], prefix: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    """The ``paths`` under ``prefix``, relative to it."""
+    n = len(prefix)
+    return tuple(tuple(p[n:]) for p in paths if tuple(p[:n]) == tuple(prefix))
+
+
+def _is_default(tool: ToolSpec, slot: SlotSpec, rc: ResolveContext, value: Any) -> bool:
+    """``value`` is the slot's current context or schema default (a click on the ``NOT_STATED`` default binds it):
+    no registry row to re-check, and a profile that changed since the card shows as a different value."""
+    default = resolve_default(tool, slot, rc.ctx, rc.catalog)
+    return (default is not None and default.late is None and default.value is not None
+            and value_key(default.value) == value_key(value))  # fmt: skip
 
 
 def _membership(pool: Pool, value: Any, label: str | None) -> Mapping[str, Any] | str | None:
@@ -2270,8 +2391,20 @@ def _decode_key(td: ToolDecode) -> tuple[str, str]:
     return td.tool.name, sha256_of(jsonable(td.arguments))
 
 
-def _bindings(td: ToolDecode) -> dict[str, Binding]:
-    return {name: Binding.of_result(r) for name, r in td.slots.items() if not r.is_bottom}
+def _bindings(td: ToolDecode, catalog: Catalog | None = None) -> dict[str, Binding]:
+    """The bound values prompts render. A secret (:mod:`jevtools.redact`) is shown nowhere: a secret slot binds the
+    marker, which renders as nothing, and a value holding one (a record) shows the marker in its place."""
+    redactor = Redactor(catalog if catalog is not None else (td.tool,))
+    out: dict[str, Binding] = {}
+    for name, result in td.slots.items():
+        if result.is_bottom:
+            continue
+        if redactor.holds(td.tool, name):
+            shown = redactor.value(td.tool, name, jsonable(result.value))
+            out[name] = Binding.of_value(shown, display="" if shown == SECRET_MARKER else display_value(shown))
+        else:
+            out[name] = Binding.of_result(result)
+    return out
 
 
 def _decided(state: _State, tool: str, slot: str | None) -> bool:
@@ -2283,6 +2416,18 @@ def _decided(state: _State, tool: str, slot: str | None) -> bool:
 def _weakest(inp: PolicyInput | None) -> str | None:
     weakest = inp.bottleneck() if inp is not None else None
     return weakest.name if weakest is not None else None
+
+
+def _with_real_values(menu: tuple[Prompt, Actions], slot: SlotSpec, choices: Sequence[Binding]
+                      ) -> tuple[Prompt, Actions]:  # fmt: skip
+    """A slot menu rendered from redacted choices, its ``pick:<slot>:<i>`` actions binding the real values again
+    (the pending handle is the one place besides the executable call that holds them)."""
+    prompt, actions = menu
+    for i, choice in enumerate(choices):
+        oid = f"pick:{slot.name}:{i}"
+        if oid in actions:
+            actions[oid] = actions[oid].model_copy(update={"value": choice.value, "label": choice.label})
+    return prompt, actions
 
 
 def _menu_choices(td: ToolDecode, slot_name: str, policy: Policy) -> list[Binding]:
@@ -2311,7 +2456,8 @@ def _source(state: _State | None, result: PolicyResult) -> str:
     return "tool results"
 
 
-def _slot_reports(td: ToolDecode | None) -> dict[str, SlotReport]:
+def _slot_reports(td: ToolDecode | None, redactor: Redactor) -> dict[str, SlotReport]:
+    """``Decision.slots``: each slot's value and runner-ups, its secrets replaced by the marker (a record)."""
     if td is None:
         return {}
     reports: dict[str, SlotReport] = {}
@@ -2319,10 +2465,11 @@ def _slot_reports(td: ToolDecode | None) -> dict[str, SlotReport]:
         if result.is_bottom and result.value.value == "⊥omit":
             continue
         reports[name] = SlotReport(
-            value=None if result.is_bottom else jsonable(result.value),
+            value=None if result.is_bottom else redactor.value(td.tool, name, jsonable(result.value)),
             p=result.factor if result.factor is not None else result.p, stakes=result.stakes,
             channel=result.channel.value if result.channel is not None and not result.is_bottom else None,
-            alternatives=[AlternativeReport(value=jsonable(a.value), p=a.p, part=a.part) for a in result.alternatives],
+            alternatives=[AlternativeReport(value=redactor.part(td.tool, name, a.part, jsonable(a.value)), p=a.p,
+                                            part=a.part) for a in result.alternatives],
         )  # fmt: skip
     return reports
 

@@ -259,9 +259,10 @@ class Observation(BaseModel):
         """The ``observations`` entry: ``{"step", "tool", "status", "preview"}``."""
         return {"step": self.step, "tool": self.tool, "status": self.status, "preview": self.preview_text()}
 
-    def progress_line(self) -> str:
-        """``Step k: tool(arg="…") → status, summary``."""
-        args = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in self.arguments.items())
+    def progress_line(self, redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None) -> str:
+        """``Step k: tool(arg="…") → status, summary`` (``redact(tool, arguments)``: the arguments shown)."""
+        shown = redact(self.tool, self.arguments) if redact is not None else self.arguments
+        args = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in shown.items())
         summary = self.summary
         if summary is None and isinstance(self.content, str):
             summary = f"{len(self.content.split()):,} words"
@@ -555,8 +556,48 @@ class Context(BaseModel):
 
     @property
     def sha256(self) -> str:
-        """``context_sha256``: digest of :meth:`to_doc`."""
-        return sha256_of(self.to_doc())
+        """``context_sha256``: digest of :meth:`to_doc` with every secret-named profile field's value replaced by the
+        marker (:meth:`digest`; records use ``kinds.base.context_sha256``, which also redacts the fields a secret slot
+        of the catalog reads)."""
+        return self.digest()
+
+    def digest(
+        self,
+        secret_fields: Collection[str] = (),
+        redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> str:
+        """Digest of :meth:`redacted_doc`: a hash over a low-entropy secret (a PIN) would let anyone holding it try
+        every value. Without a secret the digest is the plain document's."""
+        return sha256_of(self.redacted_doc(secret_fields, redact))
+
+    def redacted_doc(
+        self,
+        secret_fields: Collection[str] = (),
+        redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        *,
+        doc: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`to_doc` with every secret replaced by :data:`~jevtools.redact.SECRET_MARKER`:
+
+        - the value of every top-level profile field that is secret-named (``kinds.base.secret_named``) or in
+          ``secret_fields``;
+        - with ``redact(tool, arguments)`` (``jevtools.redact.Redactor.arguments``), the secrets in the arguments of
+          the tool calls the history carries (an executed call's, as the host sends it back) and of the declared
+          observations. Arguments that do not read as a JSON object (:func:`parse_arguments`) are left as they are.
+
+        A document without a secret is the plain one, byte for byte. ``doc``: :meth:`to_doc` computed already (it
+        is not changed)."""
+        from jevtools.kinds.base import secret_named
+        from jevtools.redact import SECRET_MARKER
+
+        doc = dict(doc) if doc is not None else self.to_doc()
+        user = doc.get("user")
+        if isinstance(user, dict) and any(k in secret_fields or secret_named(k) for k in user):
+            doc["user"] = {k: SECRET_MARKER if k in secret_fields or secret_named(k) else v for k, v in user.items()}
+        if redact is not None:
+            doc["messages"] = [_redacted_turn(turn, redact) for turn in doc["messages"]]
+            doc["observations"] = [_redacted_observation(o, redact) for o in doc["observations"]]
+        return doc
 
     @property
     def requester_sha256(self) -> str:
@@ -586,6 +627,48 @@ def call_arguments(call: Any) -> tuple[Any, Any]:
     holder = function if function is not None else call
     raw = next((found for key in _ARGUMENT_FIELDS if (found := _get(holder, key)) is not None), None)
     return _get(holder, "name"), raw
+
+
+Redact = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
+"""``redact(tool, arguments)``: the arguments with the tool's secrets replaced by the marker."""
+
+
+def _redacted_turn(turn: Any, redact: Redact) -> Any:
+    """A message document whose tool calls hold their arguments with the secrets redacted (unchanged otherwise)."""
+    if not isinstance(turn, dict) or not turn.get("tool_calls"):
+        return turn
+    calls = [_redacted_call(call, redact) for call in turn["tool_calls"]]
+    return turn if calls == turn["tool_calls"] else {**turn, "tool_calls": calls}
+
+
+def _redacted_call(call: Any, redact: Redact) -> Any:
+    """A tool call (any shape :func:`call_arguments` reads) with the secrets of its arguments redacted: the field
+    that holds them keeps its form (JSON text stays canonical JSON text)."""
+    if not isinstance(call, Mapping):
+        return call
+    name, raw = call_arguments(call)
+    parsed = parse_arguments(raw)
+    if not parsed or not isinstance(name, str):
+        return call
+    shown = dict(redact(name, parsed))
+    if shown == parsed:
+        return call
+    function = call.get("function")
+    holder: Mapping[str, Any] = function if isinstance(function, Mapping) else call
+    key = next(k for k in _ARGUMENT_FIELDS if holder.get(k) is not None)
+    replaced = {**holder, key: canonical_str(shown) if isinstance(holder[key], str) else shown}
+    return {**call, "function": replaced} if holder is function else replaced
+
+
+def _redacted_observation(observation: Any, redact: Redact) -> Any:
+    """A declared observation document whose ``arguments`` hold the marker in place of the tool's secrets."""
+    if not isinstance(observation, dict) or not isinstance(observation.get("arguments"), Mapping):
+        return observation
+    tool, arguments = observation.get("tool"), observation["arguments"]
+    if not isinstance(tool, str) or not arguments:
+        return observation
+    shown = dict(redact(tool, arguments))
+    return observation if shown == arguments else {**observation, "arguments": shown}
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1413,12 +1496,20 @@ def is_loop(ctx: Context, mode: str = "turn") -> bool:
     return mode == "loop" or bool(ctx.all_observations())
 
 
-def build_state(ctx: Context, mode: str = "turn", *, secret_fields: Collection[str] = ()) -> dict[str, Any]:
+def build_state(
+    ctx: Context,
+    mode: str = "turn",
+    *,
+    secret_fields: Collection[str] = (),
+    redact: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """The data-only Jev state in normative key order (spec §3.5.1).
 
     ``request``, ``history`` (always present), ``now``, ``user`` (omitted when empty; never the ``secret_fields``),
     ``system`` (only with ``include_system``), then ``progress`` and ``observations`` in loop mode. Widen/fill/resume
     rounds of a loop step see the same state because loop sections follow the observations, not the mode alone.
+    ``redact(tool, arguments)``: the arguments a ``progress`` line shows (``jevtools.redact.Redactor.arguments``: an
+    executed call's secrets, which the host's history may carry, never reach Jev).
     """
     state: dict[str, Any] = {
         "request": ctx.request,
@@ -1432,7 +1523,7 @@ def build_state(ctx: Context, mode: str = "turn", *, secret_fields: Collection[s
         state["system"] = ctx.system
     if is_loop(ctx, mode):
         observations = ctx.all_observations()
-        state["progress"] = [o.progress_line() for o in observations]
+        state["progress"] = [o.progress_line(redact) for o in observations]
         state["observations"] = [o.to_state() for o in observations]
     return state
 

@@ -82,7 +82,7 @@ class FeedbackRecord(BaseModel):
         caps = outcome.get("caps", []) if isinstance(outcome, Mapping) else []
         return cls(
             decision_id=decision.decision_id, at=at or datetime.now(timezone.utc), label=label, tool=call.name,
-            arguments=dict(call.arguments), outcome=str(decision.outcome), rule=decision.rule, tier=conf.tier,
+            arguments=call.redacted_arguments, outcome=str(decision.outcome), rule=decision.rule, tier=conf.tier,
             composition=conf.composition, C=conf.call, W=conf.W, PI=conf.PI, L=conf.L, J=conf.J,
             shadow="shadow" in caps,
         )  # fmt: skip
@@ -116,7 +116,8 @@ class FeedbackLog:
     def __init__(self, path: str | os.PathLike[str], *, keep_arguments: bool = False) -> None:
         self.path = Path(path)
         self.keep_arguments = keep_arguments
-        """Store each call's arguments (personal data in most apps; tuning does not need them)."""
+        """Store each call's arguments (personal data in most apps; tuning does not need them), its secrets replaced by
+        the marker (:attr:`~jevtools.decision.ToolCall.redacted_arguments`)."""
         self._lock = threading.Lock()
 
     def add(self, decision: Decision, label: Label, *, at: datetime | None = None) -> FeedbackRecord | None:

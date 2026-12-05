@@ -32,6 +32,7 @@ from jevtools.canonical import nfc
 from jevtools.decision import PendingAction, Prompt, PromptOption
 from jevtools.extract.numbers import canonical_unit
 from jevtools.policy import Tier
+from jevtools.redact import SECRET_MARKER
 from jevtools.spec.infer import default_noun, ref_noun
 from jevtools.spec.models import SlotSpec, ToolSpec
 
@@ -254,9 +255,9 @@ def _item_kind(slot: SlotSpec) -> str | None:
 
 
 def value_text(slot: SlotSpec, binding: Binding) -> str | None:
-    """The rendered value of one slot (``None``: omitted — empty values and secrets)."""
+    """The rendered value of one slot (``None``: omitted — empty values and secrets, a secret slot's or the marker)."""
     value = binding.value
-    if slot.kind == "secret" or _is_empty(value):
+    if slot.kind == "secret" or value == SECRET_MARKER or _is_empty(value):
         return None
     if slot.kind == "list" and isinstance(value, (list, tuple)):
         items = list(binding.items) or [display_value(v) for v in value]

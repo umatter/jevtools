@@ -46,8 +46,14 @@ reporter unless you prefer otherwise.
   one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
   reaching it.
 - Secrets (API keys, profile fields outside `shareable`, the value of a `kind: secret` slot) sent to a backend or
-  written to cassettes or logs. Traces, decisions and pending handles holding a secret slot's value are expected
-  (see "Known limitations").
+  written to cassettes or logs. Also a secret slot's value (a `kind: secret` slot, a slot that copies or defaults to
+  a secret profile field, a record leaf holding one; DECISIONS "§3.5.1 / §14 secrets never leave the host") in a
+  trace, `Decision.slots`, a stored Ballot, a feedback row, a loop observation or entity, a note, `x_jev`, a card's
+  or menu's text, an adapter's message metadata, a `Guard` refusal, `str`/`repr` of a call or decision, or a hash or
+  id a record holds that would confirm a guess (`context_sha256`, a Ballot hash, the call id or idempotency key).
+  Also two requesters that differ only in a secret sharing a pending handle, a trace id or an idempotency key. Only
+  the executable call (`Decision.call` / `Decision.tool_calls` of an executed decision, what a loop ran) and the
+  pending handle that resumes a card hold the real value.
 
 ## Out of scope
 
@@ -77,11 +83,16 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
   and critical tools too, and their calls then reach the client unchecked.
-- A `kind: secret` slot's real value is never sent to Jev or the Filler, so it is in no cassette, but the host side
-  keeps it: the emitted call (`tool_calls` must carry it to run), `Decision.slots`, the trace's bindings and call,
-  and the pending handle of a card. Store traces, decisions and the pending store as you store secrets, and keep them
-  out of logs. Redacting secret bindings in traces is on the roadmap. A `FeedbackLog(keep_arguments=True)` writes
-  call arguments, a secret slot's value included, to its log.
+- A secret slot's real value is held in two places, because execution needs it: the executable call
+  (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
+  the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
+  card (`Pending.call` and its options, kept in memory by the router and the proxy's `InMemoryPendingStore`). A
+  `PendingStore` that persists handles must store them as it stores secrets (encrypted at rest, never logged). Every
+  record holds the marker `‹secret›` instead. Which slots are secret is read from the catalog: a profile field no
+  secret word names (`ssn`), read by a slot that is not of kind `secret`, is recorded like any other value (and sent
+  to Jev unless `shareable` leaves it out). The ids of a decision holding a secret mix in an HMAC under the router's
+  `id_key` (a random per-process key unless the host sets one), so they differ between processes that do not share
+  the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`.
 - A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
   (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
   secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it

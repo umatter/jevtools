@@ -241,7 +241,8 @@ class JevModel(Model):
             return self._response(decision, parts, "tool_call")
         if self.text_model is not None and decision.outcome is Outcome.ABSTAIN and not decision.content:
             handoff = await self.text_model.request(messages, model_settings, replace(params, function_tools=[]))
-            return replace(handoff, provider_details={**(handoff.provider_details or {}), "jev": decision.to_doc()})
+            details = {**(handoff.provider_details or {}), "jev": decision.to_doc(redacted=True)}
+            return replace(handoff, provider_details=details)
         text = self.text_of(decision, messages)
         response = self._response(decision, [TextPart(content=text)], "stop")
         if not params.allow_text_output:  # a text answer would be rejected and the same turn decided again
@@ -280,7 +281,7 @@ class JevModel(Model):
             usage=RequestUsage(input_tokens=decision.usage.jev_input_tokens, output_tokens=0),
             model_name=self._model_name,
             provider_name="jevtools",
-            provider_details={"jev": decision.to_doc()},
+            provider_details={"jev": decision.to_doc(redacted=True)},
             provider_response_id=decision.decision_id,
             finish_reason=finish,
         )

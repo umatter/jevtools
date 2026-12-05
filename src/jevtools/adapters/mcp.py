@@ -69,7 +69,8 @@ def to_observation(decision: Decision, result: Any, *, step: int, index: int = 0
     Keywords (``request`` for the preview ranking, ``emits``, ``output_schema``, ``preview_chars``…) go to
     ``ingest_observation``."""
     call = _call(decision, index)
-    return ingest_observation(result, call.name, step, arguments=jsonable(call.arguments), call_id=call.id, **kw)
+    return ingest_observation(result, call.name, step, arguments=jsonable(call.redacted_arguments), call_id=call.id,
+                              **kw)  # fmt: skip
 
 
 __all__ = [

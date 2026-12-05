@@ -133,7 +133,9 @@ def tool_choice_to_openai(tool_choice: Any, tools: Sequence[Mapping[str, Any]] =
 
 def to_ai_message(decision: Decision, *, content: str | None = None) -> AIMessage:
     """The ``AIMessage`` of a decision: ``tool_calls`` on execute, else the prompt or handoff text;
-    ``response_metadata["jev"]`` is the native decision document."""
+    ``response_metadata["jev"]`` is the native decision document, its secrets redacted
+    (``Decision.to_doc(redacted=True)``: metadata is what checkpointers and tracing persist; the executable call is in
+    ``tool_calls``)."""
     text = content if content is not None else (decision.prompt.text if decision.prompt else decision.content or "")
     tokens = decision.usage.jev_input_tokens
     return AIMessage(
@@ -142,7 +144,7 @@ def to_ai_message(decision: Decision, *, content: str | None = None) -> AIMessag
             {"name": c.name, "args": dict(c.arguments), "id": c.id, "type": "tool_call"} for c in decision.tool_calls
         ],
         response_metadata={
-            "jev": decision.to_doc(),
+            "jev": decision.to_doc(redacted=True),
             "finish_reason": decision.finish_reason,
             "model_name": "jevtools",
         },
