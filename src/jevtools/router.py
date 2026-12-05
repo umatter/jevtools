@@ -546,8 +546,11 @@ class Router:
                     answer = state.answers.get(q.qid)
                     p *= answer.noul if isinstance(answer, NoulAnswer) else 0.0
                 channel = least_trusted(*[c.effective_channel for c in found]) if found else Channel.USER
-                label = found[0].label if len(found) == 1 and tool.slot(name).kind != "list" else None
-                td = bind_value(td, name, value, rc, p=p, channel=channel, label=label,
+                single = len(found) == 1 and tool.slot(name).kind != "list"
+                label = found[0].label if single else None
+                # the matched row's attributes, so a sibling's default_from <name>.<attr> resolves against them
+                attrs = found[0].attrs if single else None
+                td = bind_value(td, name, value, rc, p=p, channel=channel, label=label, attrs=attrs,
                                 prov={"proposed": True, "from": [c.prov for c in found][:5]})  # fmt: skip
             # an argument the call leaves out was not asked: its default, else omitted (never a decoded value)
             td = bind_unasked(td, [sl.name for sl in tool.slots if sl.name not in proposed.arguments], rc)

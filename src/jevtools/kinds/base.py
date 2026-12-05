@@ -440,6 +440,12 @@ def resolve_default(
                     return DefaultInfo(display=gloss or "the user's profile", value=value, channel=Channel.REGISTRY)
             shown = templates.default_display(display_value(value), gloss=gloss)
             return DefaultInfo(display=shown, value=value, channel=Channel.REGISTRY)
+    return declared_default(slot)
+
+
+def declared_default(slot: SlotSpec) -> DefaultInfo | None:
+    """The slot's schema ``default`` alone, the last step of :func:`resolve_default` (``None``: none declared; a
+    ``null`` default on an optional slot omits the argument)."""
     if slot.has_default:
         if slot.default is None and not slot.required:
             return DefaultInfo(display="none", omit=True)
@@ -711,6 +717,7 @@ __all__ = [
     "ValueEntry",
     "Verifiable",
     "Widenable",
+    "declared_default",
     "decode_choice",
     "elect",
     "get_resolver",

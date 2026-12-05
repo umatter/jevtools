@@ -110,19 +110,25 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 - `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
   such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
-  ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are exactly the
-  levels the slot's own pool asks (the catalog's, less those a unary constraint drops), in that order. A stored
-  question with a level dropped, which shifts Jev's index onto another value, fails redecode.
+  ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the levels
+  the slot's own pool asks (the catalog's, less those a unary constraint drops), in that order, or the first of them
+  (a router whose `Limits.max_real_options` is below the level count asks only those). A stored question with a
+  level dropped, which shifts Jev's index onto another value, fails redecode, and so does one cut before the level
+  Jev chose (Jev's answer weighs levels the question no longer has).
 - Late binding always ends: a value that can be neither bound nor discarded makes its slot missing (flag
   `unbindable`) instead of being retried forever.
 - An unanswered ordinal Score or flag Noul is a missing slot (fail closed), never `None` or `false`. A Score answer
   whose probabilities sum past 1 (beyond the tolerance a Choice gets) fails closed like a Choice.
-- `Router.check` and `jt.Guard` bind an argument the proposed call leaves out as unasked: its declared default
-  (which the checked call then carries), else omitted when optional, also when a `default_from` sibling default
-  does not resolve, else missing. Before, an omitted optional flag ran the call with `false` added, and an omitted
-  optional enum, ordinal or `default_from` argument blocked a grounded call. A verified check that omits an argument
-  now passes `jt.verify`; one that asks Jev nothing (a read tool with no identity argument proposed) is decided as
-  `C2.check.grounded`, as with `verify=False`.
+- `Router.check` and `jt.Guard` bind an argument the proposed call leaves out as unasked, and the checked call
+  carries what it binds. A `default_from` naming a sibling argument comes first: the attribute of the proposed
+  sibling, from its registry row (an omitted `currency` with `default_from: from_account.currency` is the account's)
+  or from an object value. When that does not resolve, or there is no such default, the declared default; else
+  omitted when optional, else missing. A required argument whose sibling default does not resolve, and any argument
+  whose sibling is a proposed list, stays missing. Before, an omitted optional flag ran the call with `false` added,
+  and an omitted optional enum, ordinal or `default_from` argument blocked a grounded call. A verified check that
+  omits an argument now passes `jt.verify` (without a context, a default from a row is not compared); one that asks
+  Jev nothing (a read tool with no identity argument proposed) is decided as `C2.check.grounded`, as with
+  `verify=False`.
 - The digits of an id no longer count as a number the user stated: `ORD-2033`, `ORD–2033` (any hyphen or dash
   but the em dash), `PO#11539`, `order #2033`, `ORD/2033`, `ORD:2033`, `acct_77`. An amount read from them is held
   (`C3.check.unstated`) rather than run.

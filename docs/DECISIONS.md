@@ -2178,21 +2178,32 @@ Extends "Documentation and final merge":
   ordinal became `⊥missing`, which refused the call (`C2.check.grounded` clarify, `jt.Guard` "What would you like me
   to do?"). After the late-binding fix above, the flag did the same. An omitted quantity or text was omitted. →
   Every slot the proposed call leaves out is bound as unasked (`decode.bind_unasked`, which is `unasked_result`),
-  in this order:
+  in this order (`kinds.base.resolve_default`'s):
+  - a `default_from` naming a sibling argument is resolved against the sibling's bound value: the attribute of its
+    registry row, or of an object value. `Router.check` binds a proposed value with the row of the candidate it
+    matched (`bind_value(attrs=…)`); a first version took the row only from the slot's decoded entries, which a
+    check never asks, so `currency` (`default_from: from_account.currency`) was left out of a write on
+    `from_account="acc_7731"` instead of taking the row's `CHF`;
   - an argument with a declared default takes that default (`prov.default`), as `decide` binds an unasked slot, so
-    the call that runs carries it (an optional `notify` with `default: true` runs as `notify=true`);
-  - a `default_from` sibling default is resolved against the sibling's bound value; when it does not resolve (the
-    sibling is left out too, or its value has no such attribute), an optional argument is omitted and a required
-    one is `⊥missing`;
+    the call that runs carries it (an optional `notify` with `default: true` runs as `notify=true`). This is also
+    the fallback of an optional argument whose sibling default does not resolve (the sibling is left out too, or
+    its value has no such attribute), as for a context `default_from`;
   - any other optional argument stays omitted (`⊥omit`), whatever its kind;
+  - a required argument whose sibling default does not resolve is `⊥missing`, even with a declared default, and so
+    is any argument whose sibling is a proposed list: a proposed list carries no rows for its elements, so an
+    attribute they would share is unknown rather than absent (fail closed);
   - a required argument with no default stays ungrounded (`C1.check.ungrounded`), as before.
   The binding carries `prov.omitted`. `verify` replays the same rule (`trace._with_omitted`), but only on a check
   round, whose questions about the call's tool are `authorized` and `verify` Nouls, and only for a slot no stored
   question asks about. The expected binding is computed from the catalog and the context, never read from the
-  trace. So a verified check that omits an argument verifies (it used to fail with "`<slot>`: p differs"), and a
-  decided binding falsely marked `omitted` still fails redecode. Effect: `jt.Guard` and `Router.check` allow a
-  grounded call that leaves out an optional flag, enum or ordinal. The τ² guard numbers in BENCH.md may move; they
-  were not rerun (no τ² checkout offline).
+  trace. A sibling default is resolved against the sibling's proposed value (the call's argument), bound first with
+  its row from the rebuilt pools, as the router bound it; a first version resolved it against the re-decoded
+  sibling, so a verified check that took `color` from a proposed object `folder` failed redecode. Without a context
+  a scalar sibling's row is unknown, and the omitted argument is then not compared, like a late-bound value. So a
+  verified check that omits an argument verifies (it used to fail with "`<slot>`: p differs"), and a decided
+  binding falsely marked `omitted` still fails redecode. Effect: `jt.Guard` and `Router.check` allow a grounded
+  call that leaves out an optional flag, enum or ordinal. The τ² guard numbers in BENCH.md may move; they were not
+  rerun (no τ² checkout offline).
 
 - §4.7 check, a verified check that asks nothing: with every omitted argument bound by the rule above, a
   `check(verify=True)` on a read tool can have no question to ask (a read gets no `authorized`, and no identity
@@ -2891,14 +2902,20 @@ all of these too.
     (`kinds.ordinal.stored_levels`), so a stored Ballot decodes on its own, ordinal slots included. This amends the
     §4.2.10 entry under "Check cards and the rest of the router". The resolver rebuilds its own pool for the slot
     from the catalog and the decode context (`levels_of(slot)`, less the levels a unary constraint drops), and the
-    stored question must ask exactly those levels, values and level texts, in that order. Otherwise the slot is
-    `⊥missing`. A first version accepted any in-order subset of the catalog's levels as "the subset a pool kept",
-    but dropping a level shifts every index after it: with `[2, 3, 4, 5]` stored, Jev's index 1 (which meant `2`)
-    read as `3`, and a context-free `verify` accepted `rating=3`. A trace whose stored question reverses, relabels
-    or drops levels, with its hashes recomputed, therefore fails redecode instead of verifying a value Jev never
-    chose. A round whose pool differed from the rebuilt one (injected values) is `⊥missing` without its context,
-    so its trace verifies only with the context. Choice options still carry their stored values, under the limit
-    that hashes are not signatures.
+    stored question must ask exactly those levels, values and level texts, in that order, or the first of them.
+    Otherwise the slot is `⊥missing`. A first version accepted any in-order subset of the catalog's levels as "the
+    subset a pool kept", but dropping a level shifts every index after it: with `[2, 3, 4, 5]` stored, Jev's index 1
+    (which meant `2`) read as `3`, and a context-free `verify` accepted `rating=3`. A trace whose stored question
+    reverses, relabels or drops levels, with its hashes recomputed, therefore fails redecode instead of verifying a
+    value Jev never chose. The second version required every level, but a router whose `Limits.max_real_options` is
+    below the level count asks only the first ones (`finalize_pool` cuts the pool to a leading part, which shifts no
+    index), and verify takes no limits, so its traces verified in no mode. A leading part is accepted; Jev's answer
+    to it must then give no probability or legend entry past the stored levels, else the slot is `⊥missing`, so a
+    question cut before the level Jev chose (keeping Jev's stored answer) fails redecode too (the answer-shape guard
+    already catches an expected level past the cut). A round whose pool differed from the rebuilt one (injected
+    values) is `⊥missing` without its context, so its trace verifies only with the context. With a context, the
+    rebuilt Ballot of a capped round still differs (`ballot_rebuild`). Choice options still carry their stored
+    values, under the limit that hashes are not signatures.
   - **Score sums.** A Score answer whose in-range probabilities sum past `1 + SUM_TOLERANCE` is not a distribution
     and fails closed (`⊥missing`, `no_answer`), the same as `decode_choice`. It used to execute at the elected
     level's probability.

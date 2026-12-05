@@ -1227,3 +1227,65 @@ def test_a_check_that_omits_optional_arguments_runs_the_proposed_call_and_verifi
         report = jt.verify(decision.trace, catalog=router.catalog)
         assert report.ok, [(c.name, c.detail) for c in report.failures]
     event(f"{risk} verify={verify}: {decision.rule}")
+
+
+SIBLINGS = {
+    "absent": None,
+    "plain": "Work",
+    "object": {"name": "Work", "color": "red"},
+    "row": "acc_7731",
+}
+"""What the proposed call gives the sibling a ``default_from`` reads (``None``: left out): a plain value with no
+attributes, an object carrying the attribute, a registry row's key (the §13 ``accounts`` row ``acc_7731``, whose
+``currency`` is ``CHF``)."""
+RESOLVED = {"absent": None, "plain": None, "object": "red", "row": "CHF"}
+
+
+@given(st.sampled_from(["read", "write"]), st.booleans(), st.sampled_from(sorted(SIBLINGS)),
+       st.sampled_from([None, "EUR"]), st.booleans())  # fmt: skip
+def test_an_omitted_sibling_default_is_the_siblings_attribute_else_the_declared_default(
+    risk: str, verify: bool, sibling: str, declared: str | None, required: bool
+) -> None:
+    """DECISIONS "Checking a proposed call": an argument the proposed call leaves out whose ``default_from`` names a
+    sibling's attribute takes that attribute of the proposed sibling (its row's, or the object's own); when that does
+    not resolve, an optional argument takes its declared default, else is omitted, and a required one is
+    ``⊥missing`` (not run). The trace of an execute verifies with the catalog alone.
+
+    Found three gaps (review of the "unresolved sibling default" fix): ``sibling="row"`` was omitted (the row's
+    attributes did not reach ``bind_value``), so a write ran without ``currency="CHF"``; ``declared="EUR"`` with an
+    unresolved sibling was omitted, not ``EUR``; ``sibling="object"``, ``verify=True`` executed with ``value="red"``
+    but failed ``verify`` (``value: differs``: the replay resolved it against the re-decoded sibling)."""
+    from jevtools.backends.scripted import ScriptedBackend
+    from jevtools.demo.scenario import default_sources, scenario_context
+
+    head, attr = ("from_account", "currency") if sibling == "row" else ("folder", "color")
+    value: dict[str, Any] = {"type": "string", "description": "The derived value",
+                             "x-jev": {"default_from": f"{head}.{attr}"}}  # fmt: skip
+    if declared is not None:
+        value["default"] = declared
+    source: dict[str, Any] = ({"type": "object", "description": "The folder", "properties": {
+        "name": {"type": "string"}, "color": {"type": "string"}}} if sibling == "object"
+        else {"type": "string", "description": "The account" if sibling == "row" else "The folder"})  # fmt: skip
+    tool = {"type": "function", "function": {"name": "summarize", "description": "Summarize something.",
+            "x-jev": {"risk": risk}, "parameters": {"type": "object", "required": ["value"] if required else [],
+                                                    "properties": {head: source, "value": value}}}}  # fmt: skip
+    catalog = Catalog.from_openai([tool], sources=list(default_sources()))
+    context = scenario_context("Summarize my Savings account, folder Work, color red.")
+    router = jt.Router(catalog, context=context, backend=ScriptedBackend({f"summarize.{head}.verify.*": 0.99,
+                                                                          "summarize.authorized": 0.99}))  # fmt: skip
+    messages = context.messages
+    arguments = {} if SIBLINGS[sibling] is None else {head: SIBLINGS[sibling]}
+    with deadline(3, "Router.check with an omitted sibling default"):
+        decision = router.check(messages, {"name": "summarize", "arguments": arguments}, verify=verify)
+    expected = RESOLVED[sibling] if RESOLVED[sibling] is not None else None if required else declared
+    if expected is None and required:
+        assert decision.outcome is not Outcome.EXECUTE and not decision.tool_calls, decision.rule
+        return
+    assert decision.outcome in ((Outcome.EXECUTE,) if risk == "read" else (Outcome.EXECUTE, Outcome.CONFIRM)), (
+        decision.rule)  # fmt: skip
+    assert decision.call is not None
+    assert decision.call.arguments == {**arguments, **({} if expected is None else {"value": expected})}
+    if decision.outcome is Outcome.EXECUTE:
+        report = jt.verify(decision.trace, catalog=router.catalog)
+        assert report.ok, [(c.name, c.detail) for c in report.failures]
+    event(f"{sibling} declared={declared} required={required}: {decision.rule}")
