@@ -55,8 +55,11 @@ reporter unless you prefer otherwise.
   id a record holds that would confirm a guess (`context_sha256`, a Ballot hash, the call id or idempotency key).
   Also two requesters, or two checked proposals, that differ only in a secret sharing a pending handle, a trace id or
   an idempotency key. Only
-  the executable call (`Decision.call` / `Decision.tool_calls` of an executed decision, what a loop ran) and the
-  pending handle that resumes a card hold the real value.
+  `Decision.call` / `Decision.tool_calls` (the executable call, what a loop ran; `Decision.call` holds it on a card
+  too, and is passed as such to a custom Escalator, while the native document's `call` is redacted unless the
+  decision executed) and the pending handle that resumes a card hold the real value. Also a profile secret sent to
+  Jev, the Escalator, the text LLM or `fallback_llm` because the history's call that carries it names a tool the
+  catalog lacks.
 
 ## Out of scope
 
@@ -98,7 +101,8 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`, and `jevtools serve`
   with several workers or restarts sets `[serve] id_key_env` to a variable holding one key for all of them.
   `jt.verify` finds a secret written anywhere in a trace only with the context; without it, only where a binding
-  bound from the profile shows one. A menu between secrets the user did not type numbers them (`[secret 2]`)
+  bound from the profile shows one. Its scan looks for profile secrets of at least four characters, never in a
+  timestamp, and for an all-digit one (a PIN) not in the stored Jev requests, which carry the host's own numbers. A menu between secrets the user did not type numbers them (`[secret 2]`)
   without saying which is which. The Escalator and the text LLM get the user's own text and tool results as they
   are: only the history's tool-call arguments carry the marker.
 - A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
@@ -110,7 +114,12 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The
   card such a reply answered is spent in the router that brought it back: a kept `Pending` object of it resumed in
   another process, or after a restart, recompiles there, and a click on what it raises runs the call under another
-  idempotency key. Drop the answered handle when the card comes back.
+  idempotency key. Drop the answered handle when the card comes back. Within one router a second resume of a pending
+  id while one is running is refused (`KeyError`), and so is the card a reply brought back once the answered card is
+  raised again.
+- `jt.verify` checks consistency, not authenticity, and only with the catalog says whether an execute's tier is the
+  tool's: without `catalog=` an execute of a tool fails its `policy` check, and a calibrated C needs the calibrators
+  (`calibrators=`, `jevtools verify --calibrators`).
 - `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
   `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
   you audited.

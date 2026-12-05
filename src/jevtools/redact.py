@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -143,13 +144,131 @@ def under(path: Sequence[str], paths: Iterable[Sequence[str]]) -> bool:
     return any(tuple(path[: len(p)]) == tuple(p) for p in paths)
 
 
-class Redactor:
-    """The secret paths of a catalog's tools, and the redaction of their values (module docstring)."""
+MIN_SECRET_TEXT = 4
+"""The shortest profile secret looked for inside a longer string (:func:`scrub`, ``jt.verify``'s profile scan): a
+shorter one (a two-digit code) would match ordinary text; it is still replaced where a value equals it."""
 
-    def __init__(self, catalog: Iterable[ToolSpec] | None) -> None:
+
+def profile_secrets(user: Mapping[str, Any] | None, catalog: Iterable[ToolSpec] | None) -> frozenset[str]:
+    """The text of every secret value of profile ``user`` (numbers as text): the leaves a secret slot of ``catalog``
+    reads (``default_from: user.<field>.<path>``), and in a field with a secret name (:func:`secret_field`) its
+    value, or the leaves under a key with a secret name (``credentials.password``, not ``credentials.username``),
+    or every leaf when none has one. A field that only a secret slot makes secret (``vault`` for ``vault.token``)
+    gives the leaves that slot reads, never its other parts (``vault.region``)."""
+    from jevtools.kinds.base import secret_named
+
+    tools = list(catalog or ())
+    fields = secret_slot_fields(tools)
+    read: dict[str, list[Path]] = {}
+    for tool in tools:
+        for slot in tool.walk():
+            head, _, rest = (slot.default_from or "").partition(".")
+            parts = tuple(p for p in rest.split(".") if p)
+            if head == "user" and parts and head not in tool.slot_names and is_secret_slot(tool, slot, fields):
+                read.setdefault(parts[0], []).append(parts[1:])
+    out: set[str] = set()
+    for key, value in (user or {}).items():
+        found = {text for path in read.get(str(key), ()) for text in _texts(_at(value, path))}
+        if secret_named(str(key)):
+            named = set(_named_texts(value)) if isinstance(value, (Mapping, list, tuple)) else set(_texts(value))
+            found |= named or (set() if found else set(_texts(value)))
+        out |= found
+    return frozenset(text for text in out if text and text != SECRET_MARKER)
+
+
+def _at(value: Any, path: Path) -> Any:
+    for part in path:
+        if not isinstance(value, Mapping) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def _texts(value: Any) -> Iterable[str]:
+    """The string and number leaves of a value, as text."""
+    if isinstance(value, bool) or value is None:
+        return
+    if isinstance(value, (str, int, float)):
+        yield str(value)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _texts(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _texts(v)
+
+
+def _named_texts(value: Any, named: bool = False) -> Iterable[str]:
+    """The leaves of a record that sit under a key with a secret name."""
+    from jevtools.kinds.base import secret_named
+
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            yield from _named_texts(v, named or secret_named(str(k)))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _named_texts(v, named)
+    elif named:
+        yield from _texts(value)
+
+
+def secret_pattern(text: str) -> re.Pattern[str]:
+    """``text`` as a whole token: not inside a longer word or number. An all-digit secret (a PIN) is also not part of
+    a date, a time or a dotted number (``2026-09-24``, ``12:00``), whose digits it would otherwise match."""
+    if text.isdigit():
+        return re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][-:./]){re.escape(text)}(?![0-9A-Za-z])(?![-:./][0-9])")
+    return re.compile(rf"(?<![0-9A-Za-z]){re.escape(text)}(?![0-9A-Za-z])")
+
+
+def scrub(value: Any, texts: Iterable[str]) -> Any:
+    """``value`` with every leaf that equals one of ``texts`` replaced by :data:`SECRET_MARKER`, and every whole-token
+    occurrence of one of at least :data:`MIN_SECRET_TEXT` characters inside a string replaced by it (a copy)."""
+    exact = frozenset(texts)
+    if not exact:
+        return value
+    patterns = [secret_pattern(t) for t in sorted(exact, key=len, reverse=True) if len(t) >= MIN_SECRET_TEXT]
+    return _scrub(value, exact, patterns)
+
+
+def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]]) -> Any:
+    if isinstance(value, str):
+        if value in exact:
+            return SECRET_MARKER
+        for pattern in patterns:
+            value = pattern.sub(SECRET_MARKER, value)
+        return value
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return SECRET_MARKER if str(value) in exact else value
+    if isinstance(value, Mapping):
+        return {k: _scrub(v, exact, patterns) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v, exact, patterns) for v in value]
+    return value
+
+
+class Redactor:
+    """The secret paths of a catalog's tools, and the redaction of their values (module docstring). ``secrets``: the
+    profile's secret values (:func:`profile_secrets`), which :meth:`arguments` also replaces wherever they stand, so a
+    call to a tool the catalog lacks (a host's history) shows none either."""
+
+    def __init__(self, catalog: Iterable[ToolSpec] | None, secrets: Iterable[str] = ()) -> None:
         self._tools = {tool.name: tool for tool in catalog or ()}
         self.fields = secret_slot_fields(self._tools.values())
         self._paths: dict[str, tuple[Path, ...]] = {}
+        self.secrets = frozenset(secrets)
+
+    @classmethod
+    def of(cls, catalog: Iterable[ToolSpec] | None, user: Mapping[str, Any] | None) -> Redactor:
+        """The redactor of ``catalog`` that also replaces the secret values of profile ``user``."""
+        tools = list(catalog or ())
+        return cls(tools, profile_secrets(user, tools))
+
+    @property
+    def tools(self) -> tuple[ToolSpec, ...]:
+        """The catalog's tools."""
+        return tuple(self._tools.values())
 
     def tool(self, tool: ToolSpec | str | None) -> ToolSpec | None:
         """The tool spec (a name is looked up in the catalog; ``None`` when it is not there)."""
@@ -179,8 +298,10 @@ class Redactor:
         return bool(self.slot_paths(tool, name))
 
     def arguments(self, tool: ToolSpec | str | None, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """``arguments`` of a call of ``tool`` with every secret replaced by the marker."""
-        return dict(redact_value(dict(arguments), self.paths(tool)))
+        """``arguments`` of a call of ``tool`` with every secret replaced by the marker (and, with :attr:`secrets`,
+        every profile secret value wherever it stands)."""
+        shown = dict(redact_value(dict(arguments), self.paths(tool)))
+        return dict(scrub(shown, self.secrets)) if self.secrets else shown
 
     def value(self, tool: ToolSpec | str | None, name: str, value: Any) -> Any:
         """The value of top-level slot ``name`` with its secrets replaced by the marker."""
@@ -197,14 +318,18 @@ class Redactor:
 __all__ = [
     "ID_KEY",
     "ITEM",
+    "MIN_SECRET_TEXT",
     "SECRET_MARKER",
     "Path",
     "Redactor",
     "is_secret_slot",
     "marker_paths",
+    "profile_secrets",
     "redact_value",
+    "scrub",
     "secret_field",
     "secret_paths",
+    "secret_pattern",
     "secret_slot_fields",
     "secret_tag",
     "under",

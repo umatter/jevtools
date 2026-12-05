@@ -652,7 +652,7 @@ open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain tra
 |---|---|
 | `jevtools lint CATALOG [--sidecar F] [--sources F] [--filler] [--strict]` | one line per tool and slot: tier, kind, candidate source, `OK`/`WEAK`/`WARN`/`ERROR`; exit 1 on an `ERROR` (`--strict`: any finding); `jt.lint` in code |
 | `jevtools explain TRACE [--policy F]` | a readable account of a decision: bindings, alternatives, sentinels, factors, thresholds, rounds |
-| `jevtools verify TRACE [--catalog F --sources F --context F --policy F]` | replay a trace without the model; exit 1 on any failed check |
+| `jevtools verify TRACE [--catalog F --sources F --context F --policy F --card F --calibrators F]` | replay a trace without the model; exit 1 on any failed check (an execute needs `--catalog`) |
 | `jevtools probe [--backend auto] [--no-smoke]` | 19 live requests (16 with `--no-smoke`; more when a rejected size is halved; plus `GET /v1/models` on TypeSafe), of up to 400 questions and 8,000-character fields, that measure undocumented wire limits and cache them for the validator |
 | `jevtools serve --config jevtools.toml [--host H --port P] [--insecure-no-auth]` | the OpenAI-compatible proxy (extra `serve`) |
 | `jevtools eval DATASET [--backend B] [--replays N] [--out report.json]` | run a labelled dataset and report the SPEC §11.2 metrics |

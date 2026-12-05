@@ -56,6 +56,23 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   catalog as an external one. The honest card, reply and click traces of a transfer whose currency the request
   leaves out (the account's late default carries most of the mass) verify without the context (the value reported
   unchecked), where they failed `redecode`.
+- Fourth review of 0.3, critical click and `jt.verify`: a resume claims its pending id while it runs, so two replies
+  to one critical card resumed at once (two threads, a gathered `aresume`) no longer bring back two live cards whose
+  clicks ran the call twice under two idempotency keys: the second is refused (`KeyError`). The same request sent
+  again after a card came back spends the card it came back as. `jt.verify` fails an execute of a tool verified
+  without the catalog (only the catalog ties its tier, and so its rule, to the tool; a consistently relabelled tier
+  passed), recomputes a calibrated C only with the calibrators (`verify(calibrators=...)`, `jevtools verify
+  --calibrators`; an execute whose composition names a calibrator fails without them, where C was free), and
+  re-decodes a resume round only with the context whose hash the trace records.
+- Fourth review of 0.3, secrets: `fallback_llm` gets the history's tool calls redacted, as the Escalator does; a
+  history call to a tool the catalog lacks no longer sends a profile secret to Jev, the trace, the Escalator or the
+  fallback, nor moves the context hash (any secret value of the profile in a history call's arguments is the marker,
+  whatever the tool). A secret slot's runner-up is the marker in the trace's alternatives, and a confirm card's
+  alternative of a whole-secret slot is named as a menu names it, never by its value. Honest traces that `jt.verify`
+  failed now verify: a profile-default secret with a runner-up (card and click), `Router.check(verify=True)` on a
+  secret slot, and traces whose profile holds a short or numeric secret (it matched the clock) or a secret field with
+  a non-secret part (`vault.region`). verify's scan reads slots named `*_id`, and its report names a note by index
+  instead of quoting the secret. A menu between typed secrets that prefix each other names each by its right place.
 
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a

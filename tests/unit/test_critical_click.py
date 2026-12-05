@@ -6,7 +6,10 @@ card needs a click"). A click is ``Router.resume(pending_id, selection=...)`` or
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import json
+import threading
 from typing import Any
 
 import pytest
@@ -270,17 +273,17 @@ def test_both_honest_paths_verify() -> None:
     r = router.resume(d.pending_id or "", reply=reply)
     assert r.trace is not None and d.trace is not None and d.prompt is not None
     assert d.trace.bindings["currency"]["p"] == pytest.approx(0.97)  # .95 stated + .02 the account's default
-    report = verify(r.trace, catalog=router.catalog, context=ctx(router))
+    turns = [*scenario_messages(scripts.R3_REQUEST), Turn(role="assistant", text=d.prompt.text),
+             {"role": "user", "content": reply}]  # fmt: skip
+    replied = ctx(router).with_messages(turns)
+    assert replied.sha256 == r.trace.context["sha256"]
+    report = verify(r.trace, catalog=router.catalog, context=replied)
     assert report.ok and _checks(report)["redecode"] is True, report.failures
     alone = verify(r.trace, catalog=router.catalog)
     assert alone.ok and _checks(alone)["redecode"] is None, alone.failures
     assert "currency" in next(c.detail for c in alone.checks if c.name == "redecode")
     done = router.resume(r.pending_id or "", selection="ok")
     assert done.outcome is Outcome.EXECUTE
-    turns = [*scenario_messages(scripts.R3_REQUEST), Turn(role="assistant", text=d.prompt.text),
-             {"role": "user", "content": reply}]  # fmt: skip
-    replied = ctx(router).with_messages(turns)
-    assert replied.sha256 == r.trace.context["sha256"]
     report = verify(done.trace, catalog=router.catalog, context=replied, card=r.trace)
     assert report.ok and _checks(report)["redecode"] is True, report.failures
     for context in (None, ctx(router)):  # not the card's context: the click is unverified, never failed
@@ -497,3 +500,213 @@ def test_a_free_text_yes_on_a_critical_check_card_needs_a_click() -> None:
     done = router.resume(r.pending_id or "", reply="yes")
     assert (done.outcome, done.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
     assert done.tool_calls[0].arguments == {"payment_id": "pay_123"}
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# fourth review: one live card per call, and what verify may vouch for
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _drifting(hold: Any = None) -> Any:
+    """R3 whose ``reply`` reading differs slightly per call, as live Jev answers do (two reply rounds get two ids);
+    ``hold()`` runs before a reply round answers."""
+    calls = itertools.count()
+
+    def script(req: Any) -> dict[str, Any]:
+        if "reply" in req.questions:
+            if hold is not None:
+                hold()
+            n = next(calls)
+            return {**R3, "reply": {"Confirm": 0.95 - n * 0.001, "OTHER": 0.03 + n * 0.001, "CANCEL": 0.02}}
+        return R3
+
+    return script
+
+
+def _executed_keys(router: Router, pendings: Any) -> set[str]:
+    """Click ``ok`` on each pending (a refused one runs nothing): the idempotency keys of what executed."""
+    keys: set[str] = set()
+    for pending in pendings:
+        try:
+            done = router.resume(pending, selection="ok")
+        except KeyError:
+            continue
+        keys.update(call.idempotency_key or "" for call in done.tool_calls)
+    return keys
+
+
+def test_two_concurrent_replies_to_one_critical_card_leave_one_card_and_one_execute() -> None:
+    """Fourth review: two replies to the same card awaited Jev at once; each brought the card back under its own id,
+    both stayed live, and a click on each ran the transfer under two idempotency keys. A resume now claims its
+    pending id: a second one while the first is in flight is refused."""
+    router, _, d = card(_drifting())
+    assert d.pending is not None
+    pending = d.pending
+
+    async def both() -> list[Any]:
+        return list(await asyncio.gather(router.aresume(pending.pending_id, reply="sure, go ahead"),
+                                         router.aresume(pending, reply="yes go ahead please"),
+                                         return_exceptions=True))  # fmt: skip
+
+    results = asyncio.run(both())
+    cards = [r for r in results if isinstance(r, Decision)]
+    assert len(cards) == 1 and cards[0].rule == "P9.critical.click_required", results
+    assert sum(isinstance(r, KeyError) for r in results) == 1
+    assert list(router.pendings) == [cards[0].pending_id]
+    assert len(_executed_keys(router, [pending, *(c.pending for c in cards), *router.pendings])) == 1
+
+
+def test_two_threads_replying_to_one_critical_card_leave_one_execute() -> None:
+    """The same race from two threads calling the sync ``Router.resume``: the first reply round is held until the
+    second resume has run, so the two overlap."""
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    router, _, d = card(_drifting(hold))
+    results: list[Any] = []
+
+    def reply(text: str) -> None:
+        try:
+            results.append(router.resume(d.pending_id or "", reply=text))
+        except KeyError as exc:
+            results.append(exc)
+
+    first = threading.Thread(target=reply, args=("sure, go ahead",))
+    first.start()
+    assert started.wait(timeout=5)
+    second = threading.Thread(target=reply, args=("yes go ahead please",))
+    second.start()
+    second.join(timeout=5)
+    release.set()
+    first.join(timeout=5)
+    cards = [r for r in results if isinstance(r, Decision)]
+    assert len(results) == 2 and len(cards) == 1, results
+    assert len(_executed_keys(router, [d.pending, *(c.pending for c in cards), *router.pendings])) == 1
+
+
+def test_a_request_sent_again_after_a_click_required_card_leaves_one_live_card() -> None:
+    """Fourth review: the same request sent again raised the first card again while the card a reply had brought
+    back stayed live, and a click on each ran the call twice under two keys. Raising the answered card again now
+    spends the card it came back as (its id and a kept handle of it are refused)."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="sure, go ahead")
+    assert r.rule == "P9.critical.click_required" and r.pending is not None
+    again = router.decide(scenario_messages(scripts.R3_REQUEST))
+    assert again.pending_id == d.pending_id and list(router.pendings) == [again.pending_id]
+    for pending in (r.pending_id or "", r.pending):
+        with pytest.raises(KeyError):
+            router.resume(pending, selection="ok")
+    with pytest.raises(KeyError):
+        router.resume(r.pending, reply="yes go ahead please")
+    assert len(_executed_keys(router, [r.pending, again.pending, r.pending_id, again.pending_id])) == 1
+
+
+def test_a_request_sent_again_through_a_pending_store_executes_once() -> None:
+    """The same race through ``decide_turn`` and a pending store (the proxy's path): the conversation that went
+    through the card that came back and the request sent again cannot both execute."""
+    from jevtools.adapters.pending import InMemoryPendingStore, decide_turn
+
+    router = demo_router(LiveLike(reading(READ_AS_OK), model=MODEL))
+    store = InMemoryPendingStore()
+    request: list[dict[str, Any]] = [{"role": "user", "content": scripts.R3_REQUEST}]
+    context = ctx(router)
+    d = decide_turn(router, request, context=context, store=store)
+    assert d.prompt is not None
+    shown = [*request, {"role": "assistant", "content": d.prompt.text}, {"role": "user", "content": "sure, go ahead"}]
+    r = decide_turn(router, shown, context=context, store=store)
+    assert r.rule == "P9.critical.click_required" and r.prompt is not None
+    again = decide_turn(router, request, context=context, store=store)
+    assert again.prompt is not None
+    executed: list[str] = []
+    yes = {"role": "user", "content": "yes"}
+    for messages in ([*shown, {"role": "assistant", "content": r.prompt.text}, yes],
+                     [*request, {"role": "assistant", "content": again.prompt.text}, yes]):  # fmt: skip
+        try:
+            done = decide_turn(router, messages, context=context, store=store)
+        except KeyError:
+            continue
+        executed += [call.idempotency_key or "" for call in done.tool_calls]
+    assert len(executed) == 1, executed
+
+
+def test_a_consistently_relabelled_tier_fails_without_a_catalog() -> None:
+    """Fourth review: relabelling the tier in the policy input and the composition alike (C recomputed for the new
+    tier) passed without the catalog, which alone ties the tier to the tool. An execute of a tool verified without
+    the catalog now fails ``policy``: its tier, and so the rule it replays, cannot be checked."""
+    from jevtools.confidence import compose, prior_of
+
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="NO, cancel")
+    assert r.trace is not None
+    policy = Policy()
+    for tier in ("external", "write"):
+
+        def relabel(doc: dict[str, Any], tier: str = tier) -> None:
+            doc["outcome"]["rule"] = f"P9.{tier}.confirmed"
+            doc["policy_input"]["tier"] = doc["composition"]["tier"] = tier
+            composed = compose(doc["factors"], doc["composition"].get("J"))
+            rule = policy.tier(Tier(tier)).composition
+            doc["composition"]["rule"] = rule
+            doc["composition"]["C"] = doc["policy_input"]["C"] = min(prior_of(composed, rule), composed.W)
+
+        forged = _edited(_forge_execute(r.trace), relabel)
+        report = verify(forged)
+        assert "policy" in {c.name for c in report.failures}, (tier, report.checks)
+        failures = {c.name: c.detail for c in verify(forged, catalog=router.catalog).failures}
+        assert "policy_input: tier is not the tool's" in failures["decision"]
+    # an honest execute: the policy check needs the catalog, and passes with it
+    again = router.decide(scenario_messages(scripts.R3_REQUEST))
+    done = router.resume(again.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE
+    assert _checks(verify(done.trace))["policy"] is False
+    assert verify(done.trace, catalog=router.catalog).ok
+
+
+def test_a_forged_execute_cannot_claim_a_calibrator_to_free_c() -> None:
+    """Fourth review: a composition that names a calibrator skipped the C recomputation, so a forged execute could
+    claim any C. An execute that names a calibrator now fails ``composition`` unless verify is given the calibrators
+    (``calibrators=``), with which C is recomputed; a C above the composition's W fails either way."""
+    from jevtools.confidence import IsotonicCalibrator
+
+    calibrator = IsotonicCalibrator("cal-v1").fit([0.0, 1.0], [0.0, 0.99])
+    router, _, d = card(reading(READ_AS_OK), calibrators={"critical": calibrator})
+    done = router.resume(d.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE and done.trace is not None
+    assert done.trace.composition is not None and done.trace.composition["calibrator"] == "cal-v1"
+    honest = verify(done.trace, catalog=router.catalog, calibrators={"critical": calibrator})
+    assert honest.ok, honest.failures
+    assert "composition" in {f.name for f in verify(done.trace, catalog=router.catalog).failures}
+
+    def claim(c: float, name: str = "cal-v1") -> Trace:
+        def edit(doc: dict[str, Any]) -> None:
+            doc["composition"]["calibrator"] = name
+            doc["composition"]["C"] = doc["policy_input"]["C"] = c
+
+        return _edited(done.trace, edit)
+
+    W = done.trace.composition["W"]  # noqa: N806
+    for forged in (claim(W), claim(0.999), claim(W, "forged")):
+        for kw in ({}, {"calibrators": {"critical": calibrator}}):
+            report = verify(forged, catalog=router.catalog, **kw)
+            assert "composition" in {f.name for f in report.failures}, (kw, report.checks)
+
+
+def test_a_resume_trace_is_re_decoded_only_with_its_own_context() -> None:
+    """Fourth review: a resume round's trace was re-decoded in full with any context, a wrong one included (and the
+    honest test passed the card's context for the reply's trace). A context whose hash is not the trace's is now
+    left out: the late default it would supply is reported unchecked, never passed."""
+    router, _, d = card(reading(READ_AS_OK))
+    reply = "yes please go ahead"
+    r = router.resume(d.pending_id or "", reply=reply)
+    assert r.trace is not None and d.prompt is not None
+    unrelated = router.context.with_messages([{"role": "user", "content": "Delete everything in my home folder"}])
+    for context in (unrelated, ctx(router)):
+        report = verify(r.trace, catalog=router.catalog, context=context)
+        assert report.ok and _checks(report)["redecode"] is None, report.checks
+    replied = ctx(router).with_messages([*scenario_messages(scripts.R3_REQUEST), Turn(role="assistant",
+                                         text=d.prompt.text), {"role": "user", "content": reply}])  # fmt: skip
+    report = verify(r.trace, catalog=router.catalog, context=replied)
+    assert report.ok and _checks(report)["redecode"] is True, report.checks

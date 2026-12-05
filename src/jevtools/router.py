@@ -19,10 +19,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import threading
 import time
 import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -131,7 +133,7 @@ from jevtools.prompts import (
     yes_no_menu,
 )
 from jevtools.qid import TOOL_QID
-from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_tag
+from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_pattern, secret_tag
 from jevtools.spec.catalog import Catalog, ToolLike, strip_xjev
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -372,7 +374,11 @@ class Router:
         self._live: dict[str, _Live] = {}
         self._spent: dict[str, str] = {}
         """Cards a reply brought back under a new id (``P9.<tier>.click_required``): the answered id → the new one.
-        A kept handle of an answered card is refused (:meth:`_resume_flow`); at most :data:`LIVE_MAX`, oldest out."""
+        A kept handle of an answered card is refused (:meth:`_resume_flow`); at most :data:`LIVE_MAX`, oldest out.
+        A card raised again under an answered id spends the card it came back as (:meth:`_remember`)."""
+        self._resuming: set[str] = set()
+        """Pending ids a resume is running for (:meth:`_claimed`): a second resume of one id meanwhile is refused."""
+        self._claims = threading.Lock()
         self._cards: dict[str, Decision] = {}
         """Confirm cards awaiting the user's verdict, by pending id (only with ``feedback``)."""
         self._sources_ok: set[frozenset[str]] = set()
@@ -644,8 +650,11 @@ class Router:
         context: Context | None = None,
     ) -> Decision:
         """Resume a confirm/clarify: ``selection`` is a click on an option id; ``reply`` is free text (a reply that
-        equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click)."""
-        return self._drive(self._resume_flow(pending, selection, reply, context))
+        equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click). A resume
+        claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
+        ``aresume``) raises ``KeyError`` (:meth:`_claimed`)."""
+        with self._claimed(pending):
+            return self._drive(self._resume_flow(pending, selection, reply, context))
 
     async def aresume(
         self,
@@ -656,7 +665,25 @@ class Router:
         context: Context | None = None,
     ) -> Decision:
         """Async :meth:`resume`."""
-        return await self._adrive(self._resume_flow(pending, selection, reply, context))
+        with self._claimed(pending):
+            return await self._adrive(self._resume_flow(pending, selection, reply, context))
+
+    @contextmanager
+    def _claimed(self, pending: Pending | str) -> Iterator[None]:
+        """Hold ``pending``'s id while a resume runs. Two replies to one card resumed at once each awaited Jev and
+        brought the card back under its own id; both stayed live, and a click on each ran the call twice under two
+        idempotency keys. The second resume is refused instead (``KeyError``), before it asks anything; once the
+        first has finished, a card it brought back has spent the id (:attr:`_spent`)."""
+        pending_id = pending.pending_id if isinstance(pending, Pending) else str(pending)
+        with self._claims:
+            if pending_id in self._resuming:
+                raise KeyError(f"pending {pending_id!r} is being resumed; resume the decision that resume returns")
+            self._resuming.add(pending_id)
+        try:
+            yield
+        finally:
+            with self._claims:
+                self._resuming.discard(pending_id)
 
     # -- drivers ------------------------------------------------------------------------------------------------
 
@@ -1464,12 +1491,23 @@ class Router:
         if CLICK_REQUIRED_BAND in result.caps and s.resumed_from is not None and s.resumed_from != decision.pending_id:
             # the card came back under a new id: the answered one is spent, so one call has one live card, and a
             # click on each cannot run it twice under two idempotency keys (nor a kept handle of it: ``_spent``)
-            self._forget(s.resumed_from)
-            self._spent.pop(s.resumed_from, None)
-            self._spent[s.resumed_from] = decision.pending_id or ""
-            while len(self._spent) > LIVE_MAX:
-                self._spent.pop(next(iter(self._spent)))
+            # another reply's card for the same answered one (and any card it came back as) is spent too
+            self._spend(s.resumed_from, decision.pending_id or "")
         return decision
+
+    def _spend(self, pending_id: str, replaced_by: str) -> None:
+        """Forget ``pending_id``, and every card it came back as before (the chain in :attr:`_spent`), and refuse a
+        kept handle of any of them, naming ``replaced_by``, the one live card of the call."""
+        seen = {replaced_by}
+        current: str | None = pending_id
+        while current and current not in seen:
+            seen.add(current)
+            following = self._spent.pop(current, None)
+            self._forget(current)
+            self._spent[current] = replaced_by
+            current = following
+        while len(self._spent) > LIVE_MAX:
+            self._spent.pop(next(iter(self._spent)))
 
     def _test_double_capped(self, inp: PolicyInput | None, tier: Tier) -> bool:
         """``test_double_cap`` is on, the backend is a test double, it decided something (a policy input: not
@@ -1509,7 +1547,11 @@ class Router:
         for pending_id in [k for k, p in self.pendings.items() if p.expired(now)]:
             self._forget(pending_id)
         self._forget(pending.pending_id)
-        self._spent.pop(pending.pending_id, None)
+        came_back = self._spent.pop(pending.pending_id, None)
+        if came_back:
+            # an answered card raised again (the same request sent again): the card a reply brought it back as is
+            # spent, so one call has one live card, never two whose clicks would run it under two keys
+            self._spend(came_back, pending.pending_id)
         self.pendings[pending.pending_id] = pending
         self._live[pending.pending_id] = live
         while len(self.pendings) > LIVE_MAX:
@@ -1561,7 +1603,8 @@ class Router:
             return (refuse_notice(tool, _source(state, result)), {}) if tool is not None else (None, {})
         slot = self._slot_spec(state, td, result.bottleneck)
         if ask == "confirm" and td is not None:
-            return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td), bottleneck=_weakest(inp),
+            return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td, s.ctx),
+                                bottleneck=_weakest(inp),
                                 click_required=CLICK_REQUIRED_BAND in result.caps)  # fmt: skip
         if ask == "yes_no" and td is not None and slot is not None:
             return yes_no_menu(td.tool, slot)
@@ -1641,19 +1684,30 @@ class Router:
             return None
         return tool.slot(name)
 
-    def _alternatives(self, td: ToolDecode) -> list[AltChoice]:
+    def _alternatives(self, td: ToolDecode, ctx: Context) -> list[AltChoice]:
         """Runner-ups for the confirm card: per non-cosmetic slot, its first whole-value runner-up with
         ``p ≥ alternatives_min(tier)``, shown by its label; at most 3. Text slots offer none: their accept Nouls
-        are independent judgments, not a distribution with a runner-up (the §13.3 R2 card shows no body)."""
+        are independent judgments, not a distribution with a runner-up (the §13.3 R2 card shows no body). A whole
+        secret's runner-up is named as a menu names it (:meth:`_shown_choices`: the profile default's gloss, or its
+        place among the bound value and itself in the user's messages), never by its value, and is left out when it
+        could only read ``[secret]``; the pending action keeps the value."""
         threshold = self.policy.alternatives_min(td.tool.tier)
+        redactor = Redactor(self.catalog)
         alts: list[AltChoice] = []
         for name, result in td.slots.items():
             if result.stakes == "cosmetic" or result.is_bottom or result.kind == "text":
                 continue
             runner = next((a for a in result.alternatives if a.part is None), None)
-            if runner is not None and runner.p >= threshold:
-                alts.append(AltChoice(slot=name, index=1, value=runner.value, display=runner.label or runner.display,
-                                      p=runner.p, label=runner.label))  # fmt: skip
+            if runner is None or runner.p < threshold:
+                continue
+            display = runner.label or runner.display
+            if redactor.whole(td.tool, name):
+                pair = [Binding.of_value(result.value), Binding.of_value(runner.value)]
+                display = self._shown_choices(td.tool, td.tool.slot(name), pair, ctx)[1].display
+                if display == SECRET_DISPLAY or display.startswith(templates.SECRET_NTH.split("{", 1)[0]):
+                    continue  # ``[secret]`` or ``[secret 2]`` would name nothing on a card that shows one value
+            alts.append(AltChoice(slot=name, index=1, value=runner.value, display=display, p=runner.p,
+                                  label=runner.label))  # fmt: skip
         return alts[:3]
 
     def _pending_handle(
@@ -1723,8 +1777,9 @@ def _asked(rounds: Sequence[RoundRecord]) -> int:
 def _messages(ctx: Context, catalog: Catalog | None = None) -> list[dict[str, Any]]:
     """The conversation as OpenAI-style messages (for the Escalator and the text LLM). With ``catalog``, the tool
     calls the history carries (an executed call, as the host sends it back) hold the marker at their secret paths,
-    as the context hash and Jev's progress lines do (DECISIONS "§3.5.1 / §14 secrets never leave the host")."""
-    redact = Redactor(catalog).arguments if catalog is not None else None
+    as the context hash and Jev's progress lines do (DECISIONS "§3.5.1 / §14 secrets never leave the host"), and
+    any secret value of the profile there, whatever the tool (:func:`jevtools.redact.profile_secrets`)."""
+    redact = Redactor.of(catalog, ctx.user).arguments if catalog is not None else None
     out: list[dict[str, Any]] = []
     for turn in ctx.messages:
         message: dict[str, Any] = {"role": turn.role, "content": turn.content if turn.content is not None
@@ -1746,7 +1801,14 @@ def _told_apart(values: Sequence[Any], ctx: Context) -> list[str]:
     the user typed is named by its place among these choices in the user's messages (``templates.SECRET_TYPED``),
     one they did not by a number (``templates.SECRET_NTH``)."""
     typed = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
-    found = {i: typed.find(v) for i, v in enumerate(values) if isinstance(v, str) and v and v in typed}
+    spans: dict[int, tuple[int, int]] = {}
+    for i, v in enumerate(values):  # the first whole-token occurrence: never a value found inside a longer one
+        match = secret_pattern(v).search(typed) if isinstance(v, str) and v else None
+        if match is not None:
+            spans[i] = match.span()
+    # two values whose occurrences overlap (one a prefix of the other, ``abc`` and ``abc-1``) have no place apart
+    found = {i: start for i, (start, end) in spans.items()
+             if not any(j != i and start < b and a < end for j, (a, b) in spans.items())}  # fmt: skip
     places = {i: rank for rank, i in enumerate(sorted(found, key=lambda i: (found[i], i)), start=1)}
     numbers = {i: n for n, i in enumerate((i for i in range(len(values)) if i not in found), start=1)}
     return [templates.SECRET_TYPED.format(nth=_ordinal(places[i])) if i in places

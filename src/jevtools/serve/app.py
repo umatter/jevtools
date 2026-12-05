@@ -104,13 +104,14 @@ from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
-from jevtools.context import Context, parse_messages
+from jevtools.context import Context, Redact, parse_messages
 from jevtools.decision import Decision
 from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
 from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
+from jevtools.redact import Redactor
 from jevtools.router import Router
 from jevtools.serve.config import (
     LOOPBACK_HOSTS,
@@ -474,11 +475,13 @@ class ServeState:
         return decision.rule in (RULE_FAIL_CLOSED, RULE_UNSUPPORTED) or decision.rule.endswith(".diffuse") \
             or shape == "diffuse"  # fmt: skip
 
-    async def forward(self, body: Mapping[str, Any], *, reason: str, base: Router | None = None) -> dict[str, Any]:
+    async def forward(self, body: Mapping[str, Any], *, reason: str, base: Router | None = None,
+                      redact: Redact | None = None) -> dict[str, Any]:  # fmt: skip
         """Send the request to ``fallback_llm`` (:mod:`jevtools.serve.fallback`: the configured model, the
         forwarded tools, the allow-listed parameters) and return the relayed chat completion, marked
         ``x_jev.outcome = "fallback"`` with the backend fields every answer carries (``backend = "fallback_llm"``,
-        ``test_double = false``). ``base`` supplies the sources and sidecar the tools' tiers are inferred with.
+        ``test_double = false``). ``base`` supplies the sources and sidecar the tools' tiers are inferred with;
+        ``redact`` redacts the history's tool calls (:func:`~jevtools.serve.fallback.fallback_payload`).
         Raises :class:`~jevtools.serve.fallback.FallbackError` (upstream error 502, timeout 504),
         :class:`~jevtools.serve.fallback.UnencodableRequest` (nothing sent) or an :class:`httpx.HTTPError` when the
         endpoint cannot be reached."""
@@ -488,7 +491,7 @@ class ServeState:
         sources = base.catalog.sources if base is not None else ()
         tools = forwarded_tools(body.get("tools"), mode=cfg.tools, sidecar=sidecar, sources=sources)
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
-                                   max_tokens_param=cfg.max_tokens_param)  # fmt: skip
+                                   max_tokens_param=cfg.max_tokens_param, redact=redact)  # fmt: skip
         content = encode_payload(payload)
         headers = {"Content-Type": "application/json", "Accept": "application/json", **cfg.headers}
         key = cfg.key()
@@ -531,15 +534,16 @@ def _respond(doc: Mapping[str, Any], *, stream: bool, status: int = 200) -> Resp
 
 
 async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorResponse | None, *, reason: str,
-                   stream: bool, base: Router | None = None) -> Response:  # fmt: skip
+                   stream: bool, base: Router | None = None, redact: Redact | None = None) -> Response:  # fmt: skip
     """Forward to ``fallback_llm`` when configured, else return ``err``. An upstream error is a 502
     ``fallback_upstream_error`` (its status named, its body never relayed), a timeout a 504 ``fallback_timeout``; an
     endpoint that cannot be reached returns ``err``, or a 502 ``fallback_unavailable`` naming the exception type; a
     request JSON cannot encode (a ``NaN`` the parser let through), or that fails to forward in any other way (logged),
-    is not sent and returns ``err``, or a 400 ``fallback_bad_request``."""
+    is not sent and returns ``err``, or a 400 ``fallback_bad_request``. ``redact``: what the history's tool calls
+    are forwarded through (the request's catalog and the requester's profile secrets, never sent in clear)."""
     if state.config.fallback_llm is not None:
         try:
-            doc = await state.forward(body, reason=reason, base=base)
+            doc = await state.forward(body, reason=reason, base=base, redact=redact)
         except FallbackError as exc:
             return _error_json(api_error(exc.status, "upstream_error", exc.code, exc.message))
         except UnencodableRequest as exc:
@@ -634,6 +638,8 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
                                      f"{exc} (jevtools.toml request_overrides)"))  # fmt: skip
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
+    profile = (ctx or base.context).user
+    redact = Redactor.of(base.catalog, profile).arguments  # what a forwarded history shows (fallback_llm)
     try:
         router = router_for(base, body.get("tools") or None)
     except Exception as exc:  # noqa: BLE001 - any failure to compile the request's tools is a bad tool
@@ -650,7 +656,8 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         err = error_response(exc)
         if err.status != 400:
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
-        return await _degrade(state, body, err, reason="bad_tool", stream=stream, base=base)
+        return await _degrade(state, body, err, reason="bad_tool", stream=stream, base=base, redact=redact)
+    redact = Redactor.of(router.catalog, profile).arguments
     withheld = _withheld_profile_reads(router, override, state.config.request_user_fields)
     if withheld is not None:
         # Never forwarded either: the message is the request's fault, and a fallback would hide it.
@@ -661,7 +668,7 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         return _error_json(error_response(exc))
     bad = _bad_input(router, body)
     if bad is not None:
-        return await _degrade(state, body, bad, reason="bad_request", stream=stream, base=base)
+        return await _degrade(state, body, bad, reason="bad_request", stream=stream, base=base, redact=redact)
     tool_choice = body.get("tool_choice") or "auto"
     captured: list[BackendError] = []
     token = _CAPTURED.set(captured)
@@ -676,7 +683,7 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         # honour the declared source, and its tool call would come back unchecked where jevtools made none.
         return _error_json(error_response(exc))
     except Exception as exc:  # noqa: BLE001 - mapped to an OpenAI error (or forwarded)
-        return await _degrade(state, body, error_response(exc), reason="error", stream=stream, base=base)
+        return await _degrade(state, body, error_response(exc), reason="error", stream=stream, base=base, redact=redact)
     finally:
         _CAPTURED.reset(token)
     if state.wants_escalation(decision):
@@ -684,7 +691,8 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         if decision.rule == RULE_FAIL_CLOSED:
             failure = error_response(captured[0]) if captured else decision_error(decision)
         if state.config.fallback_llm is not None:
-            return await _degrade(state, body, failure, reason=_reason(decision), stream=stream, base=base)
+            return await _degrade(state, body, failure, reason=_reason(decision), stream=stream, base=base,
+                                  redact=redact)  # fmt: skip
         if failure is not None:
             return _error_json(failure)
     doc = chat_completion(decision, model=str(body.get("model") or state.config.model_name))

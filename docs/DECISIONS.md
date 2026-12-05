@@ -264,6 +264,37 @@ behaviour and records it here. Format: `§section: issue → decision`.
   `::test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog`;
   `tests/unit/test_critical_click_secrets.py::test_the_card_that_comes_back_omits_a_field_only_another_tools_secret_slot_makes_secret`
   (pins the merge's `_bindings(td, self.catalog)` in the confirm card).
+- §3.8.5 a critical card needs a click, review (4) (2026-12-05; the fourth review of 0.3):
+  (1) `_spent` was written only when a reply's card was built, after the reply round's Jev await, and a resume took
+  no claim on its id: two replies to one card resumed at once (`asyncio.gather` of two `aresume`, two threads) each
+  brought the card back under its own id, both stayed live, and a click on each ran the call twice under two
+  idempotency keys → `Router.resume` / `aresume` claim the pending id while they run (`Router._claimed`: a lock and a
+  set of ids); a second resume of the id meanwhile raises `KeyError` before it asks anything, and once the first has
+  finished the answered id is spent. This holds for every resume, not only a critical card's: two concurrent clicks
+  on one card run one resume and refuse the other, where both used to return the same execute (the `Agent`, and
+  `decide_turn` through its store, already serialize resumes and are unchanged). When a card comes back for an id
+  another reply had already brought back, that earlier card (and any card it came back as) is spent too
+  (`Router._spend`).
+  (2) The same request decided again raised the answered card again under its own id (`_remember` dropped it from
+  `_spent`), while the card the reply had brought it back as stayed live: a click on each ran the call twice under two
+  keys, directly and through `decide_turn` with a pending store → raising an answered card again spends the card it
+  came back as (and the cards that one came back as): its id and a kept handle of it raise `KeyError`. A
+  `decide_turn` that resumes a stored copy of that card raises too (the proxy answers it as an error, or forwards
+  it), so the conversation goes on from the card shown last.
+  (3) Only the catalog ties an execute's tier to its tool: a forged critical execute whose tier was relabelled in the
+  policy input and the composition alike, with `C` recomputed for that tier, passed without `catalog=` → an execute of
+  a tool verified without the catalog (or of a tool the catalog lacks) fails `policy`; a non-execute is replayed as
+  before. `jevtools verify` without `--catalog` therefore fails every execute of a tool. Independently, a
+  composition that names a calibrator skipped the `C` recomputation, so `C` was free with or without the catalog →
+  `verify(calibrators=...)` (CLI `--calibrators policy.calibrators.json`) recomputes a calibrated `C` as
+  `confidence.finalize` does (by tier; the calibrator's name must be the one recorded); without it an execute fails
+  `composition` and any other outcome reports it unchecked; a calibrated `C` above `W` fails either way.
+  (4) A trace whose decode tail starts with a resume (or re-plan) round was re-decoded with whatever context it was
+  given, that context's rows included, and `redecode` passed; no Ballot hash ties such a round to the context, as the
+  first round's rebuild does → a context whose `context_sha256` is not the trace's is left out of such a re-decode
+  (the late value it would supply is reported unchecked, SKIP), as a click's card context already was
+  (`_card_context`). `test_both_honest_paths_verify` now passes the reply's own context for the reply's trace.
+  Tests: `tests/unit/test_critical_click.py` (the "fourth review" section).
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -1323,6 +1354,35 @@ derived copy (`prov.secret`) are marked at the source too.
   `[serve] id_key_env` names the variable holding the key (never the TOML; set but unset or shorter than 16
   characters, the proxy refuses to start), and derived routers keep `id_key`. Tests: `tests/unit/test_secret_redaction.py`
   (the "Third review" section), `tests/serve/test_frontdoor.py::test_workers_share_secret_bearing_ids_under_the_configured_id_key`.
+- **Fourth review (0.3).** (1) `fallback_payload` copied the messages unchanged, so the profile secret an executed
+  call in the history carries went to `fallback_llm` → the proxy forwards the history's tool calls through
+  `Redactor.of(request catalog, requester profile).arguments`, as the Escalator gets them. (2) Redaction was keyed on
+  the catalog: a history call to a tool the current catalog lacks (in the proxy, any tool the request no longer
+  sends) sent a withheld profile secret to Jev in a progress line, into the trace's stored request and to the
+  Escalator, and moved the context hash → `redact.profile_secrets` lists the profile's secret values (the leaves a
+  secret slot reads; in a field with a secret name, the leaves under a secret name, or every leaf when none has one),
+  and `Redactor.of(catalog, user).arguments` replaces them in a call's arguments wherever they stand (an equal leaf,
+  or a whole-token occurrence of at least `MIN_SECRET_TEXT` = 4 characters inside a string); the Jev state's progress
+  lines, `context_sha256` / `context_digests`, `_messages` and the fallback use it. (3) A secret slot's runner-up was
+  recorded in clear in the trace's `bindings.<slot>.alternatives` (a span, a typed password), and the third review's
+  check then failed the honest card and its click → `redacted_binding` records each runner-up label of a slot
+  holding a secret as the marker (a sentinel's name stays). (4) `Router.check(verify=True)` on a secret slot failed
+  verify ("verified another value"): `_proposed` compared the redacted argument with the real value the `verify`
+  question carried → both sides are compared redacted. (5) The confirm card's alternative of a whole-secret slot read
+  `alpha-pw-1 instead` → it is named as a menu names it (`_shown_choices` over the bound value and the runner-up: the
+  profile default's gloss, or `templates.SECRET_TYPED`), and left out when it could only read `[secret]` or
+  `[secret 2]`; `repr` of a pending handle shows a secret slot's action label as the marker. (6) The profile scan
+  failed honest traces: a short or numeric secret matched the clock, and every leaf of a secret field counted → it
+  searches `profile_secrets` of at least four characters, never in an ISO timestamp or a `now` / `created_at`
+  field; an all-digit secret (`redact.secret_pattern`: never inside a date or a time) is not searched for in the
+  stored rounds (the host's own numbers; `_ballot_secrets` checks what the router puts there); and only the trace's
+  own digests and ids are skipped, by their place (`trace._ID_FIELDS`), not every key ending in `_id`. A secret
+  shorter than four characters, or a PIN in a stored request, is not found (THREAT_MODEL §6). (7) `_told_apart`
+  ranked typed secrets by substring, so a value that prefixes another took its place and the option named "the 2nd"
+  ran the other one → whole-token occurrences, and values whose occurrences overlap get a number (`SECRET_NTH`). (8)
+  verify's report quoted the first 40 characters of a note holding a secret → it names the note's index. Tests:
+  `tests/unit/test_secret_redaction.py` (the "Fourth review" section),
+  `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`.
 
 #### §6.2 one preview implementation (review #14)
 

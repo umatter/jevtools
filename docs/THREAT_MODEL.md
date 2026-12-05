@@ -571,8 +571,11 @@ know what a passing report means.
   `jevtools.policy.require_click`. The policy is replayed only by the policy the trace cites (hash and version): an
   execute citing another policy fails until that policy is passed, so an edited `trace.policy` cannot turn the
   replay into a skip, and an execute without a policy input fails unless it is `Router.check`'s grounded call of a
-  non-critical tool. The policy input's tier must be the composition's, without the catalog too. A malformed field
-  is a failed `shape` check.
+  non-critical tool. The policy input's tier must be the composition's, without the catalog too, and an execute of
+  a tool verified without the catalog fails `policy` (only the catalog says its tier). A calibrated C is recomputed
+  only with the calibrators (`calibrators=`); without them an execute that names one fails `composition`. A resume
+  round is re-decoded only with the context whose hash the trace records. A malformed field is a failed `shape`
+  check.
 - **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._shape_problems`, `jevtools.trace._check_hashes`,
   `jevtools.trace._redecode_tail`, `jevtools.trace._second_stage_problem`, `jevtools.trace._compare_decoded`,
   `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._proposed_channel`,
@@ -592,6 +595,9 @@ know what a passing report means.
   `tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`,
   `tests/unit/test_critical_click.py::test_a_forged_execute_without_its_policy_input_fails`,
   `tests/unit/test_critical_click.py::test_a_forged_tier_fails_without_a_catalog`,
+  `tests/unit/test_critical_click.py::test_a_consistently_relabelled_tier_fails_without_a_catalog`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`,
+  `tests/unit/test_critical_click.py::test_a_resume_trace_is_re_decoded_only_with_its_own_context`,
   `tests/unit/test_critical_click.py::test_both_honest_paths_verify`,
   `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
@@ -644,9 +650,10 @@ know what a passing report means.
     removed), it is caught only with `card=`, the card the click answered, and is otherwise reported SKIP like any
     click without its card
     (`tests/unit/test_critical_click.py::test_a_forged_execute_recast_as_a_click_needs_the_card`).
-    Whether the tier is the tool's needs the catalog; without it, only the agreement of the policy input's tier with
-    the composition's is checked, and an execute of a tool must record a tier in both
-    (`tests/unit/test_critical_click.py::test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog`).
+    Whether the tier is the tool's needs the catalog: without it an execute of a tool fails `policy`, and any other
+    outcome is replayed with the tier it records (the policy input's must be the composition's, and an execute of a
+    tool must record one in both,
+    `tests/unit/test_critical_click.py::test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog`).
     Treat a policy or redecode SKIP on an execute as unverified.
   - The second stage of a two-stage round is rebuilt only with the context; without it, its options are checked
     against the stored Ballot and its hash only. A trace after a 422 isolation in either stage verifies only without
@@ -749,7 +756,9 @@ threshold says: an option id, or a reply code maps to one, so the executing deci
 reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
 unless the operator sets `tiers.critical.reply_confirms`; the answered card is then spent, so one call has one live
 card: `Router.resume` refuses it by id and as a kept `Pending` object, for a click and for a reply, in the router
-that spent it (§6). `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
+that spent it (§6). A resume claims its pending id while it runs, so a second reply to the same card meanwhile is
+refused rather than bringing back a second card, and raising an answered card again (the same request decided once
+more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
 needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
@@ -759,6 +768,10 @@ needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a ground
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
 `tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
 `tests/unit/test_critical_click.py::test_a_spent_cards_kept_handle_cannot_raise_a_second_live_card_by_reply`,
+`tests/unit/test_critical_click.py::test_two_concurrent_replies_to_one_critical_card_leave_one_card_and_one_execute`,
+`tests/unit/test_critical_click.py::test_two_threads_replying_to_one_critical_card_leave_one_execute`,
+`tests/unit/test_critical_click.py::test_a_request_sent_again_after_a_click_required_card_leaves_one_live_card`,
+`tests/unit/test_critical_click.py::test_a_request_sent_again_through_a_pending_store_executes_once`,
 `tests/unit/test_critical_click.py::test_a_critical_tier_built_by_hand_needs_a_click_too`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
@@ -867,7 +880,8 @@ nested secrets are not detected, A3) or a field a secret slot reads, nor a field
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
 carry the backend key. A secret slot's value (a `secret`-kind slot, a slot copying or defaulting to a secret profile
 field or a secret leaf of a sibling record, a record leaf holding one) appears in no record and no request (nor in
-the history the Escalator and the text LLM get): the trace, `Decision.slots`, the native
+the history the Escalator, the text LLM and `fallback_llm` get, nor, as a profile secret value, in a history call to a
+tool the catalog lacks): the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
 a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
@@ -883,7 +897,10 @@ it carry the real values.
 `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
 `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
-`tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`; the redaction by
+`tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`,
+`tests/unit/test_secret_redaction.py::test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret`,
+`tests/unit/test_secret_redaction.py::test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click`,
+`tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
 **I13 (`fallback_llm` in read mode; SPEC §7.2.4).** Only tools that compile on their own to the read tier, under
@@ -908,9 +925,14 @@ value labelled as a late-bound offer the answers did not elect, an option of eit
 free-text reply's reading that keeps its reply round
 (`tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`), an execute whose cited policy
 version or hash was edited, or that dropped its policy input
-(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`). A proposed binding's
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`), an execute of a tool
+verified without the catalog, whose tier only the catalog ties to the tool
+(`tests/unit/test_critical_click.py::test_a_consistently_relabelled_tier_fails_without_a_catalog`), and an execute
+whose calibrated C verify cannot recompute without the calibrators
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`). A proposed binding's
 channel that verify cannot derive, an unrowed default's value, a late default in a resume round without the
-context, and a click without its card are reported SKIP, never passed (A9).
+context (or with a context whose hash is not the trace's), and a click without its card are reported SKIP, never
+passed (A9).
 `tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
 `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_change_click_trace_verifies`,
@@ -1079,10 +1101,23 @@ must be listed here, with what is wrong.
 - **Menus between secrets the user did not type.** Choices of a whole-secret slot that would all read `[secret]`
   are named by their place in the user's messages when the user typed them; others get only a number
   (`[secret 2]`), which tells them apart but does not say which value it is (I12).
-- **verify's secret scan needs the context.** Without it, `jt.verify` finds a secret written into a binding bound
-  from the profile (its label, alternatives, prov) but not one written into a note, a field of its own or a binding
-  the user's text bound; with the context it searches every string but digests and ids for the profile's secret
-  values, except a value the conversation itself holds (A9).
+- **verify's secret scan needs the context, and has limits.** Without it, `jt.verify` finds a secret written into a
+  binding bound from the profile (its label, alternatives, prov) but not one written into a note, a field of its own
+  or a binding the user's text bound. With the context it searches every string but the trace's own digests and ids
+  for the profile's secret values (`jevtools.redact.profile_secrets`: the leaves a secret slot reads, or that sit
+  under a secret name), except a value the conversation itself holds. It does not look for a secret shorter than four
+  characters, for one inside a timestamp or a `now` / `created_at` field, or for an all-digit secret (a PIN) in the
+  stored rounds, whose requests carry the host's own numbers; what the router puts there is checked structurally
+  (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks (`vault.region`) are
+  not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth review).
+- **Concurrent resumes are serialized per router.** A second resume of a pending id while one runs is refused
+  (`KeyError`) within one `Router`, and a card brought back by a reply is spent when the answered card is raised
+  again; routers in other processes share none of this (the pending stores' claim covers `decide_turn` and
+  `jevtools serve`). A host that answers a refused resume by retrying must retry with the decision the running
+  resume returns (DECISIONS "§3.8.5 a critical card needs a click, review (4)").
+- **A profile secret in tool results or free text.** Profile secret values are replaced in the arguments of the
+  history's tool calls and of declared observations, whatever the tool; a tool result or an assistant message that
+  quotes one is passed on as it is (A7).
 - **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
   of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
   them (A7).

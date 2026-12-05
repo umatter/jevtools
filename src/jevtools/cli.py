@@ -5,7 +5,7 @@
     jevtools lint <catalog.json> [--sidecar jevtools.json] [--sources sources.toml] [--filler] [--strict]
     jevtools explain <trace.json> [--policy policy.toml]
     jevtools verify <trace.json> [--catalog catalog.json] [--sidecar …] [--sources …] [--context ctx.json]
-                                 [--policy policy.toml] [--card card_trace.json]
+                                 [--policy policy.toml] [--card card_trace.json] [--calibrators …]
     jevtools probe [--backend auto] [--allow-offline] [--path limits.json] [--no-write] [--no-smoke]
     jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev] [--insecure-no-auth]
     jevtools eval <dataset.jsonl> [--backend auto] [--allow-offline] [--policy …] [--calibrators …] [--replays N]
@@ -350,7 +350,12 @@ def _cmd_verify(args: argparse.Namespace, out: TextIO) -> int:
     catalog = load_catalog(args.catalog, sidecar=args.sidecar, sources=sources) if args.catalog else None
     policy = Policy.from_toml(args.policy) if args.policy else None
     card = load_trace(args.card) if args.card else None
-    report = verify(trace, catalog=catalog, context=context, policy=policy, card=card)
+    calibrators = None
+    if args.calibrators:
+        from jevtools.eval.tuning import load_calibrators
+
+        calibrators = load_calibrators(args.calibrators)
+    report = verify(trace, catalog=catalog, context=context, policy=policy, card=card, calibrators=calibrators)
     for check in report.checks:
         status = "SKIP" if check.ok is None else "OK" if check.ok else "FAIL"
         print(f"{status:<5} {check.name:<15} {check.detail}".rstrip(), file=out)
@@ -652,6 +657,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context", help="the decision's context (enables the Ballot rebuild)")
     p.add_argument("--policy", help="policy.toml of the trace")
     p.add_argument("--card", help="the trace of the card a click answered (ties a click's execute to it)")
+    p.add_argument(
+        "--calibrators", help="the calibrators the router used (policy.calibrators.json): recomputes a calibrated C"
+    )
 
     p = sub.add_parser("probe", help="measure a backend's wire limits (§8.7)")
     p.add_argument(

@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler
 from jevtools._version import SPEC_VERSION
 from jevtools.canonical import canonical_json, canonical_str, jsonable, round4, sha256_hex, short_id
 from jevtools.policy import Outcome
-from jevtools.redact import redact_value
+from jevtools.redact import SECRET_MARKER, redact_value
 
 PENDING_TTL = timedelta(minutes=15)
 """How long a pending confirm/clarify stays resumable (spec §7.2.4)."""
@@ -182,10 +182,14 @@ class PendingAction(_Doc):
 
 
 def _redacted_action(action: PendingAction, paths: Sequence[Sequence[str]]) -> PendingAction:
-    """``action`` with the value it binds redacted at the call's secret ``paths``."""
+    """``action`` with the value it binds redacted at the call's secret ``paths``, and its label (a typed secret's
+    own text) the marker when the slot holds one."""
     if action.slot is None or action.value is None:
         return action
-    return action.model_copy(update={"value": redact_value({action.slot: action.value}, paths)[action.slot]})
+    update: dict[str, Any] = {"value": redact_value({action.slot: action.value}, paths)[action.slot]}
+    if action.label is not None and any(tuple(p[:1]) == (action.slot,) for p in paths):
+        update["label"] = SECRET_MARKER
+    return action.model_copy(update=update)
 
 
 class Pending(_Doc):

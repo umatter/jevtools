@@ -307,12 +307,31 @@ def test_verify_with_catalog_and_context(tmp_path: Path) -> None:
     assert code == 0, out
     assert out.strip().endswith(f"VERIFIED {decision.trace_id}")
     assert "OK    redecode" in out and "OK    ballot_rebuild" in out and "OK    policy" in out
-    code, out, _ = run("verify", trace)  # no catalog: re-decoding is skipped, not failed
-    assert code == 0 and "SKIP  redecode" in out
+    code, out, _ = run("verify", trace)  # no catalog: re-decoding is skipped, and an execute's tier unverifiable
+    assert code == 1 and "SKIP  redecode" in out and "FAIL  policy" in out and "needs the catalog" in out
     # a `now` with only a fixed UTC offset loads (zone "UTC+02:00"); it is another context, so the rebuild fails
     offset = _write(tmp_path / "offset.json", {"now": "2026-09-24T14:05:00+02:00"})
     code, out, err = run("verify", trace, "--catalog", catalog, "--context", offset)
     assert code == 1 and not err and "FAIL  ballot_rebuild" in out
+
+
+def test_verify_recomputes_a_calibrated_c_with_the_calibrators(tmp_path: Path) -> None:
+    """Fourth review: a calibrated ``C`` is recomputed only with the calibrators (``--calibrators``); without them an
+    execute whose composition names one fails ``composition``."""
+    from jevtools.confidence import IsotonicCalibrator
+    from jevtools.eval.tuning import save_calibrators
+
+    calibrators = {"read": IsotonicCalibrator("cal-read").fit([0.0, 1.0], [0.0, 0.99])}
+    router, _ = weather_router(calibrators=calibrators)
+    decision = router.decide(WEATHER_REQUEST)
+    assert decision.trace.composition is not None and decision.trace.composition["calibrator"] == "cal-read"
+    trace = _trace_file(tmp_path, decision)
+    catalog = _write(tmp_path / "tools.json", [WEATHER_TOOL, SEARCH_TOOL])
+    save_calibrators(calibrators, tmp_path / "cal.json")
+    code, out, _ = run("verify", trace, "--catalog", catalog, "--calibrators", str(tmp_path / "cal.json"))
+    assert code == 0 and "OK    composition" in out, out
+    code, out, _ = run("verify", trace, "--catalog", catalog)
+    assert code == 1 and "FAIL  composition" in out and "pass calibrators" in out, out
 
 
 def test_verify_ties_a_click_to_its_card(tmp_path: Path) -> None:
@@ -321,10 +340,11 @@ def test_verify_ties_a_click_to_its_card(tmp_path: Path) -> None:
     done = router.resume(card.pending_id or "", selection="ok")
     trace = _trace_file(tmp_path, done)
     code, out, _ = run("verify", trace)  # a click has no rounds: unverifiable without its card, and said so
-    assert code == 0 and f"SKIP  redecode        a click on {card.pending_id}" in out
+    assert f"SKIP  redecode        a click on {card.pending_id}" in out
+    assert code == 1 and "FAIL  policy" in out  # and without the catalog an execute's tier is unverifiable
     shown = _trace_file(tmp_path, card, "card.json")
     code, out, _ = run("verify", trace, "--card", shown)  # the card's rounds are not re-decoded without a catalog
-    assert code == 0 and "SKIP  redecode        needs a catalog to re-decode the card's rounds" in out, out
+    assert "SKIP  redecode        needs a catalog to re-decode the card's rounds" in out, out
     # the card's body is late-bound from a contact row (these sources carry no rows, and there is no context): its
     # text is not compared, so the card vouches for nothing and the click is unverified (said so), not passed; the
     # click re-decodes with the card's context in tests/unit/test_trace_verify.py

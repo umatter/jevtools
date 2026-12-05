@@ -142,7 +142,7 @@ def compile_round(
     limits = (limits or Limits()).within_budget(policy.budget)
     choice, named = parse_tool_choice(tool_choice, catalog)
     state, notes = cut_state(build_state(ctx, mode, secret_fields=secret_user_fields(catalog, ctx),
-                                         redact=Redactor(catalog).arguments), limits,
+                                         redact=Redactor.of(catalog, ctx.user).arguments), limits,
                              keep=pinned_mentions(ctx))  # fmt: skip
     rc = ResolveContext(
         ctx=ctx, catalog=catalog, policy=policy, limits=limits, mode=mode, state=state, round=round,
