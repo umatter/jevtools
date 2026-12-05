@@ -6,7 +6,8 @@ A slot is **secret** when its value is one the host keeps from Jev:
 - its ``default_from`` reads a secret profile field, ``user.<field>…`` with a field whose name is or holds a secret
   word (:func:`jevtools.kinds.base.secret_named`) or that a ``secret`` slot of the catalog reads, whatever its kind
   (a ``derived`` copy of ``user.password``, a span slot that defaults to it);
-- its ``default_from`` names a secret sibling slot (``creds.key`` where ``creds`` is secret).
+- its ``default_from`` names a path through or into a secret sibling slot (``creds.key`` where ``creds`` is secret
+  or its leaf ``key`` is; ``creds`` where any leaf of it is).
 
 A secret slot may sit at any depth (a record leaf, a list item). Every record of a decision (the trace's bindings and
 call, ``Decision.slots``, feedback rows, the loop's steps and observations, notes) holds :data:`SECRET_MARKER` at its
@@ -73,9 +74,19 @@ def is_secret_slot(tool: ToolSpec, slot: SlotSpec, fields: Iterable[str] = (), *
     if not head:
         return False
     if head in tool.slot_names:
-        if head in _seen:
-            return False
-        return is_secret_slot(tool, tool.slot(head), fields, _seen=_seen | {head})
+        # A copy of a sibling's path is secret when a secret slot lies on that path or under it: ``creds.key`` where
+        # ``creds`` is secret or its leaf ``key`` is; ``creds`` where any leaf of it is.
+        target = (head, *(p for p in rest.split(".") if p))
+        seen = _seen | {".".join(slot.path)}
+        for other in tool.walk():
+            path = tuple(seg for seg in other.path if seg != ITEM)
+            n = min(len(path), len(target))
+            key = ".".join(other.path)
+            if path[:n] != target[:n] or key in seen:
+                continue
+            if is_secret_slot(tool, other, fields, _seen=seen | {key}):
+                return True
+        return False
     return head == "user" and (not rest or secret_field(rest.split(".", 1)[0], frozenset(fields)))
 
 

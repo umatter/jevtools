@@ -57,6 +57,7 @@ max_tokens_param = "max_tokens"  # the name the limit is sent as (max_completion
 [serve]                          # the front door (all optional)
 allowed_hosts = ["proxy.internal"]   # Host headers accepted besides localhost, 127.0.0.1, [::1] and the bind host
 insecure_no_auth = false         # true: allow a non-loopback bind without tokens (never on a shared network)
+id_key_env = "JEVTOOLS_SERVE_ID_KEY"   # holds the id key of decisions with a secret (the same on every worker)
 
 [serve.auth]                     # bearer tokens; never written here: the TOML names the variable that holds them
 tokens_env = "JEVTOOLS_SERVE_TOKENS"   # "alice:<token>,bob:<token>" or {"alice": "<token>", "bob": ["<t1>", "<t2>"]}
@@ -336,8 +337,25 @@ class FrontDoorConfig(_Model):
     check."""
     insecure_no_auth: bool = False
     """Let ``jevtools serve`` bind a non-loopback host without tokens (as ``--insecure-no-auth``)."""
+    id_key_env: str | None = None
+    """The environment variable holding the key the ids of a decision with a secret mix in (``Router(id_key=...)``,
+    DECISIONS "§3.5.1 / §14 secrets never leave the host"); never the key itself, so ``jevtools.toml`` can be
+    committed. Unset: each process draws a random key, so the same call gets another idempotency key in another
+    worker or after a restart. Set: the variable must hold at least :data:`MIN_TOKEN_LENGTH` characters, or the
+    proxy refuses to start; give every worker that shares a pending store the same one."""
     auth: AuthConfig = Field(default_factory=AuthConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+
+    def load_id_key(self, env: Mapping[str, str] | None = None) -> str | None:
+        """The id key from ``id_key_env`` (``env``, default ``os.environ``); ``None`` when ``id_key_env`` is unset.
+        Raises :class:`ServeConfigError`, which never quotes the key, when the variable is unset or too short."""
+        if not self.id_key_env:
+            return None
+        key = (os.environ if env is None else env).get(self.id_key_env, "").strip()
+        if len(key) < MIN_TOKEN_LENGTH:
+            raise ServeConfigError(f"[serve] id_key_env = {self.id_key_env!r}, but that variable does not hold a key "
+                                   f"of at least {MIN_TOKEN_LENGTH} characters")  # fmt: skip
+        return key
 
 
 def host_name(value: str | None) -> str:

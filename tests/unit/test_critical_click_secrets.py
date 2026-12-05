@@ -91,8 +91,10 @@ def test_a_critical_card_with_secrets_comes_back_redacted(tmp_path: Path) -> Non
     with pytest.raises(KeyError, match="unknown pending id"):
         router.resume(d.pending_id or "", selection="ok")
     assert d.pending is not None
-    again = router.resume(d.pending, selection="ok")
-    assert again.outcome is not Outcome.EXECUTE and again.tool_calls == [] and _leaks(_records(again)) == []
+    for kwargs in ({"selection": "ok"}, {"reply": REPLY}):
+        with pytest.raises(KeyError, match="was answered") as raised:
+            router.resume(d.pending, **kwargs)  # type: ignore[arg-type]
+        assert _leaks(str(raised.value)) == []
     done = router.resume(r.pending_id or "", selection="ok")
     assert (done.outcome, done.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
     assert done.tool_calls[0].arguments == REAL and done.call is not None and done.call.arguments == REAL
@@ -191,3 +193,29 @@ def test_a_critical_check_card_with_secrets_needs_a_click_and_records_none() -> 
     for trace, card, context in ((d.trace, None, ctx), (r.trace, None, None), (done.trace, r.trace, None)):
         report = verify(trace, catalog=router.catalog, context=context, card=card, policy=router.policy)
         assert report.ok and _checks(report)["secrets"] is True, report.failures
+
+
+def test_the_card_that_comes_back_omits_a_field_only_another_tools_secret_slot_makes_secret() -> None:
+    """Pins the merge of the two changes in the confirm card (``_bindings(td, self.catalog)``): ``vaultcode`` is no
+    secret name, but tool ``login``'s ``secret`` slot reads it, so the critical tool's ``derived`` copy of it is a
+    secret the card text omits, on the first card and on the one a reply brings back (the bindings without the
+    catalog would show it as ``access code [secret]``)."""
+    code = "ZQX-778-OPAQUE"
+    login = {"type": "function", "function": {"name": "login", "description": "Log in.", "parameters": {
+        "type": "object", "required": ["code"], "properties": {"code": {"type": "string", "description": "code",
+        "x-jev": {"kind": "secret", "default_from": "user.vaultcode"}}}}}}  # fmt: skip
+    post = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+            "x-jev": {"risk": "critical"}, "parameters": {"type": "object", "required": ["channel", "code"],
+            "properties": {"channel": {"type": "string", "enum": ["general", "ops"], "description": "Channel"},
+                           "code": {"type": "string", "description": "Access code",
+                                    "x-jev": {"kind": "derived", "default_from": "user.vaultcode"}}}}}}  # fmt: skip
+    router, _ = _critical_router(post, user={"name": "Sam", "vaultcode": code})
+    router = Router([login, post], backend=router.backend, context=router.context)
+    d = router.decide(REQUEST)
+    assert d.rule == "P9.critical.confirm_band" and d.prompt is not None
+    assert d.prompt.text == "Post a status update — channel ops?"
+    r = router.resume(d.pending_id or "", reply=REPLY)
+    assert r.rule == "P9.critical.click_required" and r.prompt is not None
+    assert r.prompt.text == "Post a status update — channel ops? " + CLICK_REQUIRED.format(ok="Confirm", yes="yes")
+    assert code not in _records(d) and code not in _records(r)
+    assert r.pending is not None and r.pending.call is not None and r.pending.call.arguments["code"] == code

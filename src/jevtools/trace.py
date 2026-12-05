@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -425,7 +425,7 @@ def _checks(
     checks.append(_check_decision(trace, catalog))
     checks.append(_check_policy(trace, policy, catalog))
     if catalog is not None:
-        checks.append(_check_secrets(trace, catalog))
+        checks.append(_check_secrets(trace, catalog, context))
     return checks
 
 
@@ -1896,13 +1896,20 @@ def _rowless_late_default(result: SlotResult, value: Any, binding: Mapping[str, 
     from jevtools.kinds.base import LATE_DEFAULT
 
     pending = LATE_DEFAULT in result.dist
-    if not (pending or "late default unresolved" in result.notes) or value is None or binding.get("value") is None:
+    if not (pending or "late default unresolved" in result.notes) or binding.get("value") is None:
         return False
+    late = result.dist[LATE_DEFAULT] if pending else float(result.sentinels.get(NOT_STATED, 0.0))
+    recorded = binding.get("p") or 0.0
+    if value is None:
+        # the late default's mass won the replay (a bottom): the router bound the value the row supplies, at its own
+        # mass plus the late default's (an unstated currency that Savings' row fills)
+        if not result.is_bottom or str(result.value) not in (LATE_DEFAULT, Bottom.MISSING.value):
+            return False
+        own = float(result.dist.get(value_key(binding.get("value")), 0.0))
+        return math.isclose(recorded, min(1.0, own + late), abs_tol=TOLERANCE)
     if value_key(value) != value_key(binding.get("value")):
         return False
     p = result.factor if result.factor is not None else result.p
-    late = result.dist[LATE_DEFAULT] if pending else float(result.sentinels.get(NOT_STATED, 0.0))
-    recorded = binding.get("p") or 0.0
     return any(math.isclose(recorded, q, abs_tol=TOLERANCE) for q in (p, min(1.0, p + late)))
 
 
@@ -2011,7 +2018,7 @@ def _check_values(
     return Check(name="values", ok=not problems, detail="; ".join(problems))
 
 
-def _check_secrets(trace: Trace, catalog: Catalog) -> Check:
+def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = None) -> Check:
     """Secrets are recorded as the marker, and only secrets (:mod:`jevtools.redact`; DECISIONS "§3.5.1 / §14 secrets
     never leave the host"). Where the router records them:
 
@@ -2021,14 +2028,22 @@ def _check_secrets(trace: Trace, catalog: Catalog) -> Check:
       carry the marker as their value, and the state's ``user`` holds no secret profile field;
     - the router's own notes about a secret slot (``check: <slot> proposed …``, ``TOCTOU: <path>: …``) quote no value.
 
+    - a binding of a slot that holds a secret, bound from anywhere but the user's own text (a profile field, a
+      schema default), shows no value in its ``label``, ``alternatives`` or ``prov``: only the marker or nothing.
+
     A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails.
-    Free text elsewhere (a stored request body, the state's history) is not read for values."""
+    Free text elsewhere (a stored request body, the state's history) is not read for values. With ``context`` (the
+    decision's), every string of the trace is also searched for the profile's secret values
+    (:func:`_profile_secret_leaks`), which finds a value written anywhere else (a note, a field of its own)."""
     call = trace.call or {}
     name = call.get("name") or (trace.tool or {}).get("chosen")
     redactor = Redactor(catalog)
-    problems: list[str] = []
+    problems: list[str] = _profile_secret_leaks(trace, context, redactor) if context is not None else []
     if isinstance(name, str) and name in catalog:
         paths = redactor.paths(catalog.get(name))
+        for slot, binding in trace.bindings.items():
+            if redactor.holds(name, slot) and binding.get("channel") != Channel.USER.value:
+                problems += [f"{slot}: {p}" for p in _binding_shows_secret(binding)]
         values = [(slot, b.get("value")) for slot, b in trace.bindings.items()]
         values += [(f"call: {slot}", v) for slot, v in (call.get("arguments") or {}).items()]
         for where, value in values:
@@ -2046,6 +2061,85 @@ def _check_secrets(trace: Trace, catalog: Catalog) -> Check:
         if isinstance(rnd.ballot, Mapping):
             problems += [f"round {rnd.round}: {p}" for p in _ballot_secrets(rnd.ballot, redactor, catalog)]
     return Check(name="secrets", ok=not problems, detail="; ".join(problems))
+
+
+def _binding_shows_secret(binding: Mapping[str, Any]) -> list[str]:
+    """Where a binding of a secret slot that the user did not type shows a value: its ``label`` or an alternative's
+    ``label`` or ``value`` other than the marker or a sentinel's name, or a string in its ``prov`` but the marker."""
+    problems: list[str] = []
+    sentinels = binding.get("sentinels")
+    allowed = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
+    if binding.get("label") not in allowed:
+        problems.append("its label shows a secret")
+    for alt in binding.get("alternatives") or ():
+        if isinstance(alt, Mapping) and any(alt.get(k) not in allowed for k in ("label", "value")):
+            problems.append("an alternative shows a secret")
+            break
+    if any(s != SECRET_MARKER for s in _string_leaves(binding.get("prov"))):
+        problems.append("its prov shows a secret")
+    return problems
+
+
+def _string_leaves(value: Any) -> Iterator[str]:
+    """Every string leaf of a JSON document (mapping keys are not leaves)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _string_leaves(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _string_leaves(v)
+
+
+_HASH_KEY = re.compile(r"(sha256|_id|idempotency_key|resumed_from)\Z")
+"""Fields of a trace that hold a digest or an id (hex), where a short secret's digits could appear by chance."""
+
+
+def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) -> list[str]:
+    """Where the trace document holds a secret value of ``context``'s profile (every leaf under a secret field,
+    :func:`jevtools.redact.secret_field`), as a whole token in any string but a digest or an id. A value that also
+    appears in the conversation's own text was typed there (the user's words, recorded as the request) and is not
+    searched for."""
+    said = "\n".join(turn.text for turn in context.messages if turn.text)
+    values: set[str] = set()
+    for key, value in (context.user or {}).items():
+        if secret_field(str(key), redactor.fields):
+            values.update(s for s in _scalars(value) if s and s != SECRET_MARKER)
+    patterns = [re.compile(rf"(?<![0-9A-Za-z]){re.escape(v)}(?![0-9A-Za-z])") for v in sorted(values)
+                if not re.search(rf"(?<![0-9A-Za-z]){re.escape(v)}(?![0-9A-Za-z])", said)]  # fmt: skip
+    if not patterns:
+        return []
+    found: list[str] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, str):
+            if any(p.search(node) for p in patterns):
+                found.append(path or "(root)")
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                if not _HASH_KEY.search(str(k)):
+                    walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(node, (list, tuple)):
+            for i, v in enumerate(node):
+                walk(v, f"{path}[{i}]")
+
+    walk(trace.to_doc(), "")
+    return [f"{where}: holds a secret value of the profile" for where in found]
+
+
+def _scalars(value: Any) -> Iterator[str]:
+    """The string and number leaves of a profile value, as text."""
+    if isinstance(value, bool) or value is None:
+        return
+    if isinstance(value, (str, int, float)):
+        yield str(value)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _scalars(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _scalars(v)
 
 
 def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Catalog) -> list[str]:
@@ -2231,6 +2325,13 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
         problems.append("policy_input: C is not the composition's")
     if inp.tier is not None and comp is not None and comp.get("tier") is not None and comp["tier"] != inp.tier.value:
         problems.append("policy_input: tier is not the composition's")  # no catalog needed: the two must agree
+    if trace.outcome.get("value") == Outcome.EXECUTE.value and inp.chosen_is_tool:
+        # an honest execute of a tool records the tool's tier in both: two nulls would agree, replay as the external
+        # tier (whose replies confirm) and skip the composition's C
+        if inp.tier is None:
+            problems.append("policy_input: an execute of a tool without its tier")
+        if comp is None or comp.get("tier") is None:
+            problems.append("composition: an execute of a tool without its tier")
     gate = trace.gates.get("authorized")
     if inp.authorized is not None and gate is not None and not math.isclose(inp.authorized, gate, abs_tol=TOLERANCE):
         problems.append("policy_input: authorized is not the gate's")

@@ -111,6 +111,7 @@ def derive_router(router: Router, catalog: Catalog) -> Router:
         revalidate=revalidate if custom else None,
         store_bodies=router.store_bodies,
         test_double_cap=router.test_double_cap,
+        id_key=router.id_key,
     )
 
 

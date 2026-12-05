@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from jevtools import templates
 from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError, JevProtocolError, JevValidationError
 from jevtools.ballot import Ballot, BallotOption, BallotQuestion
@@ -41,6 +42,7 @@ from jevtools.context import (
     Observation,
     Turn,
     _number_key,
+    _redacted_turn,
     _text_number,
     call_arguments,
     parse_arguments,
@@ -368,6 +370,9 @@ class Router:
         self.id_key = id_key.encode("utf-8") if isinstance(id_key, str) else id_key or ID_KEY
         self.pendings: dict[str, Pending] = {}
         self._live: dict[str, _Live] = {}
+        self._spent: dict[str, str] = {}
+        """Cards a reply brought back under a new id (``P9.<tier>.click_required``): the answered id → the new one.
+        A kept handle of an answered card is refused (:meth:`_resume_flow`); at most :data:`LIVE_MAX`, oldest out."""
         self._cards: dict[str, Decision] = {}
         """Confirm cards awaiting the user's verdict, by pending id (only with ``feedback``)."""
         self._sources_ok: set[frozenset[str]] = set()
@@ -1114,7 +1119,7 @@ class Router:
         """Hand the turn to the Escalator; a proposed call is re-bound and gated by one Jev round (§4.7)."""
         s.escalated = True
         preliminary = self._build(s, state, result, inp)
-        answer = yield _Escalate(_messages(s.ctx), self.catalog.to_openai(), preliminary)
+        answer = yield _Escalate(_messages(s.ctx, self.catalog), self.catalog.to_openai(), preliminary)
         s.usage.llm_calls += 1
         proposed = ProposedCall.coerce(answer)
         coverage = result.reason == "uncovered" or result.rule == RULE_NOT_SPECULATED
@@ -1173,6 +1178,11 @@ class Router:
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None
     ) -> Flow:
         handle = self._pending(pending)
+        if handle.pending_id in self._spent and handle.pending_id not in self.pendings:
+            # the kept handle of a card a reply brought back: its own id is refused, and so is the object (a click
+            # or a reply on it would raise a second live card, and two clicks would run the call twice)
+            raise KeyError(f"pending {handle.pending_id!r} was answered and its card came back as "
+                           f"{self._spent[handle.pending_id]!r}; resume that one")  # fmt: skip
         messages = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
         live = self._live.get(handle.pending_id)
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
@@ -1387,7 +1397,7 @@ class Router:
                 fresh.notes += [f"TOCTOU: {p}" for p in problems] + ["re-planned"]
                 return (yield from self._flow(fresh))
         if result.outcome is Outcome.ABSTAIN and content is None and self.text_llm is not None:
-            content = yield _Text(_messages(s.ctx))
+            content = yield _Text(_messages(s.ctx, self.catalog))
             s.usage.llm_calls += 1
         return self._build(s, state, result, inp, content=content, proposed=proposed)
 
@@ -1403,15 +1413,16 @@ class Router:
     ) -> Decision:
         decoded = state.decoded if state is not None else None
         td = decoded.decision if decoded is not None else None
-        ids = self._ids(s, td.tool if td is not None else proposed.name if proposed is not None else None)
+        target: tuple[ToolSpec | str, str, Any] | None = None  # (tool, name, arguments) of the call it carries
+        if td is not None:
+            target = (td.tool, td.tool.name, jsonable(td.arguments))
+        elif proposed is not None:
+            target = (proposed.name, proposed.name, jsonable(proposed.arguments))
+        ids = self._ids(s, target[0] if target else None, target[2] if target else None)
         call = None
         redactor = Redactor(self.catalog)
-        if td is not None:
-            call = ToolCall.build(td.tool.name, jsonable(td.arguments), trace_id=ids.trace_id,
-                                  secret_paths=redactor.paths(td.tool))  # fmt: skip
-        elif proposed is not None:
-            call = ToolCall.build(proposed.name, jsonable(proposed.arguments), trace_id=ids.trace_id,
-                                  secret_paths=redactor.paths(proposed.name))  # fmt: skip
+        if target is not None:
+            call = ToolCall.build(target[1], target[2], trace_id=ids.trace_id, secret_paths=redactor.paths(target[0]))
         if result.outcome is Outcome.EXECUTE and (td is None or not td.complete):
             result = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})  # defensive: never guess
         # Only the decoded call the user confirmed counts (``inp.confirmed``), never a confirmation of another call;
@@ -1452,8 +1463,12 @@ class Router:
                 self._cards[pending.pending_id] = decision
         if CLICK_REQUIRED_BAND in result.caps and s.resumed_from is not None and s.resumed_from != decision.pending_id:
             # the card came back under a new id: the answered one is spent, so one call has one live card, and a
-            # click on each cannot run it twice under two idempotency keys
+            # click on each cannot run it twice under two idempotency keys (nor a kept handle of it: ``_spent``)
             self._forget(s.resumed_from)
+            self._spent.pop(s.resumed_from, None)
+            self._spent[s.resumed_from] = decision.pending_id or ""
+            while len(self._spent) > LIVE_MAX:
+                self._spent.pop(next(iter(self._spent)))
         return decision
 
     def _test_double_capped(self, inp: PolicyInput | None, tier: Tier) -> bool:
@@ -1464,11 +1479,13 @@ class Router:
             return False
         return tier is not Tier.READ
 
-    def _ids(self, s: _Session, tool: ToolSpec | str | None = None) -> DecisionIds:
+    def _ids(self, s: _Session, tool: ToolSpec | str | None = None, arguments: Any = None) -> DecisionIds:
         """The decision's ids: a digest of the redacted context, the rounds and the user bindings (``tool``: the one
         they bind), so no id is a hash a secret's guess could be checked against. When the redacted documents hide a
         secret, an HMAC of the real ones under :attr:`id_key` is mixed in, so decisions that differ only in a secret
-        (two requesters, a rotated credential) never share a pending handle, a trace id or an idempotency key."""
+        (two requesters, a rotated credential) never share a pending handle, a trace id or an idempotency key.
+        ``arguments``: the call the decision carries (a checked proposal binds no slot), whose secrets the HMAC
+        covers too, so two proposals that differ only in a secret get two ids and two keys."""
         redactor = Redactor(self.catalog)
         shown_ctx, real_ctx = context_digests(s.ctx, self.catalog)
         parts = [self.policy.sha256, shown_ctx, s.resumed_from or ""]
@@ -1479,8 +1496,10 @@ class Router:
                  for (k, v), line in zip(bound, real, strict=True)]  # fmt: skip
         parts += shown
         parts.append("confirmed" if s.confirmed_call is not None else "")
-        if real_ctx is not None or shown != real:
-            parts.append(secret_tag(self.id_key, real_ctx or shown_ctx, *real))
+        hidden_call = isinstance(arguments, dict) and redactor.arguments(tool, arguments) != arguments
+        if real_ctx is not None or shown != real or hidden_call:
+            call = [f"call={value_key(arguments)}"] if hidden_call else []
+            parts.append(secret_tag(self.id_key, real_ctx or shown_ctx, *real, *call))
         return DecisionIds.derive(*parts)
 
     def _remember(self, pending: Pending, live: _Live) -> None:
@@ -1490,6 +1509,7 @@ class Router:
         for pending_id in [k for k, p in self.pendings.items() if p.expired(now)]:
             self._forget(pending_id)
         self._forget(pending.pending_id)
+        self._spent.pop(pending.pending_id, None)
         self.pendings[pending.pending_id] = pending
         self._live[pending.pending_id] = live
         while len(self.pendings) > LIVE_MAX:
@@ -1586,13 +1606,15 @@ class Router:
                        ) -> list[Binding]:  # fmt: skip
         """Menu choices as the prompt renders them: a slot holding a secret (:mod:`jevtools.redact`) shows the
         marker in its place (a record) or, for a whole secret, the gloss of the profile default it is (``the
-        user's password``) or :data:`~jevtools.kinds.derived.SECRET_DISPLAY`. The pending actions keep the real
-        values (:func:`_with_real_values`)."""
+        user's password``) or :data:`~jevtools.kinds.derived.SECRET_DISPLAY`. Two or more choices that would all
+        show ``[secret]`` are told apart without their values (:func:`_told_apart`). The pending actions keep the
+        real values (:func:`_with_real_values`)."""
         redactor = Redactor(self.catalog)
         if not redactor.holds(tool, slot.name):
             return list(choices)
         default = resolve_default(tool, slot, ctx, self.catalog) if redactor.whole(tool, slot.name) else None
         shown: list[Binding] = []
+        hidden: list[int] = []
         for choice in choices:
             value = redactor.value(tool, slot.name, jsonable(choice.value))
             if value != SECRET_MARKER:
@@ -1601,7 +1623,12 @@ class Router:
                 gloss = (default is not None and default.late is None and default.secret
                          and value_key(default.value) == value_key(choice.value))  # fmt: skip
                 text = default.display if gloss and default is not None else SECRET_DISPLAY
+                if not gloss:
+                    hidden.append(len(shown))
                 shown.append(Binding.of_value(text, display=text))
+        if len(hidden) > 1:
+            for index, text in zip(hidden, _told_apart([choices[i].value for i in hidden], ctx), strict=True):
+                shown[index] = Binding.of_value(text, display=text)
         return shown
 
     def _chosen_tool(self, state: _State | None) -> ToolSpec | None:
@@ -1693,8 +1720,11 @@ def _asked(rounds: Sequence[RoundRecord]) -> int:
     return sum(1 for record in rounds if record.calls)
 
 
-def _messages(ctx: Context) -> list[dict[str, Any]]:
-    """The conversation as OpenAI-style messages (for the Escalator and the text LLM)."""
+def _messages(ctx: Context, catalog: Catalog | None = None) -> list[dict[str, Any]]:
+    """The conversation as OpenAI-style messages (for the Escalator and the text LLM). With ``catalog``, the tool
+    calls the history carries (an executed call, as the host sends it back) hold the marker at their secret paths,
+    as the context hash and Jev's progress lines do (DECISIONS "§3.5.1 / §14 secrets never leave the host")."""
+    redact = Redactor(catalog).arguments if catalog is not None else None
     out: list[dict[str, Any]] = []
     for turn in ctx.messages:
         message: dict[str, Any] = {"role": turn.role, "content": turn.content if turn.content is not None
@@ -1703,8 +1733,24 @@ def _messages(ctx: Context) -> list[dict[str, Any]]:
             message["tool_calls"] = list(turn.tool_calls)
         if turn.tool_call_id:
             message["tool_call_id"] = turn.tool_call_id
-        out.append(message)
+        out.append(_redacted_turn(message, redact) if redact is not None else message)
     return out
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def _told_apart(values: Sequence[Any], ctx: Context) -> list[str]:
+    """Texts for menu choices of a whole-secret slot that would all read ``[secret]``, none showing a value: a value
+    the user typed is named by its place among these choices in the user's messages (``templates.SECRET_TYPED``),
+    one they did not by a number (``templates.SECRET_NTH``)."""
+    typed = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
+    found = {i: typed.find(v) for i, v in enumerate(values) if isinstance(v, str) and v and v in typed}
+    places = {i: rank for rank, i in enumerate(sorted(found, key=lambda i: (found[i], i)), start=1)}
+    numbers = {i: n for n, i in enumerate((i for i in range(len(values)) if i not in found), start=1)}
+    return [templates.SECRET_TYPED.format(nth=_ordinal(places[i])) if i in places
+            else templates.SECRET_NTH.format(n=numbers[i]) for i in range(len(values))]  # fmt: skip
 
 
 def _with_reply(ctx: Context, handle: Pending, reply: str) -> Context:

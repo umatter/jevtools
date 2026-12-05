@@ -419,6 +419,7 @@ class ServeState:
         self.dev = config.dev if dev is None else dev
         loaded = list(tokens) if tokens is not None else config.serve.auth.load_tokens()
         self.auth = BearerAuth(loaded) if loaded else None
+        self.id_key = config.serve.load_id_key()  # None: a per-process key (each worker's ids of secrets differ)
         self.gate = Gate(config.serve.limits.max_concurrency)
         self.backend = CapturingBackend(backend if backend is not None else config.build_backend())
         self.policy = policy if policy is not None else config.build_policy()
@@ -451,7 +452,7 @@ class ServeState:
         router = Router([], backend=self.backend, policy=self.policy, context=self.config.build_context(sources),
                         filler=self.filler, escalator=self.escalator, text_llm=self.text_llm,
                         calibrators=self.calibrators, feedback=self.feedback,
-                        test_double_cap=not self.dev)  # fmt: skip
+                        test_double_cap=not self.dev, id_key=self.id_key)  # fmt: skip
         with self._lock:
             router = self._routers.setdefault(key, router)
             while len(self._routers) > max(1, self.config.max_routers):

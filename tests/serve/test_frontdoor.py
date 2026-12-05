@@ -118,6 +118,56 @@ def test_tokens_are_read_from_the_named_environment_variable(monkeypatch: pytest
     assert c.get("/v1/models").status_code == 401
 
 
+SECRET_PROPS = {
+    "channel": {"type": "string", "enum": ["general", "ops"], "description": "Channel"},
+    "api_key": {"type": "string", "description": "API key", "x-jev": {"default_from": "user.api_key"}},
+}
+SECRET_TOOL = {"type": "function", "function": {"name": "post_update", "description": "Post an update.",
+               "x-jev": {"risk": "write"}, "parameters": {"type": "object", "required": list(SECRET_PROPS),
+                                                          "properties": SECRET_PROPS}}}  # fmt: skip
+
+
+def _secret_key(id_key_env: str | None) -> str:
+    """The idempotency key ``jevtools serve`` gives one executed call of a tool with a secret slot."""
+    from tests.serve.support import SCENARIO_CONTEXT
+
+    class LiveLike(ScriptedBackend):
+        test_double = False
+
+    answers = {"tool": {"post_update": 0.99, "NO_TOOL": 0.005, "UNSUPPORTED": 0.005}, "post_update.authorized": 0.99,
+               "post_update.channel": {"ops": 0.99}}  # fmt: skip
+    ctx = dict(SCENARIO_CONTEXT, user={**SCENARIO_CONTEXT["user"], "api_key": "sk-live-SUPERSECRET-123"})
+    cfg = scenario_config(
+        context=ctx, request_user_fields=["api_key"], serve={"id_key_env": id_key_env} if id_key_env else {}
+    )
+    c = TestClient(create_app(cfg, backend=LiveLike(answers, model=MODEL)), base_url="http://localhost")
+    body = {"model": "jevtools", "tools": [SECRET_TOOL], "messages": [{"role": "user", "content": "Post in ops"}]}
+    message = c.post("/v1/chat/completions", json=body).json()["choices"][0]["message"]
+    assert message["x_jev"]["outcome"] == "execute"
+    return str(message["x_jev"]["idempotency_key"])
+
+
+def test_workers_share_secret_bearing_ids_under_the_configured_id_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Third review: each process draws its own id key, so without ``[serve] id_key_env`` two workers (or a restart)
+    give the same call with a secret two idempotency keys; with it they give one. The variable must hold a key."""
+    from jevtools import router as router_module
+
+    def worker(seed: bytes, id_key_env: str | None) -> str:
+        monkeypatch.setattr(router_module, "ID_KEY", seed * 32)  # another process's random key
+        return _secret_key(id_key_env)
+
+    assert worker(b"a", None) != worker(b"b", None)
+    monkeypatch.setenv("MY_ID_KEY", "a-shared-id-key-0123456789abcdef")
+    assert worker(b"a", "MY_ID_KEY") == worker(b"b", "MY_ID_KEY")
+    monkeypatch.setenv("MY_ID_KEY", "short")
+    with pytest.raises(ServeConfigError, match="MY_ID_KEY") as raised:
+        create_app(scenario_config(serve={"id_key_env": "MY_ID_KEY"}), backend=ScriptedBackend(scripts.R1))
+    assert "short" not in str(raised.value)
+    monkeypatch.delenv("MY_ID_KEY")
+    with pytest.raises(ServeConfigError, match="MY_ID_KEY"):
+        create_app(scenario_config(serve={"id_key_env": "MY_ID_KEY"}), backend=ScriptedBackend(scripts.R1))
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # bearer auth
 # --------------------------------------------------------------------------------------------------------------------

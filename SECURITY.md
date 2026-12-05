@@ -46,12 +46,15 @@ reporter unless you prefer otherwise.
   one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
   reaching it.
 - Secrets (API keys, profile fields outside `shareable`, the value of a `kind: secret` slot) sent to a backend or
-  written to cassettes or logs. Also a secret slot's value (a `kind: secret` slot, a slot that copies or defaults to
-  a secret profile field, a record leaf holding one; DECISIONS "§3.5.1 / §14 secrets never leave the host") in a
+  written to cassettes or logs, or an executed call's secret arguments from the history sent to the Escalator or the
+  text LLM. Also a secret slot's value (a `kind: secret` slot, a slot that copies or defaults to a secret profile
+  field or to a secret leaf of a sibling, a record leaf holding one; DECISIONS "§3.5.1 / §14 secrets never leave the
+  host") in a
   trace, `Decision.slots`, a stored Ballot, a feedback row, a loop observation or entity, a note, `x_jev`, a card's
   or menu's text, an adapter's message metadata, a `Guard` refusal, `str`/`repr` of a call or decision, or a hash or
   id a record holds that would confirm a guess (`context_sha256`, a Ballot hash, the call id or idempotency key).
-  Also two requesters that differ only in a secret sharing a pending handle, a trace id or an idempotency key. Only
+  Also two requesters, or two checked proposals, that differ only in a secret sharing a pending handle, a trace id or
+  an idempotency key. Only
   the executable call (`Decision.call` / `Decision.tool_calls` of an executed decision, what a loop ran) and the
   pending handle that resumes a card hold the real value.
 
@@ -92,14 +95,22 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   secret word names (`ssn`), read by a slot that is not of kind `secret`, is recorded like any other value (and sent
   to Jev unless `shareable` leaves it out). The ids of a decision holding a secret mix in an HMAC under the router's
   `id_key` (a random per-process key unless the host sets one), so they differ between processes that do not share
-  the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`.
+  the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`, and `jevtools serve`
+  with several workers or restarts sets `[serve] id_key_env` to a variable holding one key for all of them.
+  `jt.verify` finds a secret written anywhere in a trace only with the context; without it, only where a binding
+  bound from the profile shows one. A menu between secrets the user did not type numbers them (`[secret 2]`)
+  without saying which is which. The Escalator and the text LLM get the user's own text and tool results as they
+  are: only the history's tool-call arguments carry the marker.
 - A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
   (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
   secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
   out: set `shareable` to the fields Jev needs.
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
-  confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click").
+  confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The
+  card such a reply answered is spent in the router that brought it back: a kept `Pending` object of it resumed in
+  another process, or after a restart, recompiles there, and a click on what it raises runs the call under another
+  idempotency key. Drop the answered handle when the card comes back.
 - `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
   `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
   you audited.

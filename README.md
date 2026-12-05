@@ -473,7 +473,9 @@ response = client.chat.completions.create(model="jevtools", messages=messages, t
 - **Host check.** A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` (any port), the bind host or a
   name in `[serve] allowed_hosts` is a 400 `invalid_host`, which stops DNS rebinding from a web page.
   An app you serve yourself (`create_app` under your own uvicorn or gunicorn, e.g. workers sharing a `store`) has
-  no bind host and no bind refusal: list its names in `allowed_hosts` and configure tokens yourself.
+  no bind host and no bind refusal: list its names in `allowed_hosts` and configure tokens yourself. Workers that
+  share a `store` also share `[serve] id_key_env`, the variable holding the key the ids of a decision with a secret
+  mix in; without it each process draws its own, and the same call gets another idempotency key in each worker.
 - **Bind refusal.** With a non-loopback `--host` (`0.0.0.0`, a LAN address) and no tokens, `jevtools serve` refuses
   to start, unless `--insecure-no-auth` (or `[serve] insecure_no_auth = true`) says so; it then logs a warning.
 - **Limits** (`[serve.limits]`): body 2 MiB (413 `request_too_large`, enforced while reading), 1,000 messages,

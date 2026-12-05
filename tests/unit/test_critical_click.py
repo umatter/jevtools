@@ -181,10 +181,28 @@ def test_the_answered_card_is_spent_when_it_comes_back() -> None:
         router.resume(d.pending_id or "", selection="ok")
     done = router.resume(r.pending_id, selection="ok")
     assert (done.outcome, done.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
-    # the spent handle itself (adapters keep Pending objects) recompiles: a fresh decision, never an execute
+    # the spent handle itself (a direct Router user keeps Pending objects) is refused too, for a click and for a
+    # reply: either would raise a second live card for the call, whose click would run it again under a new key
     assert d.pending is not None
-    again = router.resume(d.pending, selection="ok")
-    assert again.outcome is Outcome.CONFIRM and again.tool_calls == [], again.rule
+    for kwargs in ({"selection": "ok"}, {"reply": "sure, go ahead"}, {"reply": "yes go ahead please"}):
+        with pytest.raises(KeyError, match="was answered"):
+            router.resume(d.pending, **kwargs)  # type: ignore[arg-type]
+    assert list(router.pendings) == [r.pending_id]
+    # the same request raised again is a live card once more
+    fresh = router.decide(scenario_messages(scripts.R3_REQUEST))
+    assert fresh.pending_id == d.pending_id and router.resume(fresh.pending, selection="ok").tool_calls
+
+
+def test_a_spent_cards_kept_handle_cannot_raise_a_second_live_card_by_reply() -> None:
+    """Third review: a reply on the kept handle of an answered card used to re-present the call under a new id, so
+    two live cards held the same critical call and a click on each ran it twice under two idempotency keys."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="sure, go ahead")
+    assert r.rule == "P9.critical.click_required" and d.pending is not None
+    with pytest.raises(KeyError):
+        router.resume(d.pending, reply="yes go ahead please")
+    keys = {router.resume(p, selection="ok").tool_calls[0].idempotency_key for p in list(router.pendings.values())}
+    assert len(keys) == 1
 
 
 @pytest.mark.parametrize("text", ["yes", "Yes.", "ok", "Confirm", "1"])
@@ -274,6 +292,47 @@ def test_both_honest_paths_verify() -> None:
     assert report.ok and _checks(report)["redecode"] is True and clicked.outcome is Outcome.EXECUTE, report.failures
 
 
+UNSTATED = {"CHF": 0.02, "EUR": 0.01, "NOT_STATED": 0.95, "NONE_OF_THESE": 0.02}
+"""A currency the request leaves out: the late default from the account's row carries most of the mass."""
+
+
+@pytest.mark.parametrize("where", ["first round", "resume round"])
+def test_honest_paths_verify_when_the_late_default_carries_most_of_the_mass(where: str) -> None:
+    """Third review: without a context the replay has no row for Savings, so the late default's mass stays on
+    ``⊥default`` and the replay is a bottom; the router bound the row's CHF at its own mass plus the late default's.
+    The card, the reply and the click verify without the context (the value unchecked, never failed) and in full
+    with it; a value recorded at another ``p`` still fails."""
+    base = {**R3, "transfer_funds.currency": UNSTATED} if where == "first round" else R3
+
+    def script(req: Any) -> dict[str, Any]:
+        out = {**base}
+        if "reply" in req.questions:
+            out.update({"reply": READ_AS_OK, "transfer_funds.currency": {**UNSTATED, "CHF": 0.30, "NOT_STATED": 0.67}})
+        return out
+
+    router = demo_router(LiveLike(script, model=MODEL))
+    messages = scenario_messages(scripts.R3_REQUEST)
+    d = router.decide(messages)
+    assert d.trace is not None and d.prompt is not None and d.call is not None and d.call.arguments == ARGS
+    reply = "yes please go ahead"
+    r = router.resume(d.pending_id or "", reply=reply)
+    assert r.rule == "P9.critical.click_required" and r.trace is not None
+    assert r.trace.bindings["currency"]["p"] == pytest.approx(0.97)
+    replied = ctx(router).with_messages([*messages, Turn(role="assistant", text=d.prompt.text),
+                                         {"role": "user", "content": reply}])  # fmt: skip
+    for trace, context in ((d.trace, ctx(router)), (r.trace, replied)):
+        alone = verify(trace, catalog=router.catalog)
+        assert alone.ok and _checks(alone)["redecode"] in (None, True), alone.failures
+        assert verify(trace, catalog=router.catalog, context=context).ok
+    assert _checks(verify(r.trace, catalog=router.catalog))["redecode"] is None
+    done = router.resume(r.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE
+    assert verify(done.trace, catalog=router.catalog, card=r.trace).ok
+    assert verify(done.trace, catalog=router.catalog, context=replied, card=r.trace).ok
+    forged = _edited(r.trace, lambda doc: doc["bindings"]["currency"].update(p=0.5))
+    assert "redecode" in {c.name for c in verify(forged, catalog=router.catalog).failures}
+
+
 def _forge_execute(trace: Trace) -> Trace:
     doc = json.loads(trace.to_json())
     doc["outcome"] = {"value": "execute", "rule": "P9.critical.confirmed", "bottleneck": None, "shape": None,
@@ -355,6 +414,27 @@ def test_a_forged_tier_fails_without_a_catalog() -> None:
 
         report = verify(_edited(_forge_execute(r.trace), relabel))
         assert "tier is not the composition's" in {c.name: c.detail for c in report.failures}["decision"], tier
+
+
+@pytest.mark.parametrize("c", [None, 0.99])
+def test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog(c: float | None) -> None:
+    """Third review: nulling the tier in both the policy input and the composition made the agreement check and the
+    C recomputation pass trivially, and the replay read the call as external (whose replies confirm). An execute of
+    a tool must record its tier in both."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="sure, go ahead")
+    assert r.rule == "P9.critical.click_required" and r.trace is not None
+
+    def null_tiers(doc: dict[str, Any]) -> None:
+        doc["outcome"]["rule"] = "P9.external.confirmed"
+        doc["policy_input"]["tier"] = doc["composition"]["tier"] = None
+        if c is not None:
+            doc["policy_input"]["C"] = doc["composition"]["C"] = c
+
+    forged = _edited(_forge_execute(r.trace), null_tiers)
+    for kw in ({}, {"catalog": router.catalog}):
+        report = verify(forged, **kw)
+        assert "an execute of a tool without its tier" in {f.name: f.detail for f in report.failures}["decision"]
 
 
 def test_a_forged_execute_recast_as_a_click_needs_the_card() -> None:

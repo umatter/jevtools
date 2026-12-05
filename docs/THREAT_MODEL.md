@@ -636,14 +636,18 @@ know what a passing report means.
     at its label, channel and `p`, but its text is not compared, and `redecode` reports SKIP rather than pass. A
     click verified without `card=`, or against a card that is not re-decoded (hash-only bodies, a late value without
     the context), is reported SKIP. In a resume round, a late default read from a sibling's row (R3's currency from
-    the account) is replayed from the rows of a compile of the given context; without one it is reported SKIP.
+    the account) is replayed from the rows of a compile of the given context; without one it is reported SKIP,
+    also when the late default carries most of the mass (an unstated currency) and the replay is a bottom
+    (`tests/unit/test_critical_click.py::test_honest_paths_verify_when_the_late_default_carries_most_of_the_mass`).
   - verify tells a reply from a click by the trace's shape (a confirmed trace with rounds is a reply's). A forged
     critical execute on a reply's reading is rejected while it keeps its reply round; recast as a click (its rounds
     removed), it is caught only with `card=`, the card the click answered, and is otherwise reported SKIP like any
     click without its card
     (`tests/unit/test_critical_click.py::test_a_forged_execute_recast_as_a_click_needs_the_card`).
     Whether the tier is the tool's needs the catalog; without it, only the agreement of the policy input's tier with
-    the composition's is checked. Treat a policy or redecode SKIP on an execute as unverified.
+    the composition's is checked, and an execute of a tool must record a tier in both
+    (`tests/unit/test_critical_click.py::test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog`).
+    Treat a policy or redecode SKIP on an execute as unverified.
   - The second stage of a two-stage round is rebuilt only with the context; without it, its options are checked
     against the stored Ballot and its hash only. A trace after a 422 isolation in either stage verifies only without
     the context (its trimmed Ballot does not rebuild), so its second stage is never rebuilt.
@@ -744,7 +748,8 @@ critical card needs a click").** While `certified.critical_cases` is below 3,000
 threshold says: an option id, or a reply code maps to one, so the executing decision asks Jev nothing. A free-text
 reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
 unless the operator sets `tiers.critical.reply_confirms`; the answered card is then spent, so one call has one live
-card. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
+card: `Router.resume` refuses it by id and as a kept `Pending` object, for a click and for a reply, in the router
+that spent it (§6). `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
 needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
@@ -753,6 +758,7 @@ needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a ground
 `tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
 `tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
+`tests/unit/test_critical_click.py::test_a_spent_cards_kept_handle_cannot_raise_a_second_live_card_by_reply`,
 `tests/unit/test_critical_click.py::test_a_critical_tier_built_by_hand_needs_a_click_too`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
@@ -860,12 +866,13 @@ never carries a profile field whose top-level name is or holds a secret word (`j
 nested secrets are not detected, A3) or a field a secret slot reads, nor a field outside `shareable`; a
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
 carry the backend key. A secret slot's value (a `secret`-kind slot, a slot copying or defaulting to a secret profile
-field, a record leaf holding one) appears in no record and no request: the trace, `Decision.slots`, the native
+field or a secret leaf of a sibling record, a record leaf holding one) appears in no record and no request (nor in
+the history the Escalator and the text LLM get): the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
 a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
-requester's call; a history that sends an executed call back with its secrets moves no hash and reaches no record.
+requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
 A critical card that a free-text reply brings back (I7) is such a record too; its pending handle and the click on
 it carry the real values.
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
@@ -1060,8 +1067,25 @@ must be listed here, with what is wrong.
   pending handle hold the real value: a `PendingStore` that persists handles must store them as secrets. Secret
   slots are read from the catalog; a secret under another name (`ssn`) in a slot of another kind is recorded as it
   is (A3). The ids of a decision holding a secret mix in an HMAC under the router's `id_key` (a random per-process
-  key unless the host sets `Router(id_key=...)`): decisions that differ only in a secret never share an id, and the
-  same decision gets other ids, and so another idempotency key, in another process that does not share the key.
+  key unless the host sets `Router(id_key=...)`, or `[serve] id_key_env` for `jevtools serve`): decisions that differ
+  only in a secret never share an id, and the same decision gets other ids, and so another idempotency key, in
+  another process that does not share the key.
+- **A spent card's kept handle in another process.** The ids a router forgot as spent (a card a free-text reply
+  brought back, I7) are that router's memory: a kept `Pending` object of the answered card resumed in another
+  process, or after a restart, still recompiles there, and a click on the card that raises runs the call under
+  another idempotency key. The pending stores consume a card when it is resumed, so `decide_turn` and
+  `jevtools serve` are not affected; a host that keeps `Pending` objects across processes must drop the answered one
+  (DECISIONS "§3.8.5 a critical card needs a click, review (3)").
+- **Menus between secrets the user did not type.** Choices of a whole-secret slot that would all read `[secret]`
+  are named by their place in the user's messages when the user typed them; others get only a number
+  (`[secret 2]`), which tells them apart but does not say which value it is (I12).
+- **verify's secret scan needs the context.** Without it, `jt.verify` finds a secret written into a binding bound
+  from the profile (its label, alternatives, prov) but not one written into a note, a field of its own or a binding
+  the user's text bound; with the context it searches every string but digests and ids for the profile's secret
+  values, except a value the conversation itself holds (A9).
+- **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
+  of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
+  them (A7).
 - **Traces are not signed** (A9), and `jt.verify` does not re-run normalizers, rebuild a second stage without the
   context, or check an escalator's text.
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take

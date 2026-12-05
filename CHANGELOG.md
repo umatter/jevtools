@@ -14,7 +14,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `ok` no longer executes a critical call: a wrong or adversarial Jev could read "NO, cancel" on the R3 transfer
   card as a confirmation. (A certified tier still auto-executes a call whose own C clears `auto_execute`.) The same
   card comes back (`P9.critical.click_required`) and says to choose "Confirm" or reply "yes"; the card the reply
-  answered is spent, so two clicks cannot run the call twice. A reply read as cancel or as a change works as before.
+  answered is spent, so two clicks cannot run the call twice: `Router.resume` refuses it by id and as a kept
+  `Pending` object (`KeyError`), for a click and for a reply, within the router that spent it. A reply read as
+  cancel or as a change works as before.
   This covers free-text replies to `Router.check` cards too, and `jt.verify` fails a trace that executes a critical
   call on such a reading while it keeps its reply round (recast as a click, it needs `card=`), and the honest traces
   of both paths verify on the stock R3 card (DECISIONS "§3.8.5 a critical card needs a click" and its review).
@@ -39,6 +41,21 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   Decisions that differ only in a secret never share a pending id, trace id or idempotency key: on an earlier build
   of this change one router keyed two requesters' cards on one pending id (a click on one card ran the other
   requester's call with their credential), and the `Agent` answered one requester's call with the other's result.
+  This also holds for two proposals `Router.check` or `Guard` gets that differ only in a secret (they shared one
+  idempotency key, so the `Agent` ran the first and answered the second with its result). A slot that defaults to a
+  secret leaf of a sibling record (`default_from: creds.key`) is secret too (it was shown on the card and recorded
+  in full). The Escalator and the text LLM get the history's tool calls with the marker at their secret paths, as
+  Jev's progress lines do. A menu between two secrets the user typed names each by its place in the user's
+  messages instead of showing `[secret]` twice. With the context, `jt.verify`'s `secrets` check also finds a profile
+  secret written anywhere in the trace (a note, a label, a field of its own), and without it a binding bound from
+  the profile must show no value in its label, alternatives or prov. `jevtools serve` reads an `id_key` from the
+  variable `[serve] id_key_env` names, so workers that share a pending store give a call one idempotency key (the
+  tool-set routers derived from a router now keep its `id_key`).
+- `jt.verify` (third review of the critical click): an execute of a tool must record the tool's tier in both its
+  policy input and its composition; with both nulled, a forged critical execute on a reply passed without the
+  catalog as an external one. The honest card, reply and click traces of a transfer whose currency the request
+  leaves out (the account's late default carries most of the mass) verify without the context (the value reported
+  unchecked), where they failed `redecode`.
 
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
@@ -171,6 +188,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
 - `Observation.repeats`, `Observation.confirmed`, `Observation.echoes`, `jevtools.context.search_echo_key` and
   `jevtools.context.TOO_DEEP`.
+- The critical click: `jevtools.policy.require_click`, `CLICK_REQUIRED_BAND`, `Policy.reply_confirms(tier)`,
+  `TierPolicy.reply_confirms` (`tiers.<tier>.reply_confirms` in `policy.toml`) and `jevtools.templates.CLICK_REQUIRED`.
+- Secret redaction: the module `jevtools.redact` (`SECRET_MARKER`, `Redactor`, `secret_tag`, `secret_paths`,
+  `is_secret_slot`, `secret_field`, `secret_slot_fields`, `redact_value`, `marker_paths`, `under`, `ID_KEY`),
+  `Router(id_key=...)`, `ToolCall.secret_paths` and `ToolCall.redacted()`, `Decision.to_doc(redacted=True)`,
+  `Context.redacted_doc`, `jevtools.kinds.base.context_digests`, the `redact=` keyword of
+  `jevtools.context.build_state` and `Observation.progress_line`, `jevtools.templates.SECRET_TYPED` and
+  `SECRET_NTH`, and `[serve] id_key_env` (`FrontDoorConfig.load_id_key`).
 - `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
   `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
   `jevtools.context.looks_failed`.
