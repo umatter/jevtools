@@ -275,6 +275,24 @@ def test_secret_named_profile_field_is_not_sent_even_without_a_secret_slot() -> 
     assert build_state(ctx, secret_fields=fields)["user"] == {"name": "Sam"}
 
 
+def test_a_profile_field_whose_name_holds_a_secret_word_is_not_sent() -> None:
+    """Only the six exact names were withheld: ``stripe_api_key``, ``access_token`` and ``credentials`` went to Jev,
+    and so to cassettes. A name that holds a secret word is withheld too; a secret nested in a shared object is
+    not (``shareable`` must leave the object out)."""
+    from jevtools.context import build_state
+    from jevtools.plan import secret_user_fields
+    from jevtools.spec.catalog import Catalog
+
+    user = {"name": "Sam", "stripe_api_key": "sk_live", "openaiApiKey": "sk-proj", "access_token": "ghp",
+            "credentials": {"user": "sam"}, "passwords": ["x"], "bank_pin": "4321", "token_count": 3,
+            "pinned_city": "Zurich", "keyboard": "ch"}  # fmt: skip
+    ctx = Context(now=NOW, user=user)
+    fields = secret_user_fields(Catalog.from_openai([WEATHER]), ctx)
+    assert fields == {"stripe_api_key", "openaiApiKey", "access_token", "credentials", "passwords", "bank_pin",
+                      "token_count"}  # fmt: skip
+    assert build_state(ctx, secret_fields=fields)["user"] == {"name": "Sam", "pinned_city": "Zurich", "keyboard": "ch"}
+
+
 def test_secret_arguments_are_not_sent_to_the_filler() -> None:
     from jevtools.fallback import OpenAICompatibleFiller
 

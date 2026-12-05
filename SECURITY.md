@@ -79,4 +79,14 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - A `kind: secret` slot's real value is never sent to Jev or the Filler, so it is in no cassette, but the host side
   keeps it: the emitted call (`tool_calls` must carry it to run), `Decision.slots`, the trace's bindings and call,
   and the pending handle of a card. Store traces, decisions and the pending store as you store secrets, and keep them
-  out of logs. Redacting secret bindings in traces is on the roadmap.
+  out of logs. Redacting secret bindings in traces is on the roadmap. A `FeedbackLog(keep_arguments=True)` writes
+  call arguments, a secret slot's value included, to its log.
+- A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
+  (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
+  secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
+  out: set `shareable` to the fields Jev needs.
+- A free-text reply that the backend reads as a card's `ok` confirms the card, a critical one included; a wrong or
+  adversarial backend can read a refusal as a confirmation. Only a click is unambiguous.
+- `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
+  `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
+  you audited.

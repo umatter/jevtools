@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from jevtools.candidates import Channel
-from jevtools.context import MAX_NESTING, Context, _nested_deeper
+from jevtools.context import Context, call_arguments, parse_arguments
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
 from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
@@ -117,32 +117,18 @@ class Screened:
         return iter((self.allowed, self.refusals))
 
 
-def _get(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
-
-
 def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any] | None]:
-    """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict or a
-    ``{"name", "arguments"}`` mapping. ``arguments`` is ``None`` when they are no JSON object: ``"[1]"``, ``"5"``,
-    JSON that does not parse (truncated, a trailing comma: a lenient parser in the host might still read values from
-    it), or an object nested deeper than :data:`~jevtools.context.MAX_NESTING`. :meth:`Guard.check` refuses such a
-    call. ``None``, an empty string or whitespace is a call without arguments."""
-    function = _get(tool_call, "function")
-    if function is not None:
-        name, raw = _get(function, "name"), _get(function, "arguments")
-    else:
-        raw = _get(tool_call, "arguments")
-        name, raw = _get(tool_call, "name"), raw if raw is not None else _get(tool_call, "args")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        raw = {}  # a call without arguments
-    elif isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except (ValueError, RecursionError):
-            raw = None
-    if not isinstance(raw, Mapping) or _nested_deeper(raw, MAX_NESTING):
-        return _get(tool_call, "id"), str(name), None
-    return _get(tool_call, "id"), str(name), dict(raw)
+    """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict, a
+    ``{"name", "arguments"}`` mapping or a call carrying ``input`` (:func:`~jevtools.context.call_arguments`, which
+    also reads the history's calls). ``arguments`` is ``None`` when they are no JSON object
+    (:func:`~jevtools.context.parse_arguments`): ``"[1]"``, ``"5"``, JSON that does not parse (truncated, a trailing
+    comma: a lenient parser in the host might still read values from it), an object with a duplicate key (Python
+    keeps the last value, a first-wins parser in the host would run the other), or one nested deeper than
+    :data:`~jevtools.context.MAX_NESTING`. :meth:`Guard.check` refuses such a call. ``None``, an empty string or
+    whitespace is a call without arguments."""
+    name, raw = call_arguments(tool_call)
+    call_id = tool_call.get("id") if isinstance(tool_call, Mapping) else getattr(tool_call, "id", None)
+    return call_id, str(name), parse_arguments(raw)
 
 
 class Guard:

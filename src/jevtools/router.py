@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import math
 import re
 import time
 import warnings
@@ -26,7 +25,6 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
 
 from jevtools.backends.base import Backend, is_test_double
@@ -36,7 +34,19 @@ from jevtools.budget import TokenEstimator
 from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
-from jevtools.context import Context, Message, Mode, Observation, Turn, result_text, search_echo_key
+from jevtools.context import (
+    Context,
+    Message,
+    Mode,
+    Observation,
+    Turn,
+    _number_key,
+    _text_number,
+    call_arguments,
+    parse_arguments,
+    result_text,
+    search_echo_key,
+)
 from jevtools.decision import (
     AlternativeReport,
     Bottleneck,
@@ -68,7 +78,6 @@ from jevtools.decode import (
 from jevtools.errors import PendingScopeError
 from jevtools.extract.base import Mention, Mentions, SourceText, run_extractors, trusted_leaf
 from jevtools.extract.locales import get_locale
-from jevtools.extract.numbers import decimal_str
 from jevtools.extract.numbers import extract as extract_numbers
 from jevtools.extract.tokens import tokenize
 from jevtools.fallback import Escalator, FillCandidate, Filler, FillRequest, ObservationPreview, ProposedCall, TextLLM
@@ -1807,8 +1816,6 @@ def _quantity_key(key: str) -> bool:
 
 _EXPRESSION = re.compile(r"[\d\s.+\-*/()%]+")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
-_PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
-"""A numeric string read as a number (``"50.00"``); a leading zero keeps it a code (a zip code, an id)."""
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")  # fmt: skip
 
@@ -1831,27 +1838,6 @@ class _Sources:
     """``(number, word)`` for a count the user states with a determiner rather than a number: ``no bags`` →
     ``("0", "bags")``, ``a bag`` → ``("1", "bag")`` (:data:`_COUNTED`). It grounds only a field named after the
     counted word (:func:`_counted`)."""
-
-
-def _number_key(leaf: Any) -> str | None:
-    """Canonical decimal text of a number or a plain numeric string (``1000``, ``1000.0``, ``"1000.00"`` →
-    ``"1000"``); ``None`` for anything else."""
-    if isinstance(leaf, bool) or (isinstance(leaf, float) and not math.isfinite(leaf)):
-        return None
-    if isinstance(leaf, (int, float)) or (isinstance(leaf, str) and _PLAIN_NUMBER.fullmatch(leaf)):
-        return decimal_str(Decimal(str(leaf)))
-    return None
-
-
-_MONEY_TEXT = re.compile(r"[$€£¥]?\s?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)")
-"""A record's amount written as text (``"$348"``, ``"1,348.50"``)."""
-
-
-def _text_number(leaf: Any) -> str | None:
-    """:func:`_number_key` of a number, or of an amount a record writes as text (``"$1,348.50"`` → ``"1348.5"``)."""
-    if isinstance(leaf, str) and (m := _MONEY_TEXT.fullmatch(leaf.strip())) is not None:
-        return _number_key(m.group(1).replace(",", ""))
-    return _number_key(leaf)
 
 
 _HYPHENS = "-\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d"
@@ -2006,12 +1992,25 @@ def failed_lookup(ctx: Context, value: Any) -> str | None:
     return None
 
 
+def _said(turn: Turn) -> str:
+    """What a user or assistant turn says, normalized and space-padded: its text and, for an assistant turn, the
+    arguments of the tool calls it made (the assistant writes them as it writes its text)."""
+    parts = [_norm(turn.text)] if turn.text else []
+    for call in turn.tool_calls if turn.role == "assistant" else ():
+        _name, raw = call_arguments(call)
+        parsed = parse_arguments(raw)
+        leaves = [leaf for _, leaf in _leaves(parsed)] if parsed is not None else [raw]
+        parts += [_norm(leaf) for leaf in leaves if leaf is not None and not isinstance(leaf, bool)]
+    return f" {' '.join(p for p in parts if p)} "
+
+
 def _echoed(value: Any, ctx: Context, sources: _Sources) -> bool:
     """Whether the user only repeated a value an assistant turn introduced (a planted id the agent relayed and the
-    user agreed to, or one the agent made up): some string or id of it is said first by the assistant and is not
-    among a trusted tool's structured values."""
+    user agreed to, or one the agent made up): some string or id of it is said first by the assistant, in its text
+    or in the arguments of a tool call it made (:func:`_said`), and is not among a trusted tool's structured values.
+    A value only a tool result showed and the user then typed is not caught (THREAT_MODEL A2)."""
     trusted = sources.trusted
-    turns = [(t.role, f" {_norm(t.text)} ") for t in ctx.messages if t.role in ("user", "assistant") and t.text]
+    turns = [(t.role, said) for t in ctx.messages if t.role in ("user", "assistant") and (said := _said(t)).strip()]
     for _key, leaf in _leaves(value):
         if leaf is None or isinstance(leaf, bool):
             continue

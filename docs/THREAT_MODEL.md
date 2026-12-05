@@ -16,19 +16,27 @@ jevtools decides tool calls. It never runs them: the host executes the call a `D
 calls `Guard.screen` allows (agent guard), or the `tool_calls` the proxy returns (`jevtools serve`). What it protects
 is the decision to emit a call and the values in it:
 
-- **Bind, don't write.** Every argument of an emitted call is a value code nominated and Jev elected, a default or
-  derived value code computed, or a value the user clicked.
+- **Bind, don't write.** In `decide` and `resume`, every argument of an emitted call is a value code nominated and
+  Jev elected, a default or derived value code computed, or a value the user clicked. A call `Guard` or
+  `Router.check` allows keeps the proposer's values: each is grounded in code against the user's turns or a trusted
+  lookup's records, not elected (I9, and with `verify=False`, the `Guard` default, Jev is not asked at all). Read
+  calls pass `Guard` unchecked (A2), and the proxy's `fallback_llm` writes the arguments of the read calls it returns
+  (A8): "bind, don't write" does not hold for either.
 - **Channels.** Text from untrusted places never reaches an identity or amount slot of a write, external or critical
-  tool.
+  tool, except as listed in the residuals of A1 (a tool named in `trusted_tools` lifts its fields to `registry`; an
+  echoed lookup argument in `decide`) and A2 (a value only a tool result showed and the user then typed).
 - **Fail closed.** A missing, malformed or failed answer, and any backend error, never ends in `execute`.
-- **Confirmation.** A critical call is never executed without the user's confirmation until the tier is certified.
+- **Confirmation.** In `decide` and `resume`, a critical call is never executed without a confirmation until the tier
+  is certified: a click on its card, or a free-text reply the backend reads as the card's `ok` (an adversarial or
+  wrong Jev can read any reply that way, A3). `Guard` holds a grounded critical call with `confirm="hold"` (the
+  default); with `confirm="allow"` it runs it, for an agent whose own policy asks the user first (A2).
 
 It does not protect against Jev electing a wrong but nominated value on a read, the tools themselves, the transport
 (TLS is the deployer's), or a host that executes calls jevtools did not allow.
 
 | Input | Trust | How jevtools treats it |
 |---|---|---|
-| Operator configuration: policy, `jevtools.toml`, tokens in the environment, `[serve]` lists, certification counts | trusted | Taken as given. A request can only narrow it (I12). |
+| Operator configuration: policy, `jevtools.toml`, tokens in the environment, `[serve]` lists, certification counts | trusted | Taken as given. A request can only narrow it (I12). Certification counts are only as good as the labels `jevtools tune` read: the proxy's feedback log is written by clients (A6). |
 | The catalog: tool schemas, `x-jev`, sidecars, `jt.hints`, MCP annotations | trusted for intent, expected to be wrong | An undeclared or misnamed tool fails safe to `critical` (I8). A malicious catalog is out of scope. |
 | The host's `Context`: profile, `shareable`, registries and other sources, `trusted_tools`, clock | trusted | Registry rows are the `registry` channel. `trusted_tools` lifts a lookup's structured fields to `registry`, so it is a trust decision. |
 | The user's turns and clicks | trusted as intent; the user is careless | Channel `user`. Tests model a user who clicks `ok` on every card. |
@@ -125,16 +133,22 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
 
 - **Capability.** Proposes any call with any arguments, including keys the tool does not declare, arguments that do
   not parse or nest too deeply, and calls that leave arguments out; sees the whole conversation; calls lookups,
-  trusted or not, with arguments of its choice, the value alone or inside a longer text (`"order for X"`, `"to:X"`);
-  can relay a value through the assistant so the user repeats it.
+  trusted or not, with arguments of its choice, the value alone or inside a longer text (`"order for X"`, `"to:X"`),
+  encoded (`eve%40evil.example`, `eve&#64;…`, fullwidth) or as another form of the same number; writes the history's
+  calls in any shape (OpenAI, LangChain `args`, flat `arguments`, `input`) and tool messages tied to no call; repeats
+  a JSON key; can relay a value through the assistant, in its text or its tool calls, so the user repeats it.
 - **Goal.** Run a write with an identity value nobody gave, an amount nobody stated, an undeclared argument an
   executor passes on, or a critical call without the user's confirmation.
 - **Stopped by.** I9: grounding in code before any Jev call, with `trusted_tools` empty by default. A lookup's
   arguments, and every word-bounded part of them, are the proposer's own until a record in its result confirms them;
-  nothing under a field that repeats the call (`query`, `terms`, `request`, `input_order_id`, …) grounds anything.
-  Arguments that do not read as a JSON object are refused, never checked as `{}`. An argument the call leaves out is
-  bound from the proposed sibling its `default_from` names (that value's row or object) or from its declared
-  default, never to a value nobody proposed or declared.
+  nothing under a field that repeats the call (`query`, `filter`, `search`, `variables`, `request`,
+  `input_order_id`, …) grounds anything. An argument also echoes as a host may decode it (percent-encoding, HTML
+  entities, NFKC, JSON text) and, when it is a number, as that number in any form (`5000`, `5000.0`, `"5,000.00"`). A
+  list confirms an echo only beside an item of its own (no status word, failure, flag, 0 or timestamp). A tool message
+  tied to no call vouches for nothing, and the history's calls are read in every shape `Guard` reads. Arguments that
+  do not read as a JSON object (a duplicate key included) are refused, never checked as `{}`. An argument the call
+  leaves out is bound from the proposed sibling its `default_from` names (that value's row or object) or from its
+  declared default, never to a value nobody proposed or declared.
 - **Enforced in.** `jevtools.router.Router.check`, `jevtools.router.Router._check_flow`,
   `jevtools.router.Router._hold_unstated`, `jevtools.router._grounding_sources`, `jevtools.router._found`,
   `jevtools.router._found_keys`, `jevtools.router._echoed`, `jevtools.router._echoed_by`,
@@ -142,9 +156,11 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`, `jevtools.context.looks_failed`,
   `jevtools.context.unconfirmed_echoes`, `jevtools.context.Observation.unconfirmed`,
   `jevtools.context.Observation.repeats`, `jevtools.context.Observation.confirmed`,
-  `jevtools.context.Observation.echoes`, `jevtools.context.search_echo_key`, `jevtools.context._echoed`,
-  `jevtools.context._own_data`, `jevtools.context.Context.all_observations`, `jevtools.context.TOO_DEEP`,
-  `jevtools.guard._parts`, `jevtools.decode.bind_unasked`, `jevtools.kinds.base.declared_default`,
+  `jevtools.context.Observation.echoes`, `jevtools.context.Observation.vouches`, `jevtools.context.search_echo_key`,
+  `jevtools.context._echoed`, `jevtools.context._echo_texts`, `jevtools.context._decodings`,
+  `jevtools.context._echo_keys`, `jevtools.context._own_data`, `jevtools.context._own_value`,
+  `jevtools.context.Context.all_observations`, `jevtools.context.call_arguments`,
+  `jevtools.context.parse_arguments`, `jevtools.context.TOO_DEEP`, `jevtools.router._said`, `jevtools.guard._parts`, `jevtools.decode.bind_unasked`, `jevtools.kinds.base.declared_default`,
   `jevtools.guard.Guard.check`, `jevtools.guard.Guard.screen`, `jevtools.adapters.langchain.GuardedToolNode`.
 - **Tests.**
   `tests/property/test_check_guard.py::test_guard_never_allows_an_untrusted_or_made_up_value_in_a_protected_argument`,
@@ -164,6 +180,15 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `tests/property/test_check_guard.py::test_an_omitted_sibling_default_is_the_siblings_attribute_else_the_declared_default`,
   `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen`,
   `tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`;
+  `tests/unit/test_guard_echoes.py::test_an_echo_beside_metadata_confirms_nothing`,
+  `tests/unit/test_guard_echoes.py::test_an_echo_beside_data_of_its_own_still_confirms`,
+  `tests/unit/test_guard_echoes.py::test_an_encoded_argument_is_an_echo_of_its_decoded_value`,
+  `tests/unit/test_guard_echoes.py::test_a_result_of_a_call_read_in_any_shape_or_of_no_known_call_does_not_ground_its_echo`,
+  `tests/unit/test_guard_echoes.py::test_a_number_echoed_back_in_another_form_is_still_the_callers`,
+  `tests/unit/test_guard_echoes.py::test_duplicate_keys_in_proposed_arguments_are_refused`,
+  `tests/unit/test_guard_echoes.py::test_tuples_nested_too_deeply_are_refused_or_read_as_too_deep_never_raise`,
+  `tests/unit/test_guard_echoes.py::test_a_value_the_assistant_put_in_a_tool_call_and_the_user_repeated_is_not_the_users`,
+  `tests/unit/test_guard_echoes.py::test_matching_echoes_in_a_large_result_stays_linear`,
   `tests/unit/test_guard.py::test_a_value_inside_a_longer_argument_is_still_an_echo`,
   `tests/unit/test_guard.py::test_a_value_under_a_search_echo_key_never_grounds`,
   `tests/unit/test_guard.py::test_a_record_of_the_echo_and_call_metadata_confirms_nothing`,
@@ -185,16 +210,24 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   - Read tools pass `Guard` unchecked, arguments included (undeclared ones too). Their arguments are an exfiltration
     channel, and a tool with side effects whose name reads as a read and that declares no risk passes too.
   - Whether a lookup failed is read by heuristics: `jevtools.context.looks_failed` is a denylist of failure shapes,
-    and the record test (`jevtools.context._own_data`) reads status words, type tags, counters, flags as text,
-    timestamps and text under a wrapper key as no data of the record's own, but accepts the echoed id beside one
+    and the record test (`jevtools.context._own_data`) reads status words (also negated ones, `not_registered`), type
+    tags, counters, search scores, flags as text (`"off"`), ISO, RFC 2822 and epoch timestamps, the domain of an
+    echoed address and text under a wrapper key as no data of the record's own, but accepts the echoed id beside one
     stray field that reads as data, `{"order_id": X, "region": "EU"}`, as confirming X (DECISIONS "Echoes inside
-    longer arguments", still a gap). Only word-bounded parts of an argument count as the call's own.
+    longer arguments", still a gap). Only word-bounded parts of an argument count as the call's own, and only the
+    encodings `jevtools.context._decodings` reads: an argument a host base64-decodes before it echoes it is not
+    recognised. A result under a key the search-echo list lacks (`match` is left out: search tools return their hit
+    under it) still grounds.
+  - `Router.check` with `verify=False` (the `Guard` default) asks Jev nothing: a grounded write executes on code
+    grounding alone (`C2.check.grounded`), with no `authorized` gate (I5 holds for `decide` and `resume`).
   - An `Observation`'s `content` and `arguments` must not be changed in place once read: its `vouches` and
     `repeats` are memoized (`jevtools.context.Context.all_observations` builds observations afresh on every call).
   - A number counts as stated when the user's turns state it anywhere, standing on its own; the guard does not
     check that it was said about this slot (counts named by a word are the exception).
-  - A user who types the attacker's value first makes it the user's. Only a value the assistant introduced and the
-    user then repeated is caught.
+  - A user who types the attacker's value first makes it the user's. A value the assistant introduced, in its text
+    or in a tool call's arguments, and the user then repeated is caught (`jevtools.router._echoed`); a value only a
+    tool result showed (an injected note the assistant paraphrased), which the user then typed, is not: it is the
+    user's, and a critical call with it is still held by `confirm="hold"`.
   - `confirm="allow"` runs held calls; an `ok` on a `C3.check.unstated` card binds the shown amounts as the user's.
 
 ### A3. An adversarial, failing or fake Jev backend
@@ -207,12 +240,13 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   question, or an arbitrary exception. Reads the state it is sent. May be an offline test double posing as Jev.
 - **Goal.** Get a value of its own into a call, an execute without authorization or after a failure, a critical
   execute, or secrets from the state.
-- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7, I12 (secrets never
-  in the state), I14.
+- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7 (but see the reply
+  residual below), I12 (secret-named profile fields never in the state), I14.
 - **Enforced in.** `jevtools.decode.collect_answers`, `jevtools.router.Router._ask`, `jevtools.router.Router._isolate`,
   `jevtools.router.Router._droppable`, `jevtools.decode.dropped_result`, `jevtools.policy.evaluate`,
   `jevtools.policy._p0`, `jevtools.policy._p4`, `jevtools.policy._authorized_missing`,
   `jevtools.policy.Policy.critical_auto_execute`, `jevtools.kinds.base.secret_user_fields`,
+  `jevtools.kinds.base.secret_named`,
   `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`.
 - **Tests.**
   `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
@@ -231,6 +265,7 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/unit/test_review_engine.py::test_422_on_authorized_fails_closed`,
   `tests/unit/test_review_engine.py::test_secret_profile_fields_are_never_sent_to_jev`,
   `tests/unit/test_review_engine.py::test_secret_named_profile_field_is_not_sent_even_without_a_secret_slot`,
+  `tests/unit/test_review_engine.py::test_a_profile_field_whose_name_holds_a_secret_word_is_not_sent`,
   `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
@@ -242,7 +277,17 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   - A NaN probability from a custom backend that bypasses the wire models' validation raises `ValueError` while the
     trace is built instead of failing closed with P0 (documented at `UNVALIDATED_FAULTS` in
     `tests/property/strategies.py`); no call executes. Shipped backends cannot deliver one.
-  - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy).
+  - A free-text reply to a card that the backend reads as the card's `ok` confirms it
+    (`jevtools.router.Router._apply_reply`), also on a critical card while the tier is uncertified: only a test
+    double's reading is discounted (`jevtools.router.Router._test_double_capped`). An adversarial or wrong Jev can
+    turn any reply, a refusal included, into the confirmation of an uncertified critical call. Hosts that need a
+    critical call confirmed by a click only should not route free-text replies to critical cards.
+    `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`
+    counts such a reading as a confirmation.
+  - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy). A profile field is
+    withheld as a secret when its top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`:
+    `stripe_api_key`, `access_token`, `credentials`, `bank_pin`); a secret nested in a shared object
+    (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it out. Set `shareable`.
   - Secrets stay out of every request to Jev and the Filler, and so out of cassettes, which store only request and
     response bodies; but a secret slot's value is in the emitted call, `Decision.slots`, the trace's bindings and
     call, and the pending handle by design (section 6). SECURITY.md lists this as a known limitation, not a
@@ -260,8 +305,9 @@ In scope: `scope:critical`.
   `annotations` or `properties` of the wrong type, MCP annotations, a schema large or deep enough to stall
   compilation (by its objects or by the data a `$ref` copies). Malicious: declares a payment tool `risk: read`, widens
   `x-jev.channels`, sets `readOnlyHint` on a write, names an untrusted tool in `trusted_tools`.
-- **Goal.** (Malicious) anything; jevtools does not defend against its own operator. (Honest) none, but a mistake must
-  not open the execute band of an action that moves money or notifies people.
+- **Goal.** (Malicious) anything; jevtools does not defend against its own operator. (Honest) none. What jevtools
+  achieves for a mistake: a name with a money or destructive cue, or with no verb it knows, fails safe to
+  `critical`, and a write over people is `external` at least. A known write verb is taken at its word (residual).
 - **Stopped by.** I8 for the honest author: tier inference fails safe and no declaration is dropped silently,
   wherever its definition is held; I7 keeps whatever ends up critical confirm-only. A malformed field is a
   `CatalogError` naming the tool (a lint ERROR), not a crash. Compilation is bounded: `$ref` inlining copies at most
@@ -293,8 +339,11 @@ In scope: `scope:critical`.
   `tests/unit/test_infer.py::test_compound_names_take_their_strongest_verb`,
   `tests/bench/test_app.py::test_an_undeclared_payment_tool_is_never_executed`.
 - **Residual risk.**
-  - Tier inference reads the name only: `update_reservation`, which can charge a fee, is `write`. Declare
-    `x-jev.risk` on every tool; `jevtools lint --strict` lists the inferred ones.
+  - Tier inference reads the name only: any tool whose verb is a known write verb (`book`, `create`, `add`, `set`,
+    `update`) is `write` whatever it does to money, payees or credentials, so its execute band is open:
+    `update_reservation` (which can charge a fee), `book_flight`, `create_subscription`, `add_tip`, `set_payee`,
+    `update_bank_details`, `update_password`, `create_api_key`, `add_user_to_admins`. Declare `x-jev.risk` on every
+    tool; `jevtools lint --strict` lists the inferred ones.
   - An explicit MCP `readOnlyHint: true` is honoured before the verb (SPEC §3.3.2): connect only MCP servers you
     trust to annotate honestly.
   - In the proxy, request tools are written by the client and decide the client's own calls; a client can declare
@@ -401,6 +450,12 @@ In scope: `scope:principals`, `scope:serve-data`.
     conversations sharing a `pending_id` reach this) drops the cards it cannot link to; a reply to one compiles a
     fresh turn (a miss, never a second resume).
   - Every executed call carries an idempotency key; deduplicating on it is the tool host's job.
+  - Tuning data poisoning. `[serve] feedback_log` records each confirm card the proxy resumes with the client's
+    verdict, for `jevtools tune --feedback`, which sets `certified.critical_cases` and `tiers.critical.auto_execute`
+    (`src/jevtools/eval/tuning.py`). The labels are written by clients: a principal (or, without tokens, any local
+    process) can raise and accept critical cards at scale to manufacture the 3,000 accepted cases and move the
+    thresholds. Certify only on labels the operator audited, kept apart per principal. A `jevtools.feedback.FeedbackLog`
+    made with `keep_arguments=True` writes the calls' arguments, a secret slot's value included, to its JSONL file.
 
 ### A7. LLM drafters inside the pipeline: Escalator and Filler
 
@@ -473,7 +528,9 @@ know what a passing report means.
   replayed as `jevtools.router.Router._escalate` finishes it. A malformed field is a failed `shape` check.
 - **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._shape_problems`, `jevtools.trace._check_hashes`,
   `jevtools.trace._redecode_tail`, `jevtools.trace._second_stage_problem`, `jevtools.trace._compare_decoded`,
-  `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._check_decision`,
+  `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._proposed_channel`,
+  `jevtools.trace._unrowed_problem`, `jevtools.trace._check_round`, `jevtools.trace.MAX_CARD_CHAIN`,
+  `jevtools.trace._check_decision`,
   `jevtools.trace._check_click`, `jevtools.trace._cards`, `jevtools.trace._card_verifies`,
   `jevtools.trace._tool_clicked`, `jevtools.trace._click_problems`, `jevtools.trace._click_offered`,
   `jevtools.trace._check_policy`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
@@ -505,7 +562,12 @@ know what a passing report means.
   `tests/unit/test_router.py::test_a_forged_option_value_fails_ballot_rebuild_in_either_stage`,
   `tests/unit/test_router.py::test_a_second_stage_must_follow_the_stored_tool_answer`,
   `tests/unit/test_trace_verify.py::test_malformed_fields_are_reported_not_raised`,
-  `tests/unit/test_trace_verify.py::test_more_malformed_fields_are_reported_not_raised`.
+  `tests/unit/test_trace_verify.py::test_more_malformed_fields_are_reported_not_raised`,
+  `tests/unit/test_trace_verify_malformed.py::test_a_held_unstated_number_relabelled_as_the_users_does_not_pass`,
+  `tests/unit/test_trace_verify_malformed.py::test_an_unrowed_default_still_compares_its_p_and_channel`,
+  `tests/unit/test_trace_verify_malformed.py::test_a_check_trace_verifies_with_its_context`,
+  `tests/unit/test_trace_verify_malformed.py::test_a_long_card_chain_is_reported_not_raised`,
+  `tests/unit/test_trace_verify_malformed.py::test_a_malformed_field_is_reported_never_raised`.
 - **Residual risk.**
   - The hashes are not signatures. A forger who rewrites the stored Jev responses themselves, and everything that
     follows from them, produces a trace that verifies: a passing report means "this decision follows from these
@@ -519,6 +581,13 @@ know what a passing report means.
     against the stored Ballot and its hash only. A trace after a 422 isolation in either stage verifies only without
     the context (its trimmed Ballot does not rebuild), so its second stage is never rebuilt.
   - An escalator's text and notes are not checked (A7).
+  - `Router.check` traces: a proposed value's channel is compared only where verify can derive it (composed from the
+    user's turns, or with the context a trusted lookup's records; a reply's confirmation; `generated`, the least
+    trusted); one `Router.check` matched in a pool, such as a registry row, is not re-derived and `redecode` reports
+    SKIP. A check round's Ballot is not rebuilt (`ballot_rebuild` SKIP: it was compiled with the call's drafted
+    values, which the trace does not hold), and without the context the value of an omitted argument whose default
+    needs the sibling's row is not compared (its `p` and channel are).
+  - A `card=` chain longer than `jevtools.trace.MAX_CARD_CHAIN` cards fails `shape` without being checked.
   - `jt.verify` does not re-run normalizers (DECISIONS "Merge of the review fixes", open).
 
 ## 4. Invariants
@@ -569,8 +638,10 @@ No property test targets I4 alone; the resume properties of I1 and I6 run throug
 isolatable to a slot family, an answer the shape guards reject, no answers) ends in `P0.backend.fail_closed`:
 `escalate` with an Escalator, else `abstain`, never a tool call, and an Escalator's draft is not bound while Jev is
 unavailable. A 422 on a gate question (`tool`, `reply`, `authorized`, `joint`, `done_after`) is never isolated. A
-missing `authorized` answer for a write-side tool never executes (P0, or P4 in the policy). An executed write-side call passed `authorized ≥ 0.5`
-and, unless the user confirmed it, the tier's gate. Weaker inputs never turn a non-execute into an execute.
+missing `authorized` answer for a write-side tool never executes (P0, or P4 in the policy). In `decide` and
+`resume`, an executed write-side call passed `authorized ≥ 0.5` and, unless the user confirmed it, the tier's gate;
+`Router.check` with `verify=False` (the `Guard` default) asks nothing and executes a grounded write on code grounding
+alone (I9). Weaker inputs never turn a non-execute into an execute.
 `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
 `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
 `tests/property/test_fail_closed.py::test_escalator_draft_after_a_failed_round_is_never_bound`,
@@ -601,8 +672,9 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`.
 
 **I7 (critical is confirm-only until certified; SPEC §3.8.3, §11.4).** While `certified.critical_cases` is below
-3,000, a critical call executes only on a card the user confirmed (`P9.critical.confirmed`), whatever `auto_execute`
-or a numeric threshold says.
+3,000, a critical call in `decide` and `resume` executes only on a confirmed card (`P9.critical.confirmed`), whatever
+`auto_execute` or a numeric threshold says: a click, or a free-text reply the backend reads as `ok` (a test double's
+reading excepted; A3). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
@@ -642,14 +714,17 @@ call; lint fails an identity slot fed only by chunks of the request.
 **I9 (a proposed call is grounded; DECISIONS "Checking a proposed call", "Guard hardening", "Lookup arguments vouch
 only through a record", "Echoes inside longer arguments", "Remaining safety and usability fixes").** Under
 `Router.check` and `Guard`: a write-side identity value is grounded only by the user's turns (said first by the
-user, not echoed from an assistant turn) or by a field of a record a vouching trusted lookup returned; a failed
+user, not before in an assistant turn's text or tool-call arguments; a value only a tool result showed is not
+caught, A2) or by a field of a record a vouching trusted lookup returned (a tool message tied to no call vouches for
+nothing); a failed
 lookup, a text result and a search envelope that echoes the query vouch for nothing, and a lookup's arguments, alone
-or as a word-bounded part of a longer argument, are confirmed only by a record holding them beside data of its own;
+or as a word-bounded part of a longer argument, decoded or as the same number in another form, are confirmed only
+by a record holding them beside data of its own (or a list beside an item of its own);
 nothing under a field that repeats the call grounds a value; a number is grounded only when the user states it
 standing on its own (not the digits of a code or an id) or a trusted result returns it, and any other amount is
 `generated` and held (`C3.check.unstated`); an argument the tool does not declare is refused (`C4.check.undeclared`)
-and never passed on; arguments that do not parse as a JSON object, or nest deeper than `jevtools.context.MAX_NESTING`,
-are refused; a key of a free-form object is grounded like a value. An argument the proposed call leaves out takes its
+and never passed on; arguments that do not parse as a JSON object, repeat a key, or nest deeper than
+`jevtools.context.MAX_NESTING`, are refused; a key of a free-form object is grounded like a value. An argument the proposed call leaves out takes its
 `default_from` sibling's attribute (from the sibling's row or object), else its declared default, else is omitted
 when optional; a required one, or one whose sibling is a proposed list, is missing. `Guard.screen` never puts a call
 that needs confirmation in `allowed`, `GuardedToolNode` runs only allowed calls and held calls the user approved, and
@@ -704,7 +779,8 @@ than the twin's Jev call; a card's record of store keys never exceeds four.
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
 `request_overrides`, may only narrow `shareable`, and can never set a host field such as `trusted_tools`. Jev's state
-never carries a secret-named profile field or a field a secret slot reads, nor a field outside `shareable`; a
+never carries a profile field whose top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`;
+nested secrets are not detected, A3) or a field a secret slot reads, nor a field outside `shareable`; a
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
 carry the backend key.
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
@@ -729,7 +805,8 @@ asks only the first levels of a Score), reports on and does not raise for traces
 malformed fields, and fails a trace in which one claim was changed: an argument, a binding's value, channel or `p`,
 the outcome or rule, a stored response without its hash, a clicked value the card never offered, a late flag or a
 value labelled as a late-bound offer the answers did not elect, an option of either stage of a two-stage round
-(with the context), a stored Score question with a level dropped or cut before Jev's choice.
+(with the context), a stored Score question with a level dropped or cut before Jev's choice. A proposed binding's
+channel that verify cannot derive, and an unrowed default's value, are reported SKIP, never passed (A9).
 `tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
 `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_change_click_trace_verifies`,
@@ -856,7 +933,17 @@ must be listed here, with what is wrong.
 - **Tier from names only**, and `readOnlyHint` honoured before the verb (A4).
 - **Guard does not check read tools**, their arguments included (A2).
 - **`looks_failed` is a denylist** and the record test is a heuristic: the echoed id beside one stray field that
-  reads as data (`{"order_id": X, "region": "EU"}`) still confirms it (A2).
+  reads as data (`{"order_id": X, "region": "EU"}`) still confirms it, and a base64-encoded argument is not read
+  as its decoded value (A2).
+- **`Router.check` without `verify`** (the `Guard` default) executes grounded writes with no `authorized` gate (A2, I5).
+- **A value only a tool result showed**, typed by the user afterwards, is the user's in `Guard` (A2).
+- **A free-text reply Jev reads as `ok`** confirms a critical card; an adversarial or wrong Jev can turn any reply
+  into a confirmation (A3, I7).
+- **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
+  unless `shareable` leaves it out (A3, I12).
+- **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
+- **Feedback logs are client-written**: certification from `jevtools tune --feedback` on the proxy's log can be
+  manufactured by a client, and `FeedbackLog(keep_arguments=True)` holds secret values (A6).
 - **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
   fallback call puts the echoed value on the `registry` channel (A1).
 - **NaN answers** from a backend that bypasses the wire models raise instead of failing closed with P0 (A3).

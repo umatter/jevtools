@@ -353,16 +353,25 @@ def verify(
     else is checked.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
-    checks = [*_check_hashes(trace)]
-    shape = _shape_problems(trace, catalog)
-    if shape:
-        return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail="; ".join(shape))])
+    if isinstance(card, Sequence) and not isinstance(card, (Trace, Mapping, str)) and len(card) > MAX_CARD_CHAIN:
+        detail = f"card: a chain of {len(card)} cards (at most {MAX_CARD_CHAIN} are verified)"
+        return VerifyReport(checks=[Check(name="shape", ok=False, detail=detail)])
+    checks: list[Check] = []
     try:
+        checks += _check_hashes(trace)
+        shape = _shape_problems(trace, catalog)
+        if shape:
+            return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail="; ".join(shape))])
         checks += _checks(trace, catalog, context, policy, card)
     except SHAPE_ERRORS as exc:  # a shape the explicit checks above missed: reported, never raised
         detail = f"a field verify reads has the wrong shape ({type(exc).__name__}: {str(exc)[:200]})"
         return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail=detail)])
     return VerifyReport(checks=checks)
+
+
+MAX_CARD_CHAIN = 16
+"""The longest ``card=`` chain :func:`verify` follows. Each link re-verifies the cards before it, so a chain costs
+more than linearly and, past the interpreter's recursion limit, raised; a longer one fails ``shape``."""
 
 
 SHAPE_ERRORS = (ArithmeticError, AttributeError, LookupError, TypeError, ValueError)
@@ -417,7 +426,7 @@ def _readable_context(doc: Mapping[str, Any]) -> bool:
         return False
     try:
         Context(messages="", now=datetime.fromisoformat(now) if now else None, tz=tz or "UTC").current_time()
-    except (LookupError, TypeError, ValueError):
+    except (ArithmeticError, LookupError, TypeError, ValueError):  # OverflowError: a time out of range in its zone
         return False
     return True
 
@@ -471,7 +480,7 @@ def _shape_problems(trace: Trace, catalog: Catalog | None) -> list[str]:
         problems.append("composition: W, PI or L is no number")
     if comp is not None:
         tier = comp.get("tier")
-        if tier is not None and tier not in {t.value for t in Tier}:
+        if tier is not None and (not isinstance(tier, str) or tier not in {t.value for t in Tier}):
             problems.append("composition: tier is no tier")
         elif tier and comp.get("calibrator") is None and trace.factors and not _is_number(comp.get("C")):
             problems.append("composition: C is no number")
@@ -500,8 +509,8 @@ def _check_hashes(trace: Trace) -> list[Check]:
         if rnd.ballot is not None:
             try:
                 ballot = Ballot.from_doc(rnd.ballot)
-            except ValueError as exc:
-                problems.append(f"round {rnd.round}: {exc}")
+            except SHAPE_ERRORS as exc:  # a malformed stored Ballot: no hash to compare
+                problems.append(f"round {rnd.round}: ballot unreadable ({type(exc).__name__}: {str(exc)[:120]})")
             else:
                 if ballot.sha256 != rnd.ballot_sha256:
                     problems.append(f"round {rnd.round}: ballot hash mismatch")
@@ -509,10 +518,15 @@ def _check_hashes(trace: Trace) -> list[Check]:
             if call.request is None:
                 skipped += 1
                 continue
-            if sha256_of(call.request) != call.request_sha256:
-                problems.append(f"round {rnd.round} call {i}: request hash mismatch")
-            if call.response is not None and sha256_of(call.response) != call.response_sha256:
-                problems.append(f"round {rnd.round} call {i}: response hash mismatch")
+            for part, body, digest in (("request", call.request, call.request_sha256),
+                                       ("response", call.response, call.response_sha256)):  # fmt: skip
+                try:
+                    differs = body is not None and sha256_of(body) != digest
+                except SHAPE_ERRORS:  # a non-finite number (json.loads reads NaN): no canonical form, no hash
+                    problems.append(f"round {rnd.round} call {i}: {part} has no canonical form")
+                    continue
+                if differs:
+                    problems.append(f"round {rnd.round} call {i}: {part} hash mismatch")
     detail = "; ".join(problems) or (f"{skipped} call(s) stored hash-only" if skipped else "")
     return [Check(name="hashes", ok=not problems, detail=detail)]
 
@@ -525,7 +539,7 @@ def _stored_ballots(trace: Trace) -> list[tuple[Ballot, list[DecisionResponse]] 
             continue
         try:
             ballot = Ballot.from_doc(rnd.ballot)
-        except ValueError:
+        except SHAPE_ERRORS:
             out.append(None)
             continue
         out.append((ballot, [DecisionResponse.from_json(c.response or {}) for c in rnd.calls]))
@@ -1118,14 +1132,17 @@ def _redecode_tail(
         ballot = stored[0][0]  # type: ignore[index]
         mode: Mode = "loop" if first_mode == "loop" else "turn"
         rebuilt = compile_round(catalog, context, policy, mode=mode, tool_choice=_tool_choice_of(ballot))
-        # a two-stage round (§3.5.5) sent only its first stage as round 1; the pools are the whole compile's
-        staged = is_two_stage(rebuilt.ballot, policy)
-        sent = first_stage(rebuilt.ballot, rebuilt.rc.limits) if staged else rebuilt.ballot
-        detail = "" if sent.sha256 == trace.rounds[tail[0]].ballot_sha256 else "rebuilt Ballot differs"
-        if staged and not detail:  # and the second stage, from the compile and round 1's stored tool answer
-            responses = stored[0][1]  # type: ignore[index]
-            detail = _second_stage_problem(trace, rebuilt.ballot, sent, responses, policy, rebuilt.rc.limits)
-        checks.append(Check(name="ballot_rebuild", ok=not detail, detail=detail))
+        if _check_round(trace, ballot):  # its pools are the compile's, its Ballot holds drafted values: not rebuilt
+            checks.append(Check(name="ballot_rebuild", ok=None, detail=CHECK_ROUND))
+        else:
+            # a two-stage round (§3.5.5) sent only its first stage as round 1; the pools are the whole compile's
+            staged = is_two_stage(rebuilt.ballot, policy)
+            sent = first_stage(rebuilt.ballot, rebuilt.rc.limits) if staged else rebuilt.ballot
+            detail = "" if sent.sha256 == trace.rounds[tail[0]].ballot_sha256 else "rebuilt Ballot differs"
+            if staged and not detail:  # and the second stage, from the compile and round 1's stored tool answer
+                responses = stored[0][1]  # type: ignore[index]
+                detail = _second_stage_problem(trace, rebuilt.ballot, sent, responses, policy, rebuilt.rc.limits)
+            checks.append(Check(name="ballot_rebuild", ok=not detail, detail=detail))
         pools = rebuilt.pools
     merged = None
     answers: dict[str, Any] = {}
@@ -1163,6 +1180,25 @@ def _redecode_tail(
     else:
         checks.append(Check(name="redecode", ok=None, detail=unchecked))
     return _Redecoded(checks, decoded.decision, rc)
+
+
+CHECK_ROUND = ("a check round (Router.check: only the authorized and verify Nouls of the proposed call, compiled with "
+               "its drafted values) is not rebuilt")  # fmt: skip
+"""Why ``ballot_rebuild`` is skipped for a ``Router.check`` round."""
+
+
+def _check_round(trace: Trace, ballot: Ballot) -> bool:
+    """Whether round 1 is a ``Router.check`` round: it asks only the ``authorized`` and ``verify`` Nouls of the
+    trace's call, and the bindings are the proposed call's (``prov["proposed"]``; a call without arguments has
+    none). A plain compile asks a tool or slot question; this one is compiled with the drafted values of the call
+    (``Router._drafted``), which the trace does not hold, so its Ballot is not rebuilt."""
+    name = (trace.call or {}).get("name") or (trace.tool or {}).get("chosen")
+    questions = ballot.questions
+    if not questions or any(q.family not in ("authorized", "verify") or q.tool != name for q in questions):
+        return False
+    proposed = [bool((b.get("prov") or {}).get("proposed")) for b in trace.bindings.values()
+                if not (b.get("prov") or {}).get("omitted")]  # fmt: skip
+    return all(proposed)
 
 
 def _second_stage_problem(
@@ -1705,8 +1741,11 @@ def _compare_decoded(
         return problems, unchecked
     for name, binding in trace.bindings.items():
         if name in unrowed:
-            unchecked.append(f"{name}: a default from a sibling's row the re-decode does not have (pass the context): "
-                             "not compared")  # fmt: skip
+            if problem := _unrowed_problem(trace, td.tool, name, binding):
+                problems.append(f"{name}: {problem}")
+            else:
+                unchecked.append(f"{name}: a default from a sibling's row the re-decode does not have (pass the "
+                                 "context): its value is not compared")  # fmt: skip
             continue
         if proposed and name in proposed:
             value, p, other = proposed[name]
@@ -1716,6 +1755,13 @@ def _compare_decoded(
                 problems.append(f"{name}: p differs")
             if other:
                 problems.append(f"{name}: verified another value")
+            channel, prov = binding.get("channel"), binding.get("prov") or {}
+            if prov.get("user") and not prov.get("proposed"):  # a reply confirmed the card: the user's
+                if channel != Channel.USER.value:
+                    problems.append(f"{name}: channel {channel} is not the confirming user's")
+            elif channel != Channel.GENERATED.value and channel != _proposed_channel(value, name, rc, with_rows):
+                unchecked.append(f"{name}: the channel {channel} of a proposed value, which Router.check derived "
+                                 "from the sources it matched, is not re-derived: not compared")  # fmt: skip
             continue
         result = td.slots.get(name)
         replayed = result is not None and bool(result.prov.get("user"))  # a reply's or a click's binding, replayed
@@ -1742,6 +1788,50 @@ def _compare_decoded(
         if value is not None and channel != binding.get("channel"):
             problems.append(f"{name}: channel {binding.get('channel')} is not the re-decoded {channel}")
     return problems, unchecked
+
+
+def _proposed_channel(value: Any, name: str, rc: ResolveContext | None, with_rows: bool) -> str | None:
+    """The channel ``Router.check`` gives a proposed value that it composes from the user's turns (or, with the
+    context, a trusted lookup's results): ``router._composed`` over the grounding sources, without a value the user
+    only repeated after the assistant (``router._echoed``). Without the context the user's turns are the stored
+    round's ``request`` and ``history``. ``None`` when it composes nothing: the value was matched in a pool the
+    replay does not rebuild (only ``generated``, the least trusted channel, is then taken as recorded)."""
+    from jevtools.router import _composed, _echoed, _grounding_sources
+
+    if rc is None:
+        return None
+    ctx = rc.ctx
+    if not with_rows:
+        state = rc.state if isinstance(rc.state, Mapping) else {}
+        history = [{"role": turn.get("role"), "content": str(turn.get("text", ""))}
+                   for turn in state.get("history") or [] if isinstance(turn, Mapping)
+                   and turn.get("role") in ("user", "assistant")]  # fmt: skip
+        ctx = Context(messages=[*history, {"role": "user", "content": str(state.get("request", ""))}])
+    sources = _grounding_sources(ctx)
+    parts = value if isinstance(value, list) else [value]
+    found = [_composed(part, sources, name) for part in parts]
+    if not found or any(c is None for c in found) or any(_echoed(c.value, ctx, sources) for c in found if c):
+        return None
+    channels = {c.effective_channel.value for c in found if c is not None}
+    return channels.pop() if len(channels) == 1 else None
+
+
+def _unrowed_problem(trace: Trace, tool: ToolSpec, name: str, binding: Mapping[str, Any]) -> str | None:
+    """What an omitted argument's binding whose default needs the sibling's row (``unrowed``) gets wrong in the parts
+    that need no row: ``bind_unasked`` binds a default or an omission at ``p = 1`` (``⊥missing`` at 0 when nothing
+    binds), and a default taken from the sibling's row keeps the sibling's channel, ``registry`` or a declared
+    default's ``author``."""
+    from jevtools.plan import sibling_source
+
+    p, value, channel = binding.get("p") or 0.0, binding.get("value"), binding.get("channel")
+    allowed_p = (1.0,) if value is not None else (0.0, 1.0)
+    if not any(math.isclose(p, q, abs_tol=TOLERANCE) for q in allowed_p):
+        return "p differs from an unasked default's"
+    source = sibling_source(tool, tool.slot(name)) if name in tool.slot_names else None
+    sibling = (trace.bindings.get(source[0]) or {}).get("channel") if source is not None else None
+    if value is not None and channel not in {sibling, Channel.REGISTRY.value, Channel.AUTHOR.value}:
+        return f"channel {channel} is neither the sibling's nor a default's"
+    return None
 
 
 def _channel_name(channel: Any) -> str | None:
