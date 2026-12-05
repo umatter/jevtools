@@ -38,12 +38,14 @@ from jevtools.policy import (
     evaluate,
     tier_rule,
 )
+from jevtools.qid import TOOL_QID
 from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
 if TYPE_CHECKING:
     from jevtools.decode import Decoded, ToolDecode
     from jevtools.spec.models import ToolSpec
+    from jevtools.validate import Limits
 
 StoreBodies = Literal["full", "hash_only"]
 TOLERANCE = 1e-3
@@ -929,10 +931,13 @@ def _redecode_tail(
         mode: Mode = "loop" if first_mode == "loop" else "turn"
         rebuilt = compile_round(catalog, context, policy, mode=mode, tool_choice=_tool_choice_of(ballot))
         # a two-stage round (§3.5.5) sent only its first stage as round 1; the pools are the whole compile's
-        sent = first_stage(rebuilt.ballot, rebuilt.rc.limits) if is_two_stage(rebuilt.ballot, policy) \
-            else rebuilt.ballot  # fmt: skip
-        same = sent.sha256 == trace.rounds[tail[0]].ballot_sha256
-        checks.append(Check(name="ballot_rebuild", ok=same, detail="" if same else "rebuilt Ballot differs"))
+        staged = is_two_stage(rebuilt.ballot, policy)
+        sent = first_stage(rebuilt.ballot, rebuilt.rc.limits) if staged else rebuilt.ballot
+        detail = "" if sent.sha256 == trace.rounds[tail[0]].ballot_sha256 else "rebuilt Ballot differs"
+        if staged and not detail:  # and the second stage, from the compile and round 1's stored tool answer
+            responses = stored[0][1]  # type: ignore[index]
+            detail = _second_stage_problem(trace, rebuilt.ballot, sent, responses, policy, rebuilt.rc.limits)
+        checks.append(Check(name="ballot_rebuild", ok=not detail, detail=detail))
         pools = rebuilt.pools
     merged = None
     answers: dict[str, Any] = {}
@@ -968,6 +973,37 @@ def _redecode_tail(
     else:
         checks.append(Check(name="redecode", ok=None, detail=unchecked))
     return _Redecoded(checks, decoded.decision, rc)
+
+
+def _second_stage_problem(
+    trace: Trace, compiled: Ballot, first: Ballot, responses: Sequence[DecisionResponse], policy: Policy, limits: Limits
+) -> str:
+    """What is wrong with the second stage of a two-stage decision whose first stage (round 1, ``first``) was
+    rebuilt (§3.5.5), or ``""``. The router asks the second stage (merged, in round 1's mode) exactly when the
+    stored ``tool`` answer favours a tool owning questions; its Ballot, rebuilt from the compile and that answer
+    (:func:`~jevtools.plan.second_stage`), must be the stored one, so its questions, options, values and channels
+    are bound to the context as a single-stage round's are. Later same-state follow-ups (``widen``, ``fill``,
+    ``verify``) are not second stages. A first stage whose responses fail the answer-shape guards asks none (the
+    router failed the round closed)."""
+    from jevtools.backends.errors import JevProtocolError
+    from jevtools.decode import collect_answers
+    from jevtools.plan import favoured_tools, second_stage
+
+    claimed = trace.rounds[1] if len(trace.rounds) > 1 and trace.rounds[1].merged \
+        and trace.rounds[1].mode == first.mode else None  # fmt: skip
+    try:
+        answers, _ = collect_answers(first, list(responses))
+    except JevProtocolError:
+        expected = None
+    else:
+        _, expected = second_stage(compiled, first, favoured_tools(compiled, answers.get(TOOL_QID), policy), limits)
+    if claimed is None:
+        return "" if expected is None else "round 2: the second stage the first stage's tool answer asks is missing"
+    if expected is None:
+        return f"round {claimed.round}: a second stage the first stage's tool answer does not ask"
+    if claimed.ballot_sha256 != expected.sha256:
+        return f"round {claimed.round}: rebuilt second stage differs"
+    return ""
 
 
 def _failed_round(

@@ -2107,8 +2107,22 @@ Extends "Documentation and final merge":
   `test_every_trace_verifies` under the `explore` profile, on three tools with two or three email REF slots each) →
   `verify` rebuilds what round 1 sent: the compile's first stage (`plan.first_stage`) when `plan.is_two_stage`
   holds under the verifying policy, else the compile. The router uses the same two functions, so the rule lives in
-  one place; the pools come from the whole compile, as the router's do. The stage-2 round (merged) is decoded from
-  its stored Ballot, as other same-state follow-ups are; which tools it asks is not re-derived. The router's
+  one place; the pools come from the whole compile, as the router's do. The router's Ballots and the golden bytes are
+  unchanged. (The stage-2 round was at first left to its stored Ballot: see the next entry.)
+- §3.9 verify, steps 2 and 3, on the second stage of a two-stage decision: rebuilding only the first stage (the
+  `tool` Choice) left the stage-2 round, which holds every slot question with its options, values, channels and
+  prov, checked against nothing but its own stored hash, and `values` and `channels` compare with the stored Ballot.
+  An option value rewritten there (`bob@example.com` → `attacker@evil.example` in `send_email_3.to`, the binding,
+  call, idempotency key and hashes made consistent) passed every check of a 14-tool decision, while the same forgery
+  of a 4-tool decision failed `ballot_rebuild` → with a context, `verify` also rebuilds the second stage, as the
+  router builds it: `plan.favoured_tools` reads round 1's stored `tool` answer (collected against the rebuilt first
+  stage) and `plan.second_stage` builds the Ballot of those tools' compiled questions; round 2 must be that Ballot
+  (merged, in round 1's mode), present exactly when the answer favours a tool that owns questions, else
+  `ballot_rebuild` fails ("round 2: rebuilt second stage differs", "… a second stage the first stage's tool answer
+  does not ask", "… is missing"). A first stage whose responses fail the answer-shape guards asks none. Later
+  same-state follow-ups (`widen`, `fill`, `verify` modes) are not second stages and are decoded from their stored
+  Ballots as before. As with a single-stage round, a 422 isolation in either stage records a trimmed Ballot that
+  does not rebuild, so such a trace verifies without the context. The router uses the same two functions; its
   Ballots and the golden bytes are unchanged.
 - §4.7: a coverage escalation (`P7` out of pool, `P6`) now needs P(chosen tool) ≥ `shapes.escalate_min_tool` (0.70):
   the remaining calls on When2Call's cannot-answer cases were mostly a confidently chosen near-miss tool whose

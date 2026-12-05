@@ -9,6 +9,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Security
 
+- `jt.verify(trace, catalog=…, context=…)` ties the second round of a two-stage decision to the context: it rebuilds
+  that round from the compile and round 1's stored `tool` answer, as the router builds it. It used to check only the
+  first stage, so a stage-2 option value rewritten with the bindings, call and hashes made consistent passed every
+  check; it now fails `ballot_rebuild`, as on a single-stage decision. A second stage the stored tool answer does
+  not ask, or one missing where it does, fails too.
 - A declared `x-jev` is never dropped silently (SPEC §3.2, DECISIONS "§3.2 x-jev locations"). A sibling `items` or
   `properties` beside a `$ref` no longer replaces the target's sub-schema along with its `x-jev` (that widened a
   declared `channels: [user]` to the tier default): siblings and target merge, and a sibling that would still drop

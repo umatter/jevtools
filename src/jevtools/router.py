@@ -80,11 +80,13 @@ from jevtools.plan import (
     RoundPlan,
     ToolChoice,
     compile_round,
+    favoured_tools,
     first_stage,
     followup_ballot,
     inject_candidates,
     is_two_stage,
     merge_ballots,
+    second_stage,
 )
 from jevtools.policy import (
     RULE_NO_TOOL,
@@ -121,7 +123,7 @@ from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.spec.schema import fit_schema, validate
 from jevtools.trace import RoundRecord, StoreBodies, Trace, build_trace, call_record
 from jevtools.validate import Limits, cached_limits
-from jevtools.wire import Answer, ChoiceAnswer, DecisionRequest, DecisionResponse, NoulAnswer
+from jevtools.wire import Answer, DecisionRequest, DecisionResponse, NoulAnswer
 
 Revalidator = Callable[[ToolDecode, Context], list[str]]
 """TOCTOU hook: problems that forbid executing a delayed call (empty list = still valid)."""
@@ -756,12 +758,9 @@ class Router:
         asked = yield from self._ask(s, first, state, merged=False)
         if asked is None:
             return state
-        favoured = _favoured_tools(plan.ballot, state.answers.get(TOOL_QID), self.policy)
-        tools = [t.model_copy(update={"speculated": t.speculated and t.name in favoured}) for t in plan.ballot.tools]
-        narrowed = asked.model_copy(update={"tools": tools})
-        rest = [q for q in plan.ballot.questions if q.tool is not None and q.tool in favoured]
-        if rest:
-            second = followup_ballot(narrowed, rest, mode=plan.ballot.mode, limits=limits)
+        favoured = favoured_tools(plan.ballot, state.answers.get(TOOL_QID), self.policy)
+        narrowed, second = second_stage(plan.ballot, asked, favoured, limits)
+        if second is not None:
             answered = yield from self._ask(s, second, state, merged=True)
             if answered is None:
                 return state
@@ -2194,17 +2193,6 @@ def _sampled(decision_id: str, share: float) -> bool:
     if share <= 0:
         return False
     return int(hashlib.sha256(decision_id.encode()).hexdigest()[:8], 16) / 0x1_0000_0000 < share
-
-
-def _favoured_tools(ballot: Ballot, answer: Any, policy: Policy) -> list[str]:
-    """The tools a ``tool`` answer gives at least ``tool.stage2_min`` (most likely first, at most
-    ``tool.stage2_max``); sentinels are never tools."""
-    question = next((q for q in ballot.questions if q.qid == TOOL_QID), None)
-    if question is None or not isinstance(answer, ChoiceAnswer):
-        return []
-    names = {o.label: str(o.value) for o in question.options}
-    ranked = sorted(((p, names[label]) for label, p in answer.probabilities.items() if label in names), reverse=True)
-    return [name for p, name in ranked if p >= policy.tool.stage2_min][: policy.tool.stage2_max]
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:
