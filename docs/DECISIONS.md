@@ -3198,6 +3198,53 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   type, a binding of no slot of the chosen tool, arguments that are no object or an invalid policy input made
   verify raise. → a `shape` check reports them, and nothing else is checked then. Tests:
   tests/unit/test_trace_verify.py::test_malformed_fields_are_reported_not_raised.
+- §3.9 verify, lateness is the elected entry's (amends "a trace's `late` flag"; third review): "a late-bound offer
+  of the stored rounds, filled" admitted any offer of the slot, and a template wholly one placeholder (the derived
+  "half") is filled by any value. Without a context, an ambiguous transfer card rewritten to an execute of 99999
+  labelled "half" at p .99 from `registry` (every other claim consistent) verified. → a binding is late-bound only
+  when the stored answers *elected* a late-bound entry for its slot (the resolver's cached result, followed through
+  the entries late binding discards as `late_bind` does) and the binding is that entry: its label, its channel, a
+  value that fills its template. Its p is always compared (the elected entry's factor, re-keyed as `late_bind`
+  re-keys it); only its text is not, and `redecode` is then SKIP ("a late-bound value … its text is not compared"),
+  no longer passed. Tests: tests/unit/test_trace_verify.py::test_a_value_labelled_as_an_unelected_late_offer_is_compared,
+  ::test_an_elected_late_value_is_skipped_not_passed_and_keeps_its_p, tests/property/test_bind.py::
+  test_claiming_an_unelected_late_offer_does_not_hide_a_rewritten_value.
+- §3.9 verify, a card that is not re-decoded (amends "every rounds-less click"; third review): a click on a card
+  whose own `redecode` was skipped (hash-only bodies, a late value without the context, a click's card) failed,
+  which is stricter than omitting `card=` (SKIP) and failed every honest click on a critical tool's second menu. →
+  the click is SKIP, naming why the card vouches for nothing; a card that fails still fails the click. `card=`
+  also takes a chain `[first card, …, the card clicked]`: each card is verified against the one before it, and a
+  rounds-less card is re-decoded as its own card's re-decode with its clicked values replayed, so the second click
+  on a critical tool verifies. Tests: tests/unit/test_trace_verify.py::
+  test_a_card_that_is_not_re_decoded_cannot_vouch_for_a_click.
+- §3.9 verify / §3.8.5 a click on a tool menu's `tool:<name>` option (third review): the click runs a fresh
+  decision with the tool named; when that tool was not speculated the round asks nothing, the router recorded no
+  round, and verify held the rounds-less trace to the card's tool and bindings: an honest P6 failed with its card. →
+  `Router._round` records a round that asks nothing (its Ballot, no calls); `Decision.rounds` still counts only
+  rounds that asked Jev (the loop budget's meaning). Such traces re-decode like any other; no golden trace has such
+  a round, so no golden byte moves. A rounds-less trace from an older version that is a tool-menu click (the card
+  asked a tool menu, the chosen tool is one of its options and not the card's) is SKIP, unless it claims an execute
+  (fails). Tests: tests/unit/test_trace_verify.py::test_a_click_on_a_tool_menu_option_verifies.
+- §3.9 verify, shapes (third review): a factor outside [0, 1] or not a number, a composition tier that is no tier or
+  a `C`/`J` that is no number, a non-finite value or argument, a call of a tool outside the catalog or of another
+  tool than the chosen one, an unreadable `context.now`/`tz`, and outcome fields of another type still raised. → all
+  are `shape` failures; any other exception of a malformed field during the checks is caught and reported as a
+  `shape` failure too (never an `ok`). Tests: tests/unit/test_trace_verify.py::
+  test_more_malformed_fields_are_reported_not_raised.
+- §3.9 verify / §4.7 an escalated decision (third review): verify replayed an escalating policy input to
+  `escalate`, while `Router._escalate` finishes it otherwise, so every honest escalated trace failed `policy`; a gate
+  round that elected nothing was re-decoded as if it bound the decision. → verify models `_escalate` from recorded
+  facts: an escalation without a gate round ends as the policy's escalate, a coverage escalation (`uncovered` or
+  `P6.tool.not_speculated`) as the clarify it asked, or a text answer's abstain (`escalated_text`); anything else
+  fails. A gate round (`tool.regate_escalation`) that did not elect the drafted tool gives the decision without an
+  Escalator, which needs a fact the trace did not have: the outcome now records `gate_rounds` (additive, written only
+  then; the golden traces have none), the gate's rounds are left out of the re-decode, and the decision must be what
+  the policy decides without the Escalator. `gate_rounds` on any other trace fails. A gate round that asked nothing
+  is recorded (above), so a channel-blocked draft re-decodes. The escalator's text and notes are not checked: they
+  are no claim the policy reads. Tests: tests/unit/test_trace_verify.py::
+  test_an_escalated_trace_verifies_as_router_escalate_finishes_it,
+  ::test_a_gate_that_did_not_elect_the_draft_is_left_out_of_the_redecode, tests/property/test_bind.py::
+  test_an_escalated_trace_verifies (no longer xfail).
 
 ## Proxy hardening and request limits (2026-12-03)
 

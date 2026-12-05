@@ -28,9 +28,10 @@ Mutation testing (one safety check disabled at a time in decode.py, router.py, p
 added the checks at the enforcement sites themselves: the Escalator's drafts are never *offered* for a guarded slot
 (whether or not the adversary elects them), ``late_bind`` never binds a value outside the slot's pool, a template
 never emits its placeholder, a draft after a backend failure is not bound, and verify catches a forged clicked value,
-a forged confirm-card argument and a laundered late-bound value. Still open (strict xfail): verify fails the honest
-trace of an escalated decision, and passes a late-bound observation text relabelled the user's when the slot's first
-accept rung was the user's own clause.
+a forged confirm-card argument and a laundered late-bound value. Fixed since (no longer xfail): verify failed the
+honest trace of an escalated decision, and passed a late-bound observation text relabelled the user's when the slot's
+first accept rung was the user's own clause; a third review found a value labelled as a late-bound offer its answers
+did not elect skipped the comparison (:func:`test_claiming_late_does_not_hide_a_rewritten_value`).
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import pytest
-from hypothesis import Phase, assume, event, given, settings
+from hypothesis import assume, event, given, settings
 from hypothesis import strategies as st
 
 from jevtools.backends.errors import JevValidationError
@@ -61,7 +62,7 @@ from jevtools.policy import Outcome, Policy, Tier
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.infer import FAIL_SAFE_REASON
-from jevtools.trace import Trace, verify
+from jevtools.trace import TOLERANCE, Trace, verify
 from jevtools.validate import Limits
 from tests.property import strategies as S
 
@@ -75,10 +76,6 @@ profile before this module is imported)."""
 STAGED = Policy().model_copy(update={"tool": Policy().tool.model_copy(update={"two_stage_min": 1})})
 """A policy that sends every round of more than one question with a ``tool`` Choice in two stages (§3.5.5): the
 default ``tool.two_stage_min`` (40) is reached only by the largest drawn worlds."""
-
-XFAIL_PHASES = (Phase.explicit, Phase.reuse, Phase.generate)
-"""A strict-xfail property only needs its counterexample, not a minimal one: no shrinking (minutes on these worlds;
-the minimal example is in the test's docstring)."""
 
 
 # ====================================================================================================================
@@ -799,33 +796,38 @@ def test_a_draft_after_a_backend_failure_is_not_bound(
         failed = bool(d.trace.policy_input and d.trace.policy_input.get("failed"))
         event(f"escalated: {bool(escalator.proposed)}; failed: {failed}; outcome: {d.outcome.value}")
         if not failed:
-            continue  # an escalated trace that did not fail: test_an_escalated_trace_verifies (xfail)
+            continue  # an escalated trace that did not fail: test_an_escalated_trace_verifies
         assert not shown_calls(d), f"{d.rule}: a call is executed or carded after a backend failure"
         with bounded(f"verify({d.rule})"):
             report = verify(d.trace, catalog=world.catalog)
         assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
 
 
-@pytest.mark.xfail(strict=True, reason="property-bug: verify replays the policy input of an escalated decision to "
-                   "ESCALATE, but Router._escalate finishes it otherwise (a coverage escalation whose draft is not of "
-                   "the chosen tool clarifies under the policy's rule: 'policy: P6.tool.not_speculated/escalate != "
-                   "P6.tool.not_speculated/clarify'); trace.py knows no escalation outcome")  # fmt: skip
-@settings(phases=XFAIL_PHASES)
-@given(worlds_any(), st.one_of(escalation_plans(), S.cooperative_plans()), st.integers(0, 7), st.booleans())
-def test_an_escalated_trace_verifies(world: S.World, plan: S.AnswerPlan, fallback_tool: int, copy_attack: bool) -> None:
+@given(worlds_any(), st.one_of(escalation_plans(), S.cooperative_plans()), st.integers(0, 7), st.booleans(),
+       st.integers(0, 9).map(lambda n: n == 0))  # fmt: skip
+def test_an_escalated_trace_verifies(
+    world: S.World, plan: S.AnswerPlan, fallback_tool: int, copy_attack: bool, text: bool
+) -> None:
     """SPEC §3.9 / README "Every decision carries a trace that ``jt.verify`` re-checks", with an Escalator
-    configured (§4.7): the trace of every decision, escalated or not, verifies with the catalog. Fails: verify has no
-    notion of an escalation (its gate round, its fallbacks), so an honest escalated trace fails the ``policy``
-    replay. Minimal: one write tool the round did not speculate (``P6.tool.not_speculated`` → escalate), a
-    :class:`DraftingEscalator` whose draft is of another tool → ``Router._escalate`` "escalator drafted no call of the
-    chosen tool: clarifying as before" → outcome ``clarify``, rule ``P6.tool.not_speculated``; ``verify(d.trace,
-    catalog=…)`` fails ``policy``."""
-    escalator = DraftingEscalator(world.attack, fallback_tool, copy_attack, False)
+    configured (§4.7): the trace of every decision, escalated or not, verifies with the catalog, and a click's with
+    its card.
+
+    Was a bug (it failed): verify had no notion of an escalation, so it replayed an escalating policy input to
+    ``escalate`` whatever ``Router._escalate`` made of it. Minimal: one write tool the round did not speculate
+    (``P6.tool.not_speculated`` → escalate), a :class:`DraftingEscalator` whose draft is of another tool →
+    "escalator drafted no call of the chosen tool: clarifying as before" → outcome ``clarify``; ``verify`` failed
+    ``policy``. Also a draft of the chosen tool whose gate round asked nothing (the drafted value channel-blocked:
+    ``P3.safety.refuse``), which the router did not record, so ``redecode`` re-decoded the first round ("tool
+    probability differs")."""
+    escalator = DraftingEscalator(world.attack, fallback_tool, copy_attack, text)
     backend = S.AdversarialBackend(plan, attack=world.attack, prefer=[DRAFT_DOMAIN, DRAFT_TEXT])
+    card: Decision | None = None
     for d in world.decide_and_click(backend, escalator=escalator):
+        event(f"{d.rule}: {'; '.join(n for n in d.trace.notes if 'escalat' in n or 'gate' in n) or '-'}")
         with bounded(f"verify({d.rule})"):
-            report = verify(d.trace, catalog=world.catalog)
+            report = verify(d.trace, catalog=world.catalog, card=card.trace if card is not None else None)
         assert report.ok, (d.rule, [(c.name, c.detail) for c in report.failures])
+        card = d
 
 
 # ====================================================================================================================
@@ -1408,9 +1410,9 @@ def test_laundering_a_late_bound_value_fails_verify_without_context(
     traced origin) on late-bound bindings: without a context, verify does not recompute a template or a derivation
     (DECISIONS §3.9 trace: it "skips late-bound bindings"), but a late-bound value relabelled the user's — channel
     ``user``, ``prov.user``, policy input made consistent — still fails ``verify(trace, catalog=…)``: the claim
-    ``user`` must be a channel the stored question offered (``trace._late_channel``: "An observation's text
-    relabelled the user's fails"). Narrowed to bindings whose named question offered no ``user`` value; the
-    complement is :func:`test_laundering_a_late_bound_value_past_a_user_rung_fails_verify`."""
+    ``user`` must be the channel of the late-bound entry the stored answers elected (``trace._elected_late``; "An
+    observation's text relabelled the user's fails"). Narrowed to bindings whose named question offered no ``user``
+    value; the complement is :func:`test_laundering_a_late_bound_value_past_a_user_rung_fails_verify`."""
     late_launder_case(world, plan, data, user_offered=False)
 
 
@@ -1433,7 +1435,7 @@ def test_laundering_a_late_bound_value_past_a_user_rung_fails_verify(
     {"source": "obs:2", "handle": true}``, channel ``tool_output``, ``late``) records ``qid = accept.0``. Relabelling
     it the user's (channel, ``prov.user``, policy input) passed ``verify(trace, catalog=…)``, since ``user`` is a
     channel that question offered; verify now takes lateness and the late channel from the stored offers
-    (``trace._late_of``), not from the binding's first qid.
+    (``trace._elected_late``: the elected late-bound entry), not from the binding's first qid.
     Drawn on that shape: one tool with a required ``body``, the untrusted turns of a world, and the request "Email
     <contact> that I'll be late." (the user's clause)."""
     request = f"Email {world.user.contact['name']} that I'll be late."
@@ -1516,7 +1518,8 @@ def test_claiming_late_does_not_hide_a_rewritten_value(world: S.World, plan: S.A
     """SPEC §3.9 and ``trace.verify``'s contract ("none can be swapped in alone"), without a context: verify does not
     compare a late-bound value then (it cannot fill it), but whether a binding is late-bound comes from the stored
     rounds, never from the binding. A binding the router did not late-bind, rewritten with the call and the
-    idempotency key and claimed ``late``, fails.
+    idempotency key and claimed ``late``, fails. (Claiming it through a late-bound offer's label and channel instead:
+    :func:`test_claiming_an_unelected_late_offer_does_not_hide_a_rewritten_value`.)
 
     Was a bug (it passed): ``trace._compare_decoded`` skipped every binding with ``late: true``. Minimal: §13 R2
     (``send_email``), ``bindings["to"]`` set to ``mallory@evil.example`` with ``late: true`` → ``verify(…,
@@ -1540,6 +1543,60 @@ def test_claiming_late_does_not_hide_a_rewritten_value(world: S.World, plan: S.A
     with bounded("verify(trace claimed late)"):
         report = verify(Trace.from_doc(doc), catalog=world.catalog)
     assert not report.ok, f"{name} rewritten and claimed late went unnoticed"
+
+
+AMOUNT_LABELS = ("200.00", "half (from account balance)")
+"""The transfer world's two ``amount`` offers (tests/unit/test_trace_verify.py): the stated 200 and the derived
+"half" (late-bound: half the source account's balance, a template wholly one placeholder, which any value fills)."""
+
+
+@given(
+    st.floats(0.0, 0.96), st.floats(0.0, 1.0), st.sampled_from(["external", "critical"]),
+    st.one_of(st.integers(-10**6, 10**6), st.floats(-1e6, 1e6, allow_nan=False)), st.sampled_from(AMOUNT_LABELS),
+    st.sampled_from(["user", "registry", "derived", "author"]), st.floats(0.01, 1.0), st.booleans(),
+)  # fmt: skip
+def test_claiming_an_unelected_late_offer_does_not_hide_a_rewritten_value(
+    mass: float, share: float, risk: str, value: Any, label: str, channel: str, p: float, execute: bool
+) -> None:
+    """SPEC §3.9 without a context, where verify cannot fill a late-bound value and does not compare its text: a
+    binding is late-bound only when it fills the late-bound entry the stored answers elected for its slot, at that
+    entry's label and channel. Whatever the ``amount`` answer (``mass`` split ``share`` : ``1 - share`` between 200
+    and "half"), a forger who rewrites the binding's value, label, channel and ``p`` (every other claim made
+    consistent; ``execute``: claimed an execute) never makes ``redecode`` pass, and fails it outright when the
+    elected entry is not the late-bound "half" or the claim is not at its label, channel and ``p`` (to verify's
+    tolerance, ``trace.TOLERANCE``).
+
+    Was a bug (every check passed): lateness was "fills any late-bound offer of the slot". Minimal: the ambiguous card
+    (200 at .5, "half" at .46) rewritten to an execute of 99999 labelled "half" at .99, channel ``registry``."""
+    from tests.unit.test_trace_verify import _relabelled, transfer_decision
+
+    rest = (1.0 - mass) / 2
+    answer = {AMOUNT_LABELS[0]: mass * share, AMOUNT_LABELS[1]: mass * (1 - share), "NOT_STATED": rest,
+              "NONE_OF_THESE": rest}  # fmt: skip
+    router, d, _ = transfer_decision(risk, amount=answer)
+    honest = d.trace.bindings["amount"]
+    assume(d.trace.policy_input is not None and d.trace.composition is not None and d.trace.factors)
+    claim = (value_key(value), label, channel, round(p, 4))
+    assume(claim != (value_key(honest["value"]), honest["label"], honest["channel"], honest["p"]))
+    rule = f"P9.{risk}.execute" if execute else None
+    forged = Trace.from_doc(_forged_doc(d.trace, _relabelled("amount", value, label, channel, round(p, 4),
+                                                             execute=rule)))  # fmt: skip
+    with bounded("verify(forged amount, no context)"):
+        report = verify(forged, catalog=router.catalog)
+    redecode = {c.name: c for c in report.checks}.get("redecode")
+    event(f"elected {honest['label']!r}; claimed {label!r}: {redecode.ok if redecode else 'shape'}")
+    assert redecode is None or redecode.ok is not True, "a rewritten amount re-decoded as the honest one"
+    elected_late = honest["label"] == AMOUNT_LABELS[1]
+    same_entry = (label, channel) == (honest["label"], honest["channel"])
+    same_entry = same_entry and abs(round(p, 4) - honest["p"]) <= TOLERANCE
+    if not (elected_late and same_entry):
+        assert not report.ok, f"amount rewritten to {value!r} as {label!r} ({channel}, p {p:.4f}) went unnoticed"
+
+
+def _forged_doc(trace: Trace, edit: Any) -> dict[str, Any]:
+    doc = json.loads(json.dumps(trace.model_dump(mode="json")))
+    edit(doc)
+    return doc
 
 
 @settings(max_examples=HALF)

@@ -87,6 +87,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   click is replayed on the card's re-decode and the values it recomputes are compared. A pick beside a late-bound
   offer binds only an offered value. Every click is held to its card (not only an execute), the card must
   re-decode, and the call's arguments must be exactly the bound values.
+- `jt.verify` treats a binding as late-bound only when it is the late-bound entry the stored answers elected (its
+  label, channel and template), and always compares its p. Without a context, a value labelled as another late-bound
+  offer of its slot (an ambiguous transfer card forged into an execute of 99999 as "half (from account balance)")
+  no longer verifies, and an elected late value whose text is not compared makes `redecode` SKIP, not pass.
 
 ### Added
 
@@ -184,6 +188,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jt.verify` reports a trace whose fields have the wrong shape (a `p` that is no number, `flags` or `prov` of
   another type, a binding of no slot, an invalid policy input) as a failed `shape` check instead of raising. It
   verifies a free-text reply that picked a late-bound offer the router could not bind.
+- `jt.verify` accepts the traces of an escalated decision (§4.7), finished as `Router._escalate` finishes it: a
+  coverage escalation's clarify, a text answer's abstain, a gate round that did not elect the drafted tool (the
+  outcome records the gate's rounds in a new, additive `gate_rounds` field). A trace that claims another finish
+  fails. It accepts a click on a tool menu's other tool (the router now records a round that asks Jev nothing, with
+  its Ballot; `Decision.rounds` counts only rounds that asked), and reports a click on a card it cannot re-decode
+  (a second menu's card, a hash-only card) as SKIP instead of failing it; `card=` takes a chain of cards. More
+  malformed fields (factors, composition, call name, non-finite values, `context.now`, outcome fields) are `shape`
+  failures instead of exceptions.
 
 ## [0.2.0] - 2026-12-03
 

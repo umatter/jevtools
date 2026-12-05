@@ -243,6 +243,10 @@ class _Session:
     """A free-text reply read as a check card's ``ok``: the card's rounds, which decided the bindings it bound (the
     reply's rounds only read the reply). The trace records them before the reply's, so ``jt.verify`` re-decodes the
     bindings from them; they are not this decision's rounds (``Decision.rounds``, ids, usage)."""
+    gate_rounds: int | None = None
+    """An escalation's gate re-asked the tool and did not elect the drafted tool (:meth:`Router._escalate`): the
+    decision is the one before it, and its last ``gate_rounds`` rounds are the gate's (``outcome["gate_rounds"]``,
+    which ``jt.verify`` leaves out of the re-decode)."""
 
     @property
     def in_loop(self) -> bool:
@@ -737,7 +741,11 @@ class Router:
     def _round(self, s: _Session, plan: RoundPlan) -> Generator[Effect, Any, _State]:
         """Ask one full round and decode it (fail closed on backend or protocol errors)."""
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
-        if not plan.ballot.questions:  # nothing to ask (no tools): decodes to "no tool"
+        if not plan.ballot.questions:  # nothing to ask (no tools, or a named tool that was not speculated)
+            # the round is recorded with no calls, so the trace holds the Ballot its decision decodes (jt.verify)
+            record = RoundRecord(round=len(s.rounds) + 1, mode=plan.ballot.mode, ballot_sha256=plan.ballot.sha256)
+            self._record(s, record, plan.ballot, [], [])
+            s.rounds.append(record)
             self._decode(s, state)
             return state
         if self._staged(plan.ballot):
@@ -1103,6 +1111,7 @@ class Router:
         regate = not coverage and self.policy.tool.regate_escalation and s.tool_choice == "auto"
         named = {"type": "function", "function": {"name": tool.name}}
         plan = self._compile(s, tool_choice=s.tool_choice if regate else named, extra_candidates=extra)
+        before = len(s.rounds)
         gate = yield from self._round(s, plan)
         gate, gated, gate_inp = yield from self._policy_loop(s, gate)
         if regate and gate.failure is None and (gate_inp is None or gate_inp.chosen != tool.name):
@@ -1111,6 +1120,7 @@ class Router:
             if inp is None:
                 return (yield from self._finish(s, gate, gated, gate_inp))
             plain = evaluate(inp.model_copy(update={"escalator": False}), self.policy)
+            s.gate_rounds = len(s.rounds) - before  # the decision is the one before the gate (jt.verify)
             return (yield from self._finish(s, state, plain, inp))
         return (yield from self._finish(s, gate, gated, gate_inp))
 
@@ -1184,7 +1194,7 @@ class Router:
             raise ValueError(f"{selection!r} is not an option of {handle.pending_id}") from None
         s = replace(live.session, ctx=ctx, rounds=[], usage=_Usage(), notes=[], resumed_from=handle.pending_id,
                     bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False,
-                    card_rounds=None)  # fmt: skip
+                    card_rounds=None, gate_rounds=None)  # fmt: skip
         if reply is not None:
             # live.state was decided by the card's rounds (a card that itself followed a reply: by that card's)
             card = live.session.card_rounds if live.session.card_rounds is not None else live.session.rounds
@@ -1402,7 +1412,7 @@ class Router:
             tool_calls=[call] if result.outcome is Outcome.EXECUTE and call is not None else [],
             confidence=self._confidence(td, comp), bottleneck=self._bottleneck(result, inp),
             slots=_slot_reports(td), gates=dict(td.gates) if td is not None else {},
-            flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=len(s.rounds), usage=s.usage.to_model(),
+            flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=_asked(s.rounds), usage=s.usage.to_model(),
             content=content, trace=trace,
         )  # fmt: skip
         if pending is not None and state is not None:
@@ -1589,6 +1599,7 @@ class Router:
             comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
             state.decoded is not None else None, inp), resumed_from=s.resumed_from, notes=s.notes,
             unstated=s.unstated if result.rule == RULE_CHECK_UNSTATED else (), card_rounds=s.card_rounds,
+            gate_rounds=s.gate_rounds,
         )  # fmt: skip
 
 
@@ -1599,6 +1610,12 @@ class Router:
 
 def _ms(start: float) -> int:
     return int((time.perf_counter() - start) * 1000)
+
+
+def _asked(rounds: Sequence[RoundRecord]) -> int:
+    """The rounds that asked Jev (``Decision.rounds``, the loop's round budget): a round that asked nothing is
+    recorded for the trace (its Ballot is what the decision decodes) but is no Jev round."""
+    return sum(1 for record in rounds if record.calls)
 
 
 def _messages(ctx: Context) -> list[dict[str, Any]]:
