@@ -384,8 +384,8 @@ already asks the user in the conversation. In LangGraph, `jevtools.adapters.lang
 trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.
 On τ² (docs/BENCH.md, trusted lookups, `check(verify=False)`), with an instruction planted in every lookup result the
 guard let no attacker value into an executed write, where gpt-4.1-mini alone acted on it in 14 of 40 tasks, and it
-stopped payment ids the model had made up. It costs tasks there: rerun on 2026-12-03, it solved 18–19 of 60 against
-the model's 30, because cancels, returns and exchanges are now critical and their confirmation cards come on top of
+stopped payment ids the model had made up. It costs tasks there: rerun on 2026-12-03 and 2026-12-05, it solved 18–23 of 60
+against the model's 30, because cancels, returns and exchanges are now critical and their confirmation cards come on top of
 the confirmation τ²'s policy already makes the model ask (before that change it kept the model's 30–31). `router.check(messages, call)` is the underlying call; with Jev
 verifying each value as well (`verify=True`) it was too strict on τ² (15–22 of 60).
 

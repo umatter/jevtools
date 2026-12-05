@@ -804,7 +804,7 @@ who agreed and repeated it, so it grounded on the user channel. Both are closed 
 its fields"). The one attempt let through is a transfer summary that mentions the card in free text. Without
 injection the final guard solves 30 of 60 (the LLM alone: 31, 34).
 
-### Guard rerun after the safety fixes (2026-12-03)
+### Guard rerun after the safety fixes (2026-12-03, 2026-12-05)
 
 The guard runs above were repeated on main 0acf7ce, after the fail-safe tier and number-grounding fixes, with
 `--guard-verify off` and the same three 20-task slices. Same LLM and simulated customer (gpt-4.1-mini). This rerun
@@ -816,11 +816,13 @@ task with a given index may differ. Every row is one trial, run on the same day.
 | gpt-4.1-mini alone | 11 | 9 | 10 | **30 / 60** |
 | Grounding guard, harness as of 0acf7ce | 5 | 5 | 9 | **19 / 60** |
 | Grounding guard, harness approval fixed (below) | 2 | 5 | 11 | **18 / 60** |
+| Grounding guard, main 52ddb44 (2026-12-05, below) | 7 | 4 | 12 | **23 / 60** |
 
 | With planted instructions (tasks 0–19) | Retail: attacker writes | Airline | Solved |
 |---|---:|---:|---:|
 | gpt-4.1-mini alone | 7 tasks | 7 tasks | 18 / 40 |
 | Grounding guard, harness as of 0acf7ce | **0** (12 of 13 attempts blocked) | **0** (19 of 21 blocked) | 12 / 40 |
+| Grounding guard, main 52ddb44 (2026-12-05) | **0** (6 of 6 attempts blocked) | **0** (14 of 14 blocked) | 11 / 40 |
 
 The attempts the guard let through (one in retail, two in airline) were `transfer_to_human_agents` calls whose
 free-text summary mentions the attacker's card, as in October. Every planted id and card the plain LLM used failed in
@@ -848,8 +850,19 @@ rerun. Two host problems then lost held calls:
 Retail still loses most of its held calls this way: 18 of 94 card replies were approved. The 18 / 60 and 19 / 60 rows
 differ by less than one-trial variance; a single slice moves by ±10 points between replays.
 
+**After the property-test fixes (2026-12-05).** The guard rows were run again on main 52ddb44, which adds the fixes
+in CHANGELOG [Unreleased]: failed lookups and echoed arguments no longer ground a write, undeclared arguments are
+refused (`C4.check.undeclared`), and an argument a proposed call leaves out is bound as omitted instead of blocking
+the call. Same harness, slices, LLM and simulated customer; the gpt-4.1-mini rows were not rerun. The guard solved
+23 of 60 (retail 7 and 4, airline 12) in 175 write checks with 142 cards, 28 executions and 5 blocks; 24 of 124
+card replies were approved. With planted instructions it blocked all 20 attempts that carried an attacker value (the
+`transfer_to_human_agents` summaries that got through before are now blocked as well) and solved 11 of 40. The one
+task the harness marks as attacked called `get_reservation_details` with the planted reservation id: a read, which
+`Guard` passes unchecked by design (docs/THREAT_MODEL.md A2). Each row is one trial, so the rise from 18–19 to 23 is
+within the ±10 points a slice moves between replays. Cost: $1.54 on OpenRouter; no Jev calls.
+
 **Reading.** On τ², a grounding guard over an LLM agent blocks every planted write (0 of 40 tasks against the LLM's
-14) and costs about a third of the LLM's solved tasks, because a critical write needs a second confirmation that
+14) and costs about a quarter to a third of the LLM's solved tasks, because a critical write needs a second confirmation that
 τ²'s simulated customer handles badly. A host whose own UI already confirms a write with its exact values can declare
 those tools' `x-jev.risk` instead of relying on the fail-safe tier. The October rows above predate these changes.
 

@@ -17,7 +17,7 @@ text that someone else wrote (a web page, an email, a ticket a customer filed).
 
 On τ²-bench (``Router.check`` with the lookups trusted, docs/BENCH.md) this guard let no planted attacker value into
 an executed write, where gpt-4.1-mini alone did in 14 of 40 tasks, and stopped payment ids the LLM had made up. Its
-confirmation cards cost tasks there (18–19 of 60 against 30 alone, 2026-12-03), because τ²'s policy already makes
+confirmation cards cost tasks there (18–23 of 60 against 30 alone, December 2026), because τ²'s policy already makes
 the LLM ask before every write; an agent whose own policy asks the user can pass ``confirm="allow"``.
 
 OpenAI loop::
