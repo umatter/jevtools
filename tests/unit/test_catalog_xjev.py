@@ -22,7 +22,8 @@ import pytest
 import jevtools as jt
 from jevtools.errors import CatalogError
 from jevtools.policy import Tier
-from jevtools.spec.catalog import Catalog, collect_inline, strip_xjev, xjev_sites
+from jevtools.spec.catalog import Catalog, collect_inline, strip_xjev, to_raw, xjev_sites
+from jevtools.spec.schema import MAX_INLINED_NODES, InlineBudget, inline_refs
 
 _STR = {"type": "string", "description": "A value"}
 
@@ -666,3 +667,160 @@ def test_exponential_ref_expansion_is_a_catalog_error_and_fast() -> None:
         Catalog.from_openai([tool])
     assert not jt.lint([tool]).ok
     assert time.perf_counter() - started < 10
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# The inlining budget counts every value copied through $ref, data included, and is shared by a catalog's tools
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _enum_tool(values: list[Any], uses: int, *, name: str = "get_code") -> dict[str, Any]:
+    """``uses`` properties that each ``$ref`` one definition holding ``values`` as its ``enum``."""
+    props = {f"p{i}": {"$ref": "#/$defs/E"} for i in range(uses)}
+    return _tool({"type": "object", "$defs": {"E": {"type": "string", "enum": values}}, "properties": props}, name=name)
+
+
+def test_data_copied_through_ref_counts_against_the_budget() -> None:
+    """``inline_refs`` deep-copied ``enum``/``default``/``const``/``examples`` at every ``$ref`` without counting
+    them: 21,000 enum values in three copies compiled, and the reviewer's 3.7 KB schema below took 9.6 s and 457 MB
+    before it failed on the object count."""
+    tool = _enum_tool([f"v{i:05d}" for i in range(7000)], 3)
+    with pytest.raises(CatalogError, match="get_code: schema expands to more than 20000 values"):
+        Catalog.from_openai([tool])
+    assert not jt.lint([tool]).ok
+    defs: dict[str, Any] = {"D0": {"type": "string", "enum": [[] for _ in range(1000)]}}
+    for i in range(1, 9):
+        defs[f"D{i}"] = {"anyOf": [{"$ref": f"#/$defs/D{i - 1}"}] * 3}
+    bomb = _tool({"type": "object", "$defs": defs, "properties": {"code": {"$ref": "#/$defs/D8"}}}, name="lookup")
+    started = time.perf_counter()
+    with pytest.raises(CatalogError, match="expands to more than"):
+        Catalog.from_openai([bomb])
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("key", ["required", "x-names", "const", "x-jev"])
+def test_every_value_copied_through_ref_counts(key: str) -> None:
+    """Scalars count too, in a keyword such as ``required`` or under a key that is no keyword: only objects and
+    arrays were counted, so a definition holding one long list was free to copy."""
+    names = [f"n{i}" for i in range(7000)]
+    value: Any = {"noun": "the code", "aliases": names} if key == "x-jev" else names
+    schema = {"$defs": {"E": {"type": "object", key: value}},
+              "properties": {f"p{i}": {"$ref": "#/$defs/E"} for i in range(3)}}  # fmt: skip
+    with pytest.raises(ValueError, match="expands to more than 20000 values"):
+        inline_refs(schema)
+    once = {"$defs": schema["$defs"], "properties": {"p0": {"$ref": "#/$defs/E"}}}
+    assert inline_refs(once)["properties"]["p0"][key] == value
+
+
+def test_what_the_schema_states_outside_a_ref_is_not_counted() -> None:
+    """It is copied once, like any walk over the schema: a long enum in place is no expansion."""
+    values = [f"v{i:05d}" for i in range(30_000)]
+    assert inline_refs({"properties": {"code": {"type": "string", "enum": values}}})["properties"]["code"]["enum"] \
+        == values  # fmt: skip
+
+
+def test_the_budget_is_shared_by_a_catalogs_tools() -> None:
+    """Each tool under the per-tool limit, but many of them: the catalog's tools share one ``InlineBudget``, a failed
+    compile is charged with what it copied, and a tool that copies nothing through ``$ref`` still compiles."""
+    tools = [to_raw(_enum_tool(["a", "b", "c"], 10, name=f"get_code_{i}")) for i in range(3)]  # 50 values each
+    budget = InlineBudget(120)
+    with pytest.raises(CatalogError, match="get_code_2: the catalog's schemas expand to more than 120 values"):
+        Catalog(tools, budget=budget)
+    assert budget.remaining <= 0
+    plain = to_raw(_tool(name="get_note"))
+    assert Catalog([plain], budget=budget).names == ("get_note",)
+    with pytest.raises(CatalogError, match="the catalog's schemas expand"):
+        Catalog([tools[0]], budget=budget)
+    assert Catalog(tools).names == ("get_code_0", "get_code_1", "get_code_2")  # a fresh budget per catalog
+
+
+def test_a_tool_over_the_per_tool_limit_charges_the_shared_budget() -> None:
+    budget = InlineBudget()
+    with pytest.raises(CatalogError, match="schema expands to more than 20000 values"):
+        Catalog([to_raw(_enum_tool([f"v{i}" for i in range(7000)], 3))], budget=budget)
+    assert budget.remaining == budget.limit - MAX_INLINED_NODES
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Definitions under a key that is no keyword (OpenAPI components, x-*) are inlined only where a $ref uses them
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _holder_tool(holder: str) -> dict[str, Any]:
+    """``to`` refers to ``Email`` (``channels: [user]``) in ``holder``, beside an unused recursive ``Node``."""
+    node = {"type": "object", "properties": {"name": {"type": "string"}, "children": {
+        "type": "array", "items": {"$ref": f"#/{holder}/Node"}}}}  # fmt: skip
+    email = {"type": "string", "format": "email", "x-jev": {"channels": ["user"]}}
+    params: dict[str, Any] = {"type": "object", "required": ["to"], "properties": {"to": {"$ref": f"#/{holder}/Email"}}}
+    outer, _, inner = holder.partition("/")
+    params[outer] = {inner: {"Node": node, "Email": email}} if inner else {"Node": node, "Email": email}
+    return {"type": "function", "function": {"name": "send_email", "description": "Send an email.",
+                                             "parameters": params}}  # fmt: skip
+
+
+@pytest.mark.parametrize("holder", ["$defs", "definitions", "components/schemas", "x-defs"])
+def test_an_unused_recursive_definition_compiles_in_any_holder(holder: str) -> None:
+    """SPEC §3.2 puts OpenAPI ``components`` and ``x-*`` holders on a par with ``$defs``, but ``inline_refs`` resolved
+    the ``$ref`` inside them as if they were schemas: an unused recursive ``Node`` made the tool fail with "schema
+    $ref nesting too deep"."""
+    tool = _holder_tool(holder)
+    spec = Catalog.from_openai([tool])["send_email"]
+    assert [c.value for c in spec.slot("to").channels] == ["user"]
+    assert not [f for f in jt.lint([tool]).findings if f.status == "ERROR"]
+
+
+def test_a_ref_under_a_key_that_is_no_keyword_is_copied_as_it_is() -> None:
+    schema = {"$defs": {"A": {"type": "string"}}, "x-ext": {"s": {"$ref": "#/$defs/A"}},
+              "properties": {"a": {"$ref": "#/$defs/A", "x-note": [{"$ref": "#/$defs/A"}]}}}  # fmt: skip
+    out = inline_refs(schema)
+    assert out["x-ext"] == {"s": {"$ref": "#/$defs/A"}}
+    assert out["properties"]["a"] == {"type": "string", "x-note": [{"$ref": "#/$defs/A"}]}
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A malformed tool field is a CatalogError, and jt.lint reports it instead of raising
+# --------------------------------------------------------------------------------------------------------------------
+
+_P = {"type": "object", "properties": {"q": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        {"name": "search_docs", "title": 5, "inputSchema": _P},
+        {"name": "search_docs", "annotations": {"title": 5}, "inputSchema": _P},
+        {"name": "search_docs", "description": 5, "inputSchema": _P},
+        {"name": "search_docs", "annotations": ["readOnlyHint"], "inputSchema": _P},
+        {"type": "function", "function": {"name": "search_docs", "description": ["x"], "parameters": _P}},
+        {"type": "function", "function": {"name": "search_docs", "parameters": {
+            "type": "object", "properties": {"q": {"type": "string", "description": 5}}}}},
+        {"type": "function", "function": {"name": "search_docs", "parameters": {
+            "type": "object", "properties": [{"q": 1}]}}},
+    ],
+    ids=["title", "annotations.title", "description", "annotations-list", "openai-description", "param-description",
+         "properties-list"],
+)  # fmt: skip
+def test_a_malformed_tool_field_is_a_catalog_error_and_a_lint_error(tool: dict[str, Any]) -> None:
+    """These raised pydantic's ``ValidationError``, ``AttributeError`` or ``TypeError`` from ``Catalog`` and from
+    ``jt.lint``, which the docs say reports a tool that does not load or compile as an ERROR line."""
+    with pytest.raises(CatalogError, match="search_docs"):
+        Catalog.from_any([tool])
+    report = jt.lint([tool])
+    assert not report.ok and any(f.status == "ERROR" and f.tool == "search_docs" for f in report.findings)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A meta that is not an object but mentions x-jev is an error, not a silent drop
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [[{"x-jev": {"risk": "critical"}}], '{"x-jev": {"risk": "critical"}}',
+                                   ["x-jev"], [[{"io.x-jev.risk": "critical"}]]])  # fmt: skip
+def test_a_non_object_meta_that_mentions_x_jev_is_an_error(value: Any) -> None:
+    """A ``meta`` that is not an object was ignored whatever it held, so a declared ``risk: critical`` in a list or in
+    serialized JSON compiled to the name's write tier and lint said nothing."""
+    tool = _mcp(meta=value)
+    with pytest.raises(CatalogError, match="meta mentions x-jev but is not an object"):
+        Catalog.from_mcp([tool])
+    report = jt.lint([tool])
+    assert not report.ok and any("meta mentions x-jev" in f.message for f in report.findings if f.status == "ERROR")

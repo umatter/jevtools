@@ -64,6 +64,31 @@ def _object_schema(schema: Any, where: str) -> dict[str, Any]:
     return dict(schema)
 
 
+def _text(value: Any, name: str, where: str) -> str | None:
+    """A tool's ``description`` or ``title``: a string, or ``None`` when absent or ``null``; anything else is a
+    :class:`CatalogError` (it used to crash compilation with ``AttributeError`` or pydantic's ``ValidationError``)."""
+    if value is None or isinstance(value, str):
+        return value
+    raise CatalogError(f"{name}: {where} must be a string, not {type(value).__name__}: {value!r:.80}")
+
+
+def _mentions_xjev(value: Any) -> bool:
+    """Whether ``x-jev`` appears anywhere in ``value``: as a key, in a key or in a string (iterative)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if XJEV in node:
+                return True
+        elif isinstance(node, Mapping):
+            if any(isinstance(key, str) and XJEV in key for key in node):
+                return True
+            stack.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+    return False
+
+
 def _xjev_object(holder: Mapping[str, Any], name: str, where: str) -> dict[str, Any]:
     """``holder["x-jev"]`` as a dict (``{}`` when absent); anything but an object with string keys is a
     :class:`CatalogError`."""
@@ -114,7 +139,7 @@ def raw_from_openai(tool: Mapping[str, Any]) -> RawTool:
     tool_xjev, where = merge_declared(name, [("function['x-jev']", own), ("tool['x-jev']", wrapper)])
     return RawTool(
         name=name,
-        description=function.get("description") or "",
+        description=_text(function.get("description"), name, "description") or "",
         parameters=_object_schema(function.get("parameters"), name),
         tool_xjev=tool_xjev,
         tool_xjev_where=where,
@@ -137,12 +162,16 @@ def raw_from_mcp(tool: Any) -> RawTool:
     name = data["name"]
     if XJEV in data:
         raise CatalogError(f"{name}: an MCP tool declares x-jev in _meta['x-jev'], not beside its name")
-    annotations = {k: v for k, v in (data.get("annotations") or {}).items() if v is not None}
+    declared = data.get("annotations")
+    if declared is not None and not isinstance(declared, Mapping):
+        raise CatalogError(f"{name}: annotations must be an object, not {type(declared).__name__}: {declared!r:.80}")
+    annotations = {k: v for k, v in (declared or {}).items() if v is not None}
+    title = _text(data.get("title"), name, "title") or _text(annotations.get("title"), name, "annotations.title")
     return RawTool(
         name=data["name"],
-        description=data.get("description") or "",
+        description=_text(data.get("description"), name, "description") or "",
         parameters=_object_schema(data.get("inputSchema"), data["name"]),
-        title=data.get("title") or annotations.get("title"),
+        title=title,
         output_schema=data.get("outputSchema"),
         annotations=annotations,
         meta_xjev=_mcp_meta_xjev(data, name),
@@ -157,9 +186,15 @@ def _meta_layer(
     """``(tool keys, {parameter: keys} or None when undeclared)`` of ``data[key]["x-jev"]``. A ``null`` ``_meta`` is
     MCP's "absent"; any other value that is not an object is a :class:`CatalogError`, falsy ones included, and so is
     an ``x-jev`` in it, or a ``properties`` entry, that is not an object. ``meta`` is no MCP field: one that is not an
-    object carries no ``x-jev`` and is ignored (DECISIONS "§3.2 x-jev locations")."""
+    object is ignored, unless ``x-jev`` appears anywhere in it (a key, or a string such as serialized JSON), which is
+    a :class:`CatalogError` too: a declaration is never dropped silently (DECISIONS "§3.2 x-jev locations")."""
     meta = data.get(key)
-    if meta is None or (key == "meta" and not isinstance(meta, Mapping)):
+    if meta is None:
+        return {}, None
+    if key == "meta" and not isinstance(meta, Mapping):
+        if _mentions_xjev(meta):
+            raise CatalogError(f"{name}: meta mentions x-jev but is not an object ({type(meta).__name__}: "
+                               f"{meta!r:.80}): declare x-jev in an object, _meta['x-jev']")  # fmt: skip
         return {}, None
     if not isinstance(meta, Mapping):
         raise CatalogError(f"{name}: {key} must be an object, not {type(meta).__name__}: {meta!r:.80}")

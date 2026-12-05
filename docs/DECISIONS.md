@@ -3448,6 +3448,36 @@ property-test fixes of 069e40b and ee74dad, which changed documented inputs, and
   refused more than 32), and the `$ref`-following walk stops at 256 levels. All three are `CatalogError`, so the
   proxy answers 400 `jevtools_bad_tool` or falls back. Moving the compile off the event loop is still the known gap
   listed under "Interactions found after merging".
+- §3.2, schema size, review: the budget above counted only objects and arrays, but `inline_refs` deep-copied
+  `default`/`enum`/`const`/`examples` uncounted at every `$ref`, and scalars (a long `required`) were free too. A
+  3.7 KB schema (an `enum` of 1,000 empty lists under eight levels of three-way `anyOf`) took 9.6 s and 457 MB before
+  failing, a 101 KB proxy request blocked the event loop for 21 s, and the fallback recompiled every tool alone
+  (`tool_tier`) with a fresh budget, so 100 tools took 8.5 s. → The budget counts every value `inline_refs` copies
+  through a `$ref`: objects, arrays and scalars, data and `x-jev` included, as they are copied. What the schema
+  states outside a `$ref` target is not counted: it is copied once, like every other walk over the request. The
+  limits are 20,000 values per tool (`schema.MAX_INLINED_NODES`) and 200,000 for all the tools of one catalog
+  (`schema.MAX_CATALOG_INLINED_NODES`, an `InlineBudget` the catalog's compiles share; a failed compile is charged
+  with what it copied). The proxy fallback's per-tool compiles share one budget per request (`forwarded_tools`), and
+  a tool compiled after it is spent, if a `$ref` of it copies anything, is not forwarded. The bundled catalogs copy
+  at most 66 values for a tool and 104 for a catalog (p2a). The 3.7 KB schema now fails in 0.04 s, and the 101 KB
+  request in 0.2 s; 1,000 such tools cost about what 1,000 plain tools of the same size do.
+- §3.2, definition holders: SPEC §3.2 says `$defs`/`definitions` and any key that is no JSON Schema keyword (OpenAPI
+  `components`, `x-*`) apply through `$ref`, but `inline_refs` resolved the `$ref` under every key except `$defs` and
+  `definitions`, so an unused recursive component made the tool fail with "schema $ref nesting too deep" (a false
+  rejection). → `inline_refs` resolves `$ref` only in the values of schema keywords (the name maps, `items`,
+  `additionalProperties`, the unions, `not`, `if`/`then`/`else`, …). Every other key is copied as data, so a
+  definition there is expanded only where a `$ref` uses it, as in `$defs`.
+- §3.2, malformed fields: the bullet "`jt.lint` reports a tool that does not load or compile as an ERROR line" did not
+  hold for a `title`, `description` or `annotations.title` that is not a string, `annotations` that are not an
+  object, a property `description` that is a number or `properties` that is a list: `Catalog` and `jt.lint` raised
+  pydantic's `ValidationError`, `AttributeError` or `TypeError`. → The MCP and OpenAI ingest checks those fields, and
+  `compile_tool` and `to_raw` turn a `TypeError`, `AttributeError`, `LookupError` or `ValueError` raised inside them
+  into a `CatalogError` naming the tool. `jt.lint` catches any exception while loading or compiling a tool and
+  reports it as that tool's ERROR line.
+- §3.2, `meta` that is not an object, review: ignoring it dropped `meta: [{"x-jev": {"risk": "critical"}}]` or the
+  same as serialized JSON without a word, and the tool compiled to its name's tier. → A `meta` that is not an object
+  is still ignored, unless `x-jev` appears anywhere in it (a key, part of a key, or a string): that is a
+  `CatalogError`, so `jt.lint` reports it.
 
 #### §3.3.2 plural cue words
 

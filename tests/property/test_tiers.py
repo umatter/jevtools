@@ -776,6 +776,53 @@ def test_an_unknown_key_in_any_sub_schema_is_an_error(key: str, value: Any, wher
     assert not report.ok and any(key in f.message or key in f.name for f in errors), report.render()
 
 
+DEFINITION_HOLDERS = ("$defs", "definitions", "components/schemas", "x-defs", "x-api/schemas")
+"""Where a definition may sit (SPEC §3.2): ``$defs``/``definitions``, and any key that is no JSON Schema keyword
+(OpenAPI ``components``, an ``x-*`` extension), all applied through ``$ref``."""
+_PARAM_DECLARATIONS = {"noun": st.just("the address"), "stakes": st.sampled_from(["identity", "content"]),
+                       "channels": st.sampled_from([["user"], ["user", "author"]]),
+                       "fallback": st.just("ask")}  # fmt: skip
+
+
+@given(st.sampled_from(DEFINITION_HOLDERS),
+       st.lists(st.sampled_from(sorted(_PARAM_DECLARATIONS)), min_size=1, max_size=3, unique=True).flatmap(
+           lambda keys: st.fixed_dictionaries({k: _PARAM_DECLARATIONS[k] for k in keys})),
+       st.sampled_from(["none", "recursive", "uses_it", "chain"]), st.booleans())  # fmt: skip
+@example("components/schemas", {"channels": ["user"]}, "recursive", False)  # an unused recursive component failed
+def test_a_definition_applies_through_ref_from_every_holder(
+    holder: str, xjev: dict[str, Any], unused: str, sibling: bool
+) -> None:
+    """SPEC §3.2: definitions in ``$defs``/``definitions`` and under any key that is no JSON Schema keyword "apply
+    through ``$ref``". For every holder, whatever else it holds that nothing uses (a recursive definition, one that
+    refers to the used one, a chain), the ``x-jev`` of the definition a property refers to (with or without a
+    sibling beside the ``$ref``) reaches that slot with every key, and the tool compiles and lints. An unused
+    recursive OpenAPI component made the tool fail to compile: ``inline_refs`` expanded every key's ``$ref`` but those
+    of ``$defs``."""
+    outer, _, inner = holder.partition("/")
+    base = f"#/{holder}"
+    email = {"type": "string", "format": "email", "x-jev": xjev}
+    others: dict[str, Any] = {
+        "none": {},
+        "recursive": {"Node": {"type": "object", "properties": {"kids": {"type": "array",
+                                                                          "items": {"$ref": f"{base}/Node"}}}}},
+        "uses_it": {"Card": {"type": "object", "properties": {"to": {"$ref": f"{base}/Email"}}}},
+        "chain": {"A": {"$ref": f"{base}/B"}, "B": {"anyOf": [{"$ref": f"{base}/A"}, {"type": "null"}]}},
+    }[unused]  # fmt: skip
+    definitions = {"Email": email, **others}
+    site: dict[str, Any] = {"$ref": f"{base}/Email", **({"description": "Who gets it"} if sibling else {})}
+    parameters: dict[str, Any] = {"type": "object", "required": ["to"], "properties": {"to": site}}
+    parameters[outer] = {inner: definitions} if inner else definitions
+    tool = {"type": "function", "function": {"name": "send_email", "description": "Send an email.",
+                                             "parameters": parameters}}  # fmt: skip
+    (spec,) = list(Catalog.from_openai([tool]))
+    slot = spec.slot("to")
+    declared = slot.xjev.declared()
+    assert {k: declared.get(k) for k in xjev} == xjev, (holder, unused, declared)
+    if "channels" in xjev:
+        assert [c.value for c in slot.channels] == xjev["channels"]
+    assert not [f for f in jt.lint([tool]).findings if f.status == "ERROR"], jt.lint([tool]).render()
+
+
 @given(st.sampled_from(RISKS), st.sampled_from(sorted(TOOL_KEYS - {"risk"})).map(lambda k: k + "x"),
        st.sampled_from(["update_note", "get_note", "send_note"]))  # fmt: skip
 def test_wrapper_x_jev_is_not_dropped_beside_function_x_jev(risk: str, unknown: str, name: str) -> None:
