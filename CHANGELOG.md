@@ -20,10 +20,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   one is an error. An `x-jev` under a key that is no JSON Schema keyword (OpenAPI `components`, `x-*`) is checked
   like a definition's. The wrapper's `tool["x-jev"]`, `function["x-jev"]` and the parameters root are merged, as are
   MCP `_meta` and `meta`, and a key declared twice with different values is an error.
-- A tool schema can no longer stall compilation: `$ref` inlining stops at 20,000 objects and arrays (1.6 KB of
-  mutually used definitions took about 104 s), and a schema nested more than 64 levels deep is a `CatalogError`
-  instead of a `RecursionError`. A `$ref` that is not a string, and a parameter named `$ref`, no longer crash
-  `Catalog` or `jt.lint` with `AttributeError`.
+- A tool schema can no longer stall compilation: `$ref` inlining copies at most 20,000 values per tool and 200,000
+  per catalog, counting objects, arrays and scalars, `enum` and other data included (1.6 KB of mutually used
+  definitions took about 104 s; 3.7 KB of them around a data-only `enum` still took 9.6 s and 457 MB). The proxy
+  fallback's per-tool compiles share one such budget per request. A schema nested more than 64 levels deep is a
+  `CatalogError` instead of a `RecursionError`. A `$ref` that is not a string, a parameter named `$ref`, and a
+  `title`, `description`, `annotations` or `properties` of the wrong type no longer crash `Catalog` or `jt.lint`
+  with `AttributeError`, `TypeError` or a pydantic `ValidationError`.
 - Plural or third-person cue words make a tool critical (`create_checkouts`, `add_purchases`; SPEC §3.3.2).
 
 - A pending confirm card resumes at most once. A card consumed by `pending_id` (or an echoed `x_jev`) behind a
@@ -84,12 +87,16 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - New `CatalogError`s (SPEC §3.2): any `x-jev` that is not an object, `null` included; `x-jev` where it binds
   nothing (`additionalProperties`, `prefixItems`, an unused `$defs` entry, …); conflicting keys between the root, the
   function and the wrapper, between `_meta` and `meta`, or beside a `$ref`; `x-jev` beside an MCP tool's name. MCP
-  `meta` is now read like `_meta`; a `meta` that is not an object is ignored. `jt.lint` reports a tool that does not
-  load as an ERROR line instead of raising.
+  `meta` is now read like `_meta`; a `meta` that is not an object is ignored, unless `x-jev` appears anywhere in it
+  (an error). `jt.lint` reports a tool that does not load or compile as an ERROR line instead of raising, whatever
+  the exception.
 - `inline_refs` merges `$ref` siblings with the target instead of letting them replace it (the target's other
   properties are now compiled too, and `required` is the union), copies `default`/`enum`/`const`/`examples` as they
-  are, and never reads property names as keywords. New: `schema.check_nesting`, `MAX_SCHEMA_DEPTH`,
-  `MAX_INLINED_NODES`.
+  are, and never reads property names as keywords. It resolves `$ref` only in the values of schema keywords: a
+  definition under OpenAPI `components` or an `x-*` key is expanded only where a `$ref` uses it, as in `$defs` (an
+  unused recursive component no longer fails the tool). New: `schema.check_nesting`, `MAX_SCHEMA_DEPTH`,
+  `MAX_INLINED_NODES`, `MAX_CATALOG_INLINED_NODES`, `InlineBudget`, and a `budget` argument to `inline_refs`,
+  `Catalog`, `compile_tool` and `serve.fallback.tool_tier`.
 
 - `adapters.pending.decide_turn`/`adecide_turn` claim a matched pending handle under a lock per store, with the
   store's atomic `take(key)` when it defines one (`InMemoryPendingStore.take` is new), and consume it before

@@ -14,7 +14,6 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from jevtools.errors import CatalogError
 from jevtools.policy import Policy, Tier
 from jevtools.spec.catalog import Catalog, to_raw, unregistered_note, xjev_sites
 from jevtools.spec.infer import VERB_TIERS, tool_verb
@@ -211,7 +210,7 @@ def _load(tools: Sequence[Any]) -> tuple[list[RawTool], list[LintLine]]:
     for tool in tools:
         try:
             raws.append(to_raw(tool))
-        except CatalogError as exc:
+        except Exception as exc:  # noqa: BLE001 - lint reports a tool that does not load, whatever the cause
             name = _tool_name(tool)
             errors.append(_error(f"TOOL {name}", "does not load", str(exc), tool=name, indent=0))
     return raws, errors
@@ -389,7 +388,7 @@ def _compile(raws: Sequence[RawTool], sidecar: Sidecar | None, sources: Sequence
         list[ToolSpec], list[LintLine]]:  # fmt: skip
     try:
         return list(Catalog(raws, sidecar=sidecar, sources=sources)), []
-    except CatalogError:
+    except Exception:  # noqa: BLE001 - each tool is compiled alone below, and its error reported
         pass
     tools: list[ToolSpec] = []
     errors: list[LintLine] = []
@@ -397,7 +396,7 @@ def _compile(raws: Sequence[RawTool], sidecar: Sidecar | None, sources: Sequence
     for raw in raws:
         try:
             tools += list(Catalog([raw], sidecar=sidecar, sources=sources))
-        except CatalogError as exc:
+        except Exception as exc:  # noqa: BLE001 - lint reports a tool that does not compile, whatever the cause
             errors.append(_error(f"TOOL {raw.name}", "does not compile", str(exc), tool=raw.name, indent=0))
     if len(set(names)) != len(names):
         duplicates = sorted(n for n in set(names) if names.count(n) > 1)

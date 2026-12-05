@@ -39,7 +39,7 @@ from jevtools.spec.ingest import (
     raw_from_pydantic,
 )
 from jevtools.spec.models import ITEM, SlotSpec, ToolSpec, path_key
-from jevtools.spec.schema import check_nesting, inline_refs, resolve_pointer
+from jevtools.spec.schema import InlineBudget, check_nesting, inline_refs, resolve_pointer
 from jevtools.spec.sidecar import Sidecar, coerce_sidecar
 from jevtools.spec.xjev import PARAM_KEYS, TOOL_KEYS, ParamXJev, ToolXJev
 from jevtools.templates import humanize
@@ -361,8 +361,30 @@ def compile_tool(
     sidecar: Sidecar | None = None,
     sources: Sequence[Any] = (),
     all_names: Sequence[str] = (),
+    budget: InlineBudget | None = None,
 ) -> ToolSpec:
-    """Compile one :class:`RawTool` into a :class:`ToolSpec` (see the module docstring for the steps)."""
+    """Compile one :class:`RawTool` into a :class:`ToolSpec` (see the module docstring for the steps). ``budget``
+    bounds what inlining ``$ref`` may copy together with the other compiles that share it (a catalog's tools). A
+    malformed definition the steps trip over (a ``properties`` that is a list, a ``description`` that is a number)
+    is a :class:`CatalogError` too, never the ``TypeError`` or ``AttributeError`` it raised inside them."""
+    try:
+        return _compile_tool(raw, tool_id=tool_id, sidecar=sidecar, sources=sources, all_names=all_names,
+                             budget=budget)  # fmt: skip
+    except CatalogError:
+        raise
+    except (TypeError, AttributeError, LookupError, ValueError) as exc:
+        raise CatalogError(f"{raw.name}: malformed tool definition ({type(exc).__name__}: {exc})") from exc
+
+
+def _compile_tool(
+    raw: RawTool,
+    *,
+    tool_id: str,
+    sidecar: Sidecar | None,
+    sources: Sequence[Any],
+    all_names: Sequence[str],
+    budget: InlineBudget | None,
+) -> ToolSpec:
     prefix = "inputSchema" if raw.origin == "mcp" else "parameters"
     try:
         check_nesting(raw.parameters)
@@ -372,7 +394,7 @@ def compile_tool(
     if problems:
         raise CatalogError(f"{raw.name}: " + "; ".join(problems))
     try:
-        inlined = inline_refs(raw.parameters)
+        inlined = inline_refs(raw.parameters, budget=budget)
         inline_params = collect_inline(inlined, prefix=prefix)
     except (KeyError, ValueError, CatalogError) as exc:
         raise CatalogError(f"{raw.name}: {exc}") from exc
@@ -455,7 +477,10 @@ class Catalog:
         sidecar: SidecarLike = None,
         hints: SidecarLike = None,
         sources: Iterable[Any] = (),
+        budget: InlineBudget | None = None,
     ) -> None:
+        """``budget`` bounds what inlining ``$ref`` may copy for all the tools together (default: a fresh
+        :class:`~jevtools.spec.schema.InlineBudget`); pass one to several catalogs to bound them together."""
         self.raw: tuple[RawTool, ...] = tuple(raw_tools)
         base = coerce_sidecar(sidecar)
         extra = coerce_sidecar(hints)
@@ -466,8 +491,9 @@ class Catalog:
         if duplicates:
             raise CatalogError(f"duplicate tool name(s): {duplicates}")
         ids = tool_ids(names)
+        shared = budget if budget is not None else InlineBudget()
         self.tools: tuple[ToolSpec, ...] = tuple(
-            compile_tool(raw, tool_id=tid, sidecar=self.sidecar, sources=self.sources, all_names=names)
+            compile_tool(raw, tool_id=tid, sidecar=self.sidecar, sources=self.sources, all_names=names, budget=shared)
             for raw, tid in zip(self.raw, ids, strict=True)
         )
         self._by_name = {t.name: t for t in self.tools}
@@ -667,8 +693,15 @@ class Catalog:
 
 def to_raw(tool: Any) -> RawTool:
     """Normalize one tool-like object (see :data:`ToolLike`). A parameters schema nested deeper than
-    :data:`~jevtools.spec.schema.MAX_SCHEMA_DEPTH` levels is a :class:`CatalogError`."""
-    raw = _to_raw(tool)
+    :data:`~jevtools.spec.schema.MAX_SCHEMA_DEPTH` levels is a :class:`CatalogError`, and so is a malformed definition
+    that the normalizers trip over (``TypeError``, ``AttributeError``…)."""
+    try:
+        raw = _to_raw(tool)
+    except CatalogError:
+        raise
+    except (TypeError, AttributeError, LookupError, ValueError) as exc:
+        raise CatalogError(f"cannot load {type(tool).__name__} {tool!r:.80} as a tool ({type(exc).__name__}: "
+                           f"{exc})") from exc  # fmt: skip
     try:
         check_nesting(raw.parameters)
     except ValueError as exc:
