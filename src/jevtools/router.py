@@ -36,7 +36,7 @@ from jevtools.budget import TokenEstimator
 from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
-from jevtools.context import Context, Message, Mode, Observation, Turn, result_text
+from jevtools.context import Context, Message, Mode, Observation, Turn, result_text, search_echo_key
 from jevtools.decision import (
     AlternativeReport,
     Bottleneck,
@@ -1739,6 +1739,32 @@ def _leaves(value: Any, key: str = "") -> Iterator[tuple[str, Any]]:
         yield key, value
 
 
+def _found(value: Any, key: str = "") -> Iterator[tuple[str, Any]]:
+    """:func:`_leaves` of a result outside every field that repeats the call it answers (``query``, ``params``,
+    ``terms``, ``request``, ``input_order_id``: ``context.search_echo_key``)."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not search_echo_key(k):
+                yield from _found(v, str(k))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _found(v, key)
+    else:
+        yield key, value
+
+
+def _found_keys(value: Any) -> Iterator[str]:
+    """:func:`_keys` outside every field that repeats the call (:func:`_found`)."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not search_echo_key(k):
+                yield str(k)
+                yield from _found_keys(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _found_keys(v)
+
+
 def _keys(value: Any) -> Iterator[str]:
     """Every object key (a profile's payment methods are keyed by their ids)."""
     if isinstance(value, Mapping):
@@ -1886,9 +1912,11 @@ def _grounding_sources(ctx: Context, observations: Sequence[Observation] | None 
     when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results. A result
     that reports a failure or found nothing (``Observation.vouches``) vouches for nothing.
 
-    A lookup's arguments are the proposer's own choice, and a result that repeats one vouches for it only by holding
-    it as a record's field (``Observation.unconfirmed``): never by naming it in text, echoing it under ``query`` or
-    in a record of nothing else. ``observations`` are ``ctx.all_observations()`` when the caller has them."""
+    A lookup's arguments are the proposer's own choice, and a result that repeats one, or a word-bounded part of one
+    (X of ``"order for X"``), vouches for it only by holding it as a record's field (``Observation.repeats``): never
+    by naming it in text or in a record of nothing else. Nothing under a field that repeats the call (``query``,
+    ``params``, ``terms``, ``request``: ``context.search_echo_key``) vouches, whatever it holds. ``observations`` are
+    ``ctx.all_observations()`` when the caller has them."""
     turns = [t.text for t in ctx.user_turns if t.text]
     user = " " + " ".join(_norm(text) for text in turns) + " "
     locale = get_locale(ctx.locale)
@@ -1904,10 +1932,9 @@ def _grounding_sources(ctx: Context, observations: Sequence[Observation] | None 
         if o.tool not in trusted or not o.vouches:
             continue
         part = jsonable(o.content)
-        echoed = o.unconfirmed
-        vouched = [v for key, v in _leaves(part)
-                   if v is not None and trusted_leaf(key, str(v)) and _norm(v) not in echoed]  # fmt: skip
-        keys = [k for k in _keys(part) if _norm(k) not in echoed]
+        vouched = [v for key, v in _found(part)
+                   if v is not None and trusted_leaf(key, str(v)) and not o.repeats(v)]  # fmt: skip
+        keys = [k for k in _found_keys(part) if not o.repeats(k)]
         values |= {_norm(v) for v in vouched}
         values |= {_norm(k) for k in keys}
         # a profile keyed by item ids vouches for them as numbers too
@@ -1916,38 +1943,44 @@ def _grounding_sources(ctx: Context, observations: Sequence[Observation] | None 
                     trusted_numbers=frozenset(numbers), counted=frozenset(counted))  # fmt: skip
 
 
+_FIELD = re.compile(r"\.([^.\[\]]+)")
+"""A field name in a leaf's path (``$.terms.to``, ``$.results[0].email``)."""
+
+
 def _echoed_by(candidate: Candidate, by_step: Mapping[int, Observation]) -> bool:
-    """Whether a pooled candidate's only support is a lookup repeating the value it was called with
-    (``Observation.unconfirmed``): its mention sits in that lookup's result and a string or id of it is one the
-    result does not confirm ("We have no record of eve@evil.example." puts that address in the pool on the
+    """Whether a pooled candidate's only support is a lookup repeating the call it answers: its mention sits in that
+    lookup's result, under a field that repeats the call (``$.query``, ``$.terms.to``: ``context.search_echo_key``),
+    or a string or id of it is one the call was made with, or part of one, that the result does not confirm
+    (``Observation.repeats``: "We have no record of eve@evil.example." puts that address in the pool on the
     ``registry`` channel)."""
     if candidate.effective_channel is not Channel.REGISTRY:
         return False
     mention = candidate.prov.get("mention")
     ref = mention.get("source_ref") or mention.get("ref") if isinstance(mention, Mapping) else None
-    match = re.match(r"obs:(\d+)(?::|$)", ref) if isinstance(ref, str) else None
+    match = re.match(r"obs:(\d+)(?::(.*)|$)", ref, re.DOTALL) if isinstance(ref, str) else None
     observation = by_step.get(int(match.group(1))) if match else None
     if observation is None:
         return False
-    echoed = observation.unconfirmed
-    return any(_norm(leaf) in echoed for _, leaf in _leaves(candidate.value) if leaf is not None)
+    if match and match.group(2) and any(search_echo_key(name) for name in _FIELD.findall(match.group(2))):
+        return True
+    return any(observation.repeats(leaf) for _, leaf in _leaves(candidate.value) if leaf is not None)
 
 
 def failed_lookup(ctx: Context, value: Any) -> str | None:
     """The trusted tool whose result reported a failure or found nothing (``Observation.vouches`` false) although its
     result or its arguments mention ``value``, or whose result only repeated ``value`` from the call's arguments
-    (``Observation.unconfirmed``): why a value the LLM took from that lookup is not grounded."""
+    (``Observation.repeats``): why a value the LLM took from that lookup is not grounded."""
     trusted = set(ctx.trusted_tools)
     texts = {_norm(leaf) for _, leaf in _leaves(value) if leaf is not None and not isinstance(leaf, bool)} - {""}
     for o in ctx.all_observations():
         if o.tool not in trusted:
             continue
         if o.vouches:
-            if texts & o.unconfirmed:
+            if any(o.repeats(t) for t in texts):
                 return o.tool
             continue
         text = result_text(o.content)
-        parts = [jsonable(o.arguments), jsonable(o.content) if text is None else text]
+        parts = [jsonable(o.arguments), jsonable(o.content) if text is None else text, sorted(o.echoes)]
         said = " " + " ".join(_norm(leaf) for _, leaf in _leaves(parts) if leaf is not None) + " "
         if any(f" {name} " in said for name in texts):
             return o.tool

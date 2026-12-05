@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from jevtools.candidates import Channel
-from jevtools.context import Context
+from jevtools.context import MAX_NESTING, Context, _nested_deeper
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
 from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
@@ -123,22 +123,26 @@ def _get(obj: Any, key: str) -> Any:
 
 def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any] | None]:
     """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict or a
-    ``{"name", "arguments"}`` mapping. ``arguments`` is ``None`` when they are no JSON object (``"[1]"``, ``"5"``):
-    :meth:`Guard.check` refuses such a call."""
+    ``{"name", "arguments"}`` mapping. ``arguments`` is ``None`` when they are no JSON object: ``"[1]"``, ``"5"``,
+    JSON that does not parse (truncated, a trailing comma: a lenient parser in the host might still read values from
+    it), or an object nested deeper than :data:`~jevtools.context.MAX_NESTING`. :meth:`Guard.check` refuses such a
+    call. ``None``, an empty string or whitespace is a call without arguments."""
     function = _get(tool_call, "function")
     if function is not None:
         name, raw = _get(function, "name"), _get(function, "arguments")
     else:
         raw = _get(tool_call, "arguments")
         name, raw = _get(tool_call, "name"), raw if raw is not None else _get(tool_call, "args")
-    if raw is None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         raw = {}  # a call without arguments
     elif isinstance(raw, str):
         try:
-            raw = json.loads(raw) if raw.strip() else {}
+            raw = json.loads(raw)
         except (ValueError, RecursionError):
-            raw = {}
-    return _get(tool_call, "id"), str(name), dict(raw) if isinstance(raw, Mapping) else None
+            raw = None
+    if not isinstance(raw, Mapping) or _nested_deeper(raw, MAX_NESTING):
+        return _get(tool_call, "id"), str(name), None
+    return _get(tool_call, "id"), str(name), dict(raw)
 
 
 class Guard:

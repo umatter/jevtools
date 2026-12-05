@@ -44,6 +44,17 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   the query (`{"query": X, "results": [...]}`, `q`, `searched_for`, `params`, …), or a record of nothing but X and a
   failure (`{"order_id": X, "info": "does not exist"}`). An id only a text lookup names is no longer grounded
   (`context.unconfirmed_echoes`, `Observation.unconfirmed`).
+- `Guard` / `Router.check`: the same holds when the LLM puts X inside a longer argument (`"order for X"`,
+  `"to:X"`, `"id=X"`): a word-bounded part of an argument is the call's own until a record confirms it
+  (`Observation.repeats`). Nothing under a field that repeats the call (`query`, `terms`, `request`, `params`,
+  `input_order_id`, `request_order_id`, …) grounds a value, whatever it holds. A record of X beside only a prefixed
+  status (`order_status: "not_found"`), a type tag, a counter or 0, a flag as text, a timestamp or text under
+  `result`/`lookup_result` no longer confirms X. An earlier call whose arguments did not read as an object (truncated
+  JSON, `"[X]"`, too deep) no longer lets its result vouch for the values they hold (DECISIONS "Echoes inside longer
+  arguments").
+- `Guard.check` refuses a proposed call whose arguments do not parse (truncated JSON, a trailing comma) or nest
+  deeper than `context.MAX_NESTING` (as text or already parsed); they were checked as `{}`, so a call of a tool with
+  no required argument was allowed and `screen` handed back the raw call.
 - `Guard` / `Router.check`: neither does a tool message flagged as an error (`is_error`/`isError`, LangChain
   `status="error"`, an Anthropic `tool_result` with `is_error`); such a message is now an `error` observation.
 - `Router.check` refuses a call carrying an argument the tool does not declare (a key that is no slot, or a field a
@@ -70,6 +81,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 ### Added
 
 - `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
+- `Observation.repeats`, `Observation.confirmed`, `Observation.echoes`, `jevtools.context.search_echo_key` and
+  `jevtools.context.TOO_DEEP`.
 - `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
   `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
   `jevtools.context.looks_failed`.
@@ -121,9 +134,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The digits of an id no longer count as a number the user stated: `ORD-2033`, `ORD–2033` (any hyphen or dash
   but the em dash), `PO#11539`, `order #2033`, `ORD/2033`, `ORD:2033`, `acct_77`. An amount read from them is held
   (`C3.check.unstated`) rather than run.
-- `Guard.check` and `Context.all_observations` no longer raise on a tool result of JSON nested too deeply
-  (`RecursionError`; deeper than `context.MAX_NESTING` it is read as text) or on an earlier tool call whose arguments
-  are no JSON object; `Guard.check` refuses a proposed call whose arguments are no JSON object instead of raising.
+- `Guard.check` and `Context.all_observations` no longer raise on a tool result nested too deeply (`RecursionError`;
+  JSON text deeper than `context.MAX_NESTING` is read as text, and content a host passes already parsed that deep as
+  the error text `context.TOO_DEEP`) or on an earlier tool call whose arguments are no JSON object or nest too deeply
+  (as text or parsed); `Guard.check` refuses a proposed call whose arguments are no JSON object instead of raising.
+- An `Observation`'s copies (`model_copy`, `copy.copy`, `copy.deepcopy`) no longer share its memo of `vouches` and
+  `unconfirmed`, which was keyed by `id()` of the content. Its `content` and `arguments` must not be changed in place.
 - `Guard.check` on a trusted lookup of many records is linear again: `Observation.vouches` is computed once per
   observation, not once per leaf (1,000 records: 93 s before, 9 s now).
 - A successful text lookup whose prose mentions a failure in a sentence about something else ("the first delivery
