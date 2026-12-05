@@ -11,13 +11,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 - Secret values are redacted in every record (DECISIONS "§3.5.1 / §14 secrets never leave the host"). For a tool with
   a secret slot (kind `secret`, or a slot that copies or defaults to a secret profile field): `Decision.slots` values
-  and alternatives, the trace's bindings and `call`, and a stored `NOT_STATED` default hold `‹secret›`
-  (`jevtools.redact.SECRET_MARKER`) instead of the value, and the call's `id` and `idempotency_key` are computed
-  from the redacted arguments, so they change, and two calls that differ only in a secret now share them.
-  `ToolCall` gains `secret_paths` (dumped only when non-empty). A context whose profile has a secret field hashes
-  with the marker in its place: its `context_sha256`, and with it the `decision_id` and `trace_id`, change, and
-  `jt.verify` with the context reports a `context` mismatch on a trace recorded before this release. Decisions,
-  traces and ids without secrets are byte for byte as before (the golden fixtures do not move).
+  and alternatives, the trace's bindings and `call`, the native document's `call` on a card (`Decision.to_doc()`
+  keeps the real value only in an executed call; `to_doc(redacted=True)` redacts that too), menu options, and a
+  stored `NOT_STATED` default hold `‹secret›` (`jevtools.redact.SECRET_MARKER`) instead of the value. The LangChain
+  and pydantic-ai adapters embed the redacted document in message metadata. The call's `id` and `idempotency_key`
+  are computed from the redacted arguments and a `trace_id` that, for a decision holding a secret, mixes in an HMAC
+  of the real secrets under `Router(id_key=...)` (default: a random per-process key): such ids change, and they
+  differ between processes unless every process sets the same `id_key`, which a host that dedupes on idempotency
+  keys across restarts must do. `ToolCall` gains `secret_paths` (dumped only when non-empty). A context whose
+  profile has a secret field, or whose history carries an executed call's secret arguments, hashes with the marker
+  in their place: its `context_sha256` changes, and `jt.verify` with the context reports a `context` mismatch on a
+  trace recorded before this release. Decisions, traces and ids without secrets are byte for byte as before (the
+  golden fixtures do not move).
 
 ### Security
 
@@ -28,9 +33,16 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `Decision.tool_calls`) and a card's pending handle hold it; a `PendingStore` that persists handles must store them
   as secrets. The context hash and the call's idempotency key no longer let a holder of the trace confirm a guessed
   secret. A `derived` copy of a secret, and a slot of another kind that defaults to one, are treated as secret too
-  (a derived copy was shown on confirm cards; a `NOT_STATED` default carried the secret in the Ballot sent to Jev).
+  (a derived copy was shown on confirm cards; a `NOT_STATED` default carried the secret in the stored Ballot and so
+  in the trace, though never in the request sent to Jev, which carries a sentinel's text only). Clarify and grid
+  menus, the LangChain and pydantic-ai message metadata, the native document's `call` on a card, `Guard`'s refusal
+  text and `Router.check` notes show the marker too.
   `jt.verify` checks a redacted binding by provenance, with or without the context, and its new `secrets` check
-  fails a trace that records a secret slot's value or hides a non-secret value behind the marker.
+  fails a trace that records a secret slot's value (in a binding, the call, a stored Ballot's sentinel or
+  `state.user`, or the router's notes about the slot) or hides a non-secret value behind the marker.
+  Decisions that differ only in a secret never share a pending id, trace id or idempotency key: on an earlier build
+  of this change one router keyed two requesters' cards on one pending id (a click on one card ran the other
+  requester's call with their credential), and the `Agent` answered one requester's call with the other's result.
 
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
@@ -183,10 +195,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Fixed
 
-- Confirming a card whose call holds a `derived` or `secret` value no longer re-plans forever: the TOCTOU
-  revalidation (`default_revalidate`) reported such a value "no longer available" because no source lists it, so
-  every `ok` raised the card again. It now skips derived and secret slots and checks record and union slots leaf by
-  leaf.
+- Confirming a card whose call holds a `derived` or `secret` value, or clicking a menu option that binds a slot's
+  `NOT_STATED` default (a secret one included), no longer raises the card once more: the TOCTOU revalidation
+  (`default_revalidate`) reported such a value "no longer available" because no source lists it, so the `ok` or the
+  click re-planned and showed an extra card. It now skips derived and secret slots, accepts a value equal to the
+  slot's current default, and checks record and union slots leaf by leaf (a record whose registry row was removed
+  still re-plans; a record a click bound whole is checked leaf by leaf when it holds a secret).
 - `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
   such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
   ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the levels

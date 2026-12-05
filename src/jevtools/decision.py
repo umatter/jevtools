@@ -343,16 +343,22 @@ class Decision(BaseModel):
         """OpenAI ``finish_reason``: ``tool_calls`` when calls are emitted, else ``stop``."""
         return "tool_calls" if self.tool_calls else "stop"
 
-    def to_doc(self) -> dict[str, Any]:
-        """The native document in normative key order (probabilities rounded; argument values untouched)."""
+    def to_doc(self, *, redacted: bool = False) -> dict[str, Any]:
+        """The native document in normative key order (probabilities rounded; argument values untouched, except
+        secrets). The secrets of ``call`` (:mod:`jevtools.redact`) are the marker unless the outcome is execute: a
+        proposal on a card is no call anyone executes, and the pending handle holds what a resume needs. With
+        ``redacted`` (what the adapters embed in message metadata, which checkpointers and tracing tools persist; the
+        executable copy travels in the message's own tool calls) ``tool_calls`` and ``call`` hold the marker too."""
+        executable = self.outcome is Outcome.EXECUTE and not redacted
+        call = self.call if self.call is None or executable else self.call.redacted()
         return {
             "spec": self.spec,
             "decision_id": self.decision_id,
             "trace_id": self.trace_id,
             "outcome": self.outcome.value,
             "rule": self.rule,
-            "call": self.call.to_doc(with_ids=False) if self.call is not None else None,
-            "tool_calls": [c.to_doc() for c in self.tool_calls],
+            "call": call.to_doc(with_ids=False) if call is not None else None,
+            "tool_calls": [(c.redacted() if redacted else c).to_doc() for c in self.tool_calls],
             "confidence": self.confidence.to_doc() if self.confidence is not None else None,
             "bottleneck": jsonable(self.bottleneck) if self.bottleneck is not None else None,
             "slots": {name: report.to_doc() for name, report in self.slots.items()},

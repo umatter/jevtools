@@ -39,7 +39,7 @@ from jevtools.policy import (
     tier_rule,
 )
 from jevtools.qid import TOOL_QID
-from jevtools.redact import SECRET_MARKER, Redactor, is_secret_slot, marker_paths, under
+from jevtools.redact import SECRET_MARKER, Redactor, is_secret_slot, marker_paths, secret_field, under
 from jevtools.spec.catalog import Catalog
 from jevtools.wire import DecisionResponse
 
@@ -1952,26 +1952,84 @@ def _check_values(
 
 def _check_secrets(trace: Trace, catalog: Catalog) -> Check:
     """Secrets are recorded as the marker, and only secrets (:mod:`jevtools.redact`; DECISIONS "§3.5.1 / §14 secrets
-    never leave the host"): in each binding and in the call's arguments, every secret path of the tool (which the
-    catalog alone says) that holds a value holds :data:`~jevtools.redact.SECRET_MARKER`, and the marker appears at no
-    other path. A trace that records a secret's value, or claims a slot that is not secret is one, fails."""
+    never leave the host"). Where the router records them:
+
+    - in each binding and in the call's arguments, every secret path of the tool (which the catalog alone says) that
+      holds a value holds :data:`~jevtools.redact.SECRET_MARKER`, and the marker appears at no other path;
+    - in each stored Ballot, a sentinel marked ``secret`` and every sentinel of a question asked of a secret slot
+      carry the marker as their value, and the state's ``user`` holds no secret profile field;
+    - the router's own notes about a secret slot (``check: <slot> proposed …``, ``TOCTOU: <path>: …``) quote no value.
+
+    A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails.
+    Free text elsewhere (a stored request body, the state's history) is not read for values."""
     call = trace.call or {}
     name = call.get("name") or (trace.tool or {}).get("chosen")
-    if not isinstance(name, str) or name not in catalog:
-        return Check(name="secrets", ok=None, detail="no tool of the catalog to read the secret slots of")
-    paths = Redactor(catalog).paths(catalog.get(name))
+    redactor = Redactor(catalog)
     problems: list[str] = []
-    values = [(slot, b.get("value")) for slot, b in trace.bindings.items()]
-    values += [(f"call: {slot}", v) for slot, v in (call.get("arguments") or {}).items()]
-    for where, value in values:
-        slot = where.removeprefix("call: ")
-        if value is None:
-            continue
-        if any(_holds_value(value, p[1:]) for p in paths if p[:1] == (slot,)):
-            problems.append(f"{where}: a secret recorded as its value")
-        if any(not under((slot, *p), paths) for p in marker_paths(value)):
-            problems.append(f"{where}: the secret marker in a slot that is not secret")
+    if isinstance(name, str) and name in catalog:
+        paths = redactor.paths(catalog.get(name))
+        values = [(slot, b.get("value")) for slot, b in trace.bindings.items()]
+        values += [(f"call: {slot}", v) for slot, v in (call.get("arguments") or {}).items()]
+        for where, value in values:
+            slot = where.removeprefix("call: ")
+            if value is None:
+                continue
+            if any(_holds_value(value, p[1:]) for p in paths if p[:1] == (slot,)):
+                problems.append(f"{where}: a secret recorded as its value")
+            if any(not under((slot, *p), paths) for p in marker_paths(value)):
+                problems.append(f"{where}: the secret marker in a slot that is not secret")
+        problems += _note_secrets(trace.notes, paths)
+    elif not any(isinstance(r.ballot, Mapping) for r in trace.rounds):
+        return Check(name="secrets", ok=None, detail="no tool of the catalog to read the secret slots of")
+    for rnd in trace.rounds:
+        if isinstance(rnd.ballot, Mapping):
+            problems += [f"round {rnd.round}: {p}" for p in _ballot_secrets(rnd.ballot, redactor, catalog)]
     return Check(name="secrets", ok=not problems, detail="; ".join(problems))
+
+
+def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Catalog) -> list[str]:
+    """Where a stored Ballot document holds a secret: a sentinel value (marked ``secret``, or of a question asked of
+    a secret slot) other than the marker, or a secret profile field in ``state.user``."""
+    problems: list[str] = []
+    state = ballot.get("state")
+    user = state.get("user") if isinstance(state, Mapping) else None
+    if isinstance(user, Mapping):
+        problems += [f"state.user.{key}: a secret profile field" for key in user
+                     if secret_field(str(key), redactor.fields)]  # fmt: skip
+    for question in ballot.get("questions") or ():
+        if not isinstance(question, Mapping):
+            continue
+        tool, path = question.get("tool"), question.get("path")
+        whole = (isinstance(tool, str) and tool in catalog and isinstance(path, list)
+                 and under([str(p) for p in path], redactor.paths(tool)))  # fmt: skip
+        sentinels = question.get("sentinels")
+        for sid, sentinel in sentinels.items() if isinstance(sentinels, Mapping) else ():
+            if not isinstance(sentinel, Mapping) or sentinel.get("value") is None:
+                continue
+            if (whole or sentinel.get("secret") is True) and sentinel["value"] != SECRET_MARKER:
+                problems.append(f"{question.get('qid')}: {sid} holds a secret's value")
+    return problems
+
+
+_CHECK_NOTE = re.compile(r"check: (\S+) proposed (.*?); offered (.*)\Z", re.DOTALL)
+_TOCTOU_NOTE = re.compile(r"TOCTOU: (\S+): (.*)\Z", re.DOTALL)
+_SECRET_GONE = "a secret value no longer available"
+
+
+def _note_secrets(notes: Sequence[str], paths: Sequence[Sequence[str]]) -> list[str]:
+    """The router's notes about a secret slot that quote a value: a ``check`` note on a slot that is itself secret
+    shows the marker proposed and offered, and a ``TOCTOU`` note on a secret path says only that it is gone."""
+    problems: list[str] = []
+    marker = repr(SECRET_MARKER)
+    whole = {tuple(p) for p in paths}
+    for note in notes:
+        if (m := _CHECK_NOTE.match(note)) and (m.group(1),) in whole:
+            offered = [o.strip() for o in m.group(3).strip("[]").split(",") if o.strip()]
+            if m.group(2) != marker or any(o != marker for o in offered):
+                problems.append(f"note {note[:40]!r}: a secret quoted")
+        elif (m := _TOCTOU_NOTE.match(note)) and under(m.group(1).split("."), paths) and m.group(2) != _SECRET_GONE:
+            problems.append(f"note {note[:40]!r}: a secret quoted")
+    return problems
 
 
 def _holds_value(value: Any, path: Sequence[str]) -> bool:

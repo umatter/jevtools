@@ -80,7 +80,7 @@ src/jevtools/
   prompts.py             confirm cards, clarify/grid/yes-no/tool menus, open questions, natural call rendering (§3.8.4)
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, verify → VerifyReport (§3.9)
-  redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what every record holds in their place
+  redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what records hold; secret_tag: id HMAC
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)

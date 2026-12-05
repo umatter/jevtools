@@ -52,6 +52,7 @@ from jevtools.candidates import (
     display_value,
     value_key,
 )
+from jevtools.canonical import sha256_of
 from jevtools.context import Context, build_state
 from jevtools.policy import Policy
 from jevtools.redact import Redactor, secret_slot_fields
@@ -429,9 +430,20 @@ def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> froz
 
 def context_sha256(ctx: Context, catalog: Iterable[ToolSpec] | None) -> str:
     """The ``context_sha256`` a Ballot, a trace and the decision ids record: the context document's digest with every
-    secret profile field (:func:`secret_user_fields`) replaced by the marker (:meth:`Context.digest`), so no record
-    holds a hash a low-entropy secret could be recovered from."""
-    return ctx.digest(secret_user_fields(catalog, ctx))
+    secret profile field (:func:`secret_user_fields`) and every secret in the arguments of the tool calls the history
+    carries and of the declared observations (:class:`~jevtools.redact.Redactor` of ``catalog``) replaced by the
+    marker (:meth:`Context.digest`), so no record holds a hash a low-entropy secret could be recovered from."""
+    return ctx.digest(secret_user_fields(catalog, ctx), Redactor(catalog).arguments)
+
+
+def context_digests(ctx: Context, catalog: Iterable[ToolSpec] | None) -> tuple[str, str | None]:
+    """``(context_sha256, real)``: the redacted digest records hold (:func:`context_sha256`) and, when it hides a
+    secret, the digest of the plain document (``None`` otherwise), which only an HMAC the ids mix in may cover
+    (``Router._ids``, :func:`jevtools.redact.secret_tag`)."""
+    doc = ctx.to_doc()
+    real = sha256_of(doc)
+    shown = sha256_of(ctx.redacted_doc(secret_user_fields(catalog, ctx), Redactor(catalog).arguments, doc=doc))
+    return shown, (real if real != shown else None)
 
 
 def resolve_default(
@@ -751,6 +763,7 @@ __all__ = [
     "probe_question",
     "register_resolver",
     "resolve_default",
+    "context_digests",
     "context_sha256",
     "secret_named",
     "secret_user_fields",

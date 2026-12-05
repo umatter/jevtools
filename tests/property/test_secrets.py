@@ -8,9 +8,11 @@ default the author wrote, a ``derived`` copy of a secret profile field, a slot o
 :data:`~tests.property.strategies.SECRET_VALUE_PREFIX`, so a leak is a substring search.
 
 Whatever the adversarial backend answers, and after clicks: no secret value appears in the trace document,
-``Decision.slots`` (or any part of the native document but the executable call), the OpenAI message's ``x_jev`` and
-text, ``repr(decision)``, a feedback row, or any request a backend received; an executed call carries the real
-values; the honest trace verifies with the context and, by provenance, without it.
+``Decision.slots`` (or any part of the native document but the executable call), the redacted native document and
+LangChain's message metadata, the OpenAI message's ``x_jev`` and text, ``repr(decision)``, a feedback row, or any
+request a backend received; an executed call carries the real values; the honest trace verifies with the context
+and, by provenance, without it. Two requesters whose profiles differ only in their secrets never share an id, and a
+history that sends an executed call back with its real arguments is neither recorded nor sent.
 """
 
 from __future__ import annotations
@@ -25,11 +27,17 @@ from hypothesis import strategies as st
 from jevtools.canonical import canonical_str
 from jevtools.decision import Decision
 from jevtools.feedback import FeedbackRecord
+from jevtools.kinds.base import context_sha256
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome
-from jevtools.redact import SECRET_MARKER, Redactor
+from jevtools.redact import SECRET_MARKER, Redactor, redact_value
 from jevtools.trace import verify
 from tests.property import strategies as S
+
+try:
+    from jevtools.adapters.langchain import to_ai_message
+except ImportError:  # the langchain extra is not installed
+    to_ai_message = None
 
 PREFIX = S.SECRET_VALUE_PREFIX
 
@@ -47,8 +55,13 @@ FORMS: dict[str, dict[str, Any]] = {
         "pin": {"type": "string", "description": "The PIN", "x-jev": {"kind": "derived",
                                                                      "default_from": "user.bank_pin"}},
         "region": {"type": "string", "description": "The region", "x-jev": {"kind": "derived"}, "default": "eu"}}},
+    "authn": {"type": "object", "description": "The sign-in", "required": ["pin", "zone"], "properties": {
+        "pin": {"type": "string", "description": "The PIN", "x-jev": {"kind": "derived",
+                                                                     "default_from": "user.bank_pin"}},
+        "zone": {"type": "string", "description": "The zone", "enum": ["eu", "us"]}}},
 }  # fmt: skip
-"""Secret slot forms (module docstring); ``<author>`` is replaced by a drawn secret."""
+"""Secret slot forms (module docstring); ``<author>`` is replaced by a drawn secret. ``authn`` is a record whose
+other leaf Jev is asked (an enum), so an ambiguous answer draws a menu of records holding a secret leaf."""
 
 
 class SecretWorld:
@@ -65,8 +78,8 @@ class SecretWorld:
 
 
 @st.composite
-def secret_worlds(draw: st.DrawFn) -> SecretWorld:
-    world = draw(st.one_of(S.worlds(stated=True), S.worlds()))
+def secret_worlds(draw: st.DrawFn, *, stated: bool | None = None) -> SecretWorld:
+    world = draw(S.worlds(stated=True) if stated else st.one_of(S.worlds(stated=True), S.worlds()))
     tools = json.loads(json.dumps(world.tools))
     author = PREFIX + "author" + draw(st.from_regex(r"[a-z0-9]{8}", fullmatch=True))
     pin = PREFIX + "pin" + draw(st.from_regex(r"[0-9]{6}", fullmatch=True))
@@ -103,17 +116,23 @@ def _backend(sw: SecretWorld, plan: S.AnswerPlan) -> S.AdversarialBackend:
 
 
 def _record_texts(d: Decision) -> dict[str, str]:
-    """Every record of a decision, canonical: what must never hold a secret."""
+    """Every record of a decision, canonical: what must never hold a secret. The native document's ``call`` is the
+    executable call only on an execute; the redacted document (what the adapters embed in message metadata) holds no
+    secret at all."""
     doc = d.to_doc()
     message = d.to_openai_message()
+    executable = ("call", "tool_calls") if d.outcome is Outcome.EXECUTE else ("tool_calls",)
     texts = {
         "trace": canonical_str(d.trace.to_doc()),
         "native document (but the executable call)": canonical_str({k: v for k, v in doc.items()
-                                                                    if k not in ("call", "tool_calls")}),
+                                                                    if k not in executable}),
+        "redacted native document": canonical_str(d.to_doc(redacted=True)),
         "x_jev": canonical_str(message["x_jev"]),
         "message text": str(message.get("content") or ""),
         "repr": repr(d),
     }  # fmt: skip
+    if to_ai_message is not None:
+        texts["LangChain response_metadata"] = canonical_str(to_ai_message(d).response_metadata)
     if d.call is not None:
         texts["str(call)"] = str(d.call)
     record = FeedbackRecord.of(d, "accepted")
@@ -138,8 +157,9 @@ def _assert_executed_with_the_values(sw: SecretWorld, d: Decision) -> None:
     for name, value in expected.items():
         if name in sw.forms.get(call.name, ()) and name in call.arguments:
             assert call.arguments[name] == value, (name, call.arguments[name])
-    if "auth" in sw.forms.get(call.name, ()) and "auth" in call.arguments:
-        assert call.arguments["auth"]["pin"] == profile["bank_pin"]
+    for record in ("auth", "authn"):
+        if record in sw.forms.get(call.name, ()) and record in call.arguments:
+            assert call.arguments[record]["pin"] == profile["bank_pin"]
     if call.secret_paths:
         assert d.call is not None and d.call.arguments == call.arguments
 
@@ -213,3 +233,102 @@ def test_the_loop_never_records_or_sends_a_secret(sw: SecretWorld, plan: S.Answe
     assert [t for t in backend.wire_texts() if sw.leaks(t)] == []
     for args in received:
         assert SECRET_MARKER not in canonical_str(args)
+
+
+def _other_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """``profile`` with every secret it holds replaced by another one (no value a substring of another)."""
+    other = dict(profile)
+    for i, key in enumerate(k for k in ("api_key", "password", "bank_pin") if k in profile):
+        other[key] = f"{PREFIX}tenantb{i}q"
+    if isinstance(profile.get("vault"), dict):
+        other["vault"] = {"token": f"{PREFIX}tenantbvaultq"}
+    return other
+
+
+def _profile_secrets(profile: dict[str, Any]) -> list[str]:
+    found = [str(profile[k]) for k in ("api_key", "password", "bank_pin") if k in profile]
+    return found + ([str(profile["vault"]["token"])] if isinstance(profile.get("vault"), dict) else [])
+
+
+def _click(router: Any, d: Decision) -> Decision | None:
+    """Resume ``d`` by its pending id alone: ``ok`` when the card offers it, else its first ``pick`` option."""
+    if d.pending_id is None or d.prompt is None:
+        return None
+    ids = [o.id for o in d.prompt.options]
+    selection = "ok" if "ok" in ids else next((i for i in ids if i.startswith("pick:")), None)
+    return router.resume(d.pending_id, selection=selection) if selection is not None else None
+
+
+def _confirming(sw: SecretWorld) -> SecretWorld:
+    """``sw`` with every tool that carries secrets asking for confirmation (external, ``confirm: always``), so the
+    decisions end on cards to click."""
+    tools = json.loads(json.dumps(sw.world.tools))
+    for tool in tools:
+        if tool["function"]["name"] in sw.forms:
+            tool["function"]["x-jev"] = {**tool["function"].get("x-jev", {}), "risk": "external", "confirm": "always"}
+    catalog = S.compile_catalog(tools, sw.world.sources)
+    return SecretWorld(replace(sw.world, tools=tools, catalog=catalog), sw.secrets, sw.forms)
+
+
+@given(secret_worlds(), st.one_of(S.cooperative_plans(), S.answer_plans()), st.booleans())
+def test_requesters_that_differ_only_in_a_secret_never_share_an_id(
+    sw: SecretWorld, plan: S.AnswerPlan, cards: bool
+) -> None:
+    """One router decides the same conversation for two requesters whose profiles differ only in their secrets. The
+    records cannot tell them apart (the same context hash), but the ids can: their trace and pending ids and the
+    idempotency keys differ, and a click on each card (by pending id alone, ``ok`` or a menu pick) runs that
+    requester's call with that requester's secrets, never the other's; neither decision records a secret.
+    ``cards``: the tools with secrets ask for confirmation, so there are cards to click."""
+    sw = _confirming(sw) if cards else sw
+    world = sw.world
+    other = _other_profile(dict(world.context.user))
+    ctx_b = world.context.model_copy(update={"user": other})
+    mine, theirs = _profile_secrets(dict(world.context.user)), _profile_secrets(other)
+    router = world.router(_backend(sw, plan))
+    a = router.decide(world.messages)
+    b = router.decide(world.messages, context=ctx_b)
+    assert a.trace.context["sha256"] == b.trace.context["sha256"]
+    assert a.trace_id != b.trace_id and (a.pending_id is None or a.pending_id != b.pending_id)
+    for d, own, foreign in ((a, mine, theirs), (b, theirs, mine)):
+        assert [s for s in own + foreign if s in canonical_str(d.trace.to_doc())] == []
+        done = _click(router, d)
+        for step in [d] + ([done] if done is not None else []):
+            if step.outcome is Outcome.EXECUTE:
+                text = canonical_str(step.tool_calls[0].arguments)
+                assert [s for s in foreign if s in text] == [], (step.rule, step.tool_calls[0].arguments)
+        event("a click resumed each requester's card" if done is not None else "no card to click")
+    if a.tool_calls and b.tool_calls:
+        assert a.tool_calls[0].idempotency_key != b.tool_calls[0].idempotency_key
+
+
+@given(secret_worlds(stated=True), S.cooperative_plans())
+def test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent(sw: SecretWorld, plan: S.AnswerPlan) -> None:
+    """The host sends back the executed call with its real arguments (the proxy's history): the next decision records
+    and sends no secret, and its context hash is the same whatever secrets the history's call carries."""
+    world = sw.world
+    first = world.decide(_backend(sw, plan))
+    if first.outcome is not Outcome.EXECUTE or not first.tool_calls[0].secret_paths:
+        event("no executed call with secrets to send back")
+        return
+    call = first.tool_calls[0]
+
+    def history(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        sent = {
+            "id": "call_h1",
+            "type": "function",
+            "function": {"name": call.name, "arguments": canonical_str(arguments)},
+        }
+        return [*world.messages, {"role": "assistant", "content": None, "tool_calls": [sent]},
+                {"role": "tool", "tool_call_id": "call_h1", "content": json.dumps({"status": "done"})},
+                {"role": "user", "content": "Thanks. Now do it once more."}]  # fmt: skip
+
+    swapped = dict(redact_value(call.arguments, call.secret_paths))
+    swapped = json.loads(canonical_str(swapped).replace(json.dumps(SECRET_MARKER)[1:-1], f"{PREFIX}swappedq"))
+    one = world.context.with_messages(history(call.arguments))
+    two = world.context.with_messages(history(swapped))
+    assert context_sha256(one, world.catalog) == context_sha256(two, world.catalog)
+    backend = _backend(sw, plan)
+    d = world.router(backend).decide(history(call.arguments), mode="loop")
+    _assert_no_secret(sw, d)
+    assert [t for t in backend.wire_texts() if sw.leaks(t)] == []
+    event("decided after a history carrying secrets")

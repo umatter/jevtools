@@ -1094,7 +1094,7 @@ New: for a speculated tool of tier ≥ write (the planner always asks `T.authori
 failed answer: P4 abstains (`P4.safety.not_authorized`, reason `authorized_missing`) and the P9 `authorized` cap
 applies. Read-tier tools (never asked) and unspeculated tools (P6) are unaffected.
 
-#### §3.5.1 / §14 secrets never leave the host (reviews #3, #6)
+#### §3.5.1 / §14 secrets never leave the host (reviews #3, #6; secret redaction and its review)
 
 Amends §3.5.1 `shareable` (`None` = every profile field is shared): `state.user` never carries a secret, shareable
 or not. The planner drops every top-level profile field a `secret` slot reads (`default_from: user.<field>…`) and
@@ -1121,37 +1121,65 @@ derived copy (`prov.secret`) are marked at the source too.
 - **The marker.** Every record holds `‹secret›` (U+2039 `secret` U+203A, `jevtools.redact.SECRET_MARKER`) at a secret
   path instead of the value, recursively inside records and lists; `None` stays `None` (an omitted argument is not a
   secret). The records: the trace's bindings (`value`; `display` is `""`) and `call`, `Decision.slots` (values and
-  alternatives), `str`/`repr` of a `ToolCall` and a `Decision`, the native document and `x_jev` but for the
-  executable call, a `NOT_STATED` sentinel's default in a Ballot (`"value": "‹secret›", "secret": true`, so neither
-  the stored Ballot nor the request carries it), the confirm card's text and bindings (`value_text` leaves the marker
-  out), `Router.check` notes, TOCTOU notes, `FeedbackLog` rows (also with `keep_arguments=True`), loop observations,
-  the `progress` line of a later round's state (host history included), and pinned entities (a secret argument is
-  never pinned). Cassettes store only wire bodies, which never held a secret.
+  alternatives), `str`/`repr` of a `ToolCall` and a `Decision`, `x_jev`, the native document (`Decision.to_doc()`:
+  its `call` holds the marker unless the outcome is execute, a proposal on a card being no call anyone runs;
+  `to_doc(redacted=True)` redacts `tool_calls` too, and is what the LangChain and pydantic-ai adapters embed in
+  message metadata, which checkpointers, LangSmith and Logfire persist), a `NOT_STATED` sentinel's default in a stored
+  Ballot (`"value": "‹secret›", "secret": true`; the request sent to Jev never carried it, since a sentinel goes on the
+  wire as its text and a withheld field's text is a gloss, but the stored Ballot and its hash in the trace did), the
+  confirm card's text and bindings (`value_text` leaves the marker out), the options of a clarify or grid menu (a
+  record shows the marker at its secret leaf; a whole secret shows the gloss of the profile default it is, `the user's
+  password`, or `[secret]`), `Router.check` notes (the proposed value and the offered candidates), TOCTOU notes,
+  `Guard`'s refusal text, `FeedbackLog` rows (also with `keep_arguments=True`), loop observations, the `progress`
+  line of a later round's state (host history included), and pinned entities (a secret argument is never pinned).
+  Cassettes store only wire bodies, which never held a secret.
 - **Where the real value stays.** Only in `Decision.call` / `Decision.tool_calls` (so the native document's `call` and
   `tool_calls` and the OpenAI and Anthropic messages' tool calls, which a client must run), the calls an `Agent` ran
-  (`LoopStep.call`, `LoopResult.executed`: they are `Decision.call`), and the pending handle (`Pending.call` and its
-  options' values, in the router's and `InMemoryPendingStore`'s memory; its `repr` shows the marker and only the
-  keys of `state`). A `PendingStore` that persists handles (Redis, a database) holds the real values and must store
-  them as secrets: encrypted at rest, out of logs and backups that are not, deleted with the card's ttl.
-- **Hashes and ids are over the redacted documents.** The trace's hashes are over the documents it stores. The
-  context hash (`context_sha256`, written into the Ballot, the trace and the `decision_id`) hashes the context with
-  every secret profile field (`secret_user_fields`) replaced by the marker (`kinds.base.context_sha256`,
-  `Context.digest`). A call's `id` and `idempotency_key` are `sha256(trace_id ‖ name ‖ canonical(arguments))` over
-  the **redacted** arguments. Reason: the trace stores both, a hash of the real arguments would let anyone holding
-  the trace confirm a guessed secret offline (a 4-digit PIN in 10,000 tries), and `jt.verify` can recompute the key
-  only from what the trace holds. Consequence: two calls that differ only in a secret share their key, so a tool host
-  that deduplicates on it treats a retry after rotating a credential as a duplicate within its window; a host that
-  needs to tell them apart must key on its own. A catalog without secret slots hashes exactly as before (the golden
-  fixtures do not move; `secret_paths` is left out of a call's dump when empty).
+  (`LoopStep.call`, `LoopResult.executed`: they are `Decision.call`), the message's own tool calls in the adapters
+  (LangChain `AIMessage.tool_calls`, pydantic-ai `ToolCallPart`), and the pending handle (`Pending.call` and its
+  options' values, in the router's and `InMemoryPendingStore`'s memory; a menu is rendered from redacted choices and
+  its `pick` actions bind the real values again; the handle's `repr` shows the marker and only the keys of `state`).
+  A `PendingStore` that persists handles (Redis, a database) holds the real values and must store them as secrets:
+  encrypted at rest, out of logs and backups that are not, deleted with the card's ttl.
+- **Hashes are over the redacted documents; ids add a keyed HMAC of the secrets.** The trace's hashes are over the
+  documents it stores. The context hash (`context_sha256`, written into the Ballot and the trace) hashes the context
+  with every secret profile field (`secret_user_fields`) replaced by the marker, and the secrets in the arguments of
+  the tool calls the history carries (an executed call, as the host sends it back) and of the declared observations
+  replaced by it too (`kinds.base.context_sha256`, `Context.redacted_doc`). Reason: a hash over a low-entropy secret
+  lets anyone holding the trace confirm a guess offline (a 4-digit PIN in 10,000 tries). Amended (second review):
+  with nothing but these redacted digests in them, the ids of two decisions that differ only in a secret were equal
+  (`pending_id`, `trace_id`, `decision_id`, and so the call `id` and `idempotency_key`): one router keyed the cards
+  of two requesters on one pending id, so a click on A's card ran B's call with B's credential; the `Agent`'s
+  deduplication answered B's call with A's result, and a call after a credential rotation with the stale one.
+  **Decision:** `Router._ids` mixes in `HMAC-SHA256(id_key, real context digest ‖ real user bindings)` whenever the
+  redacted documents hide a secret (`redact.secret_tag`). The key is `Router(id_key=...)`, else a random per-process
+  key (`redact.ID_KEY`), never recorded or sent; without the key the HMAC confirms no guess, and decisions that differ
+  in a secret never share an id. A call's `id` and `idempotency_key` stay `sha256(trace_id ‖ name ‖
+  canonical(arguments))` over the **redacted** arguments, so `jt.verify` recomputes the key from what the trace holds
+  (the `trace_id` it records); they differ with the secret through the `trace_id`. The same secrets give the same ids
+  within a process (a retry dedupes); across processes they do so only with the same `id_key`, so a host that dedupes
+  on idempotency keys across restarts, or resumes cards in another process by recomputed ids, sets one. A decision
+  without a secret hashes exactly as before and its ids never depend on the key (the golden fixtures do not move;
+  `secret_paths` is left out of a call's dump when empty).
 - **Verify by provenance.** `jt.verify` redacts what it recomputes before comparing (re-decoded values, option
   values, clicked values): with the context a redacted binding verifies when the real value re-decodes from its
   source; without the context the profile holds the marker at every secret source (`trace._secret_profile`), so a
   binding that copies or defaults to one re-decodes to the marker. With a catalog, the new `secrets` check fails a
   trace whose secret slot holds anything but the marker (a value recorded where the marker belongs) or whose
-  non-secret slot holds the marker (a value hidden behind it).
+  non-secret slot holds the marker (a value hidden behind it). Amended (second review): it also reads each stored
+  Ballot (a sentinel marked `secret`, and every sentinel of a question asked of a secret slot, must carry the marker;
+  `state.user` must hold no secret field) and the router's own notes about a secret slot (a `check: <slot> proposed
+  …; offered …` note on a whole secret shows only the marker, a `TOCTOU: <path>: …` note on a secret path says only
+  `a secret value no longer available`), since a self-consistent trace with the password in a stored Ballot passed.
+  Free text elsewhere (a stored request body, the state's history) is not read for values.
 - **TOCTOU** (`default_revalidate`, fixed alongside): a `derived` or `secret` slot is never checked against the
-  sources (it was reported "no longer available", which re-planned a confirmed card forever); a record or union slot
-  is checked leaf by leaf; a secret slot's problem text never quotes the value.
+  sources (it was reported "no longer available", which re-planned a confirmed card once more: an extra card per
+  confirmation); a record or union slot with parts is checked leaf by leaf; a secret slot's problem text never quotes
+  the value. Amended (second review): a click binds a value without the default's provenance, so a click on the
+  `NOT_STATED` default of a slot (secret or not) was re-checked against the pool, missed and re-planned; a value equal
+  to the slot's current context or schema default now passes (a changed profile shows as a different value, and as
+  another requester). A clicked record that holds a secret (no parts) is checked leaf by leaf: each leaf in its own
+  pool or equal to its default, a secret leaf never quoted, one under a list or union not re-checked.
 
 #### §6.2 one preview implementation (review #14)
 

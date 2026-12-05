@@ -17,6 +17,9 @@ the catalog alone, so :func:`jevtools.trace.verify` finds the same ones a trace 
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +33,16 @@ ITEM = "[]"
 """A list item's path segment (:data:`jevtools.spec.models.ITEM`)."""
 
 Path = tuple[str, ...]
+
+ID_KEY: bytes = secrets.token_bytes(32)
+"""The process's key for :func:`secret_tag` (a ``Router`` without ``id_key``): random, never recorded or sent."""
+
+
+def secret_tag(key: bytes, *parts: str) -> str:
+    """HMAC-SHA256 of ``parts`` under ``key``: what the decision ids mix in for the secrets a record shows as the
+    marker (``Router._ids``). Two decisions that differ only in a secret get different ids, and a record's id is
+    no hash a secret's guess can be checked against without ``key``."""
+    return hmac.new(key, "\x1f".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def secret_slot_fields(catalog: Iterable[ToolSpec] | None) -> frozenset[str]:
@@ -171,6 +184,7 @@ class Redactor:
 
 
 __all__ = [
+    "ID_KEY",
     "ITEM",
     "SECRET_MARKER",
     "Path",
@@ -181,5 +195,6 @@ __all__ = [
     "secret_field",
     "secret_paths",
     "secret_slot_fields",
+    "secret_tag",
     "under",
 ]
