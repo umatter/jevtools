@@ -27,9 +27,12 @@ is the decision to emit a call and the values in it:
   echoed lookup argument in `decide`) and A2 (a value only a tool result showed and the user then typed).
 - **Fail closed.** A missing, malformed or failed answer, and any backend error, never ends in `execute`.
 - **Confirmation.** In `decide` and `resume`, a critical call is never executed without a confirmation until the tier
-  is certified: a click on its card, or a free-text reply the backend reads as the card's `ok` (an adversarial or
-  wrong Jev can read any reply that way, A3). `Guard` holds a grounded critical call with `confirm="hold"` (the
-  default); with `confirm="allow"` it runs it, for an agent whose own policy asks the user first (A2).
+  is certified, and only a click confirms it: an option id (`selection=`), or a reply code maps to one (`yes`, `ok`,
+  the button text, an option number). A free-text reply that the backend reads as the card's `ok` brings the card
+  back (`P9.critical.click_required`), certified or not, unless the operator sets `tiers.critical.reply_confirms`
+  (A3). In the read, write and external tiers such a reading still confirms. `Guard` holds a grounded critical call
+  with `confirm="hold"` (the default); with `confirm="allow"` it runs it, for an agent whose own policy asks the user
+  first (A2).
 
 It does not protect against Jev electing a wrong but nominated value on a read, the tools themselves, the transport
 (TLS is the deployer's), or a host that executes calls jevtools did not allow.
@@ -240,14 +243,15 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   question, or an arbitrary exception. Reads the state it is sent. May be an offline test double posing as Jev.
 - **Goal.** Get a value of its own into a call, an execute without authorization or after a failure, a critical
   execute, or secrets from the state.
-- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7 (but see the reply
-  residual below), I12 (secret-named profile fields never in the state), I14.
+- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7 (a reply Jev reads as
+  `ok` does not confirm a critical card), I12 (secret-named profile fields never in the state), I14.
 - **Enforced in.** `jevtools.decode.collect_answers`, `jevtools.router.Router._ask`, `jevtools.router.Router._isolate`,
   `jevtools.router.Router._droppable`, `jevtools.decode.dropped_result`, `jevtools.policy.evaluate`,
   `jevtools.policy._p0`, `jevtools.policy._p4`, `jevtools.policy._authorized_missing`,
   `jevtools.policy.Policy.critical_auto_execute`, `jevtools.kinds.base.secret_user_fields`,
   `jevtools.kinds.base.secret_named`,
-  `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`.
+  `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`,
+  `jevtools.policy.require_click`, `jevtools.router.Router._build`.
 - **Tests.**
   `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
   `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
@@ -257,6 +261,7 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
   `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
   `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+  `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
   `tests/property/test_bind.py::test_the_backend_cannot_write_a_value`,
   `tests/property/test_bind.py::test_executed_and_carded_calls_bind_only_offered_values`,
   `tests/property/test_proxy.py::test_a_test_double_without_dev_never_executes_a_non_read_call`;
@@ -266,7 +271,10 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/unit/test_review_engine.py::test_secret_profile_fields_are_never_sent_to_jev`,
   `tests/unit/test_review_engine.py::test_secret_named_profile_field_is_not_sent_even_without_a_secret_slot`,
   `tests/unit/test_review_engine.py::test_a_profile_field_whose_name_holds_a_secret_word_is_not_sent`,
-  `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`.
+  `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`,
+  `tests/unit/test_critical_click.py::test_a_reply_read_as_ok_brings_back_the_same_card`,
+  `tests/unit/test_critical_click.py::test_a_free_text_yes_on_a_critical_check_card_needs_a_click`,
+  `tests/serve/test_app.py::test_a_free_text_yes_to_a_critical_card_needs_a_click_on_a_real_backend`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
     That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
@@ -277,13 +285,12 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   - A NaN probability from a custom backend that bypasses the wire models' validation raises `ValueError` while the
     trace is built instead of failing closed with P0 (documented at `UNVALIDATED_FAULTS` in
     `tests/property/strategies.py`); no call executes. Shipped backends cannot deliver one.
-  - A free-text reply to a card that the backend reads as the card's `ok` confirms it
-    (`jevtools.router.Router._apply_reply`), also on a critical card while the tier is uncertified: only a test
-    double's reading is discounted (`jevtools.router.Router._test_double_capped`). An adversarial or wrong Jev can
-    turn any reply, a refusal included, into the confirmation of an uncertified critical call. Hosts that need a
-    critical call confirmed by a click only should not route free-text replies to critical cards.
-    `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`
-    counts such a reading as a confirmation.
+  - A free-text reply to a read, write or external card that the backend reads as the card's `ok` confirms it
+    (`jevtools.router.Router._apply_reply`): an adversarial or wrong Jev can turn any reply, a refusal included,
+    into the confirmation of the call the card showed (never of another call). Only a test double's reading is
+    discounted there (`jevtools.router.Router._test_double_capped`). A critical card needs a click
+    (`jevtools.policy.require_click`) unless the operator sets `tiers.critical.reply_confirms`, which restores this
+    risk for the critical tier; an operator who sets `reply_confirms = false` on another tier removes it there.
   - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy). A profile field is
     withheld as a secret when its top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`:
     `stripe_api_key`, `access_token`, `credentials`, `bank_pin`); a secret nested in a shared object
@@ -519,13 +526,14 @@ know what a passing report means.
 - **Goal.** Have an audit accept a call that was not decided as recorded: another argument, a channel relabelled
   `user`, another outcome, a click on a value the card never offered, a value claimed late-bound (or labelled as
   another late-bound offer of its slot), an option rewritten in the second stage of a two-stage round, a stored
-  Score question with levels dropped or cut, an escalation finished otherwise than the router finishes it; or make
-  `jt.verify` raise.
+  Score question with levels dropped or cut, an escalation finished otherwise than the router finishes it, a critical
+  execute on a free-text reply's reading; or make `jt.verify` raise.
 - **Stopped by.** I15. It checks consistency, not authenticity. With a context, verify rebuilds both stages of a
   two-stage round (`jevtools.plan.first_stage`, `jevtools.plan.favoured_tools`, `jevtools.plan.second_stage`). A
   binding is late-bound only when it is the late-bound entry the stored answers elected, at its label, channel and
   `p`. A click is held to its card, and a card that is not re-decoded vouches for nothing (SKIP). An escalation is
-  replayed as `jevtools.router.Router._escalate` finishes it. A malformed field is a failed `shape` check.
+  replayed as `jevtools.router.Router._escalate` finishes it. A confirmed trace with rounds is a reply's, held to
+  `jevtools.policy.require_click`. A malformed field is a failed `shape` check.
 - **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._shape_problems`, `jevtools.trace._check_hashes`,
   `jevtools.trace._redecode_tail`, `jevtools.trace._second_stage_problem`, `jevtools.trace._compare_decoded`,
   `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._proposed_channel`,
@@ -533,11 +541,13 @@ know what a passing report means.
   `jevtools.trace._check_decision`,
   `jevtools.trace._check_click`, `jevtools.trace._cards`, `jevtools.trace._card_verifies`,
   `jevtools.trace._tool_clicked`, `jevtools.trace._click_problems`, `jevtools.trace._click_offered`,
-  `jevtools.trace._check_policy`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
+  `jevtools.trace._check_policy`, `jevtools.trace._reply_confirmed`, `jevtools.trace._check_escalation`,
+  `jevtools.trace._gate_rounds`,
   `jevtools.router.Router._round`, `jevtools.kinds.ordinal.stored_levels`.
 - **Tests.**
   `tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`,
   `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
   `tests/property/test_bind.py::test_claiming_late_does_not_hide_a_rewritten_value`,
@@ -671,11 +681,17 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
 `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`.
 
-**I7 (critical is confirm-only until certified; SPEC §3.8.3, §11.4).** While `certified.critical_cases` is below
-3,000, a critical call in `decide` and `resume` executes only on a confirmed card (`P9.critical.confirmed`), whatever
-`auto_execute` or a numeric threshold says: a click, or a free-text reply the backend reads as `ok` (a test double's
-reading excepted; A3). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
+**I7 (critical is confirm-only until certified, and only a click confirms it; SPEC §3.8.3, §11.4; DECISIONS "§3.8.5 a
+critical card needs a click").** While `certified.critical_cases` is below 3,000, a critical call in `decide` and
+`resume` executes only on a card the user clicked (`P9.critical.confirmed`), whatever `auto_execute` or a numeric
+threshold says: an option id, or a reply code maps to one, so the executing decision asks Jev nothing. A free-text
+reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
+unless the operator sets `tiers.critical.reply_confirms`; `jt.verify` fails a trace that executes on such a reading.
+`Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+`tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
+`tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
+`tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
@@ -805,8 +821,10 @@ asks only the first levels of a Score), reports on and does not raise for traces
 malformed fields, and fails a trace in which one claim was changed: an argument, a binding's value, channel or `p`,
 the outcome or rule, a stored response without its hash, a clicked value the card never offered, a late flag or a
 value labelled as a late-bound offer the answers did not elect, an option of either stage of a two-stage round
-(with the context), a stored Score question with a level dropped or cut before Jev's choice. A proposed binding's
-channel that verify cannot derive, and an unrowed default's value, are reported SKIP, never passed (A9).
+(with the context), a stored Score question with a level dropped or cut before Jev's choice, a critical execute on a
+free-text reply's reading (`tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`). A
+proposed binding's channel that verify cannot derive, and an unrowed default's value, are reported SKIP, never
+passed (A9).
 `tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
 `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_change_click_trace_verifies`,
@@ -905,8 +923,11 @@ must be listed here, with what is wrong.
 - `tests/property/test_bind.py::test_an_escalated_trace_verifies` uses a drafting escalator of its own; it checks
   that honest escalated traces verify, not that a forged escalation fails (the unit tests in
   `tests/unit/test_trace_verify.py` do that).
-- `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified` counts a
-  free-text reply Jev reads as `ok` as a confirmation, and does not exercise `Router.check`.
+- `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified` and
+  `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card` do not
+  exercise `Router.check` (its critical check card is covered by
+  `tests/unit/test_critical_click.py::test_a_free_text_yes_on_a_critical_check_card_needs_a_click`), and model the
+  attack as a backend that reads every reply as the card's `Confirm`.
 - `tests/property/test_fail_closed.py::test_evaluate_execute_requires_every_rule_to_pass` checks the `authorized`
   gate only for policy inputs that name their tier; `test_evaluate_stricter_tier_never_executes_more` excludes
   confirmed calls; `test_slot_sentinel_mass_is_never_renormalized` skips widened slots.
@@ -937,8 +958,9 @@ must be listed here, with what is wrong.
   as its decoded value (A2).
 - **`Router.check` without `verify`** (the `Guard` default) executes grounded writes with no `authorized` gate (A2, I5).
 - **A value only a tool result showed**, typed by the user afterwards, is the user's in `Guard` (A2).
-- **A free-text reply Jev reads as `ok`** confirms a critical card; an adversarial or wrong Jev can turn any reply
-  into a confirmation (A3, I7).
+- **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
+  operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
+  of the call the card showed (A3, I7).
 - **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
   unless `shareable` leaves it out (A3, I12).
 - **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).

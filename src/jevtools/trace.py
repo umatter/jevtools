@@ -36,6 +36,7 @@ from jevtools.policy import (
     PolicyResult,
     Tier,
     evaluate,
+    require_click,
     tier_rule,
 )
 from jevtools.qid import TOOL_QID
@@ -2037,6 +2038,8 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
         return Check(name="policy", ok=None, detail="no policy input recorded")
     inp = PolicyInput.model_validate(trace.policy_input)
     result = evaluate(inp, policy)
+    if _reply_confirmed(trace, inp):
+        result = require_click(result, inp, policy)
     if result.outcome is Outcome.ESCALATE:
         return _check_escalation(trace, inp, result, policy)
     if "gate_rounds" in trace.outcome:
@@ -2051,6 +2054,15 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
     detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
+
+
+def _reply_confirmed(trace: Trace, inp: PolicyInput) -> bool:
+    """The recorded confirmation (``policy_input.confirmed``) is Jev's reading of a free-text reply, which
+    ``Router._build`` holds to :func:`~jevtools.policy.require_click`. A click resumes with no rounds of its own
+    (``Router._click``), and a decision with rounds is confirmed only by its resume round's ``reply`` Choice, or, on a
+    check card, by the reply round after the card's (``card_rounds``); ``redecode`` checks that the reply did. So a
+    confirmed trace with rounds is a reply's, whatever else it claims."""
+    return inp.confirmed and bool(trace.rounds)
 
 
 def _check_escalation(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy) -> Check:

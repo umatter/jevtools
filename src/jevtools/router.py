@@ -98,6 +98,7 @@ from jevtools.plan import (
     second_stage,
 )
 from jevtools.policy import (
+    CLICK_REQUIRED_BAND,
     RULE_NO_TOOL,
     RULE_NOT_SPECULATED,
     RULE_SLOT_SHAPE,
@@ -110,6 +111,7 @@ from jevtools.policy import (
     Tier,
     bottleneck_shape,
     evaluate,
+    require_click,
     tier_rule,
 )
 from jevtools.prompts import (
@@ -227,7 +229,9 @@ class _Session:
     confirms only a decoded call equal to it (§3.8.5: the option showed the whole resulting call)."""
     confirmed_by_reply: bool = False
     """``confirmed_call`` came from the backend's reading of a free-text reply (the ``reply`` Choice), not from a
-    click: under ``test_double_cap`` a test double's reading is not the user's confirmation."""
+    click: in a tier whose ``reply_confirms`` is off (critical, by default) it confirms nothing
+    (:func:`~jevtools.policy.require_click`), and under ``test_double_cap`` a test double's reading is not the user's
+    confirmation either."""
     bindings: dict[str, tuple[Any, float, str | None]] = field(default_factory=dict)
     """User bindings (clicks, reply picks, passthrough) applied after every decode: slot → (value, p, label)."""
     tool_pick: tuple[str, float] | None = None
@@ -1397,7 +1401,8 @@ class Router:
         if result.outcome is Outcome.EXECUTE and (td is None or not td.complete):
             result = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})  # defensive: never guess
         # Only the decoded call the user confirmed counts (``inp.confirmed``), never a confirmation of another call;
-        # on a test double, only a click confirms (its reading of a free-text reply is not the user's).
+        # in a tier that needs a click (critical) and on a test double, only a click confirms (Jev's reading of a
+        # free-text reply is not the user's).
         confirmed = inp is not None and inp.confirmed
         clicked = confirmed and not s.confirmed_by_reply
         # the tool's own tier names the rule (an unknown tier: as P9, the safer side)
@@ -1406,6 +1411,9 @@ class Router:
             # a reply to a check card that did not confirm it: what the round elected is shown before it runs
             result = result.model_copy(update={"outcome": Outcome.CONFIRM, "rule": tier_rule(tier, "capped"),
                                                "caps": [*result.caps, CHECK_REPLY_CAP], "ask": "confirm"})  # fmt: skip
+        if s.confirmed_by_reply and inp is not None:
+            # a confirmation Jev read from free text: in a tier that needs a click, the card comes back
+            result = require_click(result, inp, self.policy)
         if result.outcome is Outcome.EXECUTE and not clicked and self._test_double_capped(inp, tier):
             result = result.model_copy(update={"outcome": Outcome.CONFIRM, "rule": tier_rule(tier, TEST_DOUBLE_BAND),
                                                "caps": [*result.caps, TEST_DOUBLE_BAND], "ask": "confirm"})  # fmt: skip
@@ -1503,7 +1511,8 @@ class Router:
             return (refuse_notice(tool, _source(state, result)), {}) if tool is not None else (None, {})
         slot = self._slot_spec(state, td, result.bottleneck)
         if ask == "confirm" and td is not None:
-            return confirm_card(td.tool, _bindings(td), self._alternatives(td), bottleneck=_weakest(inp))
+            return confirm_card(td.tool, _bindings(td), self._alternatives(td), bottleneck=_weakest(inp),
+                                click_required=CLICK_REQUIRED_BAND in result.caps)  # fmt: skip
         if ask == "yes_no" and td is not None and slot is not None:
             return yes_no_menu(td.tool, slot)
         if ask == "menu" and td is not None and slot is not None:

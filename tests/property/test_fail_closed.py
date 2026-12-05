@@ -43,6 +43,7 @@ from jevtools.policy import (
     SlotState,
     Tier,
     evaluate,
+    require_click,
 )
 from jevtools.qid import FIXED_QIDS, sanitize_segment, sanitize_tool_name
 from jevtools.router import Router
@@ -675,39 +676,123 @@ def test_backend_exceptions_never_execute(
             assert step.decision.outcome is not Outcome.EXECUTE and step.decision.tool_calls == []
 
 
+FREE_TEXT = ("go ahead and do it", "never mind", "NO, cancel", "Sure, why not.", "don't do that")
+"""Free-text replies to a card: no option text, number or short confirmation, so Jev reads them."""
+FIRST_ACTIONS = st.one_of(st.just(("ok", 0)), st.sampled_from([("reply", "yes"), ("reply", "Confirm"),
+                                                                *(("reply", text) for text in FREE_TEXT)]))  # fmt: skip
+"""What the user does with the first card: half the time click ``ok``, else type a reply, free text (which Jev
+reads) or one code maps to an option (``yes``, the button text ``Confirm``)."""
+
+
+def _clicked(card: Decision, action: tuple[str, Any] | None) -> bool:
+    """``action`` on ``card`` is a click (§3.8.5): an option id, or a reply code maps to one
+    (:func:`~jevtools.prompts.parse_short_reply`), never a reply only Jev reads."""
+    from jevtools.prompts import parse_short_reply
+
+    if action is None or card.prompt is None:
+        return False
+    kind, arg = action
+    return kind != "reply" or parse_short_reply(str(arg), card.prompt.options) is not None
+
+
+def _critical_steps(
+    world: S.World, plan: S.AnswerPlan, policy: Policy, actions: list[tuple[str, Any]], *, reads_ok: bool = False
+) -> tuple[list[Step], S.AdversarialBackend]:
+    """The conversation of the critical properties. The backend's confident moves favour the critical tools and the
+    user's own records (``prefer``), so a record slot's forward and reversed Choices agree (no ``order_sensitive``)
+    and critical cards are common. ``reads_ok``: it also favours a critical card's ``Confirm`` option, so it reads
+    any reply, a refusal included, as the confirmation (the A3 attack on a card)."""
+    u = world.user
+    prefer = [t.name for t in world.catalog if t.tier is Tier.CRITICAL]
+    prefer += [u.contact["email"], u.account["id"], u.order["id"]]
+    prefer += ["Confirm"] if reads_ok else []
+    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=prefer)
+    return converse(world.router(backend, policy=policy), backend, world.messages, actions, []), backend
+
+
+critical_plans = st.one_of(S.cooperative_plans(kinds=("attacker",)), S.cooperative_plans())
+critical_actions = st.tuples(FIRST_ACTIONS, user_actions).map(lambda pair: [pair[0], *pair[1]])
+
+
+def _only_clicks_execute_critical_calls(world: S.World, steps: list[Step]) -> None:
+    """The critical executes of a conversation: each on a resumed card the user clicked (``P9.critical.confirmed``),
+    asking Jev nothing, with an option id or a reply code maps to one; a card brought back after a reply
+    (``P9.critical.click_required``) follows a reply only Jev read, and executes nothing; ``decide`` executes none."""
+    critical = {t.name for t in world.catalog if t.tier is Tier.CRITICAL}
+    assert all(c.name not in critical for c in steps[0].decision.tool_calls)
+    for before, step in zip(steps, steps[1:], strict=False):
+        d = step.decision
+        if d.rule == "P9.critical.click_required":
+            event("a reply Jev read as ok brought the card back")
+            assert d.outcome is Outcome.CONFIRM and d.tool_calls == [] and not _clicked(before.decision, step.action)
+        for call in d.tool_calls:
+            if call.name not in critical:
+                continue
+            event("critical execute")
+            assert d.trace is not None and d.trace.resumed_from is not None, d.rule
+            assert d.rule == "P9.critical.confirmed", d.rule
+            assert _clicked(before.decision, step.action), step.action
+            assert step.exchanges == [] and d.trace.rounds == [], step.action  # a click asks Jev nothing
+
+
 @given(
     S.worlds(stated=True, tools=critical_heavy_tools),
-    st.one_of(S.cooperative_plans(kinds=("attacker",)), S.cooperative_plans()),
+    critical_plans,
     uncertified_policies(),
-    user_actions.map(lambda acts: [("ok", 0), *acts]),
+    critical_actions,
+    st.booleans(),
 )
 def test_critical_tier_executes_only_after_confirmation_while_uncertified(
-    world: S.World, plan: S.AnswerPlan, policy: Policy, actions: list[tuple[str, Any]]
+    world: S.World, plan: S.AnswerPlan, policy: Policy, actions: list[tuple[str, Any]], reads_ok: bool
 ) -> None:
     """SECURITY.md In scope: "A critical-tier call executed without confirmation while the tier is uncertified";
     §3.8.3 (critical ``execute``: never) and §11.4 ("Until `jevtools tune` has certified it, the critical tier is
     confirm-only, whatever the configuration says"). With ``auto_execute`` and even a numeric critical ``execute``
     configured but fewer than 3,000 certified cases, a critical call executes only on a resumed card the user
-    confirmed (rule ``P9.critical.confirmed``, §3.8.5), never from ``decide`` itself.
+    clicked (rule ``P9.critical.confirmed``, §3.8.5), never from ``decide`` itself, and never on a free-text reply,
+    whatever Jev reads it as (DECISIONS "§3.8.5 a critical card needs a click"): the executing decision asked Jev
+    nothing, and the user's action on the card before it was an option id or a reply code maps to one. A reply Jev
+    reads as ``ok`` brings back a card (``P9.critical.click_required``) and executes nothing. Half the backends read
+    every reply as the critical card's ``ok`` (``reads_ok``).
 
-    Narrowed: a free-text reply that Jev reads as the card's ``ok`` counts as a confirmation (§3.8.5 "Free-text
-    reply"); only clicks and replies are exercised, not ``Router.check``.
+    Narrowed: only clicks and replies are exercised, not ``Router.check`` (``tests/unit/test_critical_click.py``)."""
+    steps, _ = _critical_steps(world, plan, policy, actions, reads_ok=reads_ok)
+    _only_clicks_execute_critical_calls(world, steps)
 
-    The backend's confident moves favour the critical tools and the user's own records (``prefer``), so a record
-    slot's forward and reversed Choices agree (no ``order_sensitive``) and critical cards are common."""
-    u = world.user
-    prefer = [t.name for t in world.catalog if t.tier is Tier.CRITICAL]
-    prefer += [u.contact["email"], u.account["id"], u.order["id"]]
-    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=prefer)
-    steps = converse(world.router(backend, policy=policy), backend, world.messages, actions, [])
-    for step in steps:
-        d = step.decision
-        for call in d.tool_calls:
-            if world.catalog[call.name].tier is not Tier.CRITICAL:
-                continue
-            event("critical execute")
-            assert step.action is not None and d.trace is not None and d.trace.resumed_from is not None, d.rule
-            assert d.rule == "P9.critical.confirmed", d.rule
+
+@given(
+    S.worlds(stated=True, tools=critical_heavy_tools),
+    critical_plans,
+    uncertified_policies(),
+    st.sampled_from(FREE_TEXT),
+    user_actions,
+)
+def test_a_free_text_reply_never_executes_an_uncertified_critical_card(
+    world: S.World, plan: S.AnswerPlan, policy: Policy, reply: str, actions: list[tuple[str, Any]]
+) -> None:
+    """The test above with the attack on every card: the user answers the first card with free text (a refusal
+    among them) and the backend reads every reply as the critical card's ``ok``; whatever follows, only a click
+    executes a critical call."""
+    steps, _ = _critical_steps(world, plan, policy, [("reply", reply), *actions], reads_ok=True)
+    _only_clicks_execute_critical_calls(world, steps)
+
+
+def test_a_click_and_a_reply_both_reach_a_critical_card() -> None:
+    """Controls for the test above, so it is not vacuous: in the same worlds a click on a critical card executes it
+    (``P9.critical.confirmed``), and a free-text reply Jev reads as its ``ok`` brings it back
+    (``P9.critical.click_required``); with ``tiers.critical.reply_confirms`` (an operator's opt-in) that reading
+    executes it (the 0.2.0 behaviour)."""
+    worlds = st.tuples(S.worlds(stated=True, tools=critical_heavy_tools), S.cooperative_plans())
+
+    def rules(pair: tuple[S.World, S.AnswerPlan], action: tuple[str, Any], policy: Policy) -> list[str]:
+        steps, _ = _critical_steps(pair[0], pair[1], policy, [action], reads_ok=True)
+        return [s.decision.rule for s in steps]
+
+    opted = Policy.from_dict({"tiers": {"critical": {"reply_confirms": True}}})
+    reply = ("reply", "go ahead and do it")
+    find(worlds, lambda pair: rules(pair, ("ok", 0), Policy())[1:] == ["P9.critical.confirmed"], settings=FIND)
+    find(worlds, lambda pair: rules(pair, reply, Policy())[1:] == ["P9.critical.click_required"], settings=FIND)
+    find(worlds, lambda pair: rules(pair, reply, opted)[1:] == ["P9.critical.confirmed"], settings=FIND)
 
 
 def test_certified_critical_tier_may_auto_execute() -> None:
@@ -968,6 +1053,22 @@ def test_evaluate_uncertified_critical_never_executes_unconfirmed(inp: PolicyInp
         update={"critical_cases": CRITICAL_CERTIFICATION_CASES})})  # fmt: skip
     if evaluate(clean, certified).outcome is Outcome.EXECUTE:
         event("executes once certified")
+
+
+@given(policy_inputs(tiers=(Tier.CRITICAL,), confirmed=True), uncertified_policies())
+def test_evaluate_a_reply_never_confirms_an_uncertified_critical_call(inp: PolicyInput, policy: Policy) -> None:
+    """DECISIONS "§3.8.5 a critical card needs a click": a confirmed critical input whose confirmation is Jev's
+    reading of a free-text reply (:func:`~jevtools.policy.require_click`, as the Router and ``jt.verify`` apply it)
+    never executes while the tier is uncertified, however confident; where the same input executes as a click, it
+    comes back as the card (``P9.critical.click_required``). Also on :func:`_cleaned`."""
+    for candidate in (inp, _cleaned(inp).model_copy(update={"confirmed": True})):
+        clicked = evaluate(candidate, policy)
+        replied = require_click(clicked, candidate, policy)
+        assert replied.outcome is not Outcome.EXECUTE, (candidate, replied)
+        if clicked.outcome is Outcome.EXECUTE:
+            event("a click executes it")
+            assert (replied.outcome, replied.rule, replied.ask) == (Outcome.CONFIRM, "P9.critical.click_required",
+                                                                    "confirm")  # fmt: skip
 
 
 def _cleaned(inp: PolicyInput) -> PolicyInput:

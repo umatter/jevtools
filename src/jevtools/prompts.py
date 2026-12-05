@@ -341,10 +341,16 @@ class AltChoice:
 
 
 def confirm_card(
-    tool: ToolSpec, bindings: Mapping[str, Binding], alternatives: Sequence[AltChoice], *, bottleneck: str | None
+    tool: ToolSpec,
+    bindings: Mapping[str, Binding],
+    alternatives: Sequence[AltChoice],
+    *,
+    bottleneck: str | None,
+    click_required: bool = False,
 ) -> tuple[Prompt, Actions]:
     """Confirm card: ``ok``, one ``alt:<slot>:<i>`` per offered runner-up, ``change`` (opens the bottleneck menu),
-    ``cancel``."""
+    ``cancel``. ``click_required``: the card came back because a free-text reply cannot confirm it; its text ends by
+    saying how to (:data:`~jevtools.templates.CLICK_REQUIRED`)."""
     options = [PromptOption(id="ok", text=ok_text(tool))]
     actions: Actions = {"ok": PendingAction(action="confirm")}
     for alt in alternatives:
@@ -355,7 +361,10 @@ def confirm_card(
                 PromptOption(id="cancel", text=templates.OPTION_CANCEL)]  # fmt: skip
     actions["change"] = PendingAction(action="open", slot=bottleneck)
     actions["cancel"] = PendingAction(action="cancel")
-    return Prompt(kind="confirm", text=confirm_text(tool, bindings), options=options), actions
+    text = confirm_text(tool, bindings)
+    if click_required:
+        text += " " + templates.render(templates.CLICK_REQUIRED, ok=options[0].text, yes=SHORT_CONFIRM[0])
+    return Prompt(kind="confirm", text=text, options=options), actions
 
 
 def noun_short(slot: SlotSpec) -> str:
