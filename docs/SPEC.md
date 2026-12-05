@@ -174,12 +174,12 @@ print(d.outcome, d.call)   # execute get_weather(city='Zurich', unit='fahrenheit
 Tools stay plain OpenAI function tools or MCP tools. Every `x-jev` key is optional, and each has an inferred default (§3.3).
 
 **Where annotations may live.** Precedence is from high to low:
-1. inline `x-jev` on the tool (`function["x-jev"]`) or on a property;
-2. MCP `_meta["x-jev"]` on the Tool, with properties keyed by name;
+1. inline `x-jev` on the tool (`function["x-jev"]`, the wrapper's `tool["x-jev"]` or the parameters root's `x-jev`: the three are merged, and a key declared in two of them with different values is an error) or on a property;
+2. MCP `_meta["x-jev"]` on the Tool, with properties keyed by name (a `meta` object is read too and merged the same way; a `meta` that is not an object is ignored, unless `x-jev` appears anywhere in it, which is an error);
 3. a sidecar file `jevtools.json` or `jevtools.yaml` (YAML needs PyYAML), keyed `tool` and `tool.param`. This leaves third-party schemas untouched.
 4. Python `Annotated[...]` markers, which emit `x-jev` through `__get_pydantic_json_schema__`.
 
-Unknown `x-jev` keys are an error, raised by `jevtools lint` and at `Catalog` construction. Adapters MUST call `jt.strip_xjev(schema)` before forwarding a schema to any LLM provider, because strict modes reject unknown keywords.
+Unknown `x-jev` keys are an error, raised by `jevtools lint` and at `Catalog` construction. So is an `x-jev` that is not an object, and an `x-jev` where it binds nothing. Inside a schema, tool-level keys bind on the parameters root, and parameter keys on `properties`, a schema-valued `items` and the `anyOf`/`oneOf`/`allOf` branches of a property (a branch of the root's own union binds nothing itself, though properties under it do); `$defs`/`definitions`, and any key that is no JSON Schema keyword (OpenAPI `components`, an `x-*` extension), apply through `$ref`, and one that no `$ref` applies where `x-jev` binds is an error. The siblings of a `$ref` apply together with its target: an `x-jev` beside the `$ref` merges key by key with the target's, sub-schemas both declare (`properties` entries, `items`) merge the same way, and a sibling that would replace a target sub-schema carrying `x-jev` (a union, a tuple `items`) is an error. A `$ref` that is not a string is an error, and so is a schema nested more than 64 levels deep or one whose `$ref`, once inlined, copy more than 20,000 values (objects, arrays and scalars, data such as `enum` included), or more than 200,000 for all the tools of a catalog together. The sites of one parameter (the property and its branches, or the same property under several root branches) are one layer too: a key declared at two of them with different values is an error. Adapters MUST call `jt.strip_xjev(schema)` before forwarding a schema to any LLM provider, because strict modes reject unknown keywords.
 
 **Tool-level keys**
 
@@ -311,7 +311,7 @@ Here `from_account` and `to_account` resolve to the `accounts` registry by tag m
 
    In a compound name, a verb right after `and`, `or` or `then` counts too, and the higher tier wins (`get_or_create_user` is write, `fetch_and_delete_messages` critical).
 
-   Unless the verb is a read verb, a money or destructive word anywhere in the name makes the tool `critical`: the critical verbs above, or payment, payout, charge, trade, sell, withdraw, withdrawal, deposit, checkout, money, fund, purge, wipe, erase, terminate, truncate, cancel, and the plural nouns (`process_payment`, `create_payment`, `cancel_subscription`). A read verb does not exempt a name in which such a word follows `and`, `or` or `then` (`read_and_purge_queue`). A handoff `transfer` is not one, but another such word next to it is (`transfer_funds_to_agent`).
+   Unless the verb is a read verb, a money or destructive word anywhere in the name makes the tool `critical`: the critical verbs above, or payment, payout, charge, trade, sell, withdraw, withdrawal, deposit, checkout, money, fund, purge, wipe, erase, terminate, truncate, cancel, and the regular plural of each word, which for a verb is also its third person (`process_payment`, `create_payment`, `cancel_subscription`, `add_purchases`, `create_checkouts`). A read verb does not exempt a name in which such a word follows `and`, `or` or `then` (`read_and_purge_queue`). A handoff `transfer` is not one, but another such word next to it is (`transfer_funds_to_agent`).
 
 4. **Invitee rule.** A `write`-tier tool that has a `ref` or `list[ref]` slot over people (a source that provides `email` or `person`, or `format: email`) is raised to `external`, because it notifies them. Example: `create_event` with attendees.
 5. **Otherwise `critical`** (fail-safe: confirm-only, never executed until certified). Its content and cosmetic slots that are not quantities keep the `external` allow-lists of §3.4.2. Lint warns: "declare x-jev.risk".
@@ -1330,7 +1330,7 @@ A community report [C: pi-jev-context] found that Jev-judged pruning of old cont
 
 ### 6.3 Observations become candidate pools
 
-1. **Receive.** A result arrives from an executor or as a `role: tool` message in drop-in mode.
+1. **Receive.** A result arrives from an executor or as a `role: tool` message in drop-in mode. A message flagged as an error (`is_error`/`isError` true, or `status: "error"`), or an MCP result with `isError`, is an observation with status `error`; any other drop-in message is `ok` (DECISIONS "Guard hardening (2026-12-03)").
 2. **Parse.**
    - With an MCP `outputSchema` / `structuredContent` or `x-jev.emits`, it yields typed items, e.g. `{title, url, snippet}` or `{invoice_no, date, total}`.
    - Unknown JSON is flattened to leaves, each with a JSONPath provenance.

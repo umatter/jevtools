@@ -106,6 +106,18 @@ def test_inline_refs() -> None:
         inline_refs({"$defs": {"N": {"properties": {"n": {"$ref": "#/$defs/N"}}}}, "$ref": "#/$defs/N"})
 
 
+def test_inline_refs_merges_a_sibling_x_jev_with_the_target() -> None:
+    """Siblings of ``$ref`` win, except ``x-jev``: it merges key by key with the target's, and a key both declare with
+    different values is an error (it used to replace the target's ``x-jev`` wholesale)."""
+    defs = {"A": {"type": "string", "x-jev": {"channels": ["user"], "stakes": "identity"}}}
+    merged = inline_refs({"$defs": defs, "properties": {"a": {"$ref": "#/$defs/A", "x-jev": {"noun": "the account"}}}})
+    assert merged["properties"]["a"]["x-jev"] == {"channels": ["user"], "stakes": "identity", "noun": "the account"}
+    same = inline_refs({"$defs": defs, "properties": {"a": {"$ref": "#/$defs/A", "x-jev": {"stakes": "identity"}}}})
+    assert same["properties"]["a"]["x-jev"] == defs["A"]["x-jev"]
+    with pytest.raises(ValueError, match=r"\['channels'\] beside \$ref '#/\$defs/A'"):
+        inline_refs({"$defs": defs, "properties": {"a": {"$ref": "#/$defs/A", "x-jev": {"channels": ["tool_output"]}}}})
+
+
 DECIMAL_EXACT = {"multipleOf decimal"}
 """Cases where jevtools deliberately uses decimal arithmetic (float validators say 0.07 is no multiple of 0.01)."""
 

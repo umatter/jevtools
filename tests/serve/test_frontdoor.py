@@ -17,6 +17,7 @@ pytest.importorskip("starlette")
 
 from starlette.testclient import TestClient  # noqa: E402
 
+from jevtools.adapters.pending import InMemoryPendingStore  # noqa: E402
 from jevtools.backends.scripted import ScriptedBackend  # noqa: E402
 from jevtools.serve import app as serve_app  # noqa: E402
 from jevtools.serve.app import create_app, read_capped  # noqa: E402
@@ -28,6 +29,7 @@ from jevtools.serve.config import (  # noqa: E402
     parse_tokens,
 )
 from jevtools.wire import DecisionRequest, DecisionResponse  # noqa: E402
+from tests.adapters.support import cards  # noqa: E402
 from tests.scenario import scripts  # noqa: E402
 from tests.scenario.fixtures import scenario_messages, scenario_tools  # noqa: E402
 from tests.serve.support import scenario_config  # noqa: E402
@@ -522,6 +524,30 @@ def test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card() -> N
     assert message(chat(c, [*history, widget, yes], token=BOB, jevtools=pid))["x_jev"]["outcome"] == "execute"
     done = message(chat(c, [*history, widget, yes], token=ALICE, jevtools=pid))  # Bob's resume kept Alice's entry
     assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == calls
+
+
+def test_a_principals_consumed_card_is_gone_and_the_others_card_stays() -> None:
+    """Alice consumes her card by ``pending_id`` behind a placeholder turn: her own echo of the card text is then a
+    fresh turn (her prefix entry went with the card), while Bob, who holds the same card text and ``pending_id``,
+    still resumes his by the prefix with a click."""
+    store = InMemoryPendingStore()
+    c, backend = client(scripts.R2, tokens=TOKENS, store=store)
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    alice = message(chat(c, history, token=ALICE))
+    message(chat(c, history, token=BOB))
+    assert len(store) == 4 and len(backend.requests) == 2
+    widget = {"role": "assistant", "content": "(card)"}
+    echoed = {"role": "assistant", "content": alice["content"]}
+    yes = {"role": "user", "content": "yes"}
+
+    done = message(chat(c, [*history, widget, yes], token=ALICE,
+                        jevtools={"pending_id": alice["x_jev"]["pending_id"]}))  # fmt: skip
+    assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == 2 and cards(store) == 2
+    again = message(chat(c, [*history, echoed, yes], token=ALICE))
+    assert again["x_jev"]["outcome"] != "execute" and not again.get("tool_calls") and len(backend.requests) == 3
+    held = cards(store)  # Bob's two keys, and whatever Alice's fresh turn raised
+    bob = message(chat(c, [*history, echoed, yes], token=BOB))
+    assert bob["x_jev"]["outcome"] == "execute" and len(backend.requests) == 3 and cards(store) == held - 2
 
 
 def test_pending_ids_are_stored_under_the_scope() -> None:

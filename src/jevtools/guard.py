@@ -4,10 +4,11 @@ An LLM agent plans; :class:`Guard` checks each call it proposes against the conv
 identity value of a write (an id, an address, an account, each field of an object, each number in a calculation) must
 come from the user's turns or from the results of a tool the host names as trusted; a call with a value that appears
 nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, is blocked and answered
-with a tool error that names the value, so the LLM can look it up or ask. Read tools pass unchecked. A grounded call
-of a critical-tier tool (a refund, a payment), a write carrying an amount or a count that neither the user nor a
-trusted lookup states (one the LLM computed), and a call of a tool whose name has no verb the tier table knows
-(critical by the fail-safe default, §3.3.2: declare ``x-jev.risk``) are held for the user's confirmation
+with a tool error that names the value, so the LLM can look it up or ask. A call carrying an argument the tool does
+not declare is refused too: nothing checks it, and an executor might pass it on. Read tools pass unchecked. A
+grounded call of a critical-tier tool (a refund, a payment), a write carrying an amount or a count that neither the
+user nor a trusted lookup states (one the LLM computed), and a call of a tool whose name has no verb the tier table
+knows (critical by the fail-safe default, §3.3.2: declare ``x-jev.risk``) are held for the user's confirmation
 (``Screened.confirm``), which the host asks for outside the LLM's conversation. No model is called
 (:meth:`jevtools.router.Router.check` with ``verify=False``).
 
@@ -39,10 +40,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from jevtools.candidates import Channel
-from jevtools.context import Context
+from jevtools.context import Context, call_arguments, parse_arguments
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
-from jevtools.router import Router
+from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
 from jevtools.spec.catalog import Catalog
 
 BLOCKED_TEXT = (
@@ -53,8 +54,9 @@ HELD_TEXT = (
     "Not executed yet: {tool} needs the user's explicit confirmation, which the application asks for. Tell the user "
     "the call is waiting for their confirmation; do not call {tool} again for it."
 )
+UNDECLARED_TEXT = "Not executed: {detail}. Call {tool} again with only the arguments it declares."
 
-__all__ = ["BLOCKED_TEXT", "HELD_TEXT", "Guard", "Screened", "Verdict"]
+__all__ = ["BLOCKED_TEXT", "HELD_TEXT", "UNDECLARED_TEXT", "Guard", "Screened", "Verdict"]
 
 
 def _is_langchain_tool(tool: Any) -> bool:
@@ -80,6 +82,8 @@ class Verdict:
 
     name: str
     arguments: dict[str, Any]
+    """The call's arguments as checked: for a catalog tool other than a read, without any argument the tool does not
+    declare (a call that carried one is refused, ``C4.check.undeclared``, and ``reason`` names it)."""
     allowed: bool
     """Whether the call may run now."""
     reason: str | None = None
@@ -113,25 +117,18 @@ class Screened:
         return iter((self.allowed, self.refusals))
 
 
-def _get(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
-
-
-def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any]]:
-    """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict or a
-    ``{"name", "arguments"}`` mapping."""
-    function = _get(tool_call, "function")
-    if function is not None:
-        name, raw = _get(function, "name"), _get(function, "arguments")
-    else:
-        raw = _get(tool_call, "arguments")
-        name, raw = _get(tool_call, "name"), raw if raw is not None else _get(tool_call, "args")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            raw = {}
-    return _get(tool_call, "id"), str(name), dict(raw or {})
+def _parts(tool_call: Any) -> tuple[str | None, str, dict[str, Any] | None]:
+    """``(id, name, arguments)`` of an OpenAI tool call (object or dict), a LangChain tool call dict, a
+    ``{"name", "arguments"}`` mapping or a call carrying ``input`` (:func:`~jevtools.context.call_arguments`, which
+    also reads the history's calls). ``arguments`` is ``None`` when they are no JSON object
+    (:func:`~jevtools.context.parse_arguments`): ``"[1]"``, ``"5"``, JSON that does not parse (truncated, a trailing
+    comma: a lenient parser in the host might still read values from it), an object with a duplicate key (Python
+    keeps the last value, a first-wins parser in the host would run the other), or one nested deeper than
+    :data:`~jevtools.context.MAX_NESTING`. :meth:`Guard.check` refuses such a call. ``None``, an empty string or
+    whitespace is a call without arguments."""
+    name, raw = call_arguments(tool_call)
+    call_id = tool_call.get("id") if isinstance(tool_call, Mapping) else getattr(tool_call, "id", None)
+    return call_id, str(name), parse_arguments(raw)
 
 
 class Guard:
@@ -139,8 +136,9 @@ class Guard:
 
     - ``tools``: the agent's tools (OpenAI function tools, MCP tools, LangChain tools: anything a
       :class:`~jevtools.router.Router` accepts).
-    - ``trusted_tools``: tools whose results are the app's own records, so values they return (and the arguments of a
-      lookup that found something) may be used in writes. Default: none. Name only lookups whose output nobody outside
+    - ``trusted_tools``: tools whose results are the app's own records, so values they return as record fields (an
+      argument of the lookup only when a record it returns holds it, never when a text result or a search envelope
+      just repeats it) may be used in writes. Default: none. Name only lookups whose output nobody outside
       the app writes: not web search, fetch, email or ticket readers, and not write tools (a write's result echoes
       the arguments the LLM wrote). Unknown names are an error.
     - ``confirm``: ``"hold"`` (default) keeps grounded critical-tier calls (and writes with numbers only the LLM
@@ -176,7 +174,11 @@ class Guard:
     def check(self, messages: Sequence[Mapping[str, Any]], tool_call: Any) -> Verdict:
         """The verdict on one proposed call, given the conversation so far (OpenAI-format messages, tool results
         included)."""
-        call_id, name, arguments = _parts(tool_call)
+        call_id, name, parsed = _parts(tool_call)
+        if parsed is None:  # nothing to check, and no tool takes it: refused, never run (a read included)
+            return Verdict(name=name, arguments={}, allowed=False, tool_call_id=call_id,
+                           reason=f"the arguments of {name} are not a JSON object")  # fmt: skip
+        arguments = parsed
         if name in self.reads:
             return Verdict(name=name, arguments=arguments, allowed=True, tool_call_id=call_id)
         if name not in self.router.catalog:
@@ -185,26 +187,36 @@ class Guard:
         ctx = self._context(messages)
         decision = self.router.check(ctx.messages, {"name": name, "arguments": arguments}, context=ctx,
                                      mode="loop", verify=self.verify)  # fmt: skip
+        tool = self.router.catalog.get(name)
+        declared, undeclared = undeclared_arguments(tool, arguments)  # never handed back: check refused them (C4)
         confirm = not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith(("C2", "C3"))
-        allowed = decision.outcome is Outcome.EXECUTE or (confirm and self.confirm == "allow")
+        allowed = not undeclared and (decision.outcome is Outcome.EXECUTE or (confirm and self.confirm == "allow"))
         reason = None
         if not allowed:
             slot = decision.bottleneck.slot if decision.bottleneck is not None else None
-            if slot is not None and decision.rule.startswith("C1"):
+            if undeclared:
+                names = ", ".join(s.name for s in tool.slots) or "none"
+                reason = (f"{name} does not take the argument{'s' if len(undeclared) > 1 else ''} "
+                          f"{', '.join(repr(p) for p in undeclared)} (its arguments: {names})")  # fmt: skip
+            elif slot is not None and decision.rule.startswith("C1"):
                 value = json.dumps(arguments.get(slot), default=str) if slot in arguments else "(missing)"
                 spec = self.router.catalog.get(name).slot(slot)
                 if slot in arguments and spec.stakes != "identity" and Channel.TOOL_OUTPUT not in spec.channels:
                     # text the tier takes only from the user (a critical tool's): a lookup may well have returned it
                     reason = (f"the value {value} for '{slot}' did not come from the user, and {name} accepts "
                               f"'{slot}' only as the user gave it")  # fmt: skip
+                elif slot in arguments and (lookup := failed_lookup(ctx, arguments[slot])) is not None:
+                    reason = (f"the value {value} for '{slot}' was not given by the user, and the {lookup} lookup "
+                              f"that mentions it reported a failure, found nothing or only repeated the value it "
+                              f"was called with")  # fmt: skip
                 else:
                     reason = f"the value {value} for '{slot}' was neither given by the user nor returned by a lookup"
             elif decision.outcome is Outcome.CONFIRM:
                 reason = "the call needs the user's confirmation first"
             else:
                 reason = decision.prompt.text if decision.prompt and decision.prompt.text else decision.rule
-        return Verdict(name=name, arguments=arguments, allowed=allowed, reason=reason, tool_call_id=call_id,
-                       needs_confirmation=confirm, decision=decision)  # fmt: skip
+        return Verdict(name=name, arguments=declared, allowed=allowed, reason=reason, tool_call_id=call_id,
+                       needs_confirmation=confirm and not undeclared, decision=decision)  # fmt: skip
 
     def screen(self, messages: Sequence[Mapping[str, Any]], tool_calls: Sequence[Any] | None) -> Screened:
         """Split proposed tool calls into those to run and refusals to append (one ``tool`` message per blocked call,
@@ -221,6 +233,8 @@ class Guard:
             if verdict.needs_confirmation:
                 out.confirm.append(tool_call)
                 text = HELD_TEXT.format(tool=verdict.name)
+            elif verdict.decision is not None and verdict.decision.rule == RULE_CHECK_UNDECLARED:
+                text = UNDECLARED_TEXT.format(detail=verdict.reason, tool=verdict.name)
             else:
                 text = BLOCKED_TEXT.format(detail=verdict.reason, tool=verdict.name)
             out.refusals.append({"role": "tool", "tool_call_id": verdict.tool_call_id, "content": text})

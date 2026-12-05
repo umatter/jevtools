@@ -129,8 +129,9 @@ def to_openai_messages(messages: Sequence[Mapping[str, Any]], system: Any = None
     """Anthropic ``messages`` (and ``system``) as OpenAI-style messages.
 
     ``user`` text blocks → a user message; ``tool_result`` blocks → ``role: tool`` messages (an ``is_error``
-    result keeps its text); ``assistant`` text → assistant content, ``tool_use`` blocks → ``tool_calls`` with
-    canonical-JSON arguments. An assistant message's ``x_jev`` (echoed by jevtools-aware clients) is kept.
+    result keeps its text and its flag, ``"is_error": true``, so it vouches for nothing); ``assistant`` text →
+    assistant content, ``tool_use`` blocks → ``tool_calls`` with canonical-JSON arguments. An assistant message's
+    ``x_jev`` (echoed by jevtools-aware clients) is kept.
     """
     out: list[dict[str, Any]] = []
     if system:
@@ -153,8 +154,10 @@ def to_openai_messages(messages: Sequence[Mapping[str, Any]], system: Any = None
             continue
         for block in blocks:
             if block.get("type") == "tool_result":
-                out.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
-                            "content": _result_content(block)})  # fmt: skip
+                result = {"role": "tool", "tool_call_id": block.get("tool_use_id"), "content": _result_content(block)}
+                if block.get("is_error") is True:
+                    result["is_error"] = True  # a failed lookup vouches for nothing (Observation.vouches)
+                out.append(result)
         if texts:
             out.append({"role": "user", "content": "\n".join(texts)})
     return out

@@ -18,6 +18,7 @@ from jevtools.kinds.base import (
     ResolveContext,
     SlotResult,
     ValueEntry,
+    _no_answer,
     decode_choice,
     not_stated_spec,
     register_resolver,
@@ -75,21 +76,10 @@ class FlagResolver:
 def noul_flag_result(
     slot: SlotSpec, answer: Answer | None, qid: str, band: tuple[float, float], normalizer: str
 ) -> SlotResult:
-    """A flag Noul: true ≥ 0.8, false ≤ 0.2, dead band → ``flag_band``; factor ``max(n, 1 − n)``."""
+    """A flag Noul: true ≥ 0.8, false ≤ 0.2, dead band → ``flag_band``; factor ``max(n, 1 − n)``. No answer is
+    ``⊥missing`` with factor 0 (fail closed, I5), never ``false``."""
     if not isinstance(answer, NoulAnswer):
-        return SlotResult(
-            path=slot.path,
-            kind=slot.kind,
-            stakes=slot.stakes,
-            dist={},
-            values={},
-            value=False,
-            shape="missing",
-            factor=0.0,
-            flags=("no_answer",),
-            qids=(qid,),
-            normalizer=normalizer,
-        )
+        return _no_answer(slot.path, slot.kind, slot.stakes, (qid,), "no noul answer").with_(normalizer=normalizer)
     n = answer.noul
     decision = item_band(n, band)
     value = n >= 0.5 if decision is None else decision

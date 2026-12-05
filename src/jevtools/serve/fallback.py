@@ -37,6 +37,7 @@ from typing import Any
 
 from jevtools.policy import Tier
 from jevtools.spec.catalog import Catalog, strip_xjev, to_raw
+from jevtools.spec.schema import InlineBudget
 
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 """A tool name the proxy forwards (OpenAI's function-name rule)."""
@@ -146,10 +147,13 @@ def openai_tool(tool: Any) -> dict[str, Any] | None:
     return {"type": "function", "function": out}
 
 
-def tool_tier(tool: Any, *, sidecar: Any = None, sources: Sequence[Any] = ()) -> Tier | None:
-    """The tier the catalog compiler infers for ``tool`` alone (§3.3.2), ``None`` when it does not compile."""
+def tool_tier(
+    tool: Any, *, sidecar: Any = None, sources: Sequence[Any] = (), budget: InlineBudget | None = None
+) -> Tier | None:
+    """The tier the catalog compiler infers for ``tool`` alone (§3.3.2), ``None`` when it does not compile.
+    ``budget`` is shared with the other tools compiled for the same request, so many tools cannot add up to a stall."""
     try:
-        return Catalog([to_raw(tool)], sidecar=sidecar, sources=sources).tools[0].tier
+        return Catalog([to_raw(tool)], sidecar=sidecar, sources=sources, budget=budget).tools[0].tier
     except Exception:  # noqa: BLE001 - a tool that does not compile has no known tier
         return None
 
@@ -165,14 +169,17 @@ def _forwardable(tool: Any) -> dict[str, Any] | None:
 
 def forwarded_tools(tools: Any, *, mode: str, sidecar: Any = None, sources: Sequence[Any] = ()) -> list[dict[str, Any]]:
     """The request's tools the fallback LLM may see (see the module docstring), in request order. A tool whose
-    schema cannot be copied (nested deeper than the recursion limit) is never forwarded."""
+    schema cannot be copied (nested deeper than the recursion limit) is never forwarded. The tools are compiled one
+    by one under one :class:`~jevtools.spec.schema.InlineBudget`, as one catalog's would be: a tool compiled after it
+    is spent, if a ``$ref`` of it copies anything, does not compile and is not forwarded."""
+    budget = InlineBudget()
     pairs = [(tool, _forwardable(tool)) for tool in (tools if isinstance(tools, list) else [])]
     counts = Counter(ft["function"]["name"] for _, ft in pairs if ft is not None)
     out: list[dict[str, Any]] = []
     for tool, ft in pairs:
         if ft is None or counts[ft["function"]["name"]] > 1:
             continue
-        if mode != "all" and tool_tier(tool, sidecar=sidecar, sources=sources) is not Tier.READ:
+        if mode != "all" and tool_tier(tool, sidecar=sidecar, sources=sources, budget=budget) is not Tier.READ:
             continue
         out.append(ft)
     return out

@@ -32,6 +32,8 @@ Additive extensions (kinds agent; the original contract is unchanged):
 from __future__ import annotations
 
 import importlib
+import itertools
+import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -396,11 +398,29 @@ class DefaultInfo:
     """A ``null`` default on an optional slot: omitting the argument is equivalent."""
 
 
+_SECRET_WORDS = frozenset({"password", "passwords", "passwd", "passphrase", "pwd", "token", "tokens", "secret",
+                           "secrets", "credential", "credentials", "apikey", "apikeys", "pin", "otp", "cvv",
+                           "cvc"})  # fmt: skip
+_SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key"), ("access", "key"),
+                           ("secret", "key"), ("auth", "key"), ("client", "secret")})  # fmt: skip
+
+
+def secret_named(name: str) -> bool:
+    """Whether a profile field's name is a secret name (``SECRET_NAMES``) or holds one as a word (``stripe_api_key``,
+    ``openai-api-key``, ``accessToken``, ``credentials``, ``bank_pin``)."""
+    if name.lower() in SECRET_NAMES:
+        return True
+    words = re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).lower())
+    return bool(_SECRET_WORDS & set(words)) or any(pair in _SECRET_PAIRS for pair in itertools.pairwise(words))
+
+
 def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> frozenset[str]:
     """Profile fields never sent to Jev (§3.5.1, §14 "secrets are never sent"), shareable or not: every top-level
-    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, and every field whose name is a
-    secret name (``password``, ``token``, ``api_key``…, the §3.3.1 row-1 names)."""
-    fields = {key for key in ctx.user if key.lower() in SECRET_NAMES}
+    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, and every field whose name is or
+    holds a secret name (:func:`secret_named`: ``password``, ``stripe_api_key``, ``access_token``, ``credentials``…).
+    Only top-level names are read: a secret nested in a shared object (``bank.pin``) is sent unless ``shareable``
+    leaves the object out."""
+    fields = {key for key in ctx.user if secret_named(key)}
     for tool in catalog or ():
         for top in tool.slots:
             for slot in top.walk():
@@ -440,6 +460,12 @@ def resolve_default(
                     return DefaultInfo(display=gloss or "the user's profile", value=value, channel=Channel.REGISTRY)
             shown = templates.default_display(display_value(value), gloss=gloss)
             return DefaultInfo(display=shown, value=value, channel=Channel.REGISTRY)
+    return declared_default(slot)
+
+
+def declared_default(slot: SlotSpec) -> DefaultInfo | None:
+    """The slot's schema ``default`` alone, the last step of :func:`resolve_default` (``None``: none declared; a
+    ``null`` default on an optional slot omits the argument)."""
     if slot.has_default:
         if slot.default is None and not slot.required:
             return DefaultInfo(display="none", omit=True)
@@ -711,6 +737,7 @@ __all__ = [
     "ValueEntry",
     "Verifiable",
     "Widenable",
+    "declared_default",
     "decode_choice",
     "elect",
     "get_resolver",

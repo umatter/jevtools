@@ -804,18 +804,32 @@ VERB_TIERS: dict[str, Tier] = {
         ("create", "add", "update", "set", "book", "schedule", "save", "write", "rename", "move"), Tier.WRITE
     ),
 }
-CRITICAL_CUES: frozenset[str] = frozenset(v for v, t in VERB_TIERS.items() if t is Tier.CRITICAL) | frozenset(
+
+
+def plural(word: str) -> str:
+    """The regular English plural of ``word`` (``purchase`` → ``purchases``, ``cash`` → ``cashes``, ``company`` →
+    ``companies``, ``money`` → ``moneys``). For a verb it is also the third person (``cancels``)."""
+    if word.endswith(("s", "x", "z", "ch", "sh")):
+        return word + "es"
+    if word.endswith("y") and len(word) > 1 and word[-2] not in "aeiou":
+        return word[:-1] + "ies"
+    return word + "s"
+
+
+_CRITICAL_WORDS: frozenset[str] = frozenset(v for v, t in VERB_TIERS.items() if t is Tier.CRITICAL) | frozenset(
     {
         # money moving
-        "payment", "payments", "payout", "payouts", "refunds", "transfers", "charge", "charges", "trade", "trades",
-        "sell", "withdraw", "withdrawal", "withdrawals", "deposit", "deposits", "checkout", "money", "fund", "funds",
+        "payment", "payout", "charge", "trade", "sell", "withdraw", "withdrawal", "deposit", "checkout", "money",
+        "fund",
         # destructive
         "purge", "wipe", "erase", "terminate", "truncate", "cancel",
     }
 )  # fmt: skip
+CRITICAL_CUES: frozenset[str] = _CRITICAL_WORDS | frozenset(map(plural, _CRITICAL_WORDS)) | {"monies"}
 """Name tokens that make a tool critical wherever they stand, unless a read verb leads (§3.3.2): the critical verbs
-of :data:`VERB_TIERS` plus money and destructive words that are not leading verbs of the table. ``order`` and
-``invoice`` are not cues: ``update_order_status`` and ``create_invoice`` move no money."""
+of :data:`VERB_TIERS` plus money and destructive words that are not leading verbs of the table, and the plural of
+each (:func:`plural`, plus the irregular ``monies``), which for a verb is also its third person (``cancels``).
+``order`` and ``invoice`` are not cues: ``update_order_status`` and ``create_invoice`` move no money."""
 PEOPLE_TAGS = frozenset({"email", "person"})
 
 
@@ -940,6 +954,7 @@ __all__ = [
     "infer_tier",
     "match_sources",
     "name_tokens",
+    "plural",
     "record_children",
     "schema_type",
     "tool_verb",

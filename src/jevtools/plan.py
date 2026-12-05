@@ -50,6 +50,7 @@ from jevtools.spec.catalog import Catalog
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.validate import Limits, preflight
+from jevtools.wire import ChoiceAnswer
 
 if TYPE_CHECKING:
     from jevtools.extract import Mentions
@@ -184,6 +185,46 @@ def followup_ballot(base: Ballot, questions: Sequence[BallotQuestion], *, mode: 
     ballot = Ballot.model_validate(ballot.model_dump())
     preflight(ballot, limits)
     return ballot
+
+
+def is_two_stage(ballot: Ballot, policy: Policy) -> bool:
+    """Whether a round is sent in two stages (§3.5.5, ``tool.two_stage_min``): more than that many questions, one
+    of them the ``tool`` Choice."""
+    limit = policy.tool.two_stage_min
+    return bool(limit) and len(ballot.questions) > limit and any(q.qid == TOOL_QID for q in ballot.questions)
+
+
+def first_stage(ballot: Ballot, limits: Limits) -> Ballot:
+    """The first stage of a two-stage round (§3.5.5): only the questions no tool owns, in the same state. A pure
+    function of the compiled Ballot, so ``verify`` rebuilds the round-1 Ballot the router sent."""
+    return followup_ballot(ballot, [q for q in ballot.questions if q.tool is None], mode=ballot.mode, limits=limits)
+
+
+def favoured_tools(ballot: Ballot, answer: Any, policy: Policy) -> list[str]:
+    """The tools a ``tool`` answer gives at least ``tool.stage2_min`` (most likely first, at most
+    ``tool.stage2_max``); sentinels are never tools."""
+    question = next((q for q in ballot.questions if q.qid == TOOL_QID), None)
+    if question is None or not isinstance(answer, ChoiceAnswer):
+        return []
+    names = {o.label: str(o.value) for o in question.options}
+    ranked = sorted(((p, names[label]) for label, p in answer.probabilities.items() if label in names), reverse=True)
+    return [name for p, name in ranked if p >= policy.tool.stage2_min][: policy.tool.stage2_max]
+
+
+def second_stage(
+    ballot: Ballot, first: Ballot, favoured: Sequence[str], limits: Limits
+) -> tuple[Ballot, Ballot | None]:
+    """The second stage of a two-stage round (§3.5.5) once ``first`` (the answered first stage) is in:
+    ``first`` with only the ``favoured`` tools speculated (the others count as not speculated), and the same-state
+    Ballot asking the favoured tools' questions of the compiled ``ballot`` (``None`` when they own none). A pure
+    function of the compiled Ballot and the ``tool`` answer, so ``verify`` rebuilds the round-2 Ballot the router
+    sent."""
+    tools = [t.model_copy(update={"speculated": t.speculated and t.name in favoured}) for t in ballot.tools]
+    narrowed = first.model_copy(update={"tools": tools})
+    rest = [q for q in ballot.questions if q.tool is not None and q.tool in favoured]
+    if not rest:
+        return narrowed, None
+    return narrowed, followup_ballot(narrowed, rest, mode=ballot.mode, limits=limits)
 
 
 def merge_ballots(base: Ballot, extra: Ballot) -> Ballot:
@@ -766,15 +807,19 @@ __all__ = [
     "pinned_mentions",
     "done_after_question",
     "family_units",
+    "favoured_tools",
+    "first_stage",
     "followup_ballot",
     "inject_candidates",
     "injected_by_slot",
     "is_anchored",
+    "is_two_stage",
     "joint_questions",
     "merge_ballots",
     "parse_tool_choice",
     "plan_round",
     "reply_question",
+    "second_stage",
     "secret_user_fields",
     "sibling_source",
     "split_calls",

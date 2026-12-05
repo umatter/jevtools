@@ -2,7 +2,8 @@
 
 This document is a map of the `jevtools` package. The protocol itself is specified in [SPEC.md](SPEC.md), and the
 places where the implementation settles an ambiguity or departs from the spec are listed in
-[DECISIONS.md](DECISIONS.md). Section numbers (§) refer to the spec.
+[DECISIONS.md](DECISIONS.md). Who jevtools trusts, the attackers it stops and the tests that check each invariant
+are in [THREAT_MODEL.md](THREAT_MODEL.md). Section numbers (§) refer to the spec.
 
 ## Data flow
 
@@ -137,7 +138,8 @@ src/jevtools/
     pydantic_ai.py       JevModel (§7.2.5)
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4); both keys
-                         (pending_key, prefix_key) carry the requester's pending_scope
+                         (pending_key, prefix_key) carry the requester's pending_scope; a reply claims its card
+                         (per-store lock, optional atomic take) and consumes it under every key before resuming
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;
@@ -170,6 +172,10 @@ src/jevtools/
 - `tests/live` holds the live smoke suite of §10.7, marked `live` and skipped without a key: per HTTP backend whose
   key is set, the conformance probe, R1–R7 in turn mode, R6 as a loop and a cassette record/replay round trip. It
   asserts invariants only. Run it with `python -m pytest -m live`.
+- `tests/property` holds Hypothesis property tests of the safety invariants (docs/THREAT_MODEL.md §4). They drive
+  the public entry points with generated catalogs, conversations carrying attacker values, and an adversarial Jev
+  (`strategies.AdversarialBackend`: any answer, sentinel mass, malformed shapes, backend errors). The `default`
+  profile is derandomized (CI, one job per file); `HYPOTHESIS_PROFILE=explore` draws 1500 fresh examples per test.
 - `tests/examples` runs every example in scripted and simulator mode. These tests are marked `fast`.
 - `tests/bench` runs the BFCL checker port, the oracle, the runner and the `bench` command over a small vendored
   BFCL sample (`tests/bench/data`, Apache-2.0, see its NOTICE), and the app-domain benchmark over its bundled

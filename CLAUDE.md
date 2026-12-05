@@ -18,7 +18,9 @@ never present such a number as evidence of Jev's accuracy.
 
 ```bash
 uv venv --python 3.11 && uv pip install -e ".[all,dev]"   # dev setup (.venv is gitignored); 3.11 keeps the golden tests green
-python -m pytest -q                             # ~1,600 offline tests, ~2 min; never touch the network
+python -m pytest -q --ignore=tests/property    # ~2,000 offline example tests, a few minutes; never touch the network
+python -m pytest -q tests/property             # Hypothesis properties of the safety invariants (slow; CI runs one job per file)
+HYPOTHESIS_PROFILE=explore python -m pytest -q tests/property/test_bind.py   # 1500 random examples per test: hunt
 python -m pytest tests/unit/test_policy.py -k tier_ordering    # one file / one test
 python -m pytest -m fast                        # quick scripted/simulator tests (examples)
 python -m pytest -m live                        # live smoke suite; skipped unless TYPESAFE_API_KEY / OPENROUTER_API_KEY
@@ -110,6 +112,9 @@ Invariants that live in several modules:
   lexical double, **not a model**), `Cassette` (record and replay) and the bench `OracleBackend` (perfect answers
   from a gold label, which measures coverage). Give a `Context` a fixed `now` for anything deterministic, because
   the state includes the current time.
+- `tests/property` checks the safety invariants with Hypothesis against an adversarial Jev; a real violation it finds
+  stays as `xfail(strict=True, reason="property-bug: …")` until fixed, and `docs/THREAT_MODEL.md` lists every such
+  xfail and maps every property test to an invariant (`tests/docs/test_threat_model.py` enforces both).
 - The §13 demo world (contacts, accounts, 3,000 paths, six tools) lives in `src/jevtools/demo/`.
   `tests/scenario/{fixtures,scripts}.py` and `tests/loop/support.py` are thin re-exports kept for older names.
 - A golden case's layout and manifest are documented in `tests/golden/README.md`, and the cases are defined in

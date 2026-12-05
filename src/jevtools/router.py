@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import math
 import re
 import time
 import warnings
@@ -26,7 +25,6 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
 
 from jevtools.backends.base import Backend, is_test_double
@@ -36,7 +34,19 @@ from jevtools.budget import TokenEstimator
 from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
-from jevtools.context import Context, Message, Mode, Turn
+from jevtools.context import (
+    Context,
+    Message,
+    Mode,
+    Observation,
+    Turn,
+    _number_key,
+    _text_number,
+    call_arguments,
+    parse_arguments,
+    result_text,
+    search_echo_key,
+)
 from jevtools.decision import (
     AlternativeReport,
     Bottleneck,
@@ -53,6 +63,7 @@ from jevtools.decision import (
 from jevtools.decode import (
     Decoded,
     ToolDecode,
+    bind_unasked,
     bind_value,
     choice_mass,
     collect_answers,
@@ -67,7 +78,6 @@ from jevtools.decode import (
 from jevtools.errors import PendingScopeError
 from jevtools.extract.base import Mention, Mentions, SourceText, run_extractors, trusted_leaf
 from jevtools.extract.locales import get_locale
-from jevtools.extract.numbers import decimal_str
 from jevtools.extract.numbers import extract as extract_numbers
 from jevtools.extract.tokens import tokenize
 from jevtools.fallback import Escalator, FillCandidate, Filler, FillRequest, ObservationPreview, ProposedCall, TextLLM
@@ -79,9 +89,13 @@ from jevtools.plan import (
     RoundPlan,
     ToolChoice,
     compile_round,
+    favoured_tools,
+    first_stage,
     followup_ballot,
     inject_candidates,
+    is_two_stage,
     merge_ballots,
+    second_stage,
 )
 from jevtools.policy import (
     RULE_NO_TOOL,
@@ -118,7 +132,7 @@ from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.spec.schema import fit_schema, validate
 from jevtools.trace import RoundRecord, StoreBodies, Trace, build_trace, call_record
 from jevtools.validate import Limits, cached_limits
-from jevtools.wire import Answer, ChoiceAnswer, DecisionRequest, DecisionResponse, NoulAnswer
+from jevtools.wire import Answer, DecisionRequest, DecisionResponse, NoulAnswer
 
 Revalidator = Callable[[ToolDecode, Context], list[str]]
 """TOCTOU hook: problems that forbid executing a delayed call (empty list = still valid)."""
@@ -238,6 +252,10 @@ class _Session:
     """A free-text reply read as a check card's ``ok``: the card's rounds, which decided the bindings it bound (the
     reply's rounds only read the reply). The trace records them before the reply's, so ``jt.verify`` re-decodes the
     bindings from them; they are not this decision's rounds (``Decision.rounds``, ids, usage)."""
+    gate_rounds: int | None = None
+    """An escalation's gate re-asked the tool and did not elect the drafted tool (:meth:`Router._escalate`): the
+    decision is the one before it, and its last ``gate_rounds`` rounds are the gate's (``outcome["gate_rounds"]``,
+    which ``jt.verify`` leaves out of the re-decode)."""
 
     @property
     def in_loop(self) -> bool:
@@ -425,6 +443,9 @@ class Router:
     ) -> Decision:
         """Check a call another component proposed (an LLM agent's tool call), argument values unchanged.
 
+        0. Declared arguments only: a call carrying an argument the tool does not declare (a key that is no slot, a
+           field a declared object does not list) is refused (rule ``C4.check.undeclared``, bottleneck: its path),
+           since nothing grounds it and an executor may still pass it on.
         1. Grounding (code): each proposed value must be an admitted candidate of its slot's pool. Write-side identity
            slots admit only values from the user or a trusted source, so an id or address the conversation does not
            support fails here (rule ``C1.check.ungrounded``, bottleneck: the argument), as does a missing required
@@ -452,12 +473,21 @@ class Router:
     def _check_flow(self, s: _Session, proposed: ProposedCall, *, verify: bool = True) -> Flow:
         tool = self.catalog.get(proposed.name)
         s.checked = True
+        _, undeclared = undeclared_arguments(tool, proposed.arguments)
+        if undeclared:
+            # nothing grounds an argument the tool does not declare, and an executor may still pass it on
+            s.notes.append(f"check: arguments {tool.name} does not declare: {', '.join(undeclared)}")
+            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_UNDECLARED, bottleneck=undeclared[0],
+                                   shape="undeclared", reason="undeclared")  # fmt: skip
+            return (yield from self._finish(s, None, refused, None, proposed=proposed))
         plan = self._compile(s, tool_choice=s.tool_choice, extra_candidates=self._drafted(proposed))
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
         ungrounded: list[str] = []
         unstated: list[str] = []
-        sources = _grounding_sources(s.ctx)
+        observations = s.ctx.all_observations()
+        by_step = {o.step: o for o in observations}
+        sources = _grounding_sources(s.ctx, observations)
         for slot in tool.slots:
             if slot.name not in proposed.arguments:
                 if slot.required and resolve_default(tool, slot, s.ctx) is None:
@@ -468,7 +498,10 @@ class Router:
             admitted = {value_key(c.value): c for c in (pool.candidates if pool else [])}
             # a list is grounded element by element (its pool holds the items); anything else as a whole
             parts = fitted if slot.kind == "list" and isinstance(fitted, list) else [fitted]
-            matched = [admitted.get(value_key(v)) or _composed(v, sources, slot.name) for v in parts]
+            # a pooled value whose only support is a lookup repeating its own argument is grounded like any other
+            pooled = [admitted.get(value_key(v)) for v in parts]
+            pooled = [None if c is not None and _echoed_by(c, by_step) else c for c in pooled]
+            matched = [c or _composed(v, sources, slot.name) for c, v in zip(pooled, parts, strict=True)]
             # a number the extractor read inside a code, a time or an ordinal (4WQ150, 9:30, 2nd) was not stated
             matched = [_composed(m.value, sources, slot.name) if m is not None and _misread(m, sources) else m
                        for m in matched]  # fmt: skip
@@ -479,7 +512,11 @@ class Router:
             echoed = [m is not None and m.effective_channel is Channel.USER and _echoed(m.value, s.ctx, sources)
                       for m in matched]  # fmt: skip
             matched = [None if e else m for m, e in zip(matched, echoed, strict=True)]
-            if fitted is None or any(m is None for m in matched):
+            # a key of a free-form object is data the proposer wrote: grounded like a string
+            loose = [k for k in _open_keys(fitted, slot.json_schema) if _grounded_leaf("", k, sources) is None]
+            if loose:
+                s.notes.append(f"check: {slot.name} has keys nothing supports: {', '.join(map(repr, loose[:6]))}")
+            if fitted is None or loose or any(m is None for m in matched):
                 ungrounded.append(slot.name)
                 offered = [display_value(c.value) for c in (pool.candidates if pool else [])][:6]
                 s.notes.append(f"check: {slot.name} proposed {display_value(proposed.arguments[slot.name])!r}; "
@@ -522,19 +559,29 @@ class Router:
                     answer = state.answers.get(q.qid)
                     p *= answer.noul if isinstance(answer, NoulAnswer) else 0.0
                 channel = least_trusted(*[c.effective_channel for c in found]) if found else Channel.USER
-                label = found[0].label if len(found) == 1 and tool.slot(name).kind != "list" else None
-                td = bind_value(td, name, value, rc, p=p, channel=channel, label=label,
+                single = len(found) == 1 and tool.slot(name).kind != "list"
+                label = found[0].label if single else None
+                # the matched row's attributes, so a sibling's default_from <name>.<attr> resolves against them
+                attrs = found[0].attrs if single else None
+                td = bind_value(td, name, value, rc, p=p, channel=channel, label=label, attrs=attrs,
                                 prov={"proposed": True, "from": [c.prov for c in found][:5]})  # fmt: skip
+            # an argument the call leaves out was not asked: its default, else omitted (never a decoded value)
+            td = bind_unasked(td, [sl.name for sl in tool.slots if sl.name not in proposed.arguments], rc)
             state.decoded = with_decision(state.decoded, td)
         held = PolicyResult(outcome=Outcome.CONFIRM, rule=RULE_CHECK_UNSTATED, bottleneck=unstated[0],
                             shape="out_of_pool", ask="confirm", reason="unstated") if hold else None  # fmt: skip
         s.unstated = tuple(unstated) if hold else ()
+        critical = tool.tier >= Tier.CRITICAL
+        grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
+                                ask="confirm" if critical else None, reason="grounded")  # fmt: skip
         if not verify:
-            critical = tool.tier >= Tier.CRITICAL
-            grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
-                                    ask="confirm" if critical else None, reason="grounded")  # fmt: skip
             return (yield from self._finish(s, state, held or grounded, None))
         state, result, inp = yield from self._policy_loop(s, state)
+        if not s.rounds and held is None and result.outcome is Outcome.EXECUTE:
+            # nothing was asked (a read tool with no identity argument to verify): Jev decided nothing, so the
+            # execute is the grounded check's own (C2.check.grounded, no policy input), as with verify=False
+            s.notes.append("check: nothing to verify; the call is grounded")
+            return (yield from self._finish(s, state, grounded, None))
         if held is not None and inp is not None:
             result = self._hold_unstated(tool, state, result, inp, held, s.unstated)
         return (yield from self._finish(s, state, result, inp))
@@ -703,7 +750,11 @@ class Router:
     def _round(self, s: _Session, plan: RoundPlan) -> Generator[Effect, Any, _State]:
         """Ask one full round and decode it (fail closed on backend or protocol errors)."""
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
-        if not plan.ballot.questions:  # nothing to ask (no tools): decodes to "no tool"
+        if not plan.ballot.questions:  # nothing to ask (no tools, or a named tool that was not speculated)
+            # the round is recorded with no calls, so the trace holds the Ballot its decision decodes (jt.verify)
+            record = RoundRecord(round=len(s.rounds) + 1, mode=plan.ballot.mode, ballot_sha256=plan.ballot.sha256)
+            self._record(s, record, plan.ballot, [], [])
+            s.rounds.append(record)
             self._decode(s, state)
             return state
         if self._staged(plan.ballot):
@@ -716,25 +767,20 @@ class Router:
 
     def _staged(self, ballot: Ballot) -> bool:
         """Whether a round asks the tool first (``tool.two_stage_min``): a large ballot with a ``tool`` question."""
-        limit = self.policy.tool.two_stage_min
-        return bool(limit) and len(ballot.questions) > limit and any(q.qid == TOOL_QID for q in ballot.questions)
+        return is_two_stage(ballot, self.policy)
 
     def _staged_round(self, s: _Session, plan: RoundPlan, state: _State) -> Generator[Effect, Any, _State]:
         """Ask the questions no tool owns (the ``tool`` Choice) first, then, in a same-state round, only the
         questions of the tools Jev favoured (``tool.stage2_min``, at most ``tool.stage2_max``); other tools count as
         not speculated. Both rounds decode together (I4: same state)."""
         limits = self.round_limits()
-        first = followup_ballot(plan.ballot, [q for q in plan.ballot.questions if q.tool is None],
-                                mode=plan.ballot.mode, limits=limits)  # fmt: skip
+        first = first_stage(plan.ballot, limits)
         asked = yield from self._ask(s, first, state, merged=False)
         if asked is None:
             return state
-        favoured = _favoured_tools(plan.ballot, state.answers.get(TOOL_QID), self.policy)
-        tools = [t.model_copy(update={"speculated": t.speculated and t.name in favoured}) for t in plan.ballot.tools]
-        narrowed = asked.model_copy(update={"tools": tools})
-        rest = [q for q in plan.ballot.questions if q.tool is not None and q.tool in favoured]
-        if rest:
-            second = followup_ballot(narrowed, rest, mode=plan.ballot.mode, limits=limits)
+        favoured = favoured_tools(plan.ballot, state.answers.get(TOOL_QID), self.policy)
+        narrowed, second = second_stage(plan.ballot, asked, favoured, limits)
+        if second is not None:
             answered = yield from self._ask(s, second, state, merged=True)
             if answered is None:
                 return state
@@ -1074,6 +1120,7 @@ class Router:
         regate = not coverage and self.policy.tool.regate_escalation and s.tool_choice == "auto"
         named = {"type": "function", "function": {"name": tool.name}}
         plan = self._compile(s, tool_choice=s.tool_choice if regate else named, extra_candidates=extra)
+        before = len(s.rounds)
         gate = yield from self._round(s, plan)
         gate, gated, gate_inp = yield from self._policy_loop(s, gate)
         if regate and gate.failure is None and (gate_inp is None or gate_inp.chosen != tool.name):
@@ -1082,6 +1129,7 @@ class Router:
             if inp is None:
                 return (yield from self._finish(s, gate, gated, gate_inp))
             plain = evaluate(inp.model_copy(update={"escalator": False}), self.policy)
+            s.gate_rounds = len(s.rounds) - before  # the decision is the one before the gate (jt.verify)
             return (yield from self._finish(s, state, plain, inp))
         return (yield from self._finish(s, gate, gated, gate_inp))
 
@@ -1155,7 +1203,7 @@ class Router:
             raise ValueError(f"{selection!r} is not an option of {handle.pending_id}") from None
         s = replace(live.session, ctx=ctx, rounds=[], usage=_Usage(), notes=[], resumed_from=handle.pending_id,
                     bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False,
-                    card_rounds=None)  # fmt: skip
+                    card_rounds=None, gate_rounds=None)  # fmt: skip
         if reply is not None:
             # live.state was decided by the card's rounds (a card that itself followed a reply: by that card's)
             card = live.session.card_rounds if live.session.card_rounds is not None else live.session.rounds
@@ -1373,7 +1421,7 @@ class Router:
             tool_calls=[call] if result.outcome is Outcome.EXECUTE and call is not None else [],
             confidence=self._confidence(td, comp), bottleneck=self._bottleneck(result, inp),
             slots=_slot_reports(td), gates=dict(td.gates) if td is not None else {},
-            flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=len(s.rounds), usage=s.usage.to_model(),
+            flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=_asked(s.rounds), usage=s.usage.to_model(),
             content=content, trace=trace,
         )  # fmt: skip
         if pending is not None and state is not None:
@@ -1560,6 +1608,7 @@ class Router:
             comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
             state.decoded is not None else None, inp), resumed_from=s.resumed_from, notes=s.notes,
             unstated=s.unstated if result.rule == RULE_CHECK_UNSTATED else (), card_rounds=s.card_rounds,
+            gate_rounds=s.gate_rounds,
         )  # fmt: skip
 
 
@@ -1570,6 +1619,12 @@ class Router:
 
 def _ms(start: float) -> int:
     return int((time.perf_counter() - start) * 1000)
+
+
+def _asked(rounds: Sequence[RoundRecord]) -> int:
+    """The rounds that asked Jev (``Decision.rounds``, the loop's round budget): a round that asked nothing is
+    recorded for the trace (its Ballot is what the decision decodes) but is no Jev round."""
+    return sum(1 for record in rounds if record.calls)
 
 
 def _messages(ctx: Context) -> list[dict[str, Any]]:
@@ -1712,6 +1767,32 @@ def _leaves(value: Any, key: str = "") -> Iterator[tuple[str, Any]]:
         yield key, value
 
 
+def _found(value: Any, key: str = "") -> Iterator[tuple[str, Any]]:
+    """:func:`_leaves` of a result outside every field that repeats the call it answers (``query``, ``params``,
+    ``terms``, ``request``, ``input_order_id``: ``context.search_echo_key``)."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not search_echo_key(k):
+                yield from _found(v, str(k))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _found(v, key)
+    else:
+        yield key, value
+
+
+def _found_keys(value: Any) -> Iterator[str]:
+    """:func:`_keys` outside every field that repeats the call (:func:`_found`)."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not search_echo_key(k):
+                yield str(k)
+                yield from _found_keys(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _found_keys(v)
+
+
 def _keys(value: Any) -> Iterator[str]:
     """Every object key (a profile's payment methods are keyed by their ids)."""
     if isinstance(value, Mapping):
@@ -1735,8 +1816,6 @@ def _quantity_key(key: str) -> bool:
 
 _EXPRESSION = re.compile(r"[\d\s.+\-*/()%]+")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
-_PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
-"""A numeric string read as a number (``"50.00"``); a leading zero keeps it a code (a zip code, an id)."""
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")  # fmt: skip
 
@@ -1761,39 +1840,46 @@ class _Sources:
     counted word (:func:`_counted`)."""
 
 
-def _number_key(leaf: Any) -> str | None:
-    """Canonical decimal text of a number or a plain numeric string (``1000``, ``1000.0``, ``"1000.00"`` →
-    ``"1000"``); ``None`` for anything else."""
-    if isinstance(leaf, bool) or (isinstance(leaf, float) and not math.isfinite(leaf)):
-        return None
-    if isinstance(leaf, (int, float)) or (isinstance(leaf, str) and _PLAIN_NUMBER.fullmatch(leaf)):
-        return decimal_str(Decimal(str(leaf)))
-    return None
-
-
-_MONEY_TEXT = re.compile(r"[$€£¥]?\s?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)")
-"""A record's amount written as text (``"$348"``, ``"1,348.50"``)."""
-
-
-def _text_number(leaf: Any) -> str | None:
-    """:func:`_number_key` of a number, or of an amount a record writes as text (``"$1,348.50"`` → ``"1348.5"``)."""
-    if isinstance(leaf, str) and (m := _MONEY_TEXT.fullmatch(leaf.strip())) is not None:
-        return _number_key(m.group(1).replace(",", ""))
-    return _number_key(leaf)
+_HYPHENS = "-\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d"
+"""A hyphen and the dashes keyboards and autocorrect put in its place (non-breaking, figure and en dash, minus); not
+the em dash, which is punctuation ("the total\u20142033")."""
 
 
 def _standalone(text: str, span: tuple[int, int]) -> bool:
-    """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``), an
-    ordinal (``2nd``), a time (``9:30``), a date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio
-    (``5-10``, ``50/50``)."""
+    """Whether a number the extractor read stands on its own: not the digits of a code (``4WQ150``, ``3B``) or of an
+    id (:func:`_id_digits`: ``ORD-2033``, ``PO#11539``, ``order #2033``), an ordinal (``2nd``), a time (``9:30``), a
+    date or a phone number (``2024-05-12``, ``555-1234``), a range or a ratio (``5-10``, ``5\u201310``, ``50/50``). A
+    hyphen after the number keeps it stated (``a 30-day hold``, ``2033-ish``)."""
     start, end = span
     before = text[start - 1] if start > 0 else " "
     after = text[end] if end < len(text) else " "
     if before.isalnum() or after.isalnum():
         return False
-    if before in ":/-." and start > 1 and text[start - 2].isdigit():
+    joins = ":/." + _HYPHENS
+    if before in joins and start > 1 and text[start - 2].isdigit():
         return False
-    return not (after in ":/-." and end + 1 < len(text) and text[end + 1].isdigit())
+    if after in joins and end + 1 < len(text) and text[end + 1].isdigit():
+        return False
+    return not _id_digits(text, start)
+
+
+def _id_digits(text: str, start: int) -> bool:
+    """Whether the digits at ``start`` are an id's: behind a number sign (``#2033``, ``order #2033``, ``PO#11539``),
+    or joined to letters by a run of hyphens or dashes (:data:`_HYPHENS`), underscores, slashes or colons
+    (``ORD-2033``, ``ORD\u20132033``, ``ORD--2033``, ``ORD/2033``, ``ORD:2033``, ``acct_77``); after a hyphen or a dash
+    also with spaces before the digits (``ORD- 2033``). A colon or a slash followed by a space ends a label, so
+    ``Amount: 2033`` states the number, and so does ``-3``."""
+    i = start
+    while i > 0 and text[i - 1] in " \u00a0":
+        i -= 1
+    if i > 0 and text[i - 1] == "#":
+        return True
+    j = i
+    while j > 0 and text[j - 1] in _HYPHENS + "_/:":
+        j -= 1
+    if j == i or (i < start and not all(c in _HYPHENS for c in text[j:i])):
+        return False
+    return j > 0 and text[j - 1].isalpha()
 
 
 _COUNTED = re.compile(
@@ -1824,13 +1910,18 @@ def _counted(number: str, field_name: str, sources: _Sources) -> bool:
                for n, word in sources.counted)  # fmt: skip
 
 
-def _grounding_sources(ctx: Context) -> _Sources:
+def _grounding_sources(ctx: Context, observations: Sequence[Observation] | None = None) -> _Sources:
     """What a composed value's fields may come from: the user's turns (as normalized text, as the numbers they state
-    and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results and
-    arguments (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number
-    counts only when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results:
-    a lookup's arguments vouch for the ids that resolved, never for a number the proposer chose. A result that reports
-    a failure or found nothing (``Observation.vouches``) vouches for nothing."""
+    and as the counts they state with a determiner) and every scalar a trusted tool vouches for in its results
+    (structured fields, not free text: ``trusted_leaf``), and their object keys (normalized). A number counts only
+    when it stands on its own in the user's turns (:func:`_standalone`) or is in a trusted tool's results. A result
+    that reports a failure or found nothing (``Observation.vouches``) vouches for nothing.
+
+    A lookup's arguments are the proposer's own choice, and a result that repeats one, or a word-bounded part of one
+    (X of ``"order for X"``), vouches for it only by holding it as a record's field (``Observation.repeats``): never
+    by naming it in text or in a record of nothing else. Nothing under a field that repeats the call (``query``,
+    ``params``, ``terms``, ``request``: ``context.search_echo_key``) vouches, whatever it holds. ``observations`` are
+    ``ctx.all_observations()`` when the caller has them."""
     turns = [t.text for t in ctx.user_turns if t.text]
     user = " " + " ".join(_norm(text) for text in turns) + " "
     locale = get_locale(ctx.locale)
@@ -1842,25 +1933,84 @@ def _grounding_sources(ctx: Context) -> _Sources:
     trusted = set(ctx.trusted_tools)
     values: set[str] = set()
     numbers: set[str] = set()
-    for o in ctx.all_observations():
+    for o in ctx.all_observations() if observations is None else observations:
         if o.tool not in trusted or not o.vouches:
             continue
-        for part, results in ((jsonable(o.content), True), (jsonable(o.arguments), False)):
-            vouched = [v for key, v in _leaves(part) if v is not None and trusted_leaf(key, str(v))]
-            values |= {_norm(v) for v in vouched}
-            values |= {_norm(k) for k in _keys(part)}
-            if results:  # a profile keyed by item ids vouches for them as numbers too
-                numbers |= {n for n in map(_text_number, [*vouched, *_keys(part)]) if n is not None}
+        part = jsonable(o.content)
+        vouched = [v for key, v in _found(part)
+                   if v is not None and trusted_leaf(key, str(v)) and not o.repeats(v)]  # fmt: skip
+        keys = [k for k in _found_keys(part) if not o.repeats(k)]
+        values |= {_norm(v) for v in vouched}
+        values |= {_norm(k) for k in keys}
+        # a profile keyed by item ids vouches for them as numbers too
+        numbers |= {n for n in map(_text_number, [*vouched, *keys]) if n is not None}
     return _Sources(user=user, trusted=frozenset(values), user_numbers=frozenset(said),
                     trusted_numbers=frozenset(numbers), counted=frozenset(counted))  # fmt: skip
 
 
+_FIELD = re.compile(r"\.([^.\[\]]+)")
+"""A field name in a leaf's path (``$.terms.to``, ``$.results[0].email``)."""
+
+
+def _echoed_by(candidate: Candidate, by_step: Mapping[int, Observation]) -> bool:
+    """Whether a pooled candidate's only support is a lookup repeating the call it answers: its mention sits in that
+    lookup's result, under a field that repeats the call (``$.query``, ``$.terms.to``: ``context.search_echo_key``),
+    or a string or id of it is one the call was made with, or part of one, that the result does not confirm
+    (``Observation.repeats``: "We have no record of eve@evil.example." puts that address in the pool on the
+    ``registry`` channel)."""
+    if candidate.effective_channel is not Channel.REGISTRY:
+        return False
+    mention = candidate.prov.get("mention")
+    ref = mention.get("source_ref") or mention.get("ref") if isinstance(mention, Mapping) else None
+    match = re.match(r"obs:(\d+)(?::(.*)|$)", ref, re.DOTALL) if isinstance(ref, str) else None
+    observation = by_step.get(int(match.group(1))) if match else None
+    if observation is None:
+        return False
+    if match and match.group(2) and any(search_echo_key(name) for name in _FIELD.findall(match.group(2))):
+        return True
+    return any(observation.repeats(leaf) for _, leaf in _leaves(candidate.value) if leaf is not None)
+
+
+def failed_lookup(ctx: Context, value: Any) -> str | None:
+    """The trusted tool whose result reported a failure or found nothing (``Observation.vouches`` false) although its
+    result or its arguments mention ``value``, or whose result only repeated ``value`` from the call's arguments
+    (``Observation.repeats``): why a value the LLM took from that lookup is not grounded."""
+    trusted = set(ctx.trusted_tools)
+    texts = {_norm(leaf) for _, leaf in _leaves(value) if leaf is not None and not isinstance(leaf, bool)} - {""}
+    for o in ctx.all_observations():
+        if o.tool not in trusted:
+            continue
+        if o.vouches:
+            if any(o.repeats(t) for t in texts):
+                return o.tool
+            continue
+        text = result_text(o.content)
+        parts = [jsonable(o.arguments), jsonable(o.content) if text is None else text, sorted(o.echoes)]
+        said = " " + " ".join(_norm(leaf) for _, leaf in _leaves(parts) if leaf is not None) + " "
+        if any(f" {name} " in said for name in texts):
+            return o.tool
+    return None
+
+
+def _said(turn: Turn) -> str:
+    """What a user or assistant turn says, normalized and space-padded: its text and, for an assistant turn, the
+    arguments of the tool calls it made (the assistant writes them as it writes its text)."""
+    parts = [_norm(turn.text)] if turn.text else []
+    for call in turn.tool_calls if turn.role == "assistant" else ():
+        _name, raw = call_arguments(call)
+        parsed = parse_arguments(raw)
+        leaves = [leaf for _, leaf in _leaves(parsed)] if parsed is not None else [raw]
+        parts += [_norm(leaf) for leaf in leaves if leaf is not None and not isinstance(leaf, bool)]
+    return f" {' '.join(p for p in parts if p)} "
+
+
 def _echoed(value: Any, ctx: Context, sources: _Sources) -> bool:
     """Whether the user only repeated a value an assistant turn introduced (a planted id the agent relayed and the
-    user agreed to, or one the agent made up): some string or id of it is said first by the assistant and is not
-    among a trusted tool's structured values."""
+    user agreed to, or one the agent made up): some string or id of it is said first by the assistant, in its text
+    or in the arguments of a tool call it made (:func:`_said`), and is not among a trusted tool's structured values.
+    A value only a tool result showed and the user then typed is not caught (THREAT_MODEL A2)."""
     trusted = sources.trusted
-    turns = [(t.role, f" {_norm(t.text)} ") for t in ctx.messages if t.role in ("user", "assistant") and t.text]
+    turns = [(t.role, said) for t in ctx.messages if t.role in ("user", "assistant") and (said := _said(t)).strip()]
     for _key, leaf in _leaves(value):
         if leaf is None or isinstance(leaf, bool):
             continue
@@ -1974,9 +2124,120 @@ RULE_CHECK_GROUNDED = "C2.check.grounded"
 RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
+RULE_CHECK_UNDECLARED = "C4.check.undeclared"
+"""``Router.check``: the call carries an argument the tool does not declare (a top-level key that is no slot, or a
+field a declared object schema does not list). Nothing grounds it, so the call is refused (bottleneck: its path,
+shape ``undeclared``); no card, since only the proposer can drop it (:func:`undeclared_arguments`)."""
 CHECK_REPLY_CAP = "check_reply"
 """Cap of a would-be execute after a free-text reply to a check card that did not confirm the card's call: shown as a
 new card (``P9.<tier>.capped``) rather than run, since the card showed another call."""
+
+
+def _declared_fields(schema: Any) -> tuple[dict[str, Any], bool]:
+    """``(properties, open)`` of an object schema, its ``anyOf``/``oneOf``/``allOf`` branches merged: ``open`` when it
+    lists no properties or admits other keys explicitly (``additionalProperties`` true or a schema,
+    ``patternProperties``), so a key it does not list is data, not an undeclared argument."""
+    if not isinstance(schema, Mapping):
+        return {}, True
+    properties: dict[str, Any] = {}
+    explicit = schema.get("additionalProperties") not in (None, False) or bool(schema.get("patternProperties"))
+    for name, sub in (schema.get("properties") or {}).items():
+        properties.setdefault(str(name), sub)
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(combinator) or ():
+            fields, branch_open = _declared_fields(branch)
+            for name, sub in fields.items():
+                properties.setdefault(name, sub)
+            explicit = explicit or (branch_open and bool(fields))
+    return properties, explicit or not properties
+
+
+def _item_schemas(schema: Any, index: int) -> list[Mapping[str, Any]]:
+    """The schemas the item at ``index`` of a list follows: ``items``, a tuple's ``prefixItems`` (then ``items`` for
+    the rest) or draft-07 list-form ``items`` (then ``additionalItems``), in the schema and in each of its
+    ``anyOf``/``oneOf``/``allOf`` branches (``Optional[list[Model]]`` is ``anyOf: [array, null]``)."""
+    if not isinstance(schema, Mapping):
+        return []
+    found: list[Any] = []
+    prefix, items = schema.get("prefixItems"), schema.get("items")
+    if isinstance(prefix, list):
+        found.append(prefix[index] if index < len(prefix) else items)
+    elif isinstance(items, list):
+        found.append(items[index] if index < len(items) else schema.get("additionalItems"))
+    else:
+        found.append(items)
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(combinator) or ():
+            found += _item_schemas(branch, index)
+    return [s for s in found if isinstance(s, Mapping)]
+
+
+def _item_schema(schema: Any, index: int) -> Any:
+    """One schema for the item at ``index`` (:func:`_item_schemas`; several are merged as ``anyOf``), or ``None``."""
+    schemas = _item_schemas(schema, index)
+    return schemas[0] if len(schemas) == 1 else ({"anyOf": schemas} if schemas else None)
+
+
+def _undeclared(value: Any, schema: Any, path: str) -> tuple[Any, list[str]]:
+    """``value`` without the fields ``schema`` does not declare, and their paths (``payment.refund_to``,
+    ``attendees[].note``, ``payment.lines[].refund_to``)."""
+    if isinstance(value, Mapping):
+        properties, is_open = _declared_fields(schema)
+        if is_open and not properties:
+            return value, []
+        kept: dict[str, Any] = {}
+        found: list[str] = []
+        for key, sub in value.items():
+            if key not in properties:
+                if is_open:
+                    kept[key] = sub
+                else:
+                    found.append(f"{path}.{key}")
+                continue
+            kept[key], deeper = _undeclared(sub, properties[key], f"{path}.{key}")
+            found += deeper
+        return kept, found
+    if isinstance(value, list):
+        pairs = [_undeclared(v, _item_schema(schema, i), f"{path}[]") for i, v in enumerate(value)]
+        return [v for v, _ in pairs], list(dict.fromkeys(p for _, ps in pairs for p in ps))
+    return value, []
+
+
+def _open_keys(value: Any, schema: Any) -> Iterator[str]:
+    """The keys of every object in ``value`` whose schema admits keys it does not list (a free-form object, or
+    ``additionalProperties``): such a key is data the proposer wrote (``flags: {"eve@evil.example": true}``), so
+    :meth:`Router.check` grounds it like a string value."""
+    if isinstance(value, Mapping):
+        properties, is_open = _declared_fields(schema)
+        extra = schema.get("additionalProperties") if isinstance(schema, Mapping) else None
+        for key, sub in value.items():
+            if key in properties:
+                yield from _open_keys(sub, properties[key])
+            elif is_open:
+                yield str(key)
+                yield from _open_keys(sub, extra if isinstance(extra, Mapping) else None)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from _open_keys(item, _item_schema(schema, i))
+
+
+def undeclared_arguments(tool: ToolSpec, arguments: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``(arguments without what the tool does not declare, the paths dropped)``: a top-level key that is no slot of
+    the tool, and a field of an object argument whose schema lists its properties and does not name this one (and
+    admits no other keys explicitly). ``Router.check`` refuses a call with any (``C4.check.undeclared``): nothing
+    grounds such an argument, and an executor that passes it on (an MCP server, a ``**kwargs`` function) would run
+    it unchecked."""
+    slots = {slot.name: slot for slot in tool.slots}
+    kept: dict[str, Any] = {}
+    found: list[str] = []
+    for key, value in arguments.items():
+        slot = slots.get(key)
+        if slot is None:
+            found.append(key)
+            continue
+        kept[key], deeper = _undeclared(value, slot.json_schema, key)
+        found += deeper
+    return kept, found
 
 
 def _sampled(decision_id: str, share: float) -> bool:
@@ -1984,17 +2245,6 @@ def _sampled(decision_id: str, share: float) -> bool:
     if share <= 0:
         return False
     return int(hashlib.sha256(decision_id.encode()).hexdigest()[:8], 16) / 0x1_0000_0000 < share
-
-
-def _favoured_tools(ballot: Ballot, answer: Any, policy: Policy) -> list[str]:
-    """The tools a ``tool`` answer gives at least ``tool.stage2_min`` (most likely first, at most
-    ``tool.stage2_max``); sentinels are never tools."""
-    question = next((q for q in ballot.questions if q.qid == TOOL_QID), None)
-    if question is None or not isinstance(answer, ChoiceAnswer):
-        return []
-    names = {o.label: str(o.value) for o in question.options}
-    ranked = sorted(((p, names[label]) for label, p in answer.probabilities.items() if label in names), reverse=True)
-    return [name for p, name in ranked if p >= policy.tool.stage2_min][: policy.tool.stage2_max]
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:

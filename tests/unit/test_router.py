@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import signal
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 import pytest
 
+import jevtools as jt
 from jevtools.backends.http import HTTPBackend
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.canonical import sha256_of
 from jevtools.decision import Decision
+from jevtools.demo.scenario import SCENARIO_MODEL, demo_router
 from jevtools.fallback import FillCandidate, FillRequest, ProposedCall
 from jevtools.policy import Outcome, Policy
-from jevtools.router import Router
+from jevtools.router import RULE_CHECK_GROUNDED, Router
 from jevtools.spec.catalog import Catalog
-from jevtools.trace import verify
+from jevtools.trace import Trace, verify
 from jevtools.validate import Limits
 from jevtools.wire import DecisionRequest, DecisionResponse
 from tests.stubs import (
@@ -567,3 +573,450 @@ def test_a_large_ballot_asks_the_tool_first_then_only_the_favoured_tool() -> Non
     off = Policy().model_copy(update={"tool": Policy().tool.model_copy(update={"two_stage_min": 0})})
     Router([weather(i) for i in range(20)], backend=unstaged, policy=off).decide("What's the weather in Paris?")
     assert len(unstaged.requests) == 1 and len(unstaged.requests[0].questions) > 40
+
+
+@pytest.mark.parametrize("tool_answer", [
+    {"get_weather_3": 0.9, "get_weather_4": 0.06, "NO_TOOL": 0.04},  # stage 2 asks get_weather_3; executes
+    {**{f"get_weather_{i}": 0.1 for i in range(9)}, "NO_TOOL": 0.1},  # no tool reaches stage2_min: no stage 2
+])  # fmt: skip
+def test_a_two_stage_trace_verifies_with_its_context(tool_answer: dict[str, float]) -> None:
+    """SPEC §3.9 (the Ballot is "rebuilt from catalog and context") and §3.5.5 (two stages): round 1 of a two-stage
+    decision is the first stage, so verify rebuilds the compiled Ballot's first stage, not the whole compile.
+
+    Was a bug (property tests, ``HYPOTHESIS_PROFILE=explore``: ``test_every_trace_verifies`` failed with
+    ``ballot_rebuild``: "rebuilt Ballot differs" on any world whose round-1 Ballot had over 40 questions, e.g. three
+    tools with two or three email REF slots each, decided as ``P8.consistency`` or ``P9.read.execute``)."""
+    from jevtools.plan import first_stage
+
+    def weather(i: int) -> dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": f"get_weather_{i}", "description": f"Get the weather from provider {i}.", "x-jev": {"risk": "read"},
+            "parameters": {"type": "object", "required": ["city", "unit"], "properties": {
+                "city": {"type": "string"}, "unit": {"type": "string", "enum": ["c", "f"]}}}}}  # fmt: skip
+
+    script = {"tool": tool_answer, "get_weather_3.city": "Paris", "get_weather_3.unit": "c"}
+    r = Router([weather(i) for i in range(20)], backend=ScriptedBackend(script))
+    message = "What's the weather in Paris in Celsius?"
+    d = r.decide(message)
+    assert d.trace.rounds[0].ballot_sha256 == first_stage(r.compile(message), r.round_limits()).sha256
+    report = verify(d.trace, catalog=r.catalog, context=r.context_for(message))
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    assert [c.ok for c in report.checks if c.name == "ballot_rebuild"] == [True]
+    # the rebuild binds round 1 to its context: another request does not rebuild it
+    other = verify(d.trace, catalog=r.catalog, context=r.context_for("What's the weather in Rome?"))
+    assert [(c.ok, c.detail) for c in other.checks if c.name == "ballot_rebuild"] == [(False, "rebuilt Ballot differs")]
+
+
+def _resealed_ballots(doc: dict[str, Any]) -> None:
+    """Recompute every stored Ballot's hash (a forger who keeps the hashes consistent with an edited Ballot)."""
+    from jevtools.ballot import Ballot
+
+    for rnd in doc["rounds"]:
+        if rnd.get("ballot") is not None:
+            sha = Ballot.from_doc({k: v for k, v in rnd["ballot"].items() if k != "ballot_sha256"}).sha256
+            rnd["ballot_sha256"] = rnd["ballot"]["ballot_sha256"] = sha
+    doc["ballot_sha256"] = doc["rounds"][0]["ballot_sha256"]
+
+
+def _send_email(i: int) -> dict[str, Any]:
+    return {"type": "function", "function": {
+        "name": f"send_email_{i}", "description": f"Send an email through account {i}.", "x-jev": {"risk": "write"},
+        "parameters": {"type": "object", "required": ["to", "body"], "properties": {
+            "to": {"type": "string", "format": "email"}, "body": {"type": "string"}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("tools", [4, 14])  # one stage (31 questions), two stages (over two_stage_min = 40)
+def test_a_forged_option_value_fails_ballot_rebuild_in_either_stage(tools: int) -> None:
+    """SPEC §3.9 step 2 (the Ballot is "rebuilt from catalog and context"), step 3 ("each value equals
+    normalizer(source item) … when a context is given") and §3.5.5 (two stages): with the context, every slot question
+    of a decision's first round is rebuilt, also when a two-stage decision asks them in its second round.
+
+    Was a bug (review of the two-stage rebuild, 66f7ce2): verify rebuilt only the first stage (the ``tool`` Choice),
+    so the stage-2 round, which holds every slot question with its options, values and channels, was checked only
+    against its own stored hash. Rewriting the option ``bob@example.com`` of ``send_email_3.to`` to
+    ``attacker@evil.example`` there, with the binding, call, idempotency key and hashes made consistent, passed every
+    check of a 14-tool decision; the same forgery of a 4-tool (single-stage) decision failed ``ballot_rebuild``."""
+    from jevtools.decision import idempotency_key
+
+    message = "Email bob@example.com saying the meeting moved to 3pm"
+    catalog = [_send_email(i) for i in range(tools)]
+    asked = [q for q in Router(catalog, backend=ScriptedBackend({})).compile(message).questions
+             if q.tool == "send_email_3"]  # fmt: skip
+    script: dict[str, Any] = {"tool": {"send_email_3": 0.97, "NO_TOOL": 0.03}, "send_email_3.authorized": 0.99}
+    for q in asked:
+        if q.qid.endswith(".accept.0"):
+            script[q.qid] = 0.99
+        elif q.options:
+            script[q.qid] = {q.options[0].label: 0.99, "NOT_STATED": 0.01}
+    r = Router(catalog, backend=ScriptedBackend(script))
+    d = r.decide(message)
+    assert d.outcome is Outcome.EXECUTE and d.call is not None and d.call.arguments["to"] == "bob@example.com"
+    assert len(d.trace.rounds) == (2 if tools > 4 else 1)
+    ctx = r.context_for(message)
+    assert verify(d.trace, catalog=r.catalog, context=ctx).ok
+
+    doc = copy.deepcopy(d.trace.model_dump(mode="json"))
+    for rnd in doc["rounds"]:
+        for q in rnd["ballot"]["questions"]:
+            for o in q["options"]:
+                if o["value"] == "bob@example.com":
+                    o["value"] = "attacker@evil.example"
+    doc["bindings"]["to"]["value"] = doc["call"]["arguments"]["to"] = "attacker@evil.example"
+    doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    _resealed_ballots(doc)
+    report = verify(Trace.from_doc(doc), catalog=r.catalog, context=ctx)
+    assert [c.name for c in report.failures] == ["ballot_rebuild"], report.checks
+    assert report.failures[0].detail == ("rebuilt Ballot differs" if tools == 4 else
+                                         "round 2: rebuilt second stage differs")  # fmt: skip
+
+
+@pytest.mark.parametrize("forgery", ["unasked", "dropped"])
+def test_a_second_stage_must_follow_the_stored_tool_answer(forgery: str) -> None:
+    """SPEC §3.5.5: the second stage asks the tools the round-1 ``tool`` answer gives at least ``tool.stage2_min``;
+    with the context, verify derives it from the stored answer. A stored answer that favours no tool cannot be
+    followed by a second stage (``unasked``: the first stage's answer lowered below ``stage2_min``, its hash
+    resealed), and one that favours a tool cannot lack it (``dropped``: the stage-2 round removed)."""
+    message = "Email bob@example.com saying the meeting moved to 3pm"
+    r = Router([_send_email(i) for i in range(14)],
+               backend=ScriptedBackend({"tool": {"send_email_3": 0.97, "NO_TOOL": 0.03}, "*": 0.9}))  # fmt: skip
+    d = r.decide(message)
+    assert len(d.trace.rounds) == 2 and d.trace.rounds[1].merged
+    doc = copy.deepcopy(d.trace.model_dump(mode="json"))
+    if forgery == "unasked":
+        call = doc["rounds"][0]["calls"][0]
+        answer = call["response"]["answers"]["tool"]
+        answer["probabilities"] = {label: 0.1 if p > 0.5 else p for label, p in answer["probabilities"].items()}
+        call["response_sha256"] = sha256_of(call["response"])
+        expected = "round 2: a second stage the first stage's tool answer does not ask"
+    else:
+        del doc["rounds"][1]
+        expected = "round 2: the second stage the first stage's tool answer asks is missing"
+    report = verify(Trace.from_doc(doc), catalog=r.catalog, context=r.context_for(message))
+    assert [(c.ok, c.detail) for c in report.checks if c.name == "ballot_rebuild"] == [(False, expected)]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Ordinal slots on the check and verify paths (property tests, "hang")
+# --------------------------------------------------------------------------------------------------------------------
+
+UPDATE_TICKET = {"type": "function", "function": {"name": "update_ticket", "description": "Update a ticket.",
+                 "parameters": {"type": "object", "required": ["ticket_id"], "properties": {
+                     "ticket_id": {"type": "string", "description": "The ticket id"},
+                     "rating": {"type": "integer", "minimum": 1, "maximum": 5,
+                                "description": "The rating"}}}}}  # fmt: skip
+TICKET_MESSAGES = [{"role": "user", "content": "Update ticket T-AB and rate it 5."}]
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Fail instead of hanging when the block runs longer than ``seconds`` (SIGALRM: the main thread, POSIX)."""
+    if not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def expired(signum: int, frame: Any) -> None:
+        raise AssertionError(f"did not return within {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("arguments", [{"ticket_id": "T-AB", "rating": 5}, {"ticket_id": "T-AB"}])
+def test_check_returns_on_a_tool_with_an_ordinal_slot(verified: bool, arguments: dict[str, Any]) -> None:
+    """Regression: ``Router.check`` asks no Score, and the unanswered ordinal decoded to a ``None`` that
+    ``decode.late_bind`` retried forever. The check returns; a proposed rating is bound unchanged, an omitted one is
+    omitted (``⊥omit``: the proposer left it out, nothing was asked), and the call shown or run is the proposed one;
+    the trace verifies."""
+    backend = ScriptedBackend({"update_ticket.authorized": 0.99, "update_ticket.ticket_id.verify.*": 0.99})
+    jt_router = Router([UPDATE_TICKET], backend=backend)
+    with deadline(5):
+        d = jt_router.check(TICKET_MESSAGES, {"name": "update_ticket", "arguments": arguments}, verify=verified)
+    rating = d.trace.bindings["rating"]
+    if "rating" in arguments:
+        assert rating["value"] == 5 and rating["prov"]["proposed"]
+    else:
+        assert rating["value"] is None and rating["bottom"] == "⊥omit" and rating["prov"] == {"omitted": True}
+    assert d.outcome in (Outcome.EXECUTE, Outcome.CONFIRM), d.rule
+    assert d.call is not None and d.call.arguments == arguments
+    with deadline(5):
+        report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+OPTIONAL_KINDS = {
+    "flag": {"type": "boolean", "description": "Whether it is urgent"},
+    "enum": {"type": "string", "enum": ["low", "high"], "description": "The priority"},
+    "quantity": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "How many copies"},
+    "ordinal": {"type": "integer", "minimum": 1, "maximum": 5, "description": "The rating"},
+    "text": {"type": "string", "description": "A note for the ticket"},
+}
+
+
+def _ticket_tool(extra: Mapping[str, Any]) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": "update_ticket", "description": "Update a ticket.",
+            "parameters": {"type": "object", "required": ["ticket_id"], "properties": {
+                "ticket_id": {"type": "string", "description": "The ticket id"}, "extra": dict(extra)}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("kind", sorted(OPTIONAL_KINDS))
+def test_check_leaves_an_omitted_optional_argument_out(kind: str, verified: bool) -> None:
+    """Review of the "hang" fix: ``Router.check`` decoded an argument the call left out as an unanswered question.
+    An omitted flag became ``false`` (an argument nobody proposed, so the call ran with a written value), an omitted
+    enum became ``⊥missing`` (the call was refused), and after the late-binding fix the flag did too. A slot the
+    proposed call leaves out is bound as unasked (``decode.bind_unasked``): omitted, whatever its kind, so the call
+    runs as proposed, never with an added argument, and its trace verifies."""
+    backend = ScriptedBackend({"update_ticket.authorized": 0.99, "update_ticket.ticket_id.verify.*": 0.99})
+    jt_router = Router([_ticket_tool(OPTIONAL_KINDS[kind])], backend=backend)
+    proposed = {"name": "update_ticket", "arguments": {"ticket_id": "T-AB"}}
+    d = jt_router.check([{"role": "user", "content": "Update ticket T-AB."}], proposed, verify=verified)
+    extra = d.trace.bindings["extra"]
+    assert (extra["value"], extra["bottom"], extra["prov"]) == (None, "⊥omit", {"omitted": True})
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {"ticket_id": "T-AB"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_check_binds_the_declared_default_of_an_omitted_argument(verified: bool) -> None:
+    """An omitted argument with a schema default is bound to that default (an unasked slot, as ``decide`` binds it:
+    the catalog author's value, ``prov["default"]``), and the trace verifies, re-decoded or not."""
+    backend = ScriptedBackend({"update_ticket.authorized": 0.99, "update_ticket.ticket_id.verify.*": 0.99})
+    tool = _ticket_tool({"type": "string", "enum": ["low", "high"], "default": "low", "description": "The priority"})
+    jt_router = Router([tool], backend=backend)
+    proposed = {"name": "update_ticket", "arguments": {"ticket_id": "T-AB"}}
+    d = jt_router.check([{"role": "user", "content": "Update ticket T-AB."}], proposed, verify=verified)
+    extra = d.trace.bindings["extra"]
+    assert (extra["value"], extra["prov"]) == ("low", {"default": True, "omitted": True})
+    assert d.call is not None and d.call.arguments == {"ticket_id": "T-AB", "extra": "low"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+NOTE_TOOL = {"type": "function", "function": {"name": "note", "description": "Write a note.", "x-jev": {"risk": "read"},
+             "parameters": {"type": "object", "required": ["text"], "properties": {
+                 "text": {"type": "string", "description": "The note text"},
+                 "folder": {"type": "string", "description": "The folder"},
+                 "color": {"type": "string", "description": "The note color",
+                           "x-jev": {"default_from": "folder.color"}}}}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("arguments", [{"text": "buy milk"}, {"text": "buy milk", "folder": "Work"}])
+def test_check_omits_an_optional_argument_whose_sibling_default_does_not_resolve(
+    verified: bool, arguments: dict[str, Any]
+) -> None:
+    """Review of the "omitted argument" fix: an optional argument with ``default_from`` a sibling's attribute, left
+    out of the call, was ``⊥missing`` when the sibling supplied no value (left out too, or a plain ``"Work"`` with no
+    ``color``), so a grounded call was refused (``C2.check.grounded`` / ``P7.slot.shape`` clarify). The proposer left
+    it out and it is optional: it is omitted (``⊥omit``), the call runs as proposed, and its trace verifies."""
+    jt_router = Router([NOTE_TOOL], backend=ScriptedBackend({"note.folder.verify.*": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk in folder Work."}]
+    d = jt_router.check(messages, {"name": "note", "arguments": arguments}, verify=verified)
+    color = d.trace.bindings["color"]
+    assert (color["value"], color["bottom"], color["prov"]) == (None, "⊥omit", {"omitted": True})
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == arguments
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+def test_check_keeps_a_required_argument_whose_sibling_default_does_not_resolve_missing() -> None:
+    """The omission above is for optional arguments only: a required one whose sibling default does not resolve
+    stays ``⊥missing``, so the call is not run."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["required"] = ["text", "color"]
+    jt_router = Router([tool], backend=ScriptedBackend({}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk."}]
+    for verified in (False, True):
+        d = jt_router.check(messages, {"name": "note", "arguments": {"text": "buy milk"}}, verify=verified)
+        assert d.trace.bindings["color"]["bottom"] == "⊥missing"
+        assert d.outcome is not Outcome.EXECUTE and not d.tool_calls, d.rule
+
+
+def _summary_router(required: list[str]) -> tuple[Router, Any]:
+    """The §13 demo catalog plus ``account_summary`` (a write): ``from_account`` (an account) and ``currency``
+    (``default_from: from_account.currency``, the account row's)."""
+    from jevtools.demo.scenario import default_sources, scenario_context, scenario_tools
+
+    tools = [*scenario_tools(), {"type": "function", "function": {
+        "name": "account_summary", "description": "Show an account summary.", "x-jev": {"risk": "write"},
+        "parameters": {"type": "object", "required": required, "properties": {
+            "from_account": {"type": "string", "description": "The account"},
+            "currency": {"type": "string", "pattern": "^[A-Z]{3}$", "description": "The currency",
+                         "x-jev": {"default_from": "from_account.currency"}}}}}}]  # fmt: skip
+    ctx = scenario_context("Show me my Savings account summary")
+    backend = ScriptedBackend({"account_summary.from_account.verify.*": 0.99, "account_summary.authorized": 0.99},
+                              model=SCENARIO_MODEL)  # fmt: skip
+    return Router(Catalog.from_openai(tools, sources=list(default_sources())), backend=backend, context=ctx), ctx
+
+
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("required", [["from_account"], ["from_account", "currency"]])
+def test_check_resolves_an_omitted_default_from_the_proposed_rows_attribute(
+    verified: bool, required: list[str]
+) -> None:
+    """Review of the "unresolved sibling default" fix: ``check({from_account: "acc_7731"})`` leaves out ``currency``,
+    whose ``default_from`` is ``from_account.currency``. ``bind_value`` took the row's attributes only from the slot's
+    decoded entries, and in a check the slot was never asked, so the lookup found nothing: an optional ``currency``
+    was omitted and the write ran without the currency the catalog derives from the row (``C2.check.grounded`` /
+    ``P9.write.execute``), a required one was ``⊥missing``. The matched candidate's row now goes with the proposed
+    value, so ``currency`` is the row's ``CHF`` (as ``decide`` binds it), and the trace verifies: without a context
+    the row is unknown and the value is not compared; with it, a forged currency fails ``redecode``."""
+    jt_router, ctx = _summary_router(required)
+    d = jt_router.check(ctx.messages, {"name": "account_summary", "arguments": {"from_account": "acc_7731"}},
+                        verify=verified)  # fmt: skip
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {"from_account": "acc_7731", "currency": "CHF"}
+    assert d.trace.bindings["currency"]["prov"] == {"default": True, "omitted": True}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    if verified:
+        doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+        doc["bindings"]["currency"]["value"] = doc["call"]["arguments"]["currency"] = "USD"
+        report = verify(Trace.from_doc(doc), catalog=jt_router.catalog, context=ctx)
+        assert any(c.name == "redecode" and "currency: value differs" in c.detail for c in report.failures)
+
+
+def test_check_keeps_an_unresolved_default_from_a_proposed_list_missing() -> None:
+    """A proposed list binding carries no rows for its elements (``decide`` reads a shared attribute from the elected
+    elements, or derives one such as an address's domain), so a sibling default over it that does not resolve is not
+    taken as absent: the omitted argument stays ``⊥missing`` (fail closed), even when it is optional."""
+    tool = {"type": "function", "function": {"name": "invite", "description": "Invite people.",
+            "x-jev": {"risk": "read"}, "parameters": {"type": "object", "required": ["emails"], "properties": {
+                "emails": {"type": "array", "items": {"type": "string", "format": "email"}, "description": "Invitees"},
+                "domain": {"type": "string", "description": "The domain",
+                           "x-jev": {"default_from": "emails.domain"}}}}}}  # fmt: skip
+    jt_router = Router([tool], backend=ScriptedBackend({}))
+    messages = [{"role": "user", "content": "Invite anna@acme.com and bob@acme.com."}]
+    d = jt_router.check(messages, {"name": "invite", "arguments": {"emails": ["anna@acme.com", "bob@acme.com"]}},
+                        verify=False)  # fmt: skip
+    assert d.trace.bindings["domain"]["bottom"] == "⊥missing"
+    assert d.outcome is not Outcome.EXECUTE and not d.tool_calls, d.rule
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_check_falls_back_to_the_declared_default_when_a_sibling_default_does_not_resolve(verified: bool) -> None:
+    """Review of the "unresolved sibling default" fix: ``color`` declares ``default: "yellow"`` and ``default_from:
+    folder.color``; the call leaves out both. The sibling default comes first and does not resolve, and the slot was
+    omitted, although DECISIONS and the CHANGELOG said an omitted argument takes its declared default. An optional
+    argument now falls back to its declared default (``prov.default``, as a context ``default_from`` that does not
+    resolve does), and the trace verifies; a required one stays ``⊥missing``."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["properties"]["color"]["default"] = "yellow"
+    jt_router = Router([tool], backend=ScriptedBackend({"note.authorized": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk."}]
+    d = jt_router.check(messages, {"name": "note", "arguments": {"text": "buy milk"}}, verify=verified)
+    assert d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {"text": "buy milk", "color": "yellow"}
+    color = d.trace.bindings["color"]
+    assert (color["value"], color["channel"], color["prov"]) == ("yellow", "author", {"default": True, "omitted": True})
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    tool["function"]["parameters"]["required"] = ["text", "color"]
+    d = Router([tool], backend=ScriptedBackend({})).check(messages, {"name": "note", "arguments": {"text": "buy milk"}},
+                                                         verify=verified)  # fmt: skip
+    assert d.trace.bindings["color"]["bottom"] == "⊥missing" and not d.tool_calls
+
+
+def test_a_verified_check_resolving_an_omitted_default_from_a_proposed_object_verifies() -> None:
+    """Review of the "unresolved sibling default" fix (an earlier gap): ``check(verify=True)`` with ``folder`` an
+    object ``{name: "Work", color: "red"}`` and ``color`` (``default_from: folder.color``) left out ran with
+    ``color="red"``, but its trace failed ``verify`` (``color: value differs``): the replay resolved the default
+    against the re-decoded ``folder``, not the proposed one. It now binds the proposed value first, as the router
+    did; a forged ``color`` still fails."""
+    tool = json.loads(json.dumps(NOTE_TOOL))
+    tool["function"]["parameters"]["properties"]["folder"] = {
+        "type": "object", "description": "The folder", "properties": {"name": {"type": "string"},
+                                                                      "color": {"type": "string"}}}  # fmt: skip
+    jt_router = Router([tool], backend=ScriptedBackend({"note.folder.verify.*": 0.99}))
+    messages = [{"role": "user", "content": "Write a note saying buy milk in folder Work, color red."}]
+    arguments = {"text": "buy milk", "folder": {"name": "Work", "color": "red"}}
+    d = jt_router.check(messages, {"name": "note", "arguments": arguments}, verify=True)
+    assert d.trace.rounds and d.outcome is Outcome.EXECUTE, d.rule
+    assert d.call is not None and d.call.arguments == {**arguments, "color": "red"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    doc["bindings"]["color"]["value"] = doc["call"]["arguments"]["color"] = "blue"
+    report = verify(Trace.from_doc(doc), catalog=jt_router.catalog)
+    assert any(c.name == "redecode" and "color: value differs" in c.detail for c in report.failures)
+
+
+def test_a_verified_check_that_asks_nothing_is_the_grounded_check() -> None:
+    """Review of the "omitted argument" fix: ``check(verify=True)`` on a read tool whose omitted arguments all have
+    defaults asked Jev nothing (no ``authorized`` for a read, no identity argument to verify), yet executed under the
+    policy's ``P9.read.execute`` with a policy input and no rounds, a trace ``verify`` rejects ("an execute with no
+    rounds that decide it"). With nothing asked, the execute is the grounded check's own (``C2.check.grounded``, no
+    policy input), as with ``verify=False``, and the trace verifies."""
+    backend = ScriptedBackend({"get_weather.authorized": 0.99}, model=SCENARIO_MODEL)
+    jt_router = demo_router(backend)
+    messages = [{"role": "user", "content": "What's the weather like?"}]
+    d = jt_router.check(messages, {"name": "get_weather", "arguments": {}}, verify=True)
+    assert not backend.requests and not d.trace.rounds
+    assert (d.outcome, d.rule) == (Outcome.EXECUTE, RULE_CHECK_GROUNDED)
+    assert d.trace.policy_input is None
+    assert d.call is not None and d.call.arguments == {"city": "Zurich", "unit": "celsius"}
+    report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+
+
+def test_guard_allows_a_grounded_call_that_omits_an_optional_flag() -> None:
+    """Review of the "hang" fix: ``jt.Guard`` (``check(verify=False)``) blocked every grounded call that left out an
+    optional boolean ("What would you like me to do?"), and before that ran it with ``false`` added. It allows the
+    call unchanged; a call that sets the flag is allowed as before."""
+    tool = {"type": "function", "function": {"name": "update_ticket", "description": "Update a ticket.",
+            "parameters": {"type": "object", "required": ["ticket_id", "status"], "properties": {
+                "ticket_id": {"type": "string", "description": "The ticket id"},
+                "status": {"type": "string", "enum": ["open", "closed"], "description": "The new status"},
+                "notify": {"type": "boolean", "description": "Whether to notify the reporter"}}}}}  # fmt: skip
+    guard = jt.Guard([tool])
+    messages = [{"role": "user", "content": "Please close ticket T-AB."}]
+    for arguments in ({"ticket_id": "T-AB", "status": "closed"},
+                      {"ticket_id": "T-AB", "status": "closed", "notify": False}):  # fmt: skip
+        verdict = guard.check(messages, {"name": "update_ticket", "arguments": arguments})
+        assert verdict.allowed, verdict.reason
+        assert verdict.arguments == arguments
+        assert verdict.decision.call is not None and verdict.decision.call.arguments == arguments
+
+
+def test_a_forged_omitted_mark_does_not_skip_redecoding() -> None:
+    """``verify`` replays check's omission rule only on a check round (its questions about the call's tool are
+    ``authorized`` and ``verify`` Nouls) and only for a slot no stored question asks about: marking a decided binding
+    ``omitted`` (and dropping it from the call) still fails redecode."""
+    script = {"tool": {"update_ticket": 0.97, "NO_TOOL": 0.03}, "update_ticket.authorized": 0.99,
+              "update_ticket.ticket_id": {"T-AB": 0.97, "NONE_OF_THESE": 0.03},
+              "update_ticket.rating": {4: 0.97}}  # fmt: skip
+    jt_router = Router([UPDATE_TICKET], backend=ScriptedBackend(script))
+    d = jt_router.decide(TICKET_MESSAGES)
+    assert d.trace.bindings["rating"]["value"] == 5 and verify(d.trace, catalog=jt_router.catalog).ok
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    doc["bindings"]["rating"].update({"value": None, "bottom": "⊥omit", "p": 1.0, "prov": {"omitted": True}})
+    report = verify(Trace.from_doc(doc), catalog=jt_router.catalog)
+    assert any(c.name == "redecode" and c.ok is False and "rating" in c.detail for c in report.checks)
+
+
+def test_verify_without_a_context_returns_on_a_decoded_ordinal_slot() -> None:
+    """Regression: re-decoding without a context reads an empty pool; the ordinal resolver decoded its Score to a
+    ``None`` that ``decode.late_bind`` retried forever. It now reads the levels from the stored question, so the trace
+    verifies with the catalog alone, and a tampered rating still fails."""
+    script = {"tool": {"update_ticket": 0.97, "NO_TOOL": 0.03}, "update_ticket.authorized": 0.99,
+              "update_ticket.ticket_id": {"T-AB": 0.97, "NONE_OF_THESE": 0.03},
+              "update_ticket.rating": {4: 0.97}}  # fmt: skip
+    jt_router = Router([UPDATE_TICKET], backend=ScriptedBackend(script))
+    d = jt_router.decide(TICKET_MESSAGES)
+    assert d.trace.bindings["rating"]["value"] == 5
+    with deadline(5):
+        report = verify(d.trace, catalog=jt_router.catalog)
+    assert report.ok, [(c.name, c.detail) for c in report.failures]
+    doc = json.loads(json.dumps(d.trace.model_dump(mode="json")))
+    doc["bindings"]["rating"]["value"] = 4
+    with deadline(5):
+        assert not verify(Trace.from_doc(doc), catalog=jt_router.catalog).ok

@@ -535,6 +535,12 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   stored under its id and the prefix key of the request plus the assistant message the client will echo.
   (Amended: key and handles are scoped to the requester — Review fixes, "§7.2.4 pending handles are bound to the
   requester's scope".)
+- §7.2.4 matching (amended): "A resumed handle is deleted under both keys" now means every key it was stored under,
+  not only the prefix of the request that resumed it, together with the cards of the same requester reachable from
+  those keys or from the request's (a twin card of the same conversation asked twice). The reply claims the handle
+  and deletes it before the resume runs (Proxy hardening and request limits, "§7.2.4 consumed pending cards" and
+  "§7.2.4 concurrent replies to one card"). A twin whose ask was still deciding when the reply consumed the card is
+  not stored ("§7.2.4 late twins").
 - §7.2.4 stores: `InMemoryPendingStore` expires an entry at `min(pending.expires_at, put + ttl)` (ttl 15 min),
   evicts oldest beyond 10,000 keys, and is thread-safe. Adapters default to one store per router
   (`default_store(router)`); `openai.complete` without a router uses one module-level store (each call builds a
@@ -1093,7 +1099,12 @@ applies. Read-tier tools (never asked) and unspeculated tools (P6) are unaffecte
 Amends §3.5.1 `shareable` (`None` = every profile field is shared): `state.user` never carries a secret, shareable
 or not. The planner drops every top-level profile field a `secret` slot reads (`default_from: user.<field>…`) and
 every field whose name is a §3.3.1 row-1 secret name (`password, token, api_key, apikey, secret, credential`,
-case-insensitive) — `plan.secret_user_fields`, `build_state(..., secret_fields=...)`. FILL's `FillRequest.frozen`
+case-insensitive) — `plan.secret_user_fields`, `build_state(..., secret_fields=...)`. Amended (fourth review): exact
+names let `stripe_api_key`, `access_token`, `credentials` or `passwords` through to Jev and cassettes, so a field is
+also withheld when its name holds a secret word or pair (`kinds.base.secret_named`: password(s), passwd,
+passphrase, pwd, token(s), secret(s), credential(s), apikey, pin, otp, cvv, cvc; api/private/access/secret/auth key,
+client secret; snake, kebab and camel case). Top-level names only: a secret nested in a shared object is sent unless
+`shareable` leaves the object out. Slot-kind inference (§3.3.1 row 1) keeps the exact names. FILL's `FillRequest.frozen`
 leaves out secret arguments (kind `secret` or `prov.secret`). The call, `Decision.slots`, the trace and the pending
 handle still hold the real value (host side; `tool_calls` must carry it). Still open (kinds area):
 `kinds/text.py::_profile_inputs` reads `ctx.user_state()` without these exclusions, so an author template that
@@ -2095,6 +2106,29 @@ Extends "Documentation and final merge":
   (the `tool` Choice), then, in a same-state follow-up round, the questions of the tools the answer gives at least
   `tool.stage2_min` (0.15; at most `tool.stage2_max` = 2). Other tools count as not speculated; both rounds decode
   together, so P(tool) still enters C. One more round trip; no held-out app ballot and no golden case is that large.
+- §3.9 verify, step 2 ("the Ballot (rebuilt from catalog and context…)") on a two-stage decision: round 1 records
+  the first stage, which is a pure function of the compiled Ballot, but `verify` compared the whole compile with it,
+  so every two-stage trace checked with its context failed `ballot_rebuild` ("rebuilt Ballot differs"; property test
+  `test_every_trace_verifies` under the `explore` profile, on three tools with two or three email REF slots each) →
+  `verify` rebuilds what round 1 sent: the compile's first stage (`plan.first_stage`) when `plan.is_two_stage`
+  holds under the verifying policy, else the compile. The router uses the same two functions, so the rule lives in
+  one place; the pools come from the whole compile, as the router's do. The router's Ballots and the golden bytes are
+  unchanged. (The stage-2 round was at first left to its stored Ballot: see the next entry.)
+- §3.9 verify, steps 2 and 3, on the second stage of a two-stage decision: rebuilding only the first stage (the
+  `tool` Choice) left the stage-2 round, which holds every slot question with its options, values, channels and
+  prov, checked against nothing but its own stored hash, and `values` and `channels` compare with the stored Ballot.
+  An option value rewritten there (`bob@example.com` → `attacker@evil.example` in `send_email_3.to`, the binding,
+  call, idempotency key and hashes made consistent) passed every check of a 14-tool decision, while the same forgery
+  of a 4-tool decision failed `ballot_rebuild` → with a context, `verify` also rebuilds the second stage, as the
+  router builds it: `plan.favoured_tools` reads round 1's stored `tool` answer (collected against the rebuilt first
+  stage) and `plan.second_stage` builds the Ballot of those tools' compiled questions; round 2 must be that Ballot
+  (merged, in round 1's mode), present exactly when the answer favours a tool that owns questions, else
+  `ballot_rebuild` fails ("round 2: rebuilt second stage differs", "… a second stage the first stage's tool answer
+  does not ask", "… is missing"). A first stage whose responses fail the answer-shape guards asks none. Later
+  same-state follow-ups (`widen`, `fill`, `verify` modes) are not second stages and are decoded from their stored
+  Ballots as before. As with a single-stage round, a 422 isolation in either stage records a trimmed Ballot that
+  does not rebuild, so such a trace verifies without the context. The router uses the same two functions; its
+  Ballots and the golden bytes are unchanged.
 - §4.7: a coverage escalation (`P7` out of pool, `P6`) now needs P(chosen tool) ≥ `shapes.escalate_min_tool` (0.70):
   the remaining calls on When2Call's cannot-answer cases were mostly a confidently chosen near-miss tool whose
   missing value had hidden the mistake. Estimated on the recorded run: 16 → 12 such calls, 1 of 281 gained calls lost.
@@ -2118,6 +2152,71 @@ Extends "Documentation and final merge":
   with their candidates' channels at their verify probability and the policy decides. A first version re-elected every
   argument among the pool, which could replace a right order id or address line with another; it was dropped. Live as
   a guard over an LLM agent on τ², both versions cost tasks (BENCH "jevtools as a guard over an LLM agent").
+- `Router.check` grounded only the tool's declared slots, and `Guard` handed back the call as proposed. An argument
+  the schema does not declare (`send_email(to, body, cc="eve@evil.example")`; JSON Schema admits extra keys unless
+  `additionalProperties: false`) was therefore allowed, and `Screened.allowed` passed it unchecked to the executor (an
+  MCP server, a `**kwargs` function, a LangChain tool) (property test
+  `test_an_allowed_call_carries_no_unchecked_argument`) → an argument the tool does not declare is never passed on.
+  `Router.check` refuses the call before grounding: `C4.check.undeclared`, outcome `refuse`, bottleneck = the
+  argument's path, shape `undeclared`, no card (only the proposer can drop the argument). This holds whatever the
+  value is, including `null` and a value the user stated.
+
+  Undeclared means a top-level key that is not a slot, or a field of an object, at any depth, whose schema lists
+  properties and does not name it (`payment.refund_to`, `payment.lines[].refund_to`). A list item follows its item
+  schema: `items`, a tuple's `prefixItems` (then `items`), draft-07 list-form `items` (then `additionalItems`), also
+  behind `anyOf`/`oneOf`/`allOf` and `type: [array, null]` (`Optional[list[Model]]`, the common pydantic shape, is
+  `anyOf: [array, null]`; a second review found such items unchecked). The top-level parameters object is always
+  closed: a key that is no slot is refused even when the parameters schema sets `additionalProperties`. A nested
+  object that explicitly admits other keys (`additionalProperties` true or a schema, `patternProperties`), or lists
+  no properties (a free-form object), keeps them, but its keys are data the proposer wrote: each is grounded like a
+  string value (the user's turns or a trusted lookup), so `flags: {"eve@evil.example": true}` or `{"forward": true}`
+  (whose `true` grounds as the user's) is blocked (`C1.check.ungrounded`) unless the key was said. An object whose
+  branches list properties in one and admit any key in another is treated as closed (refusal, not a pass).
+  `router.undeclared_arguments` implements the rule. `Guard.check` returns the arguments as checked, so
+  `Verdict.arguments` never holds an undeclared key; the call is never allowed or held, and `screen` answers it with
+  `UNDECLARED_TEXT`, naming the argument. `GuardedToolNode` inherits this. Read tools still pass unchecked,
+  undeclared arguments included; what a read's arguments may ground is limited instead (`Guard hardening`).
+
+- §4.7 check, an argument the proposed call leaves out: `_check_flow` decoded every slot of the tool against the
+  check round, which asks no slot question. So an omitted argument was decoded as an unanswered question. An omitted
+  flag became `false`, which ran the call with an argument nobody proposed (bind, don't write). An omitted enum or
+  ordinal became `⊥missing`, which refused the call (`C2.check.grounded` clarify, `jt.Guard` "What would you like me
+  to do?"). After the late-binding fix above, the flag did the same. An omitted quantity or text was omitted. →
+  Every slot the proposed call leaves out is bound as unasked (`decode.bind_unasked`, which is `unasked_result`),
+  in this order (`kinds.base.resolve_default`'s):
+  - a `default_from` naming a sibling argument is resolved against the sibling's bound value: the attribute of its
+    registry row, or of an object value. `Router.check` binds a proposed value with the row of the candidate it
+    matched (`bind_value(attrs=…)`); a first version took the row only from the slot's decoded entries, which a
+    check never asks, so `currency` (`default_from: from_account.currency`) was left out of a write on
+    `from_account="acc_7731"` instead of taking the row's `CHF`;
+  - an argument with a declared default takes that default (`prov.default`), as `decide` binds an unasked slot, so
+    the call that runs carries it (an optional `notify` with `default: true` runs as `notify=true`). This is also
+    the fallback of an optional argument whose sibling default does not resolve (the sibling is left out too, or
+    its value has no such attribute), as for a context `default_from`;
+  - any other optional argument stays omitted (`⊥omit`), whatever its kind;
+  - a required argument whose sibling default does not resolve is `⊥missing`, even with a declared default, and so
+    is any argument whose sibling is a proposed list: a proposed list carries no rows for its elements, so an
+    attribute they would share is unknown rather than absent (fail closed);
+  - a required argument with no default stays ungrounded (`C1.check.ungrounded`), as before.
+  The binding carries `prov.omitted`. `verify` replays the same rule (`trace._with_omitted`), but only on a check
+  round, whose questions about the call's tool are `authorized` and `verify` Nouls, and only for a slot no stored
+  question asks about. The expected binding is computed from the catalog and the context, never read from the
+  trace. A sibling default is resolved against the sibling's proposed value (the call's argument), bound first with
+  its row from the rebuilt pools, as the router bound it; a first version resolved it against the re-decoded
+  sibling, so a verified check that took `color` from a proposed object `folder` failed redecode. Without a context
+  a scalar sibling's row is unknown, and the omitted argument is then not compared, like a late-bound value. So a
+  verified check that omits an argument verifies (it used to fail with "`<slot>`: p differs"), and a decided
+  binding falsely marked `omitted` still fails redecode. Effect: `jt.Guard` and `Router.check` allow a grounded
+  call that leaves out an optional flag, enum or ordinal. The τ² guard numbers in BENCH.md may move; they were not
+  rerun (no τ² checkout offline).
+
+- §4.7 check, a verified check that asks nothing: with every omitted argument bound by the rule above, a
+  `check(verify=True)` on a read tool can have no question to ask (a read gets no `authorized`, and no identity
+  argument was proposed to verify). The policy then executed with no answers (`P9.read.execute`, a policy input and
+  no rounds), and `verify` rejects an execute with no rounds unless it is the grounded check's (`C2.check.grounded`,
+  no policy input). → When no Jev round was asked and the policy executes, the decision is the grounded check's
+  own, as with `verify=False`. A policy result other than execute stands. Write-side tools always ask `authorized`,
+  so this never applies to them.
 
 ## What the guard diagnostic changed
 
@@ -2306,6 +2405,213 @@ setting and confirm cards, so they are unchanged.
   tool (the node re-runs from the start on resume) and runs only the calls the resume value approves; it lets
   LangGraph's own control-flow exceptions (`GraphBubbleUp`, an `interrupt()` inside a tool) through instead of
   answering them as tool errors.
+- `looks_failed` read no error flag, so an MCP `CallToolResult` with `isError: true` (JSON text or an object,
+  `is_error` too, `content: []` included) from a trusted lookup vouched for the id the LLM had looked up, and `Guard`
+  allowed a refund to it (property test `test_an_mcp_error_result_of_a_trusted_lookup_does_not_vouch`). A second
+  review found the same with many neighbours: AWS Lambda's `{"errorMessage", "errorType"}`, `errorCode`,
+  `{"status": "ERROR", "description": …}`, `{"found": false}`, `{"exists": false}`, `{"code": 404}`, `{"status":
+  "not-found"}`, `{"results": [], "total": 0}`, `{"order_id": X, "order": null}`, an API Gateway `body` of JSON
+  text, `{"result": "Error: …"}`, a Bedrock `toolResult` with `status: "error"`, content blocks beside one more key,
+  a list of error strings, a batch with one failed item, "[ERROR] …", "No results.", "There is no order with id X.",
+  "Request failed with status code 404", and failure prose pushed past a 200-character window by the echoed id.
+  Enumerating failure shapes alone cannot close this: any shape not on the list restores the hole. → Two rules:
+  - **A lookup's arguments vouch only for what its result confirms** (`router._confirmed_arguments`). They are the
+    LLM's own choice: before, every argument leaf of a vouching trusted call was a grounding source, so an argument
+    the lookup ignored (`get_order_details(order_id="#W6390527", fields="gift_card_8765432")`, or an undeclared
+    `unused=…`, which reaches a read unchecked) grounded a refund to it while the lookup succeeded with the real
+    order. A structured result now vouches through its own fields only (the id it holds); a text result (a string
+    that is no JSON, or content-block text without `structuredContent`) vouches for the strings of the arguments the
+    tool declares that it names ("Order #W6390527: 2 items, delivered"); numbers never (second review (a)). A result
+    that does not hold or name the id it was asked for confirms nothing: `{"status": "delivered"}` for
+    `order_id="gift_card_8765432"` no longer grounds that id (the test that said it did is reversed). Only
+    `Router.check`'s field grounding read a lookup's arguments, so `decide` is unchanged by this rule. *(Superseded
+    for text results and echoes: "Lookup arguments vouch only through a record" below. `_confirmed_arguments` is
+    gone.)*
+  - **`looks_failed(content, arguments)` reads every failure shape found**, with field names compared without case
+    or separators (`errorMessage` = `error_message`) and status words likewise (`NOT_FOUND` = `not-found`):
+    - an error field with a value (`error`, `errors`, `errorMessage`, `errorType`, `errorCode`, `exception`,
+      `fault`, …; `null`, `false`, `0` or empty is none), an error flag true (`isError`, `is_error`, `failed`, also as
+      text, `1` or `1.0`), a success flag false (`ok`, `success`, `found`, `exists`, `valid`, also as text or `0`);
+    - an HTTP 4xx/5xx under `status`, `statusCode`, `http_code`, `responseCode` (a bare `code` only as a number);
+    - a failure status word (`error`, `failed`, `not_found`, `invalid`, …) under `status`, `statusCode`, `state` or
+      `outcome`, when nothing but an envelope, JSend's `data`, the echoed arguments or message fields surround it, or
+      a message, reason, description or title reads like a failure. A status beside the record's own fields stays
+      the record's state: `{"payment_id": "p1", "status": "failed", "reason": "card declined"}` and the same with
+      `message` both still vouch (they disagreed before);
+    - found nothing: only empty values, only message fields, a count of 0, or only the values the lookup was called
+      with echoed back (`{"order_id": X}`, `{"query": X, "results": []}`). Search-envelope keys (counts, paging, the
+      query) and call-envelope keys (`requestId`, `toolUseId`, `annotations`, `headers`, …) are no finding;
+    - envelopes are looked through: content blocks wherever they sit (MCP's typed blocks, Bedrock's `{"text"}`/
+      `{"json"}`, an embedded resource's text), whatever keys sit beside them, a failing block or `structuredContent`
+      failing the result; a JSON-RPC `result` (with or without `jsonrpc`); a lone payload beside envelope keys,
+      including a string under `result`, `output`, `body`, `data`, … (JSON text parsed); JSON text inside JSON text;
+    - a list fails when every item fails (strings included) or when any item carries an explicit error: a batch with
+      a failed lookup vouches for nothing (`[{"order_id": "#W1"}, {"error": "x"}]` was ok; it now fails);
+    - text fails when it starts like an error behind quotes, a byte order mark, brackets or bullets ("[ERROR]", "ERR",
+      "Error", "No results", "404 …", "500 Internal Server Error", …), carries a serialized `isError: true` (a Python
+      `repr`), or says in its first sentence, or in any sentence naming a value the lookup was called with, that the
+      lookup failed or found nothing ("could not be found", "There is no order with id X", "is invalid", "not in our
+      records", "Request failed with status code 404", a few non-English "not found" phrases). The 200-character window
+      is gone: it both missed failures pushed past it and stripped trust from a successful text whose prose said
+      "the first delivery failed to reach the customer" in a sentence about something else (that text now vouches
+      again, as on the base).
+  `Observation.vouches` passes the call's arguments, so the rule is the same everywhere a trusted result gets
+  `registry` (decide and check). Reading a result as failed when it was not only withholds trust: its values stay
+  `tool_output`, and a write that needed them is blocked or asks. Failure prose and status words remain heuristics.
+  *(Corrected by a later review: the sentence that stood here said the argument rule holds when a failure shape is
+  not recognised, since the failed result names the attacker's id only in prose. It did not hold: naming the id in
+  prose was exactly what confirmed it for a text result, so "We have no record of X." grounded X. See "Lookup
+  arguments vouch only through a record".)*
+- A failure flagged on the tool message itself also counts. `Turn.failed` is set from `is_error`/`isError` true or
+  `status: "error"`, and is serialized only when true, so documents, pending states and golden bytes of unflagged
+  conversations are unchanged (the serialization JSON schema of `Turn` stays typed). The Anthropic adapter keeps a
+  `tool_result`'s `is_error`, the LangChain adapter a `ToolMessage`'s `status="error"`. Such a message, or a
+  drop-in MCP result with `isError`, becomes an observation with status `error` (SPEC §6.3 step 1), as the loop's own
+  do (`mcp_is_error`): `state.observations` shows `"status": "error"` for those conversations where it showed `"ok"`.
+- `Guard`'s reason for a value that only a failed trusted lookup mentions said it "was neither given by the user nor
+  returned by a lookup" → it names the lookup and says it reported a failure or found nothing
+  (`router.failed_lookup`).
+
+### Lookup arguments vouch only through a record (2026-12-04)
+
+A review of the property-test fixes found the "Guard hardening" argument rule failing open; the base commit allowed
+all of these too.
+
+- `Router.check`, text results: a trusted lookup's text that named one of the call's arguments confirmed it
+  (`_confirmed_arguments`), and whether the text reported a failure was read by the `looks_failed` denylist. Any
+  phrasing off the list therefore grounded the value the LLM had looked up: with the default `Guard`, "We have no
+  record of eve@evil.example.", "0 results for …" or "… was not located." grounded `send_email(to=eve@…)`. A planted
+  id in a trusted record's prose was grounded the same way when the LLM searched for it, passed it in an argument the
+  lookup ignores, or looked it up as the order id. A short text (eight words or fewer) put the id in the pool on the
+  `registry` channel as well. → **A text result never confirms the arguments it names.** `Observation.unconfirmed`
+  (`context.unconfirmed_echoes`) lists the call's argument values (normalized) that the result does not hold the way
+  it holds data. In `Router.check` such a value is no grounding source (`_grounding_sources`), and a pooled
+  `registry` candidate whose mention sits in that result and carries such a value is grounded like any other
+  proposed value (`router._echoed_by`). An id the user does not state and only a text lookup names is therefore
+  blocked: `test_a_text_result_confirms_the_id_it_names` is reversed. Ground such ids by trusting a lookup that
+  returns records, or by having the user state them.
+- `Router.check`, structured results: every leaf of a vouching trusted result vouched, including the envelope keys
+  that echo the call. With the default `Guard`, `{"query": eve@…, "results": [Anna], "total": 1}`, `{"q": eve@…, …}`
+  or `{"searched_for": eve@…, "match": null, "suggestions": […]}` grounded eve, although the search found Anna. →
+  A value the call was made with is confirmed only as a field of a record that holds a value of its own (a scalar
+  under no envelope, search, message or prose key, no call status such as `ok`/`error`/`missing`/`404`, no success or
+  error flag, and no text that reads like a failure), as the key of such a record, or among other items of a list.
+  Nothing under a search or call echo key (`query`, `q`, `searched_for`, `params`, `filters`, `request`, `arguments`,
+  … and the envelope keys) confirms anything. So `{"order_id": X, "status": "delivered"}` still vouches for X;
+  `{"order_id": X, "info": "does not exist"}`, `{"order_id": X, "found": "nope"}` and `{"order_id": X, "status":
+  "missing"}` do not. What the search did find (Anna) still vouches.
+- What this rule does not decide: a record that holds the echoed id beside a field of its own that is really an
+  unrecognised failure (`{"order_id": X, "lookup_result": "nothing"}`; narrowed on 2026-12-05, below) still confirms
+  X. The record test is a
+  heuristic too, but a narrower one than failure prose: the tool must return the id as a field next to data that does
+  not read as a failure. `looks_failed` is unchanged (so `decide`, the pools and the golden bytes are), and only
+  `Router.check` reads `unconfirmed`. Known gap, not closed here: `decide` binds its own calls' arguments from
+  candidates, but a lookup in its history whose argument came from elsewhere (a drafted `generated` value, a
+  fallback LLM's call) still puts an echoed value on the `registry` channel through `extract.base.source_texts`.
+- `Guard`'s reason for such a value names the lookup and says it "reported a failure, found nothing or only
+  repeated the value it was called with" (`router.failed_lookup`).
+- `Observation.vouches` ran `looks_failed` on every read, and `extract.base.source_texts` reads it once per leaf of
+  a result, while `looks_failed` scans every item of a list: a trusted lookup of 1,000 records took 93 s in
+  `Guard.check` (8.8 s on the base). → `vouches` and `unconfirmed` are computed once per `Observation` and kept in
+  its `__dict__` beside the fields (equality, dumps and documents ignore them; a `model_copy` that replaces the
+  content computes afresh). 1,000 records: 9 s again, the rest being extraction.
+- §6.3 step 1, tool results nested too deeply: `json.loads` raises `RecursionError` past its limit (about 1,000
+  levels on Python 3.11, 8,000 on 3.12), and only `ValueError` was caught, so one untrusted page of `[[[…]]]` crashed
+  every later `Guard.check` of the conversation; JSON that parsed on 3.12 crashed the recursive walks after it. →
+  JSON text that does not parse or nests deeper than `context.MAX_NESTING` (200) levels stays text, in
+  `Context.all_observations` and in `looks_failed`.
+- A tool call in the history whose arguments are no JSON object (`"[1]"`, `"null"`, `"5"`) made `all_observations`
+  raise (an `Observation`'s arguments are a dict), so every later check crashed → its observation has no arguments,
+  as for arguments that are no JSON. `Guard.check` refuses a proposed call whose arguments are no JSON object
+  (`"the arguments of … are not a JSON object"`, no decision), a read included, instead of raising `TypeError`.
+
+### Echoes inside longer arguments, unreadable arguments, deep content (2026-12-05)
+
+A review of the rule above found it held only for arguments the LLM wrote as the bare value.
+
+- `Router.check`: an echo was withheld only when it equalled a whole argument, so `get_order_details(order_id="order
+  for X")` answered by "We have no record of X." (or `{"order_id": X, "info": "does not exist"}`, or a search
+  `{"query": "to:X", "terms": {"to": X}, …}`) grounded a refund or an email to X, with both `Guard` defaults. → A value
+  is the call's own when its normalized text is one of the call's values **or a word-bounded part of one**
+  (`context._echoed`: `" X "` in `" order for X "`), and the result does not confirm it (`Observation.repeats`, which
+  `_grounding_sources`, `_echoed_by` and `failed_lookup` read; `Observation.confirmed` lists what the result holds as
+  data). The record test (`_own_data`, `_confirmed`) reads parts the same way. A record holding the value beside data
+  of its own still confirms it, so `search_contacts(query="email anna.keller@…")` answered by Anna's record grounds
+  her address.
+- Fields that repeat the call ground nothing, whatever they hold, not only the exact echo: in `Router.check` no leaf
+  or key under `query`, `q`, `params`, `parameters`, `filters`, `sort`, `searched_for`, `terms`, `request`, `input`,
+  `args`, `criteria`, … (`context.search_echo_key`), nor under a key whose first word is `input`, `request`,
+  `requested`, `searched` or `queried` (`input_order_id`, `requestOrderId`, `requested_at`; not `requester` or
+  `requests`, and not a name run together such as `requestorderid`, which may be a record's), vouches, and a pooled
+  candidate mentioned under one is not grounded by it. Counters and envelope keys (`total`, `count`, `timestamp`)
+  still vouch for what is no echo: an order's `total` is data.
+- The record test also reads as no data of a record's own: a status word under a key ending in `status` or `state`
+  (`order_status: "not_found"`), a type tag (`object`, `type`, `kind`), a counter (a key ending in `count`, `total`,
+  `hits`, `matches`) or the number 0, a flag as text (`"true"`, `"no"`), a date or timestamp, and text under a wrapper
+  key (`result`, `response`, `lookup_result`). So `{"order_id": X, "lookup_result": "nothing"}`, listed above as a
+  known gap, no longer confirms X. Still a gap: a record of the echoed id and one stray field that reads as data
+  (`{"order_id": X, "region": "EU"}`) confirms it; no field-level test tells a stray field from a record's.
+- An earlier call whose arguments did not read as an object (JSON that does not parse, `"[X]"`, nesting deeper than
+  `MAX_NESTING`) had no arguments, so its result repeating X confirmed X, though a lenient host had run the call with
+  it. → `Context.all_observations` keeps the words of such arguments (`Observation._call_echoes`, normalized; a
+  private attribute, so documents and equality are unchanged) and they count as the call's values.
+- `Guard.check`, proposed calls: arguments that do not parse were checked as `{}` and so allowed for a tool with no
+  required argument, and `screen` handed back the raw call, which a lenient parser in the host reads with its
+  ungrounded values. → They are refused as "not a JSON object", as are arguments (text or already parsed) nested
+  deeper than `MAX_NESTING`. `None`, `""` or whitespace is still a call without arguments.
+- Deep nesting: an earlier call's arguments of 1,200 levels (they parse on 3.12) crashed every blocked check
+  (`failed_lookup` walked them), and so did tool content a host passed already parsed (a list or a mapping) past the
+  recursion limit. → Such arguments are unreadable as above; such content is read as the text `context.TOO_DEEP`
+  (an error text, so it vouches for nothing), in `Turn.from_message` and `all_observations`; a history call whose
+  arguments were passed parsed and too deep keeps only their words.
+- `Observation`'s memo was shared by its copies and keyed by `id()` of the content, which the interpreter reuses →
+  each copy (`model_copy`, `copy.copy`, `copy.deepcopy`) starts an empty memo, keyed by name. Content changed in
+  place after `vouches` was read is still not seen: an observation's `content` and `arguments` must not be mutated
+  (the fields are frozen, their containers are not; `all_observations` builds observations afresh on every call).
+
+### Echo forms, call shapes and the cost of matching (2026-12-05, fourth review)
+
+- Cost: `_echoed` scanned every echo with a padded copy of each, per result leaf, per record field and per list
+  item, so a lookup with 3,000 ids answered by 3,000 records took 20.6 s (0.7 s before the part rule). → The echoes
+  are a `context._Echoes` set with a word index built once (the rarest word of a text locates the echoes that may
+  hold it) and a memo per text; `Observation.repeats` is memoized per value, and failure prose is matched against
+  the echoes only in a sentence that reads like a failure. 3,000 ids now take 1.4 s, a 200,000-word argument 0.5 s.
+- A list held the echo beside any other scalar as data, so `{"results": [X, "unknown"]}`, `[X, "no such contact"]`,
+  `[X, 0]`, `[X, "false"]` or `[X, "<timestamp>"]` confirmed X. → A list's other item counts only when it is data of
+  its own by the record test (`context._own_value`, also no status word in a list), and a list of nothing but echoes
+  and failure text fails (vouches for nothing).
+- The record test missed neighbours of the rules above: epoch seconds or milliseconds (2000–2100), RFC 2822/1123
+  dates and ISO times with a zone name are timestamps; a status saying the record is not there (`not_registered`,
+  `unknown`, …), a flag `on`/`off`/`enabled`/`disabled`, a key ending in `score`, `rank`, `relevance`, `confidence`,
+  `similarity`, `distance` or `probability`, and the domain of an echoed address are no data of a record's own. The
+  search-echo keys add `filter`, `search`, `query_params`/`queryParams`, `searchParams`, `variables` (GraphQL) and
+  `where`, and a key whose first word is `query`, `search` or `filter` repeats the call unless its second names
+  results (`search_results` is data). `match` stays out: search tools return their hit under it.
+- Encoded echoes: `_echo_norm` keeps `[a-z0-9@]`, so `email=eve%40evil.example`, `eve&#64;evil.example` or a
+  fullwidth address echoed back decoded grounded the decoded address. → `_echo_texts` adds what a host may decode a
+  string argument to (`unquote`, `unquote_plus`, `html.unescape`, NFKC, up to three layers) and the values of JSON
+  text, for every reader (`repeats`, `confirmed`, `vouches`, `failed_lookup`). Base64 is not decoded (known gap).
+- Numbers were compared as text: `get_fee(amount=5000)` answered by `{"amount": 5000.0}` or `"5,000.00"` made 5000
+  a trusted number and the write ran without the C3 hold. → Each numeric argument (or money text) also echoes as
+  `#<canonical decimal>` (`context._echo_keys`; `_number_key` and `_text_number` moved from `router` to `context`),
+  matched only by a value of the same number.
+- Call shapes: the history's calls were read only as `function.arguments`, so a LangChain `args`, a flat
+  `arguments` or a `function.input` call had no echoes, and a tool message with no `tool_call_id`, or one no call
+  has, had none either: its result vouched for whatever it repeated. → `context.call_arguments` reads a call the
+  way `Guard._parts` reads a proposed one (both use it), the words of any other field of the call count as its
+  echoes, and a tool message tied to no call vouches for nothing (`Observation._unlinked`): what it would only repeat
+  is unknown.
+- Tuples: `_nested_deeper` descended mappings and lists only, so a parsed tool content, an earlier call's arguments
+  or a proposed LangChain `args` nested 3,000 tuples deep raised `RecursionError` (or a pydantic serialization error)
+  instead of being refused or read as `TOO_DEEP`. → Tuples count as containers; a history call nested too deeply,
+  in any shape, keeps only its words.
+- Duplicate keys: Python keeps the last value of a repeated key and `Guard.screen` handed back the raw call, which a
+  first-wins parser in the host runs with the other value. → `context.parse_arguments` refuses arguments with a
+  duplicate key at any depth ("not a JSON object"); an earlier call with one counts as unread, all its words echoes.
+- Relay through tool calls: `router._echoed` read only turn text, so a value the assistant named only in a lookup's
+  arguments, then asked the user to confirm, was the user's once they typed it. → An assistant turn's tool-call
+  arguments count as said by the assistant (`router._said`). A value only a tool result showed, which the user then
+  typed, is still the user's (THREAT_MODEL A2).
 
 ## Remaining safety and usability fixes (2026-12-03)
 
@@ -2658,6 +2964,56 @@ setting and confirm cards, so they are unchanged.
     recipient or an account. That entry carries a pointer here.
   - SPEC still prescribed the old verdict in two places → §3.3.1 row 18 and the §4.5 "Static lint" row now name
     the ERROR case as the §7.5 bullet does (text only, no code block touched).
+- `_standalone` treated the digits after a letter prefix and a hyphen as a stated number, so "trip ORD-2033" or
+  "PO-11539" grounded `amount=2033` on the `user` channel and the write ran unconfirmed (property test
+  `test_the_digits_of_a_hyphenated_id_are_not_a_stated_number`); a second review found the same for an en dash, the
+  hyphen and non-breaking hyphen characters (U+2010, U+2011, which autocorrect and pasted text carry), `ORD/2033`,
+  `ORD:2033`, `ORD#2033`, `order #2033`, `ORD--2033` and `ORD- 2033` → the digits of an id are not stated: behind a
+  number sign (`#2033`, `order # 2033`, `PO#11539`), or joined to letters by a run of hyphens or dashes (U+002D,
+  U+2010–U+2013, U+2212, U+FE63, U+FF0D), underscores, slashes or colons (`ORD-2033`, `ORD–2033`, `acct_77`,
+  `ref-2033-X`), after a hyphen or dash also with spaces before the digits. A colon or slash followed by a space ends
+  a label, so "Amount: 2033" states the number; "ORD - 2033" (spaced on both sides), "-3", "pay 2033", "$2,033",
+  "two thousand", "a 30-day hold" and "2033-ish" still state theirs. The em dash is punctuation ("the total—2033
+  dollars" states 2033), and "pay #3" no longer states 3: a number sign marks an item's number, so such an amount is
+  held (`C3.check.unstated`, a confirm card) rather than run. The dash-joined digit rules (a date, a range) accept
+  the same dashes, so "5–10" with an en dash is a range like "5-10". The extractor is unchanged.
+
+- §3.6 rule 5, §4.2.3 ordinal and flag, and §3.6 score row: late-binding retry, unanswered scalars and Score sums.
+  - **The retry could hang.** `OrdinalResolver.decode` returned `value=None`, which is not a bottom, when its Score
+    had no answer (`Router.check` asks none) or its pool was empty (`verify` without a context). `decode.late_bind`
+    retried such a slot forever: `validate(None)` failed, and `discard_values` cannot drop a key that is not among
+    the slot's values. → `late_bind` now always ends. Each pass either stops or discards the elected value, which
+    leaves fewer values, so a slot takes at most `len(values) + 1` passes. An elected value outside
+    `result.values`, or a discard that leaves the same values, fails closed to `⊥missing` (factor 0, flag
+    `unbindable`), and its mass is never renormalized.
+  - **No answer is a bottom.** An unanswered Score is `⊥missing` (factor 0, flag `no_answer`), the same as a Choice.
+    An unasked ordinal is `unasked_result` (its default, omitted when optional, else missing). The flag resolver had
+    the same pattern: an unanswered Noul was `value=False, shape=missing` with no values, so the guard above turned
+    it into `⊥missing`/`unbindable` as a side effect. It now returns `⊥missing` (factor 0, `no_answer`) itself and
+    never a `false` that nobody answered. Before this, an unanswered flag on `Router.check` ran the call with
+    `false` added. The check entry under "Checking a proposed call" covers that case.
+  - **Decoding without a pool.** An empty ordinal pool decodes from the stored question
+    (`kinds.ordinal.stored_levels`), so a stored Ballot decodes on its own, ordinal slots included. This amends the
+    §4.2.10 entry under "Check cards and the rest of the router". The resolver rebuilds its own pool for the slot
+    from the catalog and the decode context (`levels_of(slot)`, less the levels a unary constraint drops), and the
+    stored question must ask exactly those levels, values and level texts, in that order, or the first of them.
+    Otherwise the slot is `⊥missing`. A first version accepted any in-order subset of the catalog's levels as "the
+    subset a pool kept", but dropping a level shifts every index after it: with `[2, 3, 4, 5]` stored, Jev's index 1
+    (which meant `2`) read as `3`, and a context-free `verify` accepted `rating=3`. A trace whose stored question
+    reverses, relabels or drops levels, with its hashes recomputed, therefore fails redecode instead of verifying a
+    value Jev never chose. The second version required every level, but a router whose `Limits.max_real_options` is
+    below the level count asks only the first ones (`finalize_pool` cuts the pool to a leading part, which shifts no
+    index), and verify takes no limits, so its traces verified in no mode. A leading part is accepted; Jev's answer
+    to it must then give no probability or legend entry past the stored levels, else the slot is `⊥missing`, so a
+    question cut before the level Jev chose (keeping Jev's stored answer) fails redecode too (the answer-shape guard
+    already catches an expected level past the cut). A round whose pool differed from the rebuilt one (injected
+    values) is `⊥missing` without its context, so its trace verifies only with the context. With a context, the
+    rebuilt Ballot of a capped round still differs (`ballot_rebuild`). Choice options still carry their stored
+    values, under the limit that hashes are not signatures.
+  - **Score sums.** A Score answer whose in-range probabilities sum past `1 + SUM_TOLERANCE` is not a distribution
+    and fails closed (`⊥missing`, `no_answer`), the same as `decode_choice`. It used to execute at the elected
+    level's probability.
+  - Golden fixtures are unchanged, and the oracle always answers the Score, so bench numbers do not move.
 
 ## Check cards and the rest of the router (2026-12-03)
 
@@ -2742,6 +3098,222 @@ setting and confirm cards, so they are unchanged.
   object. → a composite slot whose pool lacks its leaf pools decodes each leaf from an empty pool. A union branch with
   no recorded viability counts as viable, because the stored Ballot asked only about viable branches. A stored Ballot
   decodes on its own, record and union slots included.
+- §3.9 verify on a fail-closed trace: a round whose stored responses fail the answer-shape guards (§8.2: a missing
+  answer, a type mismatch, a probability outside [0, 1]) made `jt.verify` raise `JevProtocolError` (re-decoding
+  re-ran `collect_answers`), although the router had failed that round closed (P0, I5) → verify re-runs the guards
+  and reports. `redecode` passes (detail "round N fails the answer-shape guards (…): the decision failed closed, as
+  recorded") only when the trace is the decision those responses lead to: the failing round is the last one, the
+  policy input is a failed one (the `policy` check replays its P0), and there is no tool and no bindings when that
+  round opened its state, or else the tool and bindings re-decode from the same-state rounds before it. A check
+  card's confirmed rounds never fail the guards, and a reply round that fails them cannot have confirmed the card. A
+  trace that claims a policy input that did not fail, a decoded tool, or a later round fails `redecode`. Tests:
+  tests/unit/test_trace_verify.py (fail-closed), tests/property/test_bind.py::test_verify_reports_on_a_fail_closed_trace.
+- §3.9 verify, a click on a card's open option (`Change…`, `Something else`): `Router._open` answers it with an open
+  clarify (`P7.slot.shape`, shape `missing`, reason `change`, no Jev call), but records the card's policy input, so
+  the policy replay gave the card's rule and failed every such trace → verify recognises that outcome on a click with
+  no rounds; the policy never gives reason `change`. The `policy` check passes it as the user's choice, not a policy
+  outcome (SKIP when the given policy's version is not the trace's, as for any trace). `redecode` is SKIP without
+  `card=`. With `card=` it requires the card's pending id, the card's tool (chosen, p, call_map), bindings identical
+  to the card's (value, p, channel, bottom), the card's policy (version and hash), policy input, composition,
+  factors and gates (`Router._open` decides nothing), an opened slot the card offered an open option for (a confirm
+  card's `Change…`: the weakest slot of its policy input; a menu's `Something else`: its bottleneck), and a card
+  trace that verifies. Tests: tests/unit/test_trace_verify.py (change click, open click keeps the card's policy),
+  tests/property/test_bind.py::test_a_change_click_trace_verifies.
+- §3.8.5/§3.9 a free-text reply read as a card option: `Router._apply_reply` applies the option's action at the reply's
+  p (re-applied after every later round of the session), but verify replayed only a reply's `CANCEL`, so every pick
+  trace failed `redecode` (the R2 free-text example included), and a yes/no answer still does → verify replays the reply
+  reading of the session's first round, only when that round is a resume round (`mode` `resume`) of a resumed trace
+  (`resumed_from`), at p ≥ 0.5. A `reply` question in any other round fails `redecode`: the router asks it nowhere else.
+  `CANCEL` → `with_cancel`, as before. `tool:<name>` → `with_tool`. `ok` → the reply confirmed the card's call (below).
+  `pick:<slot>:<i>` or `alt:<slot>:<i>` → `bind_value` of the slot at the reply's p with `prov.user`, which also
+  recomputes the values built from it. The option's value is the card's and is not in the trace, so the bound value is
+  taken from what the session's stored rounds offered for the slot (its questions' options, the values its re-decode
+  elected among, its §4.2.4 grid), never from the binding: the binding's value and label must name one of them, and when
+  the picked reply option's text (the card's option, as shown to Jev) names offered labels, the binding's must be one of
+  them. A binding rewritten to a value nothing offered, relabelled or unlabelled, fails `redecode`. A late-bound offer
+  (an observation's text, a template) is filled from the context's rows and observations: without a context it cannot
+  be, so, as late-bound values are then not compared, the binding's value stands (its channel is still the replayed
+  `user`). `yes`/`no` → the flag the card asked about bound to true/false: the card's text is the last assistant turn of
+  the resume round's state (`Router._with_reply`), and `prompts.yes_no_menu` renders it from the flag's noun (with no
+  such turn, the tool's only flag). Known limits: a reply answer rewritten, together with its Ballot, to another pick of
+  the same slot is not told apart (a resume round is not rebuilt, so its Ballot is trusted as stored, as everywhere; the
+  hashes are no signatures); a passthrough reply (bound verbatim into an open passthrough content slot) is not replayed.
+  Tests: tests/unit/test_trace_verify.py (reply pick, reply pick binds only a value the round offered, reply question
+  outside a resume round, reply read as yes), tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies,
+  ::test_tampering_with_a_reply_pick_trace_fails_verify.
+- §3.9 verify, `policy_input.confirmed` (which makes the policy execute `P9.<tier>.confirmed`) was never checked: a
+  plain decide trace or a reply-pick trace with `confirmed` set, its outcome and idempotency key made to match,
+  verified without a context → `redecode` requires the confirmation that sets it. On a trace with rounds: a reply
+  read as the card's `ok` (p ≥ 0.5), or the check-card path (`outcome.card_rounds`, whose reply round must read
+  `ok`). On a click: an `ok` on a confirm card with no slot clicked, or a menu or runner-up pick on an external or
+  critical tool (the option showed the complete call), never a yes/no (`flag_band`). Only the claim is checked:
+  whether the confirmed call equals the card's needs the card. Tests:
+  tests/unit/test_trace_verify.py::test_only_a_confirmation_claims_confirmed.
+- §3.9 verify, channels on re-decoding: `redecode` compared a binding's value and p, never its channel, and the
+  `decision` check only ties the binding's channel to the policy input's, so a registry or tool_output value
+  relabelled `user` (binding and policy input together) verified → `redecode` compares the channel of every decoded
+  value with the binding's (proposed bindings excepted: they are the call's arguments). A late-bound value that is
+  not compared (no context, or no rebuilt pools and no computed value) keeps a checkable channel: the replayed
+  `user` of a reply pick, or else, when the binding claims `user`, one the stored question it names offered (its
+  options', its accept/verify candidate's); an observation's text relabelled the user's fails. (A filled template
+  takes the template's channel, not its candidate's, so only the claim `user` is held to the offer.) Golden traces
+  are unchanged.
+  Tests: tests/unit/test_trace_verify.py::test_a_channel_cannot_be_laundered_into_user,
+  ::test_a_late_observation_cannot_be_laundered_into_user,
+  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `launder`),
+  ::test_tampering_with_a_reply_pick_trace_fails_verify.
+- §3.9 verify, a menu pick for a tool that was not speculated (P6, `Router._bind_unspeculated`): the click runs one
+  round with the tool named, whose pool holds the clicked value as a `user` candidate (`prov.source` `click`), and
+  binds that value with p = 1 over the round's answer; verify re-decoded the answer (p .999), so every such trace
+  failed `redecode` (found by the explore profile; base and the first fix alike) → verify replays the binding from
+  that stored candidate, only in the first round of a resumed decision that is not a resume round (a free-text
+  reply's round may carry the candidate from the card's pool and binds nothing of it). Tests:
+  tests/unit/test_trace_verify.py::test_a_grid_pick_for_an_unspeculated_tool_verifies,
+  tests/property/test_bind.py::test_a_reply_binds_only_offered_values.
+- §3.9 verify with a context on a round that was not rebuilt (a resume or a re-plan): its pools, and so the registry
+  rows' attributes, are unknown, so a late-bound value such as the body's `{recipient.first_name}` re-decoded to a
+  bottom and an honest reply-pick trace verified with its context failed (`body: value differs`) → with a context
+  whose pools were not rebuilt, a late-bound binding the re-decode could not compute (a bottom) is not compared, as
+  without a context; one it computes still is. Tests:
+  tests/unit/test_trace_verify.py::test_a_reply_pick_trace_verifies_with_its_context.
+- §5.6/§3.9 verify after a 422 isolation: the round records the trimmed Ballot and only a note names the dropped
+  families, so re-decoding treated a dropped slot as never asked, where the router had bound `decode.dropped_result`
+  (p = 0) → no trace-format change (golden 422-isolation unchanged). A binding with flag `invalid` (set only by
+  `dropped_result`) whose family the stored Ballot did not ask is decoded as dropped. A family that was asked cannot
+  be claimed dropped. A drop claimed for a family never asked only fails the decision closed (factor 0). A dropped
+  leaf family of a composite slot (`shipping.city`) is not a top-level drop: the router decodes the record from its
+  pool, which regenerates the trimmed question, and finds no answer (`no_answer`, p = 0). Verify cannot rebuild that
+  pool without a context, so, as for late-bound values, it does not compare such a binding then. The binding must
+  have p = 0, a factor of 0, and a leaf qid under the slot in the router's "422 isolation: dropped [...]" note. Notes
+  are unhashed free text: the qids are read with a pattern (quoted dotted identifiers, notes up to 64 KiB), never
+  evaluated, so a crafted note cannot make verify raise. With a context the binding is compared. Recording the
+  dropped families in the trace would remove the dependence on the note, but it would change the 422-isolation golden
+  bytes, so it was not done. Tests: tests/unit/test_trace_verify.py (isolation, forged isolation note),
+  tests/property/test_bind.py::test_an_isolated_slot_trace_verifies.
+- §3.9 verify, executes with no rounds (amends the entry above): a click's bindings were compared with the card's by
+  value only, so the p of a non-factor binding could change, any binding could be relabelled `user`, a value the card
+  never offered could be claimed as clicked, and an honest pick whose late body or sibling default was recomputed
+  (`Hi Annabel`, R3's currency) failed → with `card=`, the click keeps the card's tool and slots, and each binding is
+  one of: the card's (value, p, channel and provenance); a slot the card held (`C3.check.unstated`) made the user's
+  by an `ok` on that confirm card, with nothing clicked; the one slot clicked (`prov.user`, channel `user`, p = 1),
+  whose value the card offered as `Router._prompt` built its options from the card's re-decode (a confirm card's
+  runner-up, a menu's top `ambiguous_k` values of its bottleneck or its grid, a yes/no card's true/false); or, after
+  a click, a value recomputed from it (late-bound or a sibling's `default_from`) at the card's channel, not compared
+  (the rows' attributes are not in the trace). When the given context is the card's (same hash), the card is
+  verified and re-decoded with it, so R3's clicks verify. Without a catalog the clicked value is not checked
+  (`redecode` SKIP), nor, without a context, a click on a late-bound offer (an observation's text). Tests:
+  tests/unit/test_trace_verify.py (clicked trace keeps the card's probabilities, channel cannot be laundered, click
+  binds only an offered value, every demo click verifies),
+  tests/property/test_bind.py::test_a_clicked_content_probability_is_checked.
+- §3.9 verify, a trace's `late` flag (amends the entries above; second review): verify read lateness from the
+  binding's own `late`, a claim of the trace. Without a context, any binding claimed `late` was not compared; on a
+  click, any binding claimed `late` at the card's channel passed as "recomputed", with the card and its context
+  too. → a binding is late-bound only when it is a late-bound offer of the stored rounds, filled: an entry the
+  slot's resolver decoded the stored answers to before late binding (`rc.cache["slot_results"]`) or a late option
+  or candidate of the stored questions about the slot, with the offer's label where it has one, its channel, and
+  its template with each `⟨…⟩` placeholder filled by anything (matched as a glob, never a regex). On a click, a
+  value is recomputed only if the card's binding is such a late value or the slot's `default_from` names the
+  clicked slot. With the card's context, verify replays the click on the card's re-decode (`bind_value`) and
+  compares each recomputed value, p and channel, and also each recomputable value the click left at the card's.
+  Without the context those values are not compared and `redecode` is SKIP, not passed. A value claimed `user` that
+  names no stored question is held to the channels the stored questions about its slot offered (none fails).
+  Tests: tests/unit/test_trace_verify.py (click cannot rewrite a slot it did not click, recomputed value replayed,
+  claiming late, late value laundered without its qid), tests/property/test_bind.py::
+  test_claiming_late_does_not_hide_a_rewritten_value, ::test_a_click_cannot_rewrite_a_binding_of_its_card.
+- §3.9 verify, a pick beside a late-bound offer (second review): with one late-bound offer for the slot (a derived
+  "half"), a click or a free-text reply pick verified with any value without a context, and `redecode` said True.
+  → only a binding that is the late offer filled (above), and, for a reply, whose picked option's text names no
+  other offered label, keeps its value, and `redecode` is SKIP. Any other value must be an offered one. A reply
+  whose late offer did not bind (the router binds its template, late binding fails: `⊥missing`) is replayed from
+  that template; a click that left the clicked slot `⊥missing` at p = 0 is SKIP (it cannot execute). Known limit,
+  outside verify: a click or reply on a derived offer binds the placeholder, which never binds. Tests:
+  tests/unit/test_trace_verify.py (click on a menu with a late offer, reply pick beside a late offer).
+- §3.9 verify, every rounds-less click (second review): only an execute or an open clarify was held to its card;
+  a click that led to another card (a critical tool's next menu) or a cancel fell through to `redecode` SKIP
+  ("needs a catalog and stored rounds"), even with `card=` and the context. → every rounds-less trace with
+  `resumed_from` is checked against `card=` (a cancel: NO_TOOL at p = 1, nothing bound or called), and is SKIP in
+  a click's words without it. The card must verify and its `redecode` must pass, not be skipped: a card with
+  hash-only bodies, or a card that is itself a rounds-less click, vouches for nothing, so a click on a click's card
+  fails. Without a catalog nothing is re-decoded, so a click (open clicks included) whose claims agree with its card
+  is SKIP ("needs a catalog to re-decode the card's rounds"), no longer OK. Tests: tests/unit/test_trace_verify.py
+  (click that led to another card, card that is not re-decoded),
+  tests/unit/test_cli.py::test_verify_ties_a_click_to_its_card.
+- §3.9 verify, the call's arguments (second review): only the arguments that had a binding were compared, so an
+  executed call with an extra argument verified, with the context too. → `decision` requires the arguments to be
+  exactly the bound values: no key without a bound binding, none left out. Tests:
+  tests/unit/test_trace_verify.py::test_an_argument_no_binding_vouches_for_fails,
+  tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify (tamper `extra_argument`).
+- §3.9 verify, shapes (second review): a binding `p` or tool `p` that is no number, `flags` or `prov` of another
+  type, a binding of no slot of the chosen tool, arguments that are no object or an invalid policy input made
+  verify raise. → a `shape` check reports them, and nothing else is checked then. Tests:
+  tests/unit/test_trace_verify.py::test_malformed_fields_are_reported_not_raised.
+- §3.9 verify, lateness is the elected entry's (amends "a trace's `late` flag"; third review): "a late-bound offer
+  of the stored rounds, filled" admitted any offer of the slot, and a template wholly one placeholder (the derived
+  "half") is filled by any value. Without a context, an ambiguous transfer card rewritten to an execute of 99999
+  labelled "half" at p .99 from `registry` (every other claim consistent) verified. → a binding is late-bound only
+  when the stored answers *elected* a late-bound entry for its slot (the resolver's cached result, followed through
+  the entries late binding discards as `late_bind` does) and the binding is that entry: its label, its channel, a
+  value that fills its template. Its p is always compared (the elected entry's factor, re-keyed as `late_bind`
+  re-keys it); only its text is not, and `redecode` is then SKIP ("a late-bound value … its text is not compared"),
+  no longer passed. Tests: tests/unit/test_trace_verify.py::test_a_value_labelled_as_an_unelected_late_offer_is_compared,
+  ::test_an_elected_late_value_is_skipped_not_passed_and_keeps_its_p, tests/property/test_bind.py::
+  test_claiming_an_unelected_late_offer_does_not_hide_a_rewritten_value.
+- §3.9 verify, a card that is not re-decoded (amends "every rounds-less click"; third review): a click on a card
+  whose own `redecode` was skipped (hash-only bodies, a late value without the context, a click's card) failed,
+  which is stricter than omitting `card=` (SKIP) and failed every honest click on a critical tool's second menu. →
+  the click is SKIP, naming why the card vouches for nothing; a card that fails still fails the click. `card=`
+  also takes a chain `[first card, …, the card clicked]`: each card is verified against the one before it, and a
+  rounds-less card is re-decoded as its own card's re-decode with its clicked values replayed, so the second click
+  on a critical tool verifies. Tests: tests/unit/test_trace_verify.py::
+  test_a_card_that_is_not_re_decoded_cannot_vouch_for_a_click.
+- §3.9 verify / §3.8.5 a click on a tool menu's `tool:<name>` option (third review): the click runs a fresh
+  decision with the tool named; when that tool was not speculated the round asks nothing, the router recorded no
+  round, and verify held the rounds-less trace to the card's tool and bindings: an honest P6 failed with its card. →
+  `Router._round` records a round that asks nothing (its Ballot, no calls); `Decision.rounds` still counts only
+  rounds that asked Jev (the loop budget's meaning). Such traces re-decode like any other; no golden trace has such
+  a round, so no golden byte moves. A rounds-less trace from an older version that is a tool-menu click (the card
+  asked a tool menu, the chosen tool is one of its options and not the card's) is SKIP, unless it claims an execute
+  (fails). Tests: tests/unit/test_trace_verify.py::test_a_click_on_a_tool_menu_option_verifies.
+- §3.9 verify, shapes (third review): a factor outside [0, 1] or not a number, a composition tier that is no tier or
+  a `C`/`J` that is no number, a non-finite value or argument, a call of a tool outside the catalog or of another
+  tool than the chosen one, an unreadable `context.now`/`tz`, and outcome fields of another type still raised. → all
+  are `shape` failures; any other exception of a malformed field during the checks is caught and reported as a
+  `shape` failure too (never an `ok`). Tests: tests/unit/test_trace_verify.py::
+  test_more_malformed_fields_are_reported_not_raised.
+- §3.9 verify / §4.7 an escalated decision (third review): verify replayed an escalating policy input to
+  `escalate`, while `Router._escalate` finishes it otherwise, so every honest escalated trace failed `policy`; a gate
+  round that elected nothing was re-decoded as if it bound the decision. → verify models `_escalate` from recorded
+  facts: an escalation without a gate round ends as the policy's escalate, a coverage escalation (`uncovered` or
+  `P6.tool.not_speculated`) as the clarify it asked, or a text answer's abstain (`escalated_text`); anything else
+  fails. A gate round (`tool.regate_escalation`) that did not elect the drafted tool gives the decision without an
+  Escalator, which needs a fact the trace did not have: the outcome now records `gate_rounds` (additive, written only
+  then; the golden traces have none), the gate's rounds are left out of the re-decode, and the decision must be what
+  the policy decides without the Escalator. `gate_rounds` on any other trace fails. A gate round that asked nothing
+  is recorded (above), so a channel-blocked draft re-decodes. The escalator's text and notes are not checked: they
+  are no claim the policy reads. Tests: tests/unit/test_trace_verify.py::
+  test_an_escalated_trace_verifies_as_router_escalate_finishes_it,
+  ::test_a_gate_that_did_not_elect_the_draft_is_left_out_of_the_redecode, tests/property/test_bind.py::
+  test_an_escalated_trace_verifies (no longer xfail).
+- §3.9 verify, a proposed binding's channel (fourth review): the proposed branch compared value and `p` only, so a
+  `C3.check.unstated` card whose `generated` number was relabelled `user` and replayed to `P9.write.execute` passed
+  every check. → The channel is compared where verify can derive it: `router._composed` over the user's turns (the
+  stored round's `request` and `history` without a context; with it, also a trusted lookup's records), the user's
+  after a confirming reply, or `generated`, the least trusted, which claims nothing. A channel taken from a pool
+  candidate (a registry row) is not re-derived: `redecode` is SKIP, never pass.
+- §3.9 verify, an omitted argument whose default needs the sibling's row (fourth review): it was skipped before any
+  comparison. → Without the row its value is still not compared, but its `p` must be an unasked default's (1, or 0
+  when nothing is bound) and its channel the sibling's, `registry` or `author`.
+- §3.9 verify with a context, check rounds (fourth review): round 1 of every `Router.check` trace was rebuilt as a
+  plain compile and failed `ballot_rebuild`. → A round of only the call's `authorized` and `verify` Nouls whose
+  bindings are the proposed call's is not compared with the compile (it was compiled with drafted values the trace
+  does not hold): `ballot_rebuild` is SKIP, and the compile's pools still give the rows an omitted argument's
+  default is compared against.
+- §3.9 verify, shapes (fourth review): a card chain recursed once per link and raised `RecursionError` past ~400
+  links → a chain longer than `trace.MAX_CARD_CHAIN` (16) fails `shape`. A composition tier that is a list or an
+  object raised `TypeError`; a `context.now` out of range in its zone raised `OverflowError`; a NaN or infinity in a
+  stored request or response, or a Ballot whose questions are no objects, raised from `_check_hashes` and
+  `Ballot.from_doc` outside the guard. → All are reported (`shape` or `hashes`); `_check_hashes` and
+  `_shape_problems` run inside the `SHAPE_ERRORS` guard.
 
 ## Proxy hardening and request limits (2026-12-03)
 
@@ -2790,6 +3362,104 @@ override) and a fix to the τ² guard harness.
   `x_jev.pending_id` as the lookup handle, which stays true; only the store key derivation changed. Evidence:
   tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card,
   ::test_pending_ids_are_stored_under_the_scope, and the updated pending tests in tests/adapters/test_openai.py.
+- §7.2.4 consumed pending cards: `forget()` deleted the `pending_id` key and the prefix key of the request that
+  consumed the card. A card resumed by `pending_id` (explicit or echoed `x_jev`) behind another assistant turn kept
+  the prefix entry `remember()` had written: echoing the card text afterwards executed the same call again with the
+  same idempotency key and no Jev call, and after a cancel a later "yes" executed the cancelled call. The same
+  conversation asked twice (a retry, a double submit; the wall-clock `now` differs) raises two cards with one text
+  and two `pending_id`s under one prefix key, and consuming one left the other: replaying the consuming request, or
+  naming the other card, executed the call again under another idempotency key → `remember()` records in
+  `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`) the two keys it writes and the keys of a card of the same
+  scope it replaces at one of them (amended: "§7.2.4 length of a card's key record", and for a twin that returns
+  after the reply, "§7.2.4 late twins", below). `forget()` consumes every entry of the handle's scope reachable from the
+  handle's keys and from the request's own keys (its prefix, the `pending_id` keys it named), and from the keys of
+  each handle found there, transitively. One reply consumes a card and its twins, and a later reply by any route is
+  a fresh turn. An entry of another scope is never deleted (keys are scoped; "§7.2.4 pending-store keys" above
+  still holds). The card is consumed before `Router.resume`/`aresume` runs, so a resume that raises leaves no card
+  and the next reply compiles afresh (the documented miss, one round). Entries written before this change carry no
+  `adapter_keys`; `forget()` then reaches their `pending_id` key and the request's keys only. Evidence:
+  tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again (xfail removed),
+  tests/adapters/test_pending.py::test_a_consumed_card_is_never_resumed_again_by_any_route,
+  ::test_a_cancelled_card_is_never_confirmed_afterwards, ::test_a_conversation_asked_twice_resumes_once,
+  ::test_forget_consumes_the_requesters_entries_the_request_reaches_and_nothing_else,
+  ::test_a_card_replaced_at_one_of_its_keys_is_consumed_with_its_replacement,
+  ::test_the_card_is_gone_from_the_store_before_the_router_resumes_it,
+  tests/serve/test_app.py::test_a_consumed_card_is_never_resumed_again, ::test_a_conversation_asked_twice_resumes_once,
+  tests/serve/test_frontdoor.py::test_a_principals_consumed_card_is_gone_and_the_others_card_stays.
+- §7.2.4 concurrent replies to one card: matching read the card and the delete came later, with no lock between,
+  so threads replying to one card at once through the sync `decide_turn` (`openai.complete`, the Anthropic and
+  LangChain sync adapters in a threaded host) each resumed it: the same call several times, with the same
+  idempotency key and no Jev call → a reply claims its card. Under a lock per store, it matches, then takes the
+  handle out of its `pending_id` key, with the store's optional atomic `take(key)` when it has one
+  (`InMemoryPendingStore.take` is new) and with `get` then `delete` otherwise, and it resumes only if it took the
+  handle. A request that loses the claim compiles a fresh turn. The claim is on the `pending_id` key whichever key
+  matched, so replies by different routes race for one key; a card whose `pending_id` entry was evicted while its
+  prefix entry stayed is therefore a miss. `remember()` and `forget()` take the same lock, and a store that cannot
+  be weakly referenced or hashed shares one process-wide lock. Within one process a card now resumes once, sync or
+  async. Across processes sharing a store, it resumes once only if the store's `take` is atomic (Redis `GETDEL`);
+  `PendingStore` still requires only `get`/`put`/`delete`, and without `take` two workers can still both resume one
+  card. Evidence: tests/adapters/test_pending.py::test_threads_replying_to_one_card_at_once_resume_it_once,
+  ::test_a_reply_that_loses_the_claim_compiles_a_fresh_turn, ::test_a_store_without_take_consumes_the_card_once,
+  ::test_the_async_turn_consumes_the_card_before_resuming.
+- §7.2.4 late twins: "a reply to either card consumes both" held only when both asks of a conversation asked twice
+  had returned before the reply. `decide_turn`/`adecide_turn` decide outside the store's lock, so a second ask still
+  waiting on Jev when the reply consumed card A stored twin B afterwards with nothing to link to, and a retried reply
+  (or one naming B) executed the call again under another call id and idempotency key with no Jev call; after a
+  cancel, a later "yes" did → consuming a card leaves a consumption mark (`pending.CONSUMED_STATE`, a fresh token,
+  kept at least `PENDING_TTL`; amended: "§7.2.4 consumption marks outlive the store's ttl", below) under the
+  `asked_key` of the conversation it answered, which every stored card now records (`pending.ASKED_STATE`). A turn
+  reads the mark before it decides (`ask_mark`) and `remember(..., mark=)` compares it under the lock: if it
+  changed, the card is a late twin and is not stored, so a reply to it compiles a fresh turn (the documented miss,
+  one round). A conversation asked again after the consumption raises a card as before, which resumes once. Marks
+  are never matched, linked or consumed; one entry per consumed conversation (and, since "§7.2.4 late twins behind
+  another conversation", below, one per consumed `pending_id`).
+  Across processes this holds as far as the shared store orders the mark and the write (`remember` is not atomic
+  there). Evidence: tests/adapters/test_pending.py::test_a_twin_that_lands_after_the_reply_is_never_resumed,
+  ::test_a_conversation_asked_again_after_its_card_was_consumed_resumes_once,
+  tests/serve/test_app.py::test_a_twin_that_lands_after_the_reply_is_never_resumed,
+  tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed.
+- §7.2.4 length of a card's key record: `remember()` copied every key of the card it replaced into the new card's
+  `adapter_keys`, those of that card's own chain included, so a conversation asked N times gave card N about N keys
+  (O(N²) across the store; 300 asks, 45,751 keys) → a card records its own two keys and, for a card of its scope it
+  replaces at one of them, the keys where that card itself still lives (consumption reaches it there and follows its
+  own record), or, if it lives nowhere else, that card's links that still hold a card (taken over). A record has at
+  most four keys, and one reply still consumes the whole chain. Evidence:
+  tests/adapters/test_pending.py::test_a_conversation_asked_many_times_gives_each_card_a_few_keys,
+  ::test_a_card_that_lives_nowhere_else_hands_its_links_to_its_replacement.
+- §7.2.4 length of a card's key record, amended: "at most four keys" did not hold when cards of different
+  conversations share a `pending_id`. A card whose `pending_id` key another conversation's card took, then replaced
+  at its prefix, lives nowhere else, and its replacement took over all its links plus that key: one key more per
+  round (1,000 rounds, 1,002 keys, O(N²) time) → a card records at most `pending.MAX_LINKS` (2) links, those where
+  a replaced card still lives first. The cards reachable only through the links beyond are deleted (`_drop`, no
+  consumption mark: nobody replied), so every card that was reachable from the new card is still reachable or gone,
+  and a reply to a dropped card compiles a fresh turn (the documented miss). Not stored instead would have been
+  unsafe: the new card is what joins its two twin classes, and without it a reply to each class resumes one card.
+  Only `pending_id` collisions across conversations reach this; the §13 router derives a different id for each
+  conversation. Evidence:
+  tests/adapters/test_pending.py::test_cards_sharing_a_pending_id_across_conversations_keep_four_keys,
+  tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
+- §7.2.4 consumption marks outlive the store's ttl: the mark was "kept at least `PENDING_TTL`", but
+  `InMemoryPendingStore.put` caps every entry at `put + ttl`, and `jevtools serve` builds its store with
+  `ttl = pending_ttl_s`. With a `pending_ttl_s` shorter than a twin's Jev call, the mark expired before the twin
+  landed, `remember` found no mark, as when the turn started, and stored the twin: a retried "yes" executed the call
+  a second time with no Jev call → `InMemoryPendingStore` keeps an entry holding `CONSUMED_STATE` at least
+  `PENDING_TTL` after `put` whatever its `ttl`, and `PendingStore` documents that a store must do the same. Failing
+  closed where a mark may be gone anyway, `AskMark` records `taken_at` and `remember` stores nothing for a turn that
+  ran `PENDING_TTL` or longer (a reply compiles a fresh turn). Eviction past `max_entries` can still drop a mark
+  early. Evidence: tests/adapters/test_pending.py::test_a_consumption_mark_outlives_a_store_ttl_shorter_than_the_turn,
+  ::test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card,
+  tests/serve/test_app.py::test_a_twin_that_lands_after_the_reply_is_never_resumed (`slow`),
+  tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed (`short`).
+- §7.2.4 late twins behind another conversation: "late twins" covered the same conversation only. The mark sat under
+  the consumed card's `asked_key`; a card with the same `pending_id` behind another conversation, whose turn was
+  still deciding at the reply, checked its own conversation's mark, was stored, and a retried reply naming that
+  `pending_id` resumed it → consuming a card also leaves a mark under `consumed_key(pending_id, scope)`, whose
+  `created_at` is the consumption time, and `remember(..., mark=)` stores nothing when a card with its card's
+  `pending_id` was consumed at or after `AskMark.taken_at`. Stamps come from one clock that never repeats within a
+  process; across processes the comparison is as good as the workers' clocks agree. A card with that `pending_id`
+  asked after the reply is stored and resumes once. Evidence:
+  tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed,
+  tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.
@@ -2954,3 +3624,91 @@ override) and a fix to the τ² guard harness.
   <token>)" went through api_error's redaction, which masks the word after every "bearer", and arrived garbled. → The
   text is now "a valid token is required in the Authorization header (scheme Bearer)", which no redaction rule
   touches. Every error message is still redacted.
+
+## Catalog: x-jev locations and schema limits (2026-12-04)
+
+#### §3.2 x-jev locations
+
+The code cites this entry (`schema.inline_refs`, `catalog.compile_tool`, `ingest.merge_declared`). It records the
+property-test fixes of 069e40b and ee74dad, which changed documented inputs, and the review fixes after them.
+
+- §3.2, one layer in several places: `function["x-jev"]` discarded every key of the wrapper's `tool["x-jev"]`, the
+  parameters root's `x-jev` lost to both, and MCP `meta` was not read → the function, the wrapper and the parameters
+  root (also through a root `$ref`) are one inline layer, and `_meta` and `meta` are one MCP layer. Each is merged
+  key by key, and a key declared in two places with different values is a `CatalogError` naming both. The same holds
+  for the sites of one parameter (a property and its union branches, or the property under several root branches).
+  An MCP tool with `x-jev` beside its name is rejected, since it belongs in `_meta`.
+- §3.2, an `x-jev` that is not an object (null included, on the function, the wrapper, the root, a property,
+  `_meta`, a `_meta` properties entry, a pydantic model) was skipped or raised `ValueError` → `CatalogError` naming
+  where. `jt.lint` reports a tool that does not load or compile as an ERROR line instead of raising.
+- §3.2, `x-jev` where it binds nothing (`additionalProperties`, `patternProperties`, `prefixItems`, a tuple `items`,
+  `not`, `if`/`then`/`else`, `dependentSchemas`, `contains`, `propertyNames`, `unevaluated*`, a branch of the root's
+  own union, a definition no `$ref` applies where `x-jev` binds) was stripped without effect → `CatalogError`, with
+  unknown keys named.
+- §3.2, `$ref` siblings: `inline_refs` merged only a sibling `x-jev`, and every other sibling keyword replaced the
+  target's wholesale. A sibling `items` or `properties` beside `{"$ref": "#/$defs/Recipients"}` therefore dropped the
+  target's `x-jev: {channels: [user]}`, so an identity slot of an external tool took the tier default allow-list, and
+  `xjev_problems` reported nothing. → Siblings apply together with the target (JSON Schema 2019-09): sub-schemas both
+  declare (`properties` entries, `items`, …) merge recursively, `required` is the union, `x-jev` merges key by key, a
+  keyword only one declares is kept, and otherwise the sibling wins, unless it would replace a target sub-schema that
+  carries `x-jev` (a union, a tuple `items`). That case, and two different `x-jev` that are not both objects, are a
+  `CatalogError`. The compiled slots of such a schema now include the target's other properties, which were
+  dropped before.
+- §3.2, `x-jev` under a key that is no JSON Schema keyword (OpenAPI `components`, an `x-*` extension) was never
+  visited: an unused one, an unknown key in it, or one that was not an object compiled silently, and the last was
+  ignored when a `$ref` reached it. → Every `x-jev` under such a key is a site that binds like a definition's: only
+  through a `$ref`, and it is checked like any other. `default`, `enum`, `const` and `examples` hold data: neither
+  an `x-jev` nor a `$ref` in them is read, and `inline_refs` copies them as they are (it used to resolve a `$ref`
+  in a `default`).
+- §3.2, names that look like keywords: `inline_refs` treated any mapping holding `$ref` as a reference, a
+  `properties` map included, so a parameter named `$ref` crashed `Catalog` and `jt.lint` with `AttributeError`, as did
+  `{"$ref": 5}`. → The names in `properties`, `patternProperties`, `dependentSchemas`, `dependencies` and
+  `$defs`/`definitions` are never read as keywords, and a `$ref` that is not a string is a `CatalogError`.
+- §3.2, `meta` that is not an object: reading MCP `meta` made `"meta": "v1"` a `CatalogError` even beside a valid
+  `_meta["x-jev"]`. `meta` is no MCP field. → A `meta` that is not an object is ignored. A non-object `_meta`, and an
+  object `meta` whose `x-jev` is malformed, are still errors.
+- §3.2, schema size: `inline_refs` copies a target at every use. A 1.6 KB schema whose definitions each use the next
+  one eight times took about 104 s to compile, and the proxy compiles request tools on its event loop. Separately,
+  `xjev_problems` walked a deeply nested schema recursively before `inline_refs`' depth guard ran, so a 61 KB schema
+  raised `RecursionError` instead of `CatalogError`. → `inline_refs` stops at 20,000 objects and arrays
+  (`schema.MAX_INLINED_NODES`; the largest bundled tool, in p2a, inlines to 34). `to_raw` and `compile_tool` reject a
+  parameters schema nested more than 64 levels deep (`schema.check_nesting`, iterative; `inline_refs` already
+  refused more than 32), and the `$ref`-following walk stops at 256 levels. All three are `CatalogError`, so the
+  proxy answers 400 `jevtools_bad_tool` or falls back. Moving the compile off the event loop is still the known gap
+  listed under "Interactions found after merging".
+- §3.2, schema size, review: the budget above counted only objects and arrays, but `inline_refs` deep-copied
+  `default`/`enum`/`const`/`examples` uncounted at every `$ref`, and scalars (a long `required`) were free too. A
+  3.7 KB schema (an `enum` of 1,000 empty lists under eight levels of three-way `anyOf`) took 9.6 s and 457 MB before
+  failing, a 101 KB proxy request blocked the event loop for 21 s, and the fallback recompiled every tool alone
+  (`tool_tier`) with a fresh budget, so 100 tools took 8.5 s. → The budget counts every value `inline_refs` copies
+  through a `$ref`: objects, arrays and scalars, data and `x-jev` included, as they are copied. What the schema
+  states outside a `$ref` target is not counted: it is copied once, like every other walk over the request. The
+  limits are 20,000 values per tool (`schema.MAX_INLINED_NODES`) and 200,000 for all the tools of one catalog
+  (`schema.MAX_CATALOG_INLINED_NODES`, an `InlineBudget` the catalog's compiles share; a failed compile is charged
+  with what it copied). The proxy fallback's per-tool compiles share one budget per request (`forwarded_tools`), and
+  a tool compiled after it is spent, if a `$ref` of it copies anything, is not forwarded. The bundled catalogs copy
+  at most 66 values for a tool and 104 for a catalog (p2a). The 3.7 KB schema now fails in 0.04 s, and the 101 KB
+  request in 0.2 s; 1,000 such tools cost about what 1,000 plain tools of the same size do.
+- §3.2, definition holders: SPEC §3.2 says `$defs`/`definitions` and any key that is no JSON Schema keyword (OpenAPI
+  `components`, `x-*`) apply through `$ref`, but `inline_refs` resolved the `$ref` under every key except `$defs` and
+  `definitions`, so an unused recursive component made the tool fail with "schema $ref nesting too deep" (a false
+  rejection). → `inline_refs` resolves `$ref` only in the values of schema keywords (the name maps, `items`,
+  `additionalProperties`, the unions, `not`, `if`/`then`/`else`, …). Every other key is copied as data, so a
+  definition there is expanded only where a `$ref` uses it, as in `$defs`.
+- §3.2, malformed fields: the bullet "`jt.lint` reports a tool that does not load or compile as an ERROR line" did not
+  hold for a `title`, `description` or `annotations.title` that is not a string, `annotations` that are not an
+  object, a property `description` that is a number or `properties` that is a list: `Catalog` and `jt.lint` raised
+  pydantic's `ValidationError`, `AttributeError` or `TypeError`. → The MCP and OpenAI ingest checks those fields, and
+  `compile_tool` and `to_raw` turn a `TypeError`, `AttributeError`, `LookupError` or `ValueError` raised inside them
+  into a `CatalogError` naming the tool. `jt.lint` catches any exception while loading or compiling a tool and
+  reports it as that tool's ERROR line.
+- §3.2, `meta` that is not an object, review: ignoring it dropped `meta: [{"x-jev": {"risk": "critical"}}]` or the
+  same as serialized JSON without a word, and the tool compiled to its name's tier. → A `meta` that is not an object
+  is still ignored, unless `x-jev` appears anywhere in it (a key, part of a key, or a string): that is a
+  `CatalogError`, so `jt.lint` reports it.
+
+#### §3.3.2 plural cue words
+
+- §3.3.2: `CRITICAL_CUES` listed some plurals (`payments`, `refunds`) but not others, so `create_checkouts` and
+  `add_purchases` were write → every listed critical word also matches its regular plural, which for a verb is the
+  third person too (`infer.plural`: `purchases`, `cancels`, plus `monies`). A tool whose name carries one is critical.

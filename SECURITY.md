@@ -5,6 +5,9 @@ the user's words or the app's own data, untrusted text cannot reach the identity
 payment tool, and every failure ends in something other than `execute`. A way around any of these is a
 vulnerability, and we would like to hear about it before it is public.
 
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) describes the trust boundary, the attackers these properties stop, the
+invariants behind them and the tests that check each one.
+
 ## Reporting a vulnerability
 
 Use GitHub's private vulnerability reporting: **Security → Report a vulnerability** on
@@ -19,7 +22,8 @@ reporter unless you prefer otherwise.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | yes |
+| 0.2.x | yes |
+| 0.1.x | no |
 
 ## In scope
 
@@ -40,7 +44,9 @@ reporter unless you prefer otherwise.
 - `fallback_llm` with `tools = "read"` (the default): a write or critical tool sent to the fallback LLM, a call to
   one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
   reaching it.
-- Secrets (API keys, profile fields outside `shareable`) sent to a backend or written to traces, cassettes or logs.
+- Secrets (API keys, profile fields outside `shareable`, the value of a `kind: secret` slot) sent to a backend or
+  written to cassettes or logs. Traces, decisions and pending handles holding a secret slot's value are expected
+  (see "Known limitations").
 
 ## Out of scope
 
@@ -70,3 +76,17 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
   and critical tools too, and their calls then reach the client unchecked.
+- A `kind: secret` slot's real value is never sent to Jev or the Filler, so it is in no cassette, but the host side
+  keeps it: the emitted call (`tool_calls` must carry it to run), `Decision.slots`, the trace's bindings and call,
+  and the pending handle of a card. Store traces, decisions and the pending store as you store secrets, and keep them
+  out of logs. Redacting secret bindings in traces is on the roadmap. A `FeedbackLog(keep_arguments=True)` writes
+  call arguments, a secret slot's value included, to its log.
+- A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
+  (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
+  secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
+  out: set `shareable` to the fields Jev needs.
+- A free-text reply that the backend reads as a card's `ok` confirms the card, a critical one included; a wrong or
+  adversarial backend can read a refusal as a confirmation. Only a click is unambiguous.
+- `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
+  `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
+  you audited.

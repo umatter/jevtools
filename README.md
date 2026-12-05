@@ -226,9 +226,10 @@ checks against a context's sources and returns the findings. MCP `tools/list` re
 
 ### `x-jev` hints
 
-Every key is optional. They can live inline (`function["x-jev"]` or on a property), in MCP `_meta["x-jev"]`, in a
-sidecar file (`jevtools.json`/`.yaml`), or in `jt.hints(...)`, so third-party schemas stay untouched. Unknown keys
-are an error. So is a `source` that the request's context does not register: `decide` raises `CatalogError` with the
+Every key is optional. They can live inline (`function["x-jev"]`, the wrapper's `tool["x-jev"]` or the parameters
+root, merged key by key, or on a property), in MCP `_meta["x-jev"]`, in a sidecar file (`jevtools.json`/`.yaml`), or
+in `jt.hints(...)`, so third-party schemas stay untouched. Unknown keys are an error, and so is a key declared twice
+with different values. So is a `source` that the request's context does not register: `decide` raises `CatalogError` with the
 tool, the slot and the closest registered name. Adapters call `jt.strip_xjev(tool)` before a schema reaches any LLM
 provider.
 
@@ -356,7 +357,9 @@ options and a `pending_id`. `d.to_anthropic_content()` emits Anthropic `tool_use
 each write before it runs: every id, address, account or other identity value (each field of an object, each number
 in a calculation) must come from the user's turns or the structured results of a tool you name as trusted. A value
 that appears nowhere, such as one an instruction planted in a tool result asks for or one the LLM made up, blocks the
-call with a tool error naming it, so the model can look it up or ask. Read tools pass unchecked; no model is called.
+call with a tool error naming it, so the model can look it up or ask. So does an argument the tool does not declare
+(a `cc` on a `send_email` that takes `to` and `body`), which nothing could check. Read tools pass unchecked; no model
+is called.
 
 ```python
 guard = jt.Guard(tools, trusted_tools=["get_order_details"])  # lookups over your own records; default: none
@@ -366,13 +369,16 @@ allowed, answers = screened
 ```
 
 Trust is opt-in: name only tools whose results are your app's records, never web search, fetch, email or ticket
-readers, whose text someone else wrote. A lookup that reports an error or finds nothing vouches for nothing. A
-grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in `allowed`, so
-ask the user in your UI and run it only after they approve. So is a write carrying an amount or a count that neither
-the user's turns (digits or words: "three bags", "1,000", "1k", "no bags") nor a trusted lookup's result states, such
-as a total the model computed (the digits of an id or a code, "4WQ150" or "mia_li_3668", state no number), and a call
-of any tool whose name has no verb jevtools knows (`calculate`, `comment_issue`): its tier is critical by the
-fail-safe default, though its text arguments may still come from a lookup or the LLM. Declare `x-jev.risk` on such
+readers, whose text someone else wrote. A lookup that reports an error (in its text, an error field or status, an
+MCP `isError` result, or an error flag on the tool message) or finds nothing vouches for nothing, and the arguments
+the model gave a lookup vouch only for what its result confirms (a field of the record, or the id a text result
+names). A grounded call of a critical-tier tool (a refund, a payment) is held: it is in `screened.confirm`, not in
+`allowed`, so ask the user in your UI and run it only after they approve. So is a write carrying an amount or a count
+that neither the user's turns (digits or words: "three bags", "1,000", "1k", "no bags") nor a trusted lookup's result
+states, such as a total the model computed (the digits of an id or a code, "4WQ150", "mia_li_3668", "ORD-2033" or
+"PO#11539", state no number), and a call of any tool whose name has no verb jevtools knows (`calculate`,
+`comment_issue`): its tier is critical by the fail-safe default, though its text arguments may still come from a
+lookup or the LLM. Declare `x-jev.risk` on such
 tools (`read` for a calculator). `Guard(..., confirm="allow")` lets held calls run, for an agent whose own policy
 already asks the user in the conversation. In LangGraph, `jevtools.adapters.langchain.GuardedToolNode(tools,
 trusted_tools=[...])` replaces `ToolNode` and raises a LangGraph `interrupt()` for held calls before any tool runs.
@@ -751,7 +757,8 @@ These are condensed from SPEC §14.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
   sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secrets, are not.
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
-  extra round when a card is not found.
+  extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
+  one card at once can both resume it.
 - **Undocumented API limits** (label length, id charset, question cap) are guessed conservatively. Run
   `jevtools probe` once per backend.
 
@@ -769,6 +776,7 @@ These are condensed from SPEC §14.
 | [`docs/SPEC.md`](docs/SPEC.md) | the normative protocol (`jevtools/0.1`) |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | where the implementation resolved ambiguities in, or deviates from, the spec |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module map and data flow |
+| [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) | trust boundary, attacker classes, safety invariants and the tests that check them |
 
 - **Examples.** `python examples/01_quickstart_weather.py` runs the spec's walk-through (R1–R7) and prints the
   questions, decision, prompt and trace summary. See [examples/README.md](examples/README.md).

@@ -102,6 +102,8 @@ def to_openai_messages(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
             doc = {"role": "tool", "tool_call_id": message.tool_call_id, "content": content}
             if message.name:
                 doc["name"] = message.name
+            if getattr(message, "status", None) == "error":
+                doc["status"] = "error"  # a failed lookup vouches for nothing (Observation.vouches)
             out.append(doc)
         elif isinstance(message, SystemMessage):
             out.append({"role": "system", "content": _text(message.content)})

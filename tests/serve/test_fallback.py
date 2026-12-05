@@ -598,3 +598,33 @@ def test_an_unexpected_failure_while_forwarding_returns_jevtools_own_error(monke
     response = raw_post(lenient(upstream, backend=ScriptedBackend(UNSUPPORTED, model=MODEL)), json.dumps(body))
     assert response.status_code == 400 and error_of(response)["code"] == "fallback_bad_request", response.text
     assert upstream.requests == []
+
+
+def test_the_fallback_compiles_the_request_tools_under_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``forwarded_tools`` compiled every tool alone (``tool_tier``), each with its own inlining budget, so 100 tools
+    that each expand to the per-tool limit took 8.5 s on the event loop. They now share one ``InlineBudget``: once it
+    is spent, a tool whose ``$ref`` copies anything does not compile and is not forwarded; one without ``$ref`` still
+    is."""
+    from jevtools.serve import fallback
+    from jevtools.serve.fallback import forwarded_tools
+    from jevtools.spec.schema import InlineBudget
+
+    budgets: list[InlineBudget] = []
+
+    def small() -> InlineBudget:
+        budgets.append(InlineBudget(120))
+        return budgets[-1]
+
+    def lookup(name: str) -> dict[str, Any]:  # a read tool whose ten $ref copy 50 values
+        props = {f"p{i}": {"$ref": "#/$defs/E"} for i in range(10)}
+        params = {"type": "object", "$defs": {"E": {"type": "string", "enum": ["a", "b", "c"]}}, "properties": props}
+        return {"type": "function", "function": {"name": name, "description": "Get a code.", "parameters": params}}
+
+    plain = lookup("get_note")
+    plain["function"]["parameters"] = {"type": "object", "properties": {"q": {"type": "string"}}}
+    tools = [lookup("get_a"), lookup("get_b"), lookup("get_c"), plain]
+    names = [t["function"]["name"] for t in forwarded_tools(tools, mode="read")]
+    assert names == ["get_a", "get_b", "get_c", "get_note"]
+    monkeypatch.setattr(fallback, "InlineBudget", small)
+    names = [t["function"]["name"] for t in forwarded_tools(tools, mode="read")]
+    assert names == ["get_a", "get_b", "get_note"] and len(budgets) == 1

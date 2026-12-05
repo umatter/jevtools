@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from jevtools.adapters.pending import CONSUMED_STATE, InMemoryPendingStore
 from jevtools.backends.scripted import ScriptedBackend
 from jevtools.context import Context
 from jevtools.router import Router
@@ -72,5 +73,13 @@ def weather_router(script: Any = None, **kw: Any) -> tuple[Router, ScriptedBacke
     return Router([WEATHER_TOOL, SEARCH_TOOL], backend=backend, context=weather_context(), **kw), backend
 
 
-__all__ = ["SEARCH_TOOL", "WEATHER", "WEATHER_REQUEST", "WEATHER_TOOL", "loop_script", "tool_options",
+def cards(store: Any) -> int:
+    """The cards an ``InMemoryPendingStore`` (or a test store with an ``items`` dict) holds: its entries but the
+    consumption marks that consumed cards leave under their conversation and their ``pending_id``
+    (``pending.CONSUMED_STATE``)."""
+    held = [p for p, _ in store._items.values()] if isinstance(store, InMemoryPendingStore) else store.items.values()
+    return sum(CONSUMED_STATE not in p.state for p in held)
+
+
+__all__ = ["SEARCH_TOOL", "WEATHER", "WEATHER_REQUEST", "WEATHER_TOOL", "cards", "loop_script", "tool_options",
            "weather_context", "weather_router"]  # fmt: skip

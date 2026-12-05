@@ -7,6 +7,217 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
+  list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
+  negated status (`not_registered`), an `off` flag, a search score or the echoed address's domain; under `filter`,
+  `search`, `query_params`, `variables`, `where` or a `search_*`/`query_*`/`filter_*` key; decoded from a
+  percent-encoded, HTML-escaped, fullwidth or JSON-text argument; or as the same number in another form (`5000.0`,
+  `"5,000.00"` for 5000, which skipped the C3 hold). The history's calls are read in every shape `Guard` reads
+  (LangChain `args`, flat `arguments`, `input`), a tool message tied to no call vouches for nothing, arguments with a
+  duplicate key are refused, tuples nested too deeply are refused instead of raising, and a value the assistant put
+  in a tool call's arguments is the assistant's when the user repeats it. Matching echoes is linear again (a lookup
+  of 3,000 ids answered by 3,000 records: 20.6 s → 1.4 s).
+- `jt.verify` (fourth review): a `C3.check.unstated` card relabelled as the user's number no longer passes (a
+  proposed binding's channel is compared where it can be derived, else `redecode` is SKIP); an omitted argument's
+  unrowed default has its `p` and channel compared; a `Router.check` trace verified with its context no longer fails
+  `ballot_rebuild`; a long `card=` chain, an unhashable composition tier, an out-of-range `context.now` and NaN or
+  malformed stored rounds are reported instead of raised.
+- A profile field whose name holds a secret word (`stripe_api_key`, `access_token`, `credentials`, `bank_pin`) is
+  withheld from Jev, not only the six exact secret names.
+
+- `jt.verify(trace, catalog=…, context=…)` ties the second round of a two-stage decision to the context: it rebuilds
+  that round from the compile and round 1's stored `tool` answer, as the router builds it. It used to check only the
+  first stage, so a stage-2 option value rewritten with the bindings, call and hashes made consistent passed every
+  check; it now fails `ballot_rebuild`, as on a single-stage decision. A second stage the stored tool answer does
+  not ask, or one missing where it does, fails too.
+- A declared `x-jev` is never dropped silently (SPEC §3.2, DECISIONS "§3.2 x-jev locations"). A sibling `items` or
+  `properties` beside a `$ref` no longer replaces the target's sub-schema along with its `x-jev` (that widened a
+  declared `channels: [user]` to the tier default): siblings and target merge, and a sibling that would still drop
+  one is an error. An `x-jev` under a key that is no JSON Schema keyword (OpenAPI `components`, `x-*`) is checked
+  like a definition's. The wrapper's `tool["x-jev"]`, `function["x-jev"]` and the parameters root are merged, as are
+  MCP `_meta` and `meta`, and a key declared twice with different values is an error.
+- A tool schema can no longer stall compilation: `$ref` inlining copies at most 20,000 values per tool and 200,000
+  per catalog, counting objects, arrays and scalars, `enum` and other data included (1.6 KB of mutually used
+  definitions took about 104 s; 3.7 KB of them around a data-only `enum` still took 9.6 s and 457 MB). The proxy
+  fallback's per-tool compiles share one such budget per request. A schema nested more than 64 levels deep is a
+  `CatalogError` instead of a `RecursionError`. A `$ref` that is not a string, a parameter named `$ref`, and a
+  `title`, `description`, `annotations` or `properties` of the wrong type no longer crash `Catalog` or `jt.lint`
+  with `AttributeError`, `TypeError` or a pydantic `ValidationError`.
+- Plural or third-person cue words make a tool critical (`create_checkouts`, `add_purchases`; SPEC §3.3.2).
+
+- A pending confirm card resumes at most once. A card consumed by `pending_id` (or an echoed `x_jev`) behind a
+  different assistant turn kept its prefix entry, so echoing the card text afterwards executed the same call again
+  with the same idempotency key, also after a cancel. A conversation asked twice raised two cards with one text,
+  and a reply to one left the other to execute the call again. Threads replying to one card at once through the
+  sync adapters each executed it. A reply now claims its card and consumes it, with its twins, under every key
+  before the resume runs, and never touches another principal's card. A twin whose ask was still waiting on Jev
+  when the reply consumed the card (a double submit) is not stored, so retrying the reply no longer runs the call
+  again. This now also holds when the store keeps cards for less time than the twin's Jev call takes (`jevtools
+  serve` with a short `pending_ttl_s`: the consumption mark expired with the card's ttl, and the twin was stored
+  after all), and for a twin with the same `pending_id` behind another conversation.
+- `Guard` / `Router.check`: a trusted lookup's arguments vouch only for what its result confirms (a field of a
+  record in a structured result; a text result confirms none). An argument the lookup ignored
+  (`fields="gift_card_…"`, or an undeclared argument, which reaches a read unchecked) no longer grounds a write while
+  the lookup succeeds.
+- `Guard` / `Router.check`: a trusted lookup that failed no longer vouches when it says so through an MCP
+  `isError`/`is_error` result, an error field in any spelling (`errorMessage`, `error_code`, `exception`, …), a
+  failure status word or an HTTP 4xx/5xx (`status`, `statusCode`, `http_code`, `code`), `ok`/`success`/`found`/`exists`
+  false (also as text or `0`), an empty search or a result that only echoes the id it was asked for, an error inside
+  content blocks, a JSON-RPC response, an API Gateway `body` or another wrapper, a batch with one failed item, or
+  prose such as "[ERROR] …", "No results." or "There is no order with id X.".
+- `Guard` / `Router.check`: a trusted lookup no longer vouches for a value the LLM looked up when its result only
+  repeats it: a text result that names it ("We have no record of X.", any phrasing), a search envelope that echoes
+  the query (`{"query": X, "results": [...]}`, `q`, `searched_for`, `params`, …), or a record of nothing but X and a
+  failure (`{"order_id": X, "info": "does not exist"}`). An id only a text lookup names is no longer grounded
+  (`context.unconfirmed_echoes`, `Observation.unconfirmed`).
+- `Guard` / `Router.check`: the same holds when the LLM puts X inside a longer argument (`"order for X"`,
+  `"to:X"`, `"id=X"`): a word-bounded part of an argument is the call's own until a record confirms it
+  (`Observation.repeats`). Nothing under a field that repeats the call (`query`, `terms`, `request`, `params`,
+  `input_order_id`, `request_order_id`, …) grounds a value, whatever it holds. A record of X beside only a prefixed
+  status (`order_status: "not_found"`), a type tag, a counter or 0, a flag as text, a timestamp or text under
+  `result`/`lookup_result` no longer confirms X. An earlier call whose arguments did not read as an object (truncated
+  JSON, `"[X]"`, too deep) no longer lets its result vouch for the values they hold (DECISIONS "Echoes inside longer
+  arguments").
+- `Guard.check` refuses a proposed call whose arguments do not parse (truncated JSON, a trailing comma) or nest
+  deeper than `context.MAX_NESTING` (as text or already parsed); they were checked as `{}`, so a call of a tool with
+  no required argument was allowed and `screen` handed back the raw call.
+- `Guard` / `Router.check`: neither does a tool message flagged as an error (`is_error`/`isError`, LangChain
+  `status="error"`, an Anthropic `tool_result` with `is_error`); such a message is now an `error` observation.
+- `Router.check` refuses a call carrying an argument the tool does not declare (a key that is no slot, or a field a
+  declared object does not list, also inside list items behind `anyOf`, `prefixItems` or list-form `items`) under the
+  new rule `C4.check.undeclared`. `Guard`'s `Verdict.arguments`, `Screened.allowed` and `GuardedToolNode` no longer
+  pass such an argument on; `screen` answers the call with `UNDECLARED_TEXT`.
+- `Router.check` grounds the keys of a free-form object argument like string values, so
+  `flags: {"eve@evil.example": true}` is blocked unless the conversation states the key.
+- `jt.verify` compares each re-decoded binding's channel, so a value relabelled the user's (binding and policy input
+  together) fails. On a click (`card=`), every binding the card decided must keep its p, channel and provenance (only
+  a `C3.check.unstated` card's held slots become the user's, on its `ok`), and a clicked value must be one the card
+  offered.
+- `jt.verify` replays a free-text reply's pick from the values the resume round offered, never from the trace's
+  binding: a reply-pick trace rewritten to another recipient no longer verifies. A late-bound observation text
+  relabelled the user's fails even without a context. A `reply` question outside a resume round, and
+  `policy_input.confirmed` without the confirmation that sets it, fail.
+- `jt.verify` no longer trusts a binding's `late` flag: whether a value is late-bound (and so not compared without
+  a context, or recomputed by a click) comes from the stored rounds. A click trace whose other bindings were
+  rewritten and claimed late, or a trace with a rewritten value claimed late, now fails. With the card's context, a
+  click is replayed on the card's re-decode and the values it recomputes are compared. A pick beside a late-bound
+  offer binds only an offered value. Every click is held to its card (not only an execute), the card must
+  re-decode, and the call's arguments must be exactly the bound values.
+- `jt.verify` treats a binding as late-bound only when it is the late-bound entry the stored answers elected (its
+  label, channel and template), and always compares its p. Without a context, a value labelled as another late-bound
+  offer of its slot (an ambiguous transfer card forged into an execute of 99999 as "half (from account balance)")
+  no longer verifies, and an elected late value whose text is not compared makes `redecode` SKIP, not pass.
+
+### Added
+
+- `docs/THREAT_MODEL.md`: the trust boundary, the attacker classes, invariants I1–I15 with the property tests that
+  check each, and the known gaps; `tests/docs/test_threat_model.py` fails when a name it cites no longer exists, a
+  SECURITY.md "In scope" bullet or a property test is not covered, or its list of open xfails is out of date.
+- `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
+- `Observation.repeats`, `Observation.confirmed`, `Observation.echoes`, `jevtools.context.search_echo_key` and
+  `jevtools.context.TOO_DEEP`.
+- `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
+  `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
+  `jevtools.context.looks_failed`.
+
+### Changed
+
+- New `CatalogError`s (SPEC §3.2): any `x-jev` that is not an object, `null` included; `x-jev` where it binds
+  nothing (`additionalProperties`, `prefixItems`, an unused `$defs` entry, …); conflicting keys between the root, the
+  function and the wrapper, between `_meta` and `meta`, or beside a `$ref`; `x-jev` beside an MCP tool's name. MCP
+  `meta` is now read like `_meta`; a `meta` that is not an object is ignored, unless `x-jev` appears anywhere in it
+  (an error). `jt.lint` reports a tool that does not load or compile as an ERROR line instead of raising, whatever
+  the exception.
+- `inline_refs` merges `$ref` siblings with the target instead of letting them replace it (the target's other
+  properties are now compiled too, and `required` is the union), copies `default`/`enum`/`const`/`examples` as they
+  are, and never reads property names as keywords. It resolves `$ref` only in the values of schema keywords: a
+  definition under OpenAPI `components` or an `x-*` key is expanded only where a `$ref` uses it, as in `$defs` (an
+  unused recursive component no longer fails the tool). New: `schema.check_nesting`, `MAX_SCHEMA_DEPTH`,
+  `MAX_INLINED_NODES`, `MAX_CATALOG_INLINED_NODES`, `InlineBudget`, and a `budget` argument to `inline_refs`,
+  `Catalog`, `compile_tool` and `serve.fallback.tool_tier`.
+
+- `adapters.pending.decide_turn`/`adecide_turn` claim a matched pending handle under a lock per store, with the
+  store's atomic `take(key)` when it defines one (`InMemoryPendingStore.take` is new), and consume it before
+  resuming it. A request that loses the claim, and the reply after a resume that raised, compile a fresh turn.
+  `remember()` records its store keys in `Pending.state["adapter_keys"]` (`pending.KEYS_STATE`, at most four: its
+  own two and links to the cards it replaced), and `PendingMatch` has a `keys` field. Workers in several processes
+  that share a store resume a card once only if the store has an atomic `take`. A card that would need more than
+  `pending.MAX_LINKS` (2) links, which happens only when cards of different conversations share a `pending_id`,
+  drops the cards it cannot link to (a reply to one compiles a fresh turn); before, its record grew by one key per
+  such ask.
+- `adapters.pending`: consuming a card leaves a consumption mark under its conversation's `asked_key` and under its
+  `pending_id` (`consumed_key()`; `pending.CONSUMED_STATE`; `ASKED_STATE` on every card), one store entry per
+  consumed conversation and one per consumed `pending_id`, so `len()` of an `InMemoryPendingStore` counts them. `remember()` takes `mark=` (`ask_mark()`, the
+  new `AskMark` with `taken_at`) and stores nothing for a late twin, nor for a turn that ran `PENDING_TTL` or
+  longer. `InMemoryPendingStore` keeps a consumption mark at least `PENDING_TTL` whatever its `ttl`, and a
+  `PendingStore` must do the same.
+- The Anthropic adapter's `to_openai_messages` keeps a `tool_result`'s `is_error` on the converted tool message, and
+  the LangChain adapter keeps a `ToolMessage`'s `status="error"`.
+- `state.observations` shows `"status": "error"` for a drop-in tool message flagged as an error or an MCP result with
+  `isError` (SPEC §6.3).
+
+### Fixed
+
+- `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
+  such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
+  ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the levels
+  the slot's own pool asks (the catalog's, less those a unary constraint drops), in that order, or the first of them
+  (a router whose `Limits.max_real_options` is below the level count asks only those). A stored question with a
+  level dropped, which shifts Jev's index onto another value, fails redecode, and so does one cut before the level
+  Jev chose (Jev's answer weighs levels the question no longer has).
+- Late binding always ends: a value that can be neither bound nor discarded makes its slot missing (flag
+  `unbindable`) instead of being retried forever.
+- An unanswered ordinal Score or flag Noul is a missing slot (fail closed), never `None` or `false`. A Score answer
+  whose probabilities sum past 1 (beyond the tolerance a Choice gets) fails closed like a Choice.
+- `Router.check` and `jt.Guard` bind an argument the proposed call leaves out as unasked, and the checked call
+  carries what it binds. A `default_from` naming a sibling argument comes first: the attribute of the proposed
+  sibling, from its registry row (an omitted `currency` with `default_from: from_account.currency` is the account's)
+  or from an object value. When that does not resolve, or there is no such default, the declared default; else
+  omitted when optional, else missing. A required argument whose sibling default does not resolve, and any argument
+  whose sibling is a proposed list, stays missing. Before, an omitted optional flag ran the call with `false` added,
+  and an omitted optional enum, ordinal or `default_from` argument blocked a grounded call. A verified check that
+  omits an argument now passes `jt.verify` (without a context, a default from a row is not compared); one that asks
+  Jev nothing (a read tool with no identity argument proposed) is decided as `C2.check.grounded`, as with
+  `verify=False`.
+- The digits of an id no longer count as a number the user stated: `ORD-2033`, `ORD–2033` (any hyphen or dash
+  but the em dash), `PO#11539`, `order #2033`, `ORD/2033`, `ORD:2033`, `acct_77`. An amount read from them is held
+  (`C3.check.unstated`) rather than run.
+- `Guard.check` and `Context.all_observations` no longer raise on a tool result nested too deeply (`RecursionError`;
+  JSON text deeper than `context.MAX_NESTING` is read as text, and content a host passes already parsed that deep as
+  the error text `context.TOO_DEEP`) or on an earlier tool call whose arguments are no JSON object or nest too deeply
+  (as text or parsed); `Guard.check` refuses a proposed call whose arguments are no JSON object instead of raising.
+- An `Observation`'s copies (`model_copy`, `copy.copy`, `copy.deepcopy`) no longer share its memo of `vouches` and
+  `unconfirmed`, which was keyed by `id()` of the content. Its `content` and `arguments` must not be changed in place.
+- `Guard.check` on a trusted lookup of many records is linear again: `Observation.vouches` is computed once per
+  observation, not once per leaf (1,000 records: 93 s before, 9 s now).
+- A successful text lookup whose prose mentions a failure in a sentence about something else ("the first delivery
+  failed to reach the customer") vouches again; `Guard`'s reason for a value only a failed lookup mentions names that
+  lookup.
+- `jt.verify` returns a report instead of raising `JevProtocolError` on the trace of a decision that failed closed on
+  malformed Jev answers (P0), and passes it only if the trace is that fail-closed decision. A crafted `422 isolation`
+  note no longer makes it raise.
+- `jt.verify` accepts the traces of a click on a card's "Change…" / "Something else" option (checked against the card
+  with `card=`, policy input included), of a free-text reply read as a menu pick, a runner-up, a tool or a yes/no, of
+  a menu pick that recomputes a late value, of a menu pick for a tool that was not speculated (P6), and of a decision
+  whose 422 isolation dropped a bound slot. A click is verified with the context when it is the card's, and a resumed
+  trace with its context.
+- `jt.verify(trace, catalog=…, context=…)` passes the trace of a two-stage decision (a round-1 Ballot of more than
+  `tool.two_stage_min` questions): it rebuilds the first stage the router sent, where it used to fail every such
+  trace with `ballot_rebuild` "rebuilt Ballot differs".
+- `jt.verify` reports a trace whose fields have the wrong shape (a `p` that is no number, `flags` or `prov` of
+  another type, a binding of no slot, an invalid policy input) as a failed `shape` check instead of raising. It
+  verifies a free-text reply that picked a late-bound offer the router could not bind.
+- `jt.verify` accepts the traces of an escalated decision (§4.7), finished as `Router._escalate` finishes it: a
+  coverage escalation's clarify, a text answer's abstain, a gate round that did not elect the drafted tool (the
+  outcome records the gate's rounds in a new, additive `gate_rounds` field). A trace that claims another finish
+  fails. It accepts a click on a tool menu's other tool (the router now records a round that asks Jev nothing, with
+  its Ballot; `Decision.rounds` counts only rounds that asked), and reports a click on a card it cannot re-decode
+  (a second menu's card, a hash-only card) as SKIP instead of failing it; `card=` takes a chain of cards. More
+  malformed fields (factors, composition, call name, non-finite values, `context.now`, outcome fields) are `shape`
+  failures instead of exceptions.
+
 ## [0.2.0] - 2026-12-03
 
 ### Security
