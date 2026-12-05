@@ -3245,11 +3245,13 @@ override) and a fix to the τ² guard harness.
   waiting on Jev when the reply consumed card A stored twin B afterwards with nothing to link to, and a retried reply
   (or one naming B) executed the call again under another call id and idempotency key with no Jev call; after a
   cancel, a later "yes" did → consuming a card leaves a consumption mark (`pending.CONSUMED_STATE`, a fresh token,
-  kept at least `PENDING_TTL`) under the `asked_key` of the conversation it answered, which every stored card now
-  records (`pending.ASKED_STATE`). A turn reads the mark before it decides (`ask_mark`) and `remember(..., mark=)`
-  compares it under the lock: if it changed, the card is a late twin and is not stored, so a reply to it compiles a
-  fresh turn (the documented miss, one round). A conversation asked again after the consumption raises a card as
-  before, which resumes once. Marks are never matched, linked or consumed; one entry per consumed conversation.
+  kept at least `PENDING_TTL`; amended: "§7.2.4 consumption marks outlive the store's ttl", below) under the
+  `asked_key` of the conversation it answered, which every stored card now records (`pending.ASKED_STATE`). A turn
+  reads the mark before it decides (`ask_mark`) and `remember(..., mark=)` compares it under the lock: if it
+  changed, the card is a late twin and is not stored, so a reply to it compiles a fresh turn (the documented miss,
+  one round). A conversation asked again after the consumption raises a card as before, which resumes once. Marks
+  are never matched, linked or consumed; one entry per consumed conversation (and, since "§7.2.4 late twins behind
+  another conversation", below, one per consumed `pending_id`).
   Across processes this holds as far as the shared store orders the mark and the write (`remember` is not atomic
   there). Evidence: tests/adapters/test_pending.py::test_a_twin_that_lands_after_the_reply_is_never_resumed,
   ::test_a_conversation_asked_again_after_its_card_was_consumed_resumes_once,
@@ -3263,6 +3265,40 @@ override) and a fix to the τ² guard harness.
   most four keys, and one reply still consumes the whole chain. Evidence:
   tests/adapters/test_pending.py::test_a_conversation_asked_many_times_gives_each_card_a_few_keys,
   ::test_a_card_that_lives_nowhere_else_hands_its_links_to_its_replacement.
+- §7.2.4 length of a card's key record, amended: "at most four keys" did not hold when cards of different
+  conversations share a `pending_id`. A card whose `pending_id` key another conversation's card took, then replaced
+  at its prefix, lives nowhere else, and its replacement took over all its links plus that key: one key more per
+  round (1,000 rounds, 1,002 keys, O(N²) time) → a card records at most `pending.MAX_LINKS` (2) links, those where
+  a replaced card still lives first. The cards reachable only through the links beyond are deleted (`_drop`, no
+  consumption mark: nobody replied), so every card that was reachable from the new card is still reachable or gone,
+  and a reply to a dropped card compiles a fresh turn (the documented miss). Not stored instead would have been
+  unsafe: the new card is what joins its two twin classes, and without it a reply to each class resumes one card.
+  Only `pending_id` collisions across conversations reach this; the §13 router derives a different id for each
+  conversation. Evidence:
+  tests/adapters/test_pending.py::test_cards_sharing_a_pending_id_across_conversations_keep_four_keys,
+  tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
+- §7.2.4 consumption marks outlive the store's ttl: the mark was "kept at least `PENDING_TTL`", but
+  `InMemoryPendingStore.put` caps every entry at `put + ttl`, and `jevtools serve` builds its store with
+  `ttl = pending_ttl_s`. With a `pending_ttl_s` shorter than a twin's Jev call, the mark expired before the twin
+  landed, `remember` found no mark, as when the turn started, and stored the twin: a retried "yes" executed the call
+  a second time with no Jev call → `InMemoryPendingStore` keeps an entry holding `CONSUMED_STATE` at least
+  `PENDING_TTL` after `put` whatever its `ttl`, and `PendingStore` documents that a store must do the same. Failing
+  closed where a mark may be gone anyway, `AskMark` records `taken_at` and `remember` stores nothing for a turn that
+  ran `PENDING_TTL` or longer (a reply compiles a fresh turn). Eviction past `max_entries` can still drop a mark
+  early. Evidence: tests/adapters/test_pending.py::test_a_consumption_mark_outlives_a_store_ttl_shorter_than_the_turn,
+  ::test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card,
+  tests/serve/test_app.py::test_a_twin_that_lands_after_the_reply_is_never_resumed (`slow`),
+  tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed (`short`).
+- §7.2.4 late twins behind another conversation: "late twins" covered the same conversation only. The mark sat under
+  the consumed card's `asked_key`; a card with the same `pending_id` behind another conversation, whose turn was
+  still deciding at the reply, checked its own conversation's mark, was stored, and a retried reply naming that
+  `pending_id` resumed it → consuming a card also leaves a mark under `consumed_key(pending_id, scope)`, whose
+  `created_at` is the consumption time, and `remember(..., mark=)` stores nothing when a card with its card's
+  `pending_id` was consumed at or after `AskMark.taken_at`. Stamps come from one clock that never repeats within a
+  process; across processes the comparison is as good as the workers' clocks agree. A card with that `pending_id`
+  asked after the reply is stored and resumes once. Evidence:
+  tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed,
+  tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.

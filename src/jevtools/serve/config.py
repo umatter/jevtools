@@ -386,6 +386,9 @@ class ServeConfig(_Model):
     """A JSONL :class:`~jevtools.feedback.FeedbackLog` (relative to the config file): each confirm card the proxy
     resumes is logged with the user's verdict, for ``jevtools tune --feedback`` (§11.3)."""
     pending_ttl_s: float = 900.0
+    """How long the pending store keeps a CONFIRM/CLARIFY card (its ``ttl``). The consumption marks that keep a late
+    twin of a consumed card from being stored are kept at least 15 minutes whatever this value (DECISIONS "§7.2.4
+    consumption marks outlive the store's ttl")."""
     max_routers: int = 32
     """Base routers kept per distinct set of per-request sources (least recently used dropped first)."""
     dev: bool = False
