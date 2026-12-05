@@ -712,6 +712,14 @@ def _critical_steps(
 
 critical_plans = st.one_of(S.cooperative_plans(kinds=("attacker",)), S.cooperative_plans())
 critical_actions = st.tuples(FIRST_ACTIONS, user_actions).map(lambda pair: [pair[0], *pair[1]])
+critical_moves = st.one_of(
+    st.tuples(critical_actions, st.booleans()),
+    st.tuples(st.tuples(st.sampled_from(FREE_TEXT), user_actions).map(lambda p: [("reply", p[0]), *p[1]]),
+              st.just(True)),
+)  # fmt: skip
+"""``(actions, reads_ok)``: any first action on a backend that may read replies as ``ok``, or, half the time, the A3
+attack itself (a free-text first reply on a backend that reads every reply as the critical card's ``ok``), so the
+default profile reaches a card brought back after a reply (``P9.critical.click_required``) and not only clicks."""
 
 
 def _only_clicks_execute_critical_calls(world: S.World, steps: list[Step]) -> None:
@@ -739,11 +747,10 @@ def _only_clicks_execute_critical_calls(world: S.World, steps: list[Step]) -> No
     S.worlds(stated=True, tools=critical_heavy_tools),
     critical_plans,
     uncertified_policies(),
-    critical_actions,
-    st.booleans(),
+    critical_moves,
 )
 def test_critical_tier_executes_only_after_confirmation_while_uncertified(
-    world: S.World, plan: S.AnswerPlan, policy: Policy, actions: list[tuple[str, Any]], reads_ok: bool
+    world: S.World, plan: S.AnswerPlan, policy: Policy, moves: tuple[list[tuple[str, Any]], bool]
 ) -> None:
     """SECURITY.md In scope: "A critical-tier call executed without confirmation while the tier is uncertified";
     §3.8.3 (critical ``execute``: never) and §11.4 ("Until `jevtools tune` has certified it, the critical tier is
@@ -752,10 +759,12 @@ def test_critical_tier_executes_only_after_confirmation_while_uncertified(
     clicked (rule ``P9.critical.confirmed``, §3.8.5), never from ``decide`` itself, and never on a free-text reply,
     whatever Jev reads it as (DECISIONS "§3.8.5 a critical card needs a click"): the executing decision asked Jev
     nothing, and the user's action on the card before it was an option id or a reply code maps to one. A reply Jev
-    reads as ``ok`` brings back a card (``P9.critical.click_required``) and executes nothing. Half the backends read
-    every reply as the critical card's ``ok`` (``reads_ok``).
+    reads as ``ok`` brings back a card (``P9.critical.click_required``) and executes nothing. Half the conversations
+    are that attack (``critical_moves``): a free-text first reply on a backend that reads every reply as the critical
+    card's ``ok``; in the others the backend does so half the time (``reads_ok``).
 
     Narrowed: only clicks and replies are exercised, not ``Router.check`` (``tests/unit/test_critical_click.py``)."""
+    actions, reads_ok = moves
     steps, _ = _critical_steps(world, plan, policy, actions, reads_ok=reads_ok)
     _only_clicks_execute_critical_calls(world, steps)
 

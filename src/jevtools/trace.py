@@ -338,7 +338,9 @@ def verify(
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
     allowed, (5) the composition recomputes, (6) the decision's own claims agree with each other (the policy input
     with the tool, bindings and composition; the call with the tool and bindings; an execute has a call and its
-    idempotency key), (7) the policy (same version) yields the same rule and outcome.
+    idempotency key), (7) the policy the trace cites (same hash and version) yields the same rule and outcome; an
+    execute citing another policy fails until that policy is passed (``policy``), any other outcome is then not
+    replayed, and an execute without a policy input is only ``Router.check``'s grounded call of a non-critical tool.
 
     Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. Without
     one, the text of a late-bound value (filled from rows or an observation) is not compared, and ``redecode`` is
@@ -1145,6 +1147,9 @@ def _redecode_tail(
                 detail = _second_stage_problem(trace, rebuilt.ballot, sent, responses, policy, rebuilt.rc.limits)
             checks.append(Check(name="ballot_rebuild", ok=not detail, detail=detail))
         pools = rebuilt.pools
+    rows_known = bool(pools)
+    if context is not None and not confirmed and not pools and first_mode == "resume":
+        pools = _sibling_rows(stored[0][0], catalog, context, policy)  # type: ignore[index]
     merged = None
     answers: dict[str, Any] = {}
     for k, (index, entry) in enumerate(zip(tail, stored, strict=True)):
@@ -1173,7 +1178,7 @@ def _redecode_tail(
     if (trace.policy_input or {}).get("confirmed") and not (confirmed or reply_confirmed):
         problems.append("policy_input: confirmed, but no reply confirmed the card's call")
     compared, late = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed,
-                                      rows_known=bool(pools), rc=rc, unrowed=unrowed)  # fmt: skip
+                                      rows_known=rows_known, rc=rc, unrowed=unrowed)  # fmt: skip
     problems += compared
     unchecked = "; ".join([unchecked] * bool(unchecked) + late)
     if problems or not unchecked:
@@ -1181,6 +1186,35 @@ def _redecode_tail(
     else:
         checks.append(Check(name="redecode", ok=None, detail=unchecked))
     return _Redecoded(checks, decoded.decision, rc)
+
+
+def _sibling_rows(ballot: Ballot, catalog: Catalog, context: Context, policy: Policy) -> dict[PoolKey, Pool]:
+    """The rows a resume round's late defaults read (``default_from <sibling>.<attr>``, R3's currency from the
+    account), rebuilt from the ``context``. The router compiled the round with the reply in its context and kept those
+    pools; the replay does not rebuild them (the reply's own candidates are not in a compile of the context), so a late
+    default would find no row and decode to ``⊥missing``. A plain compile of the context gives the registry's rows;
+    only a candidate whose label the stored round offered for the sibling, at the same value, is kept, so a row comes
+    only from the auditor's context and only where the round asked about exactly that value. Every other pool is
+    left out, as before (``rows_known`` stays false)."""
+    from jevtools.plan import compile_round, sibling_source
+
+    mode: Mode = "loop" if ballot.mode == "loop" else "turn"
+    asked = {question.tool for question in ballot.questions}
+    heads = {(tool.name, tool.slot(source[0]).path) for tool in catalog if tool.name in asked
+             for slot in tool.slots if (source := sibling_source(tool, slot)) is not None}  # fmt: skip
+    if not heads:
+        return {}
+    rebuilt = compile_round(catalog, context, policy, mode=mode).pools
+    rows: dict[PoolKey, Pool] = {}
+    for key in heads:
+        pool = rebuilt.get(key)
+        offered = {option.label: value_key(option.value) for question in ballot.questions
+                   if (question.tool, question.path) == key and question.family == "slot"
+                   for option in question.options}  # fmt: skip
+        kept = [c for c in (pool.candidates if pool is not None else []) if offered.get(c.label) == value_key(c.value)]
+        if pool is not None and kept:
+            rows[key] = pool.model_copy(update={"candidates": kept})
+    return rows
 
 
 CHECK_ROUND = ("a check round (Router.check: only the authorized and verify Nouls of the proposed call, compiled with "
@@ -1780,6 +1814,10 @@ def _compare_decoded(
                                  "not have (pass the context): its text is not compared")  # fmt: skip
             continue
         value = None if result.is_bottom else jsonable(result.value)
+        if _rowless_late_default(result, value, binding):
+            unchecked.append(f"{name}: a late default from a sibling's row the re-decode does not have (pass the "
+                             "context the round was decided in): the value it supplies is not compared")  # fmt: skip
+            continue
         if value_key(value) != value_key(binding.get("value")):
             problems.append(f"{name}: value differs")
         p = result.factor if result.factor is not None else result.p
@@ -1789,6 +1827,27 @@ def _compare_decoded(
         if value is not None and channel != binding.get("channel"):
             problems.append(f"{name}: channel {binding.get('channel')} is not the re-decoded {channel}")
     return problems, unchecked
+
+
+def _rowless_late_default(result: SlotResult, value: Any, binding: Mapping[str, Any]) -> bool:
+    """The replay could not resolve the slot's late default (``default_from <sibling>.<attr>``: no row for the
+    sibling's value, so its ``NOT_STATED`` mass stays on ``⊥default`` or ``decode._drop_late`` moved it to
+    ``⊥missing``), and the binding is what the router makes of the same answers with the row: the replayed value at
+    the replayed ``p`` (the row supplied another value) or at ``p`` plus the late default's mass (the row supplied
+    this one). Anything else is compared, and differs. A resume or re-plan round whose pools are not rebuilt (no
+    context, or a row no compile of the context holds) needs this; the value the row supplies is then not checked."""
+    from jevtools.candidates import NOT_STATED
+    from jevtools.kinds.base import LATE_DEFAULT
+
+    pending = LATE_DEFAULT in result.dist
+    if not (pending or "late default unresolved" in result.notes) or value is None or binding.get("value") is None:
+        return False
+    if value_key(value) != value_key(binding.get("value")):
+        return False
+    p = result.factor if result.factor is not None else result.p
+    late = result.dist[LATE_DEFAULT] if pending else float(result.sentinels.get(NOT_STATED, 0.0))
+    recorded = binding.get("p") or 0.0
+    return any(math.isclose(recorded, q, abs_tol=TOLERANCE) for q in (p, min(1.0, p + late)))
 
 
 def _proposed_channel(value: Any, name: str, rc: ResolveContext | None, with_rows: bool) -> str | None:
@@ -2016,6 +2075,8 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
     if inp.C is not None and comp is not None and comp.get("C") is not None \
             and not math.isclose(inp.C, comp["C"], abs_tol=TOLERANCE):  # fmt: skip
         problems.append("policy_input: C is not the composition's")
+    if inp.tier is not None and comp is not None and comp.get("tier") is not None and comp["tier"] != inp.tier.value:
+        problems.append("policy_input: tier is not the composition's")  # no catalog needed: the two must agree
     gate = trace.gates.get("authorized")
     if inp.authorized is not None and gate is not None and not math.isclose(inp.authorized, gate, abs_tol=TOLERANCE):
         problems.append("policy_input: authorized is not the gate's")
@@ -2027,14 +2088,18 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
 
 def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None = None) -> Check:
     policy = policy or Policy()
-    if policy.version != trace.policy.get("version") and (_opened(trace) or trace.policy_input is not None):
-        return Check(name="policy", ok=None, detail=f"policy version {policy.version} != {trace.policy['version']}")
+    if _opened(trace) or trace.policy_input is not None:
+        other = _other_policy(trace, policy)
+        if other is not None:
+            return other
     if _opened(trace):  # its policy, policy input and composition are the card's (redecode, with card=)
         return Check(name="policy", ok=True, detail="an open click (Change…, Something else): the clarify is the "
                                                     "user's, not the policy's")  # fmt: skip
     if trace.policy_input is None:
         if "gate_rounds" in trace.outcome:
             return Check(name="policy", ok=False, detail="gate_rounds, but no policy input that escalated")
+        if trace.outcome.get("value") == Outcome.EXECUTE.value:
+            return _check_grounded(trace, catalog)
         return Check(name="policy", ok=None, detail="no policy input recorded")
     inp = PolicyInput.model_validate(trace.policy_input)
     result = evaluate(inp, policy)
@@ -2054,6 +2119,47 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
     detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
+
+
+def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
+    """An execute without a policy input: the only one the router makes is ``Router.check``'s grounded call
+    (``C2.check.grounded``: nothing was asked, or ``verify=False``), and never of a critical tool (a grounded critical
+    call is a confirm card). Anything else executed without the policy deciding it: a policy input removed from a
+    forged execute fails here rather than skipping the replay. The tool's tier needs the ``catalog``."""
+    from jevtools.router import RULE_CHECK_GROUNDED
+
+    rule = trace.outcome.get("rule")
+    if rule != RULE_CHECK_GROUNDED:
+        return Check(name="policy", ok=False, detail=f"an execute ({rule}) without a policy input: only "
+                                                     f"{RULE_CHECK_GROUNDED} executes without one")  # fmt: skip
+    name = (trace.call or {}).get("name")
+    if catalog is None or name not in catalog:
+        return Check(name="policy", ok=None, detail=f"{RULE_CHECK_GROUNDED}: no policy input; the tool's tier needs "
+                                                    "the catalog")  # fmt: skip
+    if catalog.get(str(name)).tier >= Tier.CRITICAL:
+        return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a critical tool: a grounded "
+                                                     "critical call is a confirm card")  # fmt: skip
+    return Check(name="policy", ok=None, detail=f"{RULE_CHECK_GROUNDED}: no policy input recorded")
+
+
+def _other_policy(trace: Trace, policy: Policy) -> Check | None:
+    """The ``policy`` check when the trace cites another policy than the one it is replayed with (``None``: the same
+    one, by hash and version). No hash covers ``trace.policy`` and no id is recomputed from it, so the cited version
+    and hash are claims like any other: a version that is not the version of the hash it cites fails, and a trace
+    that cites a policy verify was not given is not replayed. Such a trace may not execute: an execute is verified
+    only by the policy it ran under (``verify(policy=...)``), so an edited version or hash cannot turn a forged
+    execute's replay into a skip. Any other outcome is reported unreplayed (skipped), as before."""
+    version, cited = trace.policy.get("version"), trace.policy.get("sha256")
+    if cited == policy.sha256 and version == policy.version:
+        return None
+    if cited == policy.sha256:
+        return Check(name="policy", ok=False, detail=f"policy version {version} is not the version of the policy "
+                                                     f"whose hash it cites ({policy.version})")  # fmt: skip
+    detail = f"policy {version} ({cited}) is not the one replayed, {policy.version} ({policy.sha256})"
+    if trace.outcome.get("value") == Outcome.EXECUTE.value:
+        return Check(name="policy", ok=False, detail=f"an execute under a policy verify was not given: {detail} "
+                                                     "(pass it as policy)")  # fmt: skip
+    return Check(name="policy", ok=None, detail=detail)
 
 
 def _reply_confirmed(trace: Trace, inp: PolicyInput) -> bool:

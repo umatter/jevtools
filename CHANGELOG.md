@@ -12,10 +12,16 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - A critical card is confirmed only by a click: `Router.resume(pending_id, selection=...)`, or a reply that code maps
   to an option ("yes", "ok", the button text, an option number). A free-text reply that Jev reads as the card's
   `ok` no longer executes a critical call: a wrong or adversarial Jev could read "NO, cancel" on the R3 transfer
-  card as a confirmation. (A certified tier still auto-executes a call whose own C clears `auto_execute`.) The same card comes back (`P9.critical.click_required`) and says to choose
-  "Confirm" or reply "yes"; a reply read as cancel or as a change works as before. This covers free-text replies to
-  `Router.check` cards too, and `jt.verify` fails a trace that executes a critical call on such a reading
-  (DECISIONS "§3.8.5 a critical card needs a click").
+  card as a confirmation. (A certified tier still auto-executes a call whose own C clears `auto_execute`.) The same
+  card comes back (`P9.critical.click_required`) and says to choose "Confirm" or reply "yes"; the card the reply
+  answered is spent, so two clicks cannot run the call twice. A reply read as cancel or as a change works as before.
+  This covers free-text replies to `Router.check` cards too, and `jt.verify` fails a trace that executes a critical
+  call on such a reading while it keeps its reply round (recast as a click, it needs `card=`), and the honest traces
+  of both paths verify on the stock R3 card (DECISIONS "§3.8.5 a critical card needs a click" and its review).
+- `jt.verify`: an execute is replayed only by the policy it cites. A forged execute whose `trace.policy` version or
+  hash was edited used to skip the policy replay, which passes; it now fails until the policy it cites is passed as
+  `policy=`, as does an execute that dropped its policy input (only `Router.check`'s grounded call of a non-critical
+  tool executes without one). A policy input whose tier is not the composition's fails without the catalog too.
 
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a

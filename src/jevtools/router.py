@@ -1436,6 +1436,10 @@ class Router:
             self._remember(pending, _Live(session=s, state=state, tool=td.tool.name if td else None))
             if self.feedback is not None and result.outcome is Outcome.CONFIRM and call is not None:
                 self._cards[pending.pending_id] = decision
+        if CLICK_REQUIRED_BAND in result.caps and s.resumed_from is not None and s.resumed_from != decision.pending_id:
+            # the card came back under a new id: the answered one is spent, so one call has one live card, and a
+            # click on each cannot run it twice under two idempotency keys
+            self._forget(s.resumed_from)
         return decision
 
     def _test_double_capped(self, inp: PolicyInput | None, tier: Tier) -> bool:

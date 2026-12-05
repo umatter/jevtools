@@ -30,9 +30,10 @@ is the decision to emit a call and the values in it:
   is certified, and only a click confirms it: an option id (`selection=`), or a reply code maps to one (`yes`, `ok`,
   the button text, an option number). A free-text reply that the backend reads as the card's `ok` brings the card
   back (`P9.critical.click_required`), certified or not, unless the operator sets `tiers.critical.reply_confirms`
-  (A3). In the read, write and external tiers such a reading still confirms. `Guard` holds a grounded critical call
-  with `confirm="hold"` (the default); with `confirm="allow"` it runs it, for an agent whose own policy asks the user
-  first (A2).
+  (A3); a certified tier still executes a call whose own C clears `auto_execute` (`P9.critical.execute`), which is
+  the call's standing, not the reply's. In the read, write and external tiers such a reading still confirms.
+  `Guard` holds a grounded critical call with `confirm="hold"` (the default); with `confirm="allow"` it runs it, for
+  an agent whose own policy asks the user first (A2).
 
 It does not protect against Jev electing a wrong but nominated value on a read, the tools themselves, the transport
 (TLS is the deployer's), or a host that executes calls jevtools did not allow.
@@ -533,7 +534,11 @@ know what a passing report means.
   binding is late-bound only when it is the late-bound entry the stored answers elected, at its label, channel and
   `p`. A click is held to its card, and a card that is not re-decoded vouches for nothing (SKIP). An escalation is
   replayed as `jevtools.router.Router._escalate` finishes it. A confirmed trace with rounds is a reply's, held to
-  `jevtools.policy.require_click`. A malformed field is a failed `shape` check.
+  `jevtools.policy.require_click`. The policy is replayed only by the policy the trace cites (hash and version): an
+  execute citing another policy fails until that policy is passed, so an edited `trace.policy` cannot turn the
+  replay into a skip, and an execute without a policy input fails unless it is `Router.check`'s grounded call of a
+  non-critical tool. The policy input's tier must be the composition's, without the catalog too. A malformed field
+  is a failed `shape` check.
 - **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._shape_problems`, `jevtools.trace._check_hashes`,
   `jevtools.trace._redecode_tail`, `jevtools.trace._second_stage_problem`, `jevtools.trace._compare_decoded`,
   `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._proposed_channel`,
@@ -541,13 +546,18 @@ know what a passing report means.
   `jevtools.trace._check_decision`,
   `jevtools.trace._check_click`, `jevtools.trace._cards`, `jevtools.trace._card_verifies`,
   `jevtools.trace._tool_clicked`, `jevtools.trace._click_problems`, `jevtools.trace._click_offered`,
-  `jevtools.trace._check_policy`, `jevtools.trace._reply_confirmed`, `jevtools.trace._check_escalation`,
-  `jevtools.trace._gate_rounds`,
+  `jevtools.trace._check_policy`, `jevtools.trace._other_policy`, `jevtools.trace._check_grounded`,
+  `jevtools.trace._reply_confirmed`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
+  `jevtools.trace._policy_input_problems`, `jevtools.trace._sibling_rows`, `jevtools.trace._rowless_late_default`,
   `jevtools.router.Router._round`, `jevtools.kinds.ordinal.stored_levels`.
 - **Tests.**
   `tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
   `tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_without_its_policy_input_fails`,
+  `tests/unit/test_critical_click.py::test_a_forged_tier_fails_without_a_catalog`,
+  `tests/unit/test_critical_click.py::test_both_honest_paths_verify`,
   `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
   `tests/property/test_bind.py::test_claiming_late_does_not_hide_a_rewritten_value`,
@@ -586,7 +596,15 @@ know what a passing report means.
   - Without the context, a late-bound value's text is not recomputed: the binding must be the elected late entry,
     at its label, channel and `p`, but its text is not compared, and `redecode` reports SKIP rather than pass. A
     click verified without `card=`, or against a card that is not re-decoded (hash-only bodies, a late value without
-    the context), is reported SKIP.
+    the context), is reported SKIP. In a resume round, a late default read from a sibling's row (R3's currency from
+    the account) is replayed from the rows of a compile of the given context; without one it is reported SKIP.
+  - verify tells a reply from a click by the trace's shape (a confirmed trace with rounds is a reply's). A forged
+    critical execute on a reply's reading is rejected while it keeps its reply round; recast as a click (its rounds
+    removed), it is caught only with `card=`, the card the click answered, and is otherwise reported SKIP like any
+    click without its card
+    (`tests/unit/test_critical_click.py::test_a_forged_execute_recast_as_a_click_needs_the_card`).
+    Whether the tier is the tool's needs the catalog; without it, only the agreement of the policy input's tier with
+    the composition's is checked. Treat a policy or redecode SKIP on an execute as unverified.
   - The second stage of a two-stage round is rebuilt only with the context; without it, its options are checked
     against the stored Ballot and its hash only. A trace after a 422 isolation in either stage verifies only without
     the context (its trimmed Ballot does not rebuild), so its second stage is never rebuilt.
@@ -686,13 +704,16 @@ critical card needs a click").** While `certified.critical_cases` is below 3,000
 `resume` executes only on a card the user clicked (`P9.critical.confirmed`), whatever `auto_execute` or a numeric
 threshold says: an option id, or a reply code maps to one, so the executing decision asks Jev nothing. A free-text
 reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
-unless the operator sets `tiers.critical.reply_confirms`; `jt.verify` fails a trace that executes on such a reading.
-`Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
+unless the operator sets `tiers.critical.reply_confirms`; the answered card is then spent, so one call has one live
+card. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
+needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
 `tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
 `tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
+`tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
+`tests/unit/test_critical_click.py::test_a_critical_tier_built_by_hand_needs_a_click_too`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
 
@@ -822,9 +843,12 @@ malformed fields, and fails a trace in which one claim was changed: an argument,
 the outcome or rule, a stored response without its hash, a clicked value the card never offered, a late flag or a
 value labelled as a late-bound offer the answers did not elect, an option of either stage of a two-stage round
 (with the context), a stored Score question with a level dropped or cut before Jev's choice, a critical execute on a
-free-text reply's reading (`tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`). A
-proposed binding's channel that verify cannot derive, and an unrowed default's value, are reported SKIP, never
-passed (A9).
+free-text reply's reading that keeps its reply round
+(`tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`), an execute whose cited policy
+version or hash was edited, or that dropped its policy input
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`). A proposed binding's
+channel that verify cannot derive, an unrowed default's value, a late default in a resume round without the
+context, and a click without its card are reported SKIP, never passed (A9).
 `tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
 `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_change_click_trace_verifies`,

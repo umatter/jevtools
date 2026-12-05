@@ -165,19 +165,22 @@ class TierPolicy(_Section):
     """Gate: every REF slot's ``present`` Noul must reach this (critical tier, until E2 passes)."""
     auto_execute: float | None = None
     """Opt-in execute threshold for the critical tier; honoured only when certified (spec §11.4)."""
-    reply_confirms: bool = True
+    reply_confirms: bool | None = None
     """A free-text reply that Jev reads as a card's ``ok`` confirms the card's call. Off (the critical tier's
     default), only a click confirms: an option id, or a reply code maps to one (``parse_short_reply``); a reply Jev
-    reads as ``ok`` brings the card back (``P9.<tier>.click_required``, :func:`require_click`)."""
+    reads as ``ok`` brings the card back (``P9.<tier>.click_required``, :func:`require_click`). ``None`` (a
+    ``TierPolicy`` built without it): the tier's default, off for critical (:meth:`Policy.reply_confirms`), so a
+    critical tier built by hand never lets a reply confirm by omission. The defaults below set it on every tier."""
 
 
 class TiersPolicy(_Section):
     """Per-tier settings, defaults from Appendix B."""
 
-    read: TierPolicy = TierPolicy(composition="W", execute=0.60)
-    write: TierPolicy = TierPolicy(composition="PI", execute=0.70, confirm=0.45, authorized=0.80, content_accept=0.70)
+    read: TierPolicy = TierPolicy(composition="W", execute=0.60, reply_confirms=True)
+    write: TierPolicy = TierPolicy(composition="PI", execute=0.70, confirm=0.45, authorized=0.80, content_accept=0.70,
+                                   reply_confirms=True)  # fmt: skip
     external: TierPolicy = TierPolicy(
-        composition="PI", execute=0.80, confirm=0.50, authorized=0.90, content_accept=0.80
+        composition="PI", execute=0.80, confirm=0.50, authorized=0.90, content_accept=0.80, reply_confirms=True
     )
     critical: TierPolicy = TierPolicy(
         composition="MIN_L_J",
@@ -335,6 +338,12 @@ class Policy(BaseModel):
     def tier(self, tier: Tier | str) -> TierPolicy:
         """Settings of one tier."""
         return getattr(self.tiers, Tier(tier).value)  # type: ignore[no-any-return]
+
+    def reply_confirms(self, tier: Tier | str) -> bool:
+        """Whether a free-text reply Jev reads as ``ok`` confirms a card of ``tier`` (``tiers.<tier>.reply_confirms``;
+        unset: every tier but critical)."""
+        value = self.tier(tier).reply_confirms
+        return value if value is not None else Tier(tier) is not Tier.CRITICAL
 
     def critical_auto_execute(self) -> float | None:
         """The critical tier's execute threshold, or ``None`` while uncertified (spec §11.4)."""
@@ -735,7 +744,7 @@ def require_click(result: PolicyResult, inp: PolicyInput, policy: Policy) -> Pol
     ``jt.verify``, because the policy input does not say how the call was confirmed."""
     tier = inp.tier or Tier.EXTERNAL
     if not inp.confirmed or result.outcome is not Outcome.EXECUTE or result.rule != tier_rule(tier, "confirmed") \
-            or policy.tier(tier).reply_confirms:  # fmt: skip
+            or policy.reply_confirms(tier):  # fmt: skip
         return result
     plain = evaluate(inp.model_copy(update={"confirmed": False}), policy)
     if plain.outcome is Outcome.EXECUTE:  # the call executes on its own standing (a certified critical tier)

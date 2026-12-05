@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.context import Turn
 from jevtools.decision import Decision, idempotency_key
 from jevtools.demo.scenario import demo_router
 from jevtools.policy import (
@@ -23,6 +24,8 @@ from jevtools.policy import (
     PolicyInput,
     PolicyResult,
     Tier,
+    TierPolicy,
+    TiersPolicy,
     evaluate,
     require_click,
 )
@@ -34,9 +37,9 @@ from tests.scenario.fixtures import scenario_messages
 MODEL = "~typesafe/jev-latest"
 ARGS = {"from_account": "acc_7731", "to_account": "acc_2210", "amount": "250.00", "currency": "CHF"}
 """R3's card: Transfer 250.00 CHF from Savings to Checking."""
-R3 = {**scripts.R3, "transfer_funds.currency": {"CHF": 0.97, "EUR": 0.01, "NONE_OF_THESE": 0.02}}
-"""R3 with the currency stated outright (no ``NOT_STATED`` mass, which R3 decodes to the late default from the
-account): ``jt.verify`` does not recompute that default in a resume round, whose pools it does not rebuild."""
+R3 = scripts.R3
+"""The stock R3 script: its currency is CHF .95 plus ``NOT_STATED`` .02, the late default from the account (.97),
+which ``jt.verify`` replays in a resume round from the rows of the context it is given."""
 
 
 class LiveLike(ScriptedBackend):
@@ -78,10 +81,26 @@ def test_only_the_critical_tier_requires_a_click_by_default() -> None:
     tiers = Policy().tiers
     assert (tiers.read.reply_confirms, tiers.write.reply_confirms, tiers.external.reply_confirms) == (True,) * 3
     assert tiers.critical.reply_confirms is False
+    assert Policy().reply_confirms("critical") is False and Policy().reply_confirms("external") is True
     assert CLICK_REQUIRED_BAND == "click_required" and CLICK_REQUIRED_BAND in TIER_BANDS
     opted = Policy.from_toml_text("[tiers.critical]\nreply_confirms = true\n")
     assert opted.tiers.critical.reply_confirms is True and opted.sha256 != Policy().sha256
     assert Policy.from_toml_text("[tiers.external]\nreply_confirms = false\n").tiers.external.reply_confirms is False
+
+
+def test_a_critical_tier_built_by_hand_needs_a_click_too() -> None:
+    """A ``TierPolicy`` built without ``reply_confirms`` takes the tier's default, off for critical: an operator who
+    writes the critical tier out in Python does not let replies confirm by leaving the key out. The default document
+    sets it on every tier (the policy hash is unchanged by the resolution)."""
+    fields = Policy().tiers.critical.model_dump()
+    del fields["reply_confirms"]
+    hand = Policy(tiers=TiersPolicy(critical=TierPolicy(**fields)))
+    assert hand.tiers.critical.reply_confirms is None and hand.reply_confirms("critical") is False
+    held = require_click(evaluate(_input("critical"), hand), _input("critical"), hand)
+    assert (held.outcome, held.rule) == (Outcome.CONFIRM, "P9.critical.click_required")
+    external = {**Policy().tiers.external.model_dump(), "reply_confirms": None}
+    assert Policy(tiers=TiersPolicy(external=TierPolicy(**external))).reply_confirms("external") is True
+    assert Policy.from_dict(Policy().to_dict()).sha256 == Policy().sha256
 
 
 def _input(tier: str, *, confirmed: bool = True, C: float = 0.85) -> PolicyInput:  # noqa: N803
@@ -151,6 +170,23 @@ def test_a_reply_read_as_ok_brings_back_the_same_card(text: str) -> None:
     assert done.tool_calls[0].arguments == ARGS
 
 
+def test_the_answered_card_is_spent_when_it_comes_back() -> None:
+    """The card a reply brought back replaces the one the reply answered: that one is forgotten, so one call has one
+    live card and a click on each cannot run the transfer twice under two idempotency keys."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="yes please go ahead")
+    assert r.rule == "P9.critical.click_required" and r.pending_id is not None
+    assert d.pending_id not in router.pendings and r.pending_id in router.pendings
+    with pytest.raises(KeyError, match="unknown pending id"):
+        router.resume(d.pending_id or "", selection="ok")
+    done = router.resume(r.pending_id, selection="ok")
+    assert (done.outcome, done.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
+    # the spent handle itself (adapters keep Pending objects) recompiles: a fresh decision, never an execute
+    assert d.pending is not None
+    again = router.resume(d.pending, selection="ok")
+    assert again.outcome is Outcome.CONFIRM and again.tool_calls == [], again.rule
+
+
 @pytest.mark.parametrize("text", ["yes", "Yes.", "ok", "Confirm", "1"])
 def test_a_reply_code_maps_to_ok_is_a_click(text: str) -> None:
     """``parse_short_reply`` maps these to the ``ok`` option in code: no Jev call, the user's own click."""
@@ -202,18 +238,40 @@ def test_on_a_test_double_the_card_comes_back_as_click_required() -> None:
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def _checks(report: Any) -> dict[str, bool | None]:
+    return {c.name: c.ok for c in report.checks}
+
+
 def test_both_honest_paths_verify() -> None:
+    """On the stock R3 card, whose currency is a late default from the account: the reply that brought the card back
+    and the click on it re-decode in full with their contexts (the reply's is the card's conversation plus the card
+    and the reply), and without one the late default is reported unchecked, never failed. The first card clicked
+    directly verifies too."""
     router, _, d = card(reading(READ_AS_OK))
-    r = router.resume(d.pending_id or "", reply="yes please go ahead")
-    assert r.trace is not None and d.trace is not None
+    reply = "yes please go ahead"
+    r = router.resume(d.pending_id or "", reply=reply)
+    assert r.trace is not None and d.trace is not None and d.prompt is not None
+    assert d.trace.bindings["currency"]["p"] == pytest.approx(0.97)  # .95 stated + .02 the account's default
     report = verify(r.trace, catalog=router.catalog, context=ctx(router))
-    assert report.ok, report.failures
+    assert report.ok and _checks(report)["redecode"] is True, report.failures
+    alone = verify(r.trace, catalog=router.catalog)
+    assert alone.ok and _checks(alone)["redecode"] is None, alone.failures
+    assert "currency" in next(c.detail for c in alone.checks if c.name == "redecode")
     done = router.resume(r.pending_id or "", selection="ok")
-    report = verify(done.trace, catalog=router.catalog, context=ctx(router), card=r.trace)
-    assert report.ok and done.outcome is Outcome.EXECUTE, report.failures
+    assert done.outcome is Outcome.EXECUTE
+    turns = [*scenario_messages(scripts.R3_REQUEST), Turn(role="assistant", text=d.prompt.text),
+             {"role": "user", "content": reply}]  # fmt: skip
+    replied = ctx(router).with_messages(turns)
+    assert replied.sha256 == r.trace.context["sha256"]
+    report = verify(done.trace, catalog=router.catalog, context=replied, card=r.trace)
+    assert report.ok and _checks(report)["redecode"] is True, report.failures
+    for context in (None, ctx(router)):  # not the card's context: the click is unverified, never failed
+        report = verify(done.trace, catalog=router.catalog, context=context, card=r.trace)
+        assert report.ok and _checks(report)["redecode"] is None, report.failures
+    router, _, d = card(reading(READ_AS_OK))
     clicked = router.resume(d.pending_id or "", selection="ok")  # the first card, clicked directly
-    report = verify(clicked.trace, catalog=router.catalog, card=d.trace)
-    assert report.ok and clicked.outcome is Outcome.EXECUTE, report.failures
+    report = verify(clicked.trace, catalog=router.catalog, context=ctx(router), card=d.trace)
+    assert report.ok and _checks(report)["redecode"] is True and clicked.outcome is Outcome.EXECUTE, report.failures
 
 
 def _forge_execute(trace: Trace) -> Trace:
@@ -233,6 +291,83 @@ def test_a_forged_execute_on_a_reply_fails_verify() -> None:
         report = verify(forged, catalog=router.catalog, context=context)
         assert "policy" in {c.name for c in report.failures}, report.checks
     assert "policy" in {c.name for c in verify(forged).failures}  # without a catalog too
+
+
+def _edited(trace: Trace, edit: Any) -> Trace:
+    doc = json.loads(trace.to_json())
+    edit(doc)
+    return Trace.from_doc(doc)
+
+
+def test_a_forged_execute_cannot_skip_the_policy_replay() -> None:
+    """No hash covers ``trace.policy``: a forged execute whose cited policy version or hash is edited used to skip the
+    policy replay (a skip passes). Now a version that is not its hash's fails, and an execute citing a policy verify
+    was not given fails until that policy is passed; a non-execute is still only reported unreplayed."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="NO, cancel")
+    assert r.trace is not None
+    forged = _forge_execute(r.trace)
+    edits = {
+        "version": lambda doc: doc["policy"].update(version="0.0-forged"),
+        "hash": lambda doc: doc["policy"].update(sha256="sha256:" + "0" * 64),
+        "both": lambda doc: doc.update(policy={"version": "0.0-forged", "sha256": "sha256:" + "0" * 64}),
+    }
+    for name, edit in edits.items():
+        for kw in ({}, {"catalog": router.catalog}, {"catalog": router.catalog, "context": ctx(router)}):
+            report = verify(_edited(forged, edit), **kw)
+            assert _checks(report)["policy"] is False, (name, kw, report.checks)
+    # an honest trace of another policy: its execute needs that policy, anything else is skipped
+    opted = Policy.from_toml_text("[tiers.critical]\nreply_confirms = true\n")
+    router, _, d = card(reading(READ_AS_OK), policy=opted)
+    executed = router.resume(d.pending_id or "", reply="yes please go ahead")
+    assert executed.outcome is Outcome.EXECUTE
+    assert _checks(verify(executed.trace, catalog=router.catalog))["policy"] is False
+    assert verify(executed.trace, catalog=router.catalog, policy=opted).ok
+    assert _checks(verify(d.trace, catalog=router.catalog))["policy"] is None
+    assert verify(d.trace, catalog=router.catalog, policy=opted).ok
+
+
+def test_a_forged_execute_without_its_policy_input_fails() -> None:
+    """Only ``Router.check``'s grounded call (``C2.check.grounded``, never a critical tool) executes without a policy
+    input: a forged execute that drops its policy input fails instead of skipping the replay."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="NO, cancel")
+    assert r.trace is not None
+    dropped = _edited(_forge_execute(r.trace), lambda doc: doc.update(policy_input=None))
+    for kw in ({}, {"catalog": router.catalog, "context": ctx(router)}):
+        assert _checks(verify(dropped, **kw))["policy"] is False, kw
+    grounded = _edited(dropped, lambda doc: doc["outcome"].update(rule="C2.check.grounded"))
+    assert _checks(verify(grounded))["policy"] is None  # the tool's tier needs the catalog
+    assert _checks(verify(grounded, catalog=router.catalog))["policy"] is False
+
+
+def test_a_forged_tier_fails_without_a_catalog() -> None:
+    """A forged execute relabelled to a tier whose replies confirm (``policy_input.tier`` and the rule) fails
+    ``decision`` without the catalog too: the composition records the tier it was composed for."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="NO, cancel")
+    assert r.trace is not None
+    for tier in ("external", "write"):
+
+        def relabel(doc: dict[str, Any], tier: str = tier) -> None:
+            doc["policy_input"]["tier"] = tier
+            doc["outcome"]["rule"] = f"P9.{tier}.confirmed"
+
+        report = verify(_edited(_forge_execute(r.trace), relabel))
+        assert "tier is not the composition's" in {c.name: c.detail for c in report.failures}["decision"], tier
+
+
+def test_a_forged_execute_recast_as_a_click_needs_the_card() -> None:
+    """The residual: a forged execute whose reply round is removed reads as a click on the first card. ``jt.verify``
+    tells a reply from a click by the rounds, so only ``card=`` (the card the click answered) catches it; without
+    it, ``redecode`` is skipped (unverified), never passed."""
+    router, _, d = card(reading(READ_AS_OK))
+    r = router.resume(d.pending_id or "", reply="NO, cancel")
+    assert r.trace is not None
+    recast = _edited(_forge_execute(r.trace), lambda doc: doc.update(rounds=[]))
+    report = verify(recast, catalog=router.catalog, context=ctx(router))
+    assert _checks(report)["redecode"] is None
+    assert "redecode" in {c.name for c in verify(recast, catalog=router.catalog, card=d.trace).failures}
 
 
 # --------------------------------------------------------------------------------------------------------------------
