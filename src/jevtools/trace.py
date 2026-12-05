@@ -204,11 +204,16 @@ def composition_doc(comp: Composition | None) -> dict[str, Any] | None:
 
 
 def outcome_doc(
-    result: PolicyResult, unstated: Sequence[str] = (), *, card_rounds: int | None = None
+    result: PolicyResult,
+    unstated: Sequence[str] = (),
+    *,
+    card_rounds: int | None = None,
+    gate_rounds: int | None = None,
 ) -> dict[str, Any]:
     """``{value, rule, bottleneck, shape}`` (+ caps and reason when set, + ``unstated``: the slots a
     ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``card_rounds``: the leading
-    rounds that are a check card's, whose ``ok`` a free-text reply confirmed)."""
+    rounds that are a check card's, whose ``ok`` a free-text reply confirmed, + ``gate_rounds``: the trailing rounds
+    of an escalation's gate that did not elect the drafted tool, which the decision does not rest on)."""
     doc: dict[str, Any] = {"value": result.outcome.value, "rule": result.rule, "bottleneck": result.bottleneck,
                            "shape": result.shape}  # fmt: skip
     if result.caps:
@@ -219,6 +224,8 @@ def outcome_doc(
         doc["unstated"] = list(unstated)
     if card_rounds is not None:
         doc["card_rounds"] = card_rounds
+    if gate_rounds is not None:
+        doc["gate_rounds"] = gate_rounds
     return doc
 
 
@@ -240,11 +247,14 @@ def build_trace(
     notes: Sequence[str] = (),
     unstated: Sequence[str] = (),
     card_rounds: Sequence[RoundRecord] | None = None,
+    gate_rounds: int | None = None,
 ) -> Trace:
     """Assemble the trace of one decision (``ballot`` is the decode view: the merged same-state rounds;
     ``unstated``: the slots of a ``C3.check.unstated`` hold, recorded in the outcome). ``card_rounds``: a free-text
     reply read as a check card's ``ok`` binds the card's values, which the card's rounds decided, not the reply's;
-    they are recorded before this decision's ``rounds`` and counted in ``outcome["card_rounds"]``."""
+    they are recorded before this decision's ``rounds`` and counted in ``outcome["card_rounds"]``. ``gate_rounds``:
+    the last rounds of ``rounds`` are an escalation's gate that elected another tool than the draft's, so the
+    decision is the one before them (``outcome["gate_rounds"]``)."""
     td = decoded.decision if decoded is not None else None
     tool = None
     if decoded is not None and decoded.chosen is not None:
@@ -261,7 +271,8 @@ def build_trace(
         bindings={n: binding_doc(r, ballot) for n, r in td.slots.items()} if td is not None else {},
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
         composition=composition_doc(comp), flags=list(flags),
-        outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds)),
+        outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds),
+                            gate_rounds=gate_rounds),
         call=call.to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
         resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
@@ -305,13 +316,18 @@ class VerifyReport(BaseModel):
         return self.ok
 
 
+CardArg = Trace | Mapping[str, Any] | Sequence[Trace | Mapping[str, Any]] | None
+"""``verify(card=…)``: the trace of the card a click answered, or, for a click on a card that was itself a click's
+outcome, the chain of cards, first card first (a document or a :class:`Trace` each)."""
+
+
 def verify(
     trace: Trace | Mapping[str, Any],
     *,
     catalog: Catalog | None = None,
     context: Context | None = None,
     policy: Policy | None = None,
-    card: Trace | Mapping[str, Any] | None = None,
+    card: CardArg = None,
 ) -> VerifyReport:
     """Re-check a trace with the model out of the loop (§3.9): (1) body hashes, (2) re-decoding the stored
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
@@ -319,20 +335,41 @@ def verify(
     with the tool, bindings and composition; the call with the tool and bindings; an execute has a call and its
     idempotency key), (7) the policy (same version) yields the same rule and outcome.
 
-    Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. A click
-    on a card has no rounds of its own: whatever it led to (an execute, another card, a cancel, or the open clarify
-    of a click on ``Change…`` / ``Something else``), it is re-checked against the card's trace (``card``, itself
-    verified and re-decoded, with the ``context`` when it is the card's), and reported unverifiable (``redecode``
-    skipped, saying so) without it. Stored responses that fail the answer-shape guards, and notes, are reported on,
-    never raised: the trace must then be the fail-closed decision the router made of them. A trace whose fields have
-    the wrong shape (a binding's ``p`` that is no number, a binding of no slot of the tool, …) fails ``shape``, and
-    nothing else is checked.
+    Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared. Without
+    one, the text of a late-bound value (filled from rows or an observation) is not compared, and ``redecode`` is
+    skipped, saying so, rather than passed. A click on a card has no rounds of its own: whatever it led to (an
+    execute, another card, a cancel, or the open clarify of a click on ``Change…`` / ``Something else``), it is
+    re-checked against the card's trace (``card``, itself verified and re-decoded, with the ``context`` when it is the
+    card's), and reported unverifiable (``redecode`` skipped, saying so) without it, or when the card's own re-decode
+    was skipped. A click on a card that was itself a click's outcome takes the chain of cards, first card first
+    (``card=[first, second]``). An escalated decision (§4.7) is replayed as ``Router._escalate`` finishes it.
+    Stored responses that fail the answer-shape guards, and notes, are reported on, never raised: the trace must then
+    be the fail-closed decision the router made of them. A trace whose fields have the wrong shape (a binding's ``p``
+    that is no number, a binding of no slot of the tool, a factor outside [0, 1], …) fails ``shape``, and nothing
+    else is checked.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
     checks = [*_check_hashes(trace)]
     shape = _shape_problems(trace, catalog)
     if shape:
         return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail="; ".join(shape))])
+    try:
+        checks += _checks(trace, catalog, context, policy, card)
+    except SHAPE_ERRORS as exc:  # a shape the explicit checks above missed: reported, never raised
+        detail = f"a field verify reads has the wrong shape ({type(exc).__name__}: {str(exc)[:200]})"
+        return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail=detail)])
+    return VerifyReport(checks=checks)
+
+
+SHAPE_ERRORS = (ArithmeticError, AttributeError, LookupError, TypeError, ValueError)
+"""What reading a field of an unexpected shape raises (a malformed stored trace). verify reports it as a failed
+``shape`` check: a trace it cannot read verifies nothing."""
+
+
+def _checks(
+    trace: Trace, catalog: Catalog | None, context: Context | None, policy: Policy | None, card: CardArg
+) -> list[Check]:
+    checks: list[Check] = []
     ballots = _stored_ballots(trace)
     if not trace.rounds and trace.resumed_from is not None:
         if _opened(trace):
@@ -349,16 +386,42 @@ def verify(
     checks.append(_check_composition(trace, policy))
     checks.append(_check_decision(trace, catalog))
     checks.append(_check_policy(trace, policy, catalog))
-    return VerifyReport(checks=checks)
+    return checks
 
 
 def _is_number(x: Any) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
+def _serializable(value: Any) -> bool:
+    """``value`` has a canonical JSON form (no non-finite number, no type JSON lacks)."""
+    try:
+        canonical_json(value)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def _strings(value: Any) -> bool:
+    return value is None or isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _readable_context(doc: Mapping[str, Any]) -> bool:
+    """The trace's ``context.now`` (ISO 8601) and ``context.tz`` (an IANA zone) build a :class:`Context`."""
+    now, tz = doc.get("now"), doc.get("tz")
+    if not isinstance(now, (str, type(None))) or not isinstance(tz, (str, type(None))):
+        return False
+    try:
+        Context(messages="", now=datetime.fromisoformat(now) if now else None, tz=tz or "UTC").current_time()
+    except (LookupError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _shape_problems(trace: Trace, catalog: Catalog | None) -> list[str]:
     """Fields the checks read, in the wrong shape. The trace model types only the top level, and the checks below
-    assume the router's shapes, so a stored document with another shape is reported here rather than raised on."""
+    assume the router's shapes, so a stored document with another shape is reported here rather than raised on
+    (what this misses still fails ``shape``: :data:`SHAPE_ERRORS`)."""
     problems: list[str] = []
     tool = trace.tool
     if tool is not None:
@@ -382,20 +445,47 @@ def _shape_problems(trace: Trace, catalog: Catalog | None) -> list[str]:
                 problems.append(f"{name}: {key} is no string")
         if spec is not None and name not in spec.slot_names:
             problems.append(f"{name}: not a slot of {spec.name}")
+        if not _serializable(binding.get("value")):
+            problems.append(f"{name}: value has no JSON form (a non-finite number?)")
     call = trace.call
     if call is not None and not (isinstance(call.get("name"), str)
                                  and isinstance(call.get("arguments", {}), dict)):  # fmt: skip
         problems.append("call: no name or arguments that are no object")
+    elif call is not None:
+        if not _serializable(call.get("arguments")):
+            problems.append("call: arguments have no JSON form (a non-finite number?)")
+        if catalog is not None and call["name"] not in catalog:
+            problems.append(f"call: {call['name']} is no tool of the catalog")
+        elif catalog is not None:
+            called = catalog.get(call["name"])
+            problems += [f"{name}: not a slot of the called {called.name}" for name in trace.bindings
+                         if name not in called.slot_names]  # fmt: skip
+    if not all(_is_number(f) and 0.0 <= f <= 1.0 for f in trace.factors.values()):
+        problems.append("factors: not all probabilities")
     comp = trace.composition
     if comp is not None and trace.factors and not all(_is_number(comp.get(k)) for k in ("W", "PI", "L")):
         problems.append("composition: W, PI or L is no number")
+    if comp is not None:
+        tier = comp.get("tier")
+        if tier is not None and tier not in {t.value for t in Tier}:
+            problems.append("composition: tier is no tier")
+        elif tier and comp.get("calibrator") is None and trace.factors and not _is_number(comp.get("C")):
+            problems.append("composition: C is no number")
+        if comp.get("J") is not None and not _is_number(comp.get("J")):
+            problems.append("composition: J is no number")
     if trace.policy_input is not None:
         try:
             PolicyInput.model_validate(trace.policy_input)
         except ValueError as exc:
             problems.append(f"policy_input: {type(exc).__name__}")
-    if not isinstance(trace.outcome.get("value"), (str, type(None))):
-        problems.append("outcome: value is no string")
+    outcome = trace.outcome
+    if not all(isinstance(outcome.get(k), (str, type(None))) for k in ("value", "rule", "bottleneck", "shape",
+                                                                         "reason")):  # fmt: skip
+        problems.append("outcome: value, rule, bottleneck, shape or reason is no string")
+    if not all(_strings(outcome.get(k)) for k in ("caps", "unstated")):
+        problems.append("outcome: caps or unstated is no list of strings")
+    if not _readable_context(trace.context):
+        problems.append("context: now is no ISO 8601 time or tz no time zone")
     return problems
 
 
@@ -460,7 +550,17 @@ def _check_redecode(
 ) -> _Redecoded:
     if "card_rounds" in trace.outcome:
         return _check_reply_confirmed(trace, ballots, catalog, context, policy)
-    return _redecode_tail(trace, ballots, catalog, context, policy, end=len(trace.rounds))
+    return _redecode_tail(trace, ballots, catalog, context, policy, end=len(trace.rounds) - (_gate_rounds(trace) or 0))
+
+
+def _gate_rounds(trace: Trace) -> int | None:
+    """``outcome["gate_rounds"]`` (:func:`build_trace`): the trailing rounds of an escalation's gate whose re-asked
+    tool question did not elect the drafted tool, so the decision is the one before them (``Router._escalate``).
+    Taken only when the recorded policy input is an escalating one (the ``policy`` check replays the rest), and when
+    it leaves rounds before it."""
+    n = trace.outcome.get("gate_rounds")
+    escalating = trace.policy_input is not None and trace.policy_input.get("escalator") is True
+    return n if escalating and isinstance(n, int) and not isinstance(n, bool) and 0 < n < len(trace.rounds) else None
 
 
 def _card_rounds(trace: Trace) -> int | None:
@@ -522,7 +622,7 @@ def _check_reply_confirmed(
 
 def _check_rounds_less(
     trace: Trace,
-    card: Trace | Mapping[str, Any] | None,
+    card: CardArg,
     catalog: Catalog | None,
     policy: Policy | None,
     context: Context | None = None,
@@ -547,7 +647,7 @@ def _check_rounds_less(
 
 def _check_click(
     trace: Trace,
-    card: Trace | Mapping[str, Any] | None,
+    card: CardArg,
     catalog: Catalog | None,
     policy: Policy | None,
     context: Context | None = None,
@@ -557,20 +657,52 @@ def _check_click(
     card's trace (``card``), :func:`_click_problems` (or, for a cancel, :func:`_cancel_problems`) holds the click to
     the card, and the card's trace must verify and re-decode (:func:`_card_verifies`); without it the click is
     unverifiable, which the check says."""
-    if card is None:
+    shown, earlier = _cards(card)
+    if shown is None:
         return Check(name="redecode", ok=None, detail=f"a click on {trace.resumed_from} has no rounds of its own: "
                                                       f"unverifiable without its card's trace (card=)")  # fmt: skip
-    shown = card if isinstance(card, Trace) else Trace.from_doc(card)
     context = _card_context(shown, context)
     if (trace.tool or {}).get("chosen") == NO_TOOL:
         problems, unchecked = _cancel_problems(trace, shown), ""
+    elif _tool_clicked(trace, shown, policy):
+        problems, unchecked = _card_problems(trace, shown), TOOL_CLICK
     else:
-        problems, unchecked = _click_problems(trace, shown, catalog, policy, context)
-    problems += _card_verifies(shown, catalog, policy, context)
-    unchecked = unchecked or (NO_CATALOG if catalog is None else "")
+        problems, unchecked = _click_problems(trace, shown, catalog, policy, context, earlier)
+    card_problems, card_unchecked = _card_verifies(shown, catalog, policy, context, earlier)
+    problems += card_problems
+    unchecked = "; ".join(why for why in (unchecked, card_unchecked) if why) or (NO_CATALOG if catalog is None else "")
     if not problems and unchecked:
         return Check(name="redecode", ok=None, detail=unchecked)
     return Check(name="redecode", ok=not problems, detail="; ".join(problems))
+
+
+def _cards(card: CardArg) -> tuple[Trace | None, list[Trace]]:
+    """``(the card a click answered, the cards before it)`` of a ``card=`` argument (one card, or a chain)."""
+    if card is None:
+        return None, []
+    if isinstance(card, (Trace, Mapping)):
+        return card if isinstance(card, Trace) else Trace.from_doc(card), []
+    chain = [c if isinstance(c, Trace) else Trace.from_doc(c) for c in card]
+    return (chain[-1], chain[:-1]) if chain else (None, [])
+
+
+TOOL_CLICK = ("a click on a tool-menu option starts a decision of its own with the tool named; it asked nothing, so "
+              "nothing is re-decoded")  # fmt: skip
+"""Why a rounds-less click on a card's ``tool:<name>`` option is not re-decoded (traces of jevtools ≤ 0.2.0: a
+round that asks nothing is recorded since)."""
+
+
+def _tool_clicked(trace: Trace, shown: Trace, policy: Policy | None) -> bool:
+    """A click on a tool-menu card's ``tool:<name>`` option (``Router._click``: a fresh decision with that tool named,
+    nothing of the card kept): the card's recorded policy input gives the tool menu (``P5``, ``ask = tool_menu``)
+    and the clicked tool is one of the two it offered. Only for a click that executes nothing (a rounds-less one is
+    a named round that asked nothing, which only a trace of jevtools ≤ 0.2.0 leaves unrecorded): fail closed."""
+    chosen = (trace.tool or {}).get("chosen")
+    if shown.policy_input is None or chosen == (shown.tool or {}).get("chosen") \
+            or trace.outcome.get("value") == Outcome.EXECUTE.value:  # fmt: skip
+        return False
+    result = evaluate(PolicyInput.model_validate(shown.policy_input), policy or Policy())
+    return result.ask == "tool_menu" and chosen in (result.tools or ()) and result.rule == shown.outcome.get("rule")
 
 
 def _cancel_problems(trace: Trace, shown: Trace) -> list[str]:
@@ -585,7 +717,12 @@ def _cancel_problems(trace: Trace, shown: Trace) -> list[str]:
 
 
 def _click_problems(
-    trace: Trace, shown: Trace, catalog: Catalog | None, policy: Policy | None, context: Context | None
+    trace: Trace,
+    shown: Trace,
+    catalog: Catalog | None,
+    policy: Policy | None,
+    context: Context | None,
+    earlier: Sequence[Trace] = (),
 ) -> tuple[list[str], str]:
     """Where a click's bindings depart from what its card (``shown``) decided and offered (``Router._click``), and why
     some of it could not be checked (``""`` when all of it was). The click resumes the card and keeps its tool and
@@ -603,6 +740,9 @@ def _click_problems(
       the click is replayed on the card's re-decode (:func:`_replayed_click`) and each such value, ``p`` and channel
       is compared with the replay (so is a recomputable value the click left at the card's); without it they are
       not checked, which the result says.
+
+    A card that was itself a click's outcome is held to the decode its options were built from: the cards before it
+    (``earlier``) re-decoded and their clicks replayed (:func:`_card_decode`).
 
     ``policy_input.confirmed`` needs a confirm (an ``ok`` on a confirm card, nothing clicked) or a pick that showed
     the complete call (a menu or runner-up option of an external or critical tool; never a yes/no)."""
@@ -645,7 +785,7 @@ def _click_problems(
         problems.append(f"{relabelled}: made the user's, but the click did not confirm the card")
     redecoded = _Redecoded([])
     if (clicked or unbound) and catalog is not None and tool is not None:
-        redecoded = _check_redecode(shown, _stored_ballots(shown), catalog, context, policy)
+        redecoded = _card_decode(shown, earlier, catalog, context, policy)
     recomputed = [name for name in changed
                   if _recomputable(tool, name, shown.bindings[name], (clicked + unbound)[:1], redecoded)]  # fmt: skip
     problems += [f"{name}: neither the card's binding nor one the user clicked, nor recomputed from a click"
@@ -673,6 +813,35 @@ def _click_problems(
     return problems, "; ".join(unchecked)
 
 
+def _card_decode(
+    shown: Trace,
+    earlier: Sequence[Trace],
+    catalog: Catalog,
+    context: Context | None,
+    policy: Policy | None,
+) -> _Redecoded:
+    """The decode a card's options were built from: its rounds' re-decode; for a card that was itself a click's
+    outcome (no rounds of its own), the decode of the card before it (``earlier``) with that click replayed:
+    ``Router._click`` binds the clicked value as the user's at ``p = 1`` (``bind_value``) over the earlier card's
+    state, which holds the earlier clicks. A link's clicked slot is the one its click made the user's; that the card
+    offered its value is checked when the link itself is verified against its card (:func:`_card_verifies`)."""
+    from jevtools.decode import bind_value
+
+    if shown.rounds or not earlier:
+        return _check_redecode(shown, _stored_ballots(shown), catalog, context, policy)
+    before = _card_decode(earlier[-1], earlier[:-1], catalog, context, policy)
+    td, rc = before.decision, before.rc
+    if td is None or rc is None:
+        return before
+    prior = earlier[-1].bindings
+    for name, binding in shown.bindings.items():
+        user = bool((binding.get("prov") or {}).get("user")) and binding.get("channel") == Channel.USER.value
+        if name in td.slots and user and binding != prior.get(name) and binding.get("value") is not None \
+                and math.isclose(1.0, binding.get("p") or 0.0, abs_tol=TOLERANCE):  # fmt: skip
+            td = bind_value(td, name, binding["value"], rc, p=1.0, label=binding.get("label"), prov={"user": True})
+    return _Redecoded(before.checks, td, rc)
+
+
 def _unbound(binding: Mapping[str, Any]) -> bool:
     """A binding the router left ``⊥missing`` at ``p = 0`` (nothing bound: it can never execute)."""
     return binding.get("value") is None and binding.get("bottom") == Bottom.MISSING.value \
@@ -682,8 +851,8 @@ def _unbound(binding: Mapping[str, Any]) -> bool:
 def _recomputable(
     tool: ToolSpec | None, name: str, before: Mapping[str, Any], clicked: Sequence[str], redecoded: _Redecoded
 ) -> bool:
-    """A value a click on another slot recomputes (``decode.rebuild_tool``): one the card bound from a late-bound
-    offer its own rounds re-decode to (a template, a derivation: :func:`_late_of`), or a ``default_from`` of the
+    """A value a click on another slot recomputes (``decode.rebuild_tool``): one the card bound from the late-bound
+    entry its own rounds elected (a template, a derivation: :func:`_elected_late`), or a ``default_from`` of the
     clicked slot (:func:`~jevtools.plan.sibling_source`). Neither the click's nor the card's ``late`` flag is read:
     both are claims of a trace."""
     from jevtools.plan import sibling_source
@@ -693,7 +862,7 @@ def _recomputable(
     source = sibling_source(tool, tool.slot(name))
     if source is not None and source[0] in clicked:
         return True
-    return _late_of(tool, name, before, redecoded.rc)
+    return _elected_late(tool, name, before, redecoded.rc) is not None
 
 
 def _replayed_click(
@@ -814,20 +983,31 @@ NO_CATALOG = "needs a catalog to re-decode the card's rounds"
 
 
 def _card_verifies(
-    shown: Trace, catalog: Catalog | None, policy: Policy | None, context: Context | None = None
-) -> list[str]:
-    """The card's trace verifies, and its ``redecode`` passed rather than being skipped: a click is held to what the
-    card's rounds decided, so a card those rounds do not re-decode (bodies not stored, itself a click, …) cannot
-    vouch for it. Without a catalog nothing is re-decoded, the card's rounds included: the caller reports the click
-    unverified (:data:`NO_CATALOG`) rather than failed."""
-    report = verify(shown, catalog=catalog, policy=policy, context=context)
+    shown: Trace,
+    catalog: Catalog | None,
+    policy: Policy | None,
+    context: Context | None = None,
+    earlier: Sequence[Trace] = (),
+) -> tuple[list[str], str]:
+    """``(problems, why the click is unverified)``: the card's trace must verify (a failure is a problem), and a click
+    is held to what the card's rounds decided, so a card whose ``redecode`` was skipped rather than passed (bodies not
+    stored, a late-bound value without the context, itself a click whose own cards were not passed in ``earlier``, …)
+    cannot vouch for it: the click is then reported unverified, never passed (as without ``card=``). A card that is
+    itself a click is verified against the cards before it (``earlier``, the chain ``verify(card=[...])`` was given).
+    Without a catalog nothing is re-decoded, the card's rounds included: the caller reports the click unverified
+    (:data:`NO_CATALOG`)."""
+    report = verify(shown, catalog=catalog, policy=policy, context=context, card=list(earlier) or None)
     if report.failures:
-        return [f"the card's trace does not verify ({', '.join(c.name for c in report.failures)})"]
+        return [f"the card's trace does not verify ({', '.join(c.name for c in report.failures)})"], ""
     redecode = next((c for c in report.checks if c.name == "redecode"), None)
-    if redecode is None or (redecode.ok is not True and catalog is not None):
-        detail = redecode.detail if redecode is not None else "no redecode"
-        return [f"the card's trace is not re-decoded ({detail})"]
-    return []
+    if redecode is None:
+        return ["the card's trace is not re-decoded (no redecode)"], ""
+    if redecode.ok is True or catalog is None:
+        return [], ""
+    if not shown.rounds and shown.resumed_from is not None and not earlier:
+        return [], (f"the card is itself a click on {shown.resumed_from}: unverified without that card's trace too "
+                    "(card=[that card, this card])")  # fmt: skip
+    return [], f"the card's trace is not fully re-decoded ({redecode.detail}): the click is unverified"
 
 
 def _opened(trace: Trace) -> bool:
@@ -846,7 +1026,7 @@ OPEN_CLICK_KEPT = ("policy", "policy_input", "composition", "factors", "gates")
 
 def _check_open_click(
     trace: Trace,
-    card: Trace | Mapping[str, Any] | None,
+    card: CardArg,
     catalog: Catalog | None,
     policy: Policy | None,
     context: Context | None = None,
@@ -855,12 +1035,14 @@ def _check_open_click(
     resumes that card, keeps its tool (and ``p``), every binding (value, ``p``, channel, bottom), its policy (version
     and hash), policy input, composition, factors and gates, opens the slot the card's option named (a confirm card's
     ``Change…``: the weakest slot of its policy input; a menu's ``Something else``: its bottleneck), and the card's
-    trace verifies. Without it the click is unverifiable."""
-    if card is None:
+    trace verifies. Without it the click is unverifiable. The one change: a click resumes with nothing confirmed
+    (``Router._click``), so the policy input of a card that was confirmed (itself a click on a complete-call option)
+    is recorded with ``confirmed`` false."""
+    shown, earlier = _cards(card)
+    if shown is None:
         detail = (f"an open click on {trace.resumed_from} has no rounds of its own: unverifiable without its card's "
                   "trace (card=)")  # fmt: skip
         return Check(name="redecode", ok=None, detail=detail)
-    shown = card if isinstance(card, Trace) else Trace.from_doc(card)
     problems = _card_problems(trace, shown)
     tool, card_tool = trace.tool or {}, shown.tool or {}
     if tool.get("chosen") != card_tool.get("chosen") or tool.get("call_map") != card_tool.get("call_map") \
@@ -876,7 +1058,10 @@ def _check_open_click(
         if not (kept and _same_value_and_p(before, binding)):
             problems.append(f"{name}: not the card's binding")
     for field in OPEN_CLICK_KEPT:
-        if jsonable(getattr(trace, field)) != jsonable(getattr(shown, field)):
+        kept_value = getattr(shown, field)
+        if field == "policy_input" and isinstance(kept_value, dict) and "confirmed" in kept_value:
+            kept_value = {**kept_value, "confirmed": False}
+        if jsonable(getattr(trace, field)) != jsonable(kept_value):
             problems.append(f"{field}: not the card's")
     offered = {shown.outcome.get("bottleneck")}
     if shown.policy_input is not None:
@@ -886,9 +1071,10 @@ def _check_open_click(
         offered.add(None)
     if trace.outcome.get("bottleneck") not in offered:
         problems.append(f"opened {trace.outcome.get('bottleneck')}, a slot the card offered no open option for")
-    problems += _card_verifies(shown, catalog, policy, _card_context(shown, context))
-    if not problems and catalog is None:
-        return Check(name="redecode", ok=None, detail=NO_CATALOG)
+    card_problems, unchecked = _card_verifies(shown, catalog, policy, _card_context(shown, context), earlier)
+    problems += card_problems
+    if not problems and (catalog is None or unchecked):
+        return Check(name="redecode", ok=None, detail=unchecked or NO_CATALOG)
     return Check(name="redecode", ok=not problems, detail="; ".join(problems))
 
 
@@ -961,8 +1147,10 @@ def _redecode_tail(
     if (trace.policy_input or {}).get("confirmed") and not (confirmed or reply_confirmed):
         problems.append("policy_input: confirmed, but no reply confirmed the card's call")
     proposed = _proposed(trace, merged, answers, confirmed=confirmed)
-    problems += _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed,
-                                 rows_known=bool(pools), questions=merged.by_qid, rc=rc)  # fmt: skip
+    compared, late = _compare_decoded(trace, decoded, with_rows=context is not None, proposed=proposed,
+                                      rows_known=bool(pools), rc=rc)  # fmt: skip
+    problems += compared
+    unchecked = "; ".join([unchecked] * bool(unchecked) + late)
     if problems or not unchecked:
         checks.append(Check(name="redecode", ok=not problems, detail="; ".join(problems)))
     else:
@@ -1341,13 +1529,16 @@ def _with_omitted(trace: Trace, decoded: Decoded, ballot: Ballot, rc: ResolveCon
 
 
 def _tool_choice_of(ballot: Ballot) -> str | dict[str, Any]:
-    """The ``tool_choice`` a stored Ballot was compiled with: no ``tool`` question and one speculated tool → that
-    tool named; a ``tool`` Choice without ``NO_TOOL`` → ``required``; else ``auto``."""
+    """The ``tool_choice`` a stored Ballot was compiled with: no ``tool`` question and one tool considered (or one
+    speculated) → that tool named (a named tool that was not speculated asks nothing); a ``tool`` Choice without
+    ``NO_TOOL`` → ``required``; else ``auto``."""
     tool_question = ballot.by_qid.get("tool")
     if tool_question is None:
         speculated = [t.name for t in ballot.tools if t.speculated]
-        if len(speculated) == 1:
-            return {"type": "function", "function": {"name": speculated[0]}}
+        considered = [t.name for t in ballot.tools]
+        named = considered if len(considered) == 1 else speculated
+        if len(named) == 1:
+            return {"type": "function", "function": {"name": named[0]}}
         return "auto"
     return "auto" if NO_TOOL in tool_question.sentinels else "required"
 
@@ -1411,20 +1602,20 @@ def _compare_decoded(
     with_rows: bool,
     proposed: Mapping[str, tuple[Any, float, bool]] | None = None,
     rows_known: bool = True,
-    questions: Mapping[str, Any] | None = None,
     rc: ResolveContext | None = None,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """Differences between the stored and the re-decoded tool and bindings (value, ``p``, and the channel of a
-    value). Without a context (``with_rows`` false) registry attributes are unknown, so late-bound values
-    (placeholders, derivations) are not compared, and the round's pools are unknown, so neither are failed answers
-    to questions a 422 isolation trimmed (:func:`_trimmed`). With a context whose pools were not rebuilt
-    (``rows_known`` false: a resume or re-plan round), a late-bound value the re-decode could not compute (a bottom:
-    the rows' attributes are unknown) is not compared either; one it computes is. A binding is late-bound only when
-    it is a late-bound offer of the re-decode or the stored questions about its slot, filled (:func:`_late_of`),
-    never because it says so. The channel of a late-bound value that is not compared is still checked
-    (:func:`_late_channel`). A proposed binding (:func:`_proposed`) is compared with the call's argument and its
-    ``verify`` answers instead."""
+    value), and the bindings whose value could not be compared. Without a context (``with_rows`` false) registry
+    attributes are unknown, so the text of a late-bound value (placeholders, derivations, an observation's text) is
+    not compared, and the round's pools are unknown, so neither are failed answers to questions a 422 isolation
+    trimmed (:func:`_trimmed`). With a context whose pools were not rebuilt (``rows_known`` false: a resume or
+    re-plan round), a late-bound value the re-decode could not compute (a bottom: the rows' attributes are unknown)
+    is not compared either; one it computes is. A binding is late-bound only when it fills the late-bound entry the
+    stored answers elected for its slot, at that entry's label and channel (:func:`_elected_late`), never because it
+    says so or because the slot offered some late-bound value; its ``p`` is still compared. A proposed binding
+    (:func:`_proposed`) is compared with the call's argument and its ``verify`` answers instead."""
     problems: list[str] = []
+    unchecked: list[str] = []
     if trace.tool is not None:
         chosen = decoded.chosen
         if chosen != trace.tool.get("chosen"):
@@ -1433,12 +1624,8 @@ def _compare_decoded(
             problems.append("tool probability differs")
     td = decoded.decision
     if td is None:
-        return problems
+        return problems, unchecked
     for name, binding in trace.bindings.items():
-        late = name in td.tool.slot_names and _late_of(td.tool, name, binding, rc, questions)
-        if not with_rows and (late or _trimmed(trace, td.tool, name, binding)):
-            problems += _late_channel(name, binding, td.slots.get(name), questions, td.tool) if late else []
-            continue
         if proposed and name in proposed:
             value, p, other = proposed[name]
             if value_key(value) != value_key(binding.get("value")):
@@ -1449,11 +1636,19 @@ def _compare_decoded(
                 problems.append(f"{name}: verified another value")
             continue
         result = td.slots.get(name)
+        replayed = result is not None and bool(result.prov.get("user"))  # a reply's or a click's binding, replayed
+        late = None if replayed or name not in td.tool.slot_names else _elected_late(td.tool, name, binding, rc)
+        if late is None and not with_rows and _trimmed(trace, td.tool, name, binding):
+            continue
         if result is None:
             problems.append(f"{name}: not decoded")
             continue
-        if late and not rows_known and result.is_bottom:
-            problems += _late_channel(name, binding, result, questions, td.tool)
+        if late is not None and (not with_rows or (not rows_known and result.is_bottom)):
+            if not math.isclose(late, binding.get("p") or 0.0, abs_tol=TOLERANCE):
+                problems.append(f"{name}: p differs")
+            else:
+                unchecked.append(f"{name}: a late-bound value, filled from rows or observations the re-decode does "
+                                 "not have (pass the context): its text is not compared")  # fmt: skip
             continue
         value = None if result.is_bottom else jsonable(result.value)
         if value_key(value) != value_key(binding.get("value")):
@@ -1464,87 +1659,49 @@ def _compare_decoded(
         channel = result.channel.value if result.channel is not None else None
         if value is not None and channel != binding.get("channel"):
             problems.append(f"{name}: channel {binding.get('channel')} is not the re-decoded {channel}")
-    return problems
-
-
-def _late_offers(tool: ToolSpec, name: str, questions: Mapping[str, Any]) -> list[tuple[str | None, Any, str | None]]:
-    """The late-bound offers the stored ``questions`` about slot ``name`` made, as :data:`LateOffer` entries with their
-    channel: their late options, and their late accept/verify candidates (unlabelled)."""
-    path = tool.slot(name).path
-    late: list[tuple[str | None, Any, str | None]] = []
-    for question in questions.values():
-        if question.tool != tool.name or question.path != path:
-            continue
-        late += [(option.label, option.value, _channel_name(option.channel)) for option in question.options
-                 if option.late is not None]  # fmt: skip
-        candidate = question.meta.get("candidate") if isinstance(question.meta, dict) else None
-        if isinstance(candidate, dict) and candidate.get("late"):
-            late.append((None, candidate.get("value"), _channel_name(candidate.get("channel"))))
-    return late
+    return problems, unchecked
 
 
 def _channel_name(channel: Any) -> str | None:
     return None if channel is None else str(getattr(channel, "value", channel))
 
 
-def _late_of(
-    tool: ToolSpec,
-    name: str,
-    binding: Mapping[str, Any],
-    rc: ResolveContext | None,
-    questions: Mapping[str, Any] | None = None,
-) -> bool:
-    """``binding`` is a late-bound value of slot ``name`` filled (:func:`_names_late`), at the offer's channel (a
-    filled template keeps its template's): one of the late-bound entries the slot's resolver decoded the stored
-    answers to, before late binding (``decode_tool`` keeps those results in ``rc.cache["slot_results"]``; late
-    binding without the rows discards them), or one of the late-bound offers of the stored ``questions`` about the
-    slot (:func:`_late_offers`). Taken from the stored rounds only."""
+def _elected_late(tool: ToolSpec, name: str, binding: Mapping[str, Any], rc: ResolveContext | None) -> float | None:
+    """The ``p`` the binding of slot ``name`` has when it is the late-bound value the stored answers elected, filled;
+    ``None`` when it is not. Replays ``decode.late_bind`` on the slot's result before late binding (``decode_tool``
+    keeps it in ``rc.cache["slot_results"]``; late binding without the rows discards it): the elected entry must be a
+    late-bound one (a template, a derivation, an observation handle), and the binding its template filled
+    (:func:`_fills`) at its label and channel, re-keyed to the filled value (``decode.rekey``: its ``p`` is the
+    entry's mass, pooled with an equal value). An entry the router could not fill (a row lacking the attribute) is
+    discarded and the next elected entry taken, as late binding does; the walk stops at the first value late
+    binding keeps as it is (any binding of it is compared). Taken from the stored rounds only: neither the binding's
+    ``late`` flag nor any other late-bound offer of the slot makes it late."""
+    from jevtools.decode import discard_values, rekey
+
     cache = rc.cache.get("slot_results") if rc is not None else None
     result = cache.get((tool.name, name)) if isinstance(cache, dict) else None
-    late: list[tuple[str | None, Any, str | None]] = []
-    if isinstance(result, SlotResult):
-        late += [(entry.label, result.values[key], _channel_name(entry.channel))
-                 for key, entry in result.entries.items() if entry.late and key in result.values]  # fmt: skip
-    late += _late_offers(tool, name, questions or {})
-    channel = binding.get("channel")
-    return _names_late(binding, [(lb, template) for lb, template, ch in late if ch is None or ch == channel])
-
-
-def _late_channel(
-    name: str,
-    binding: Mapping[str, Any],
-    result: SlotResult | None,
-    questions: Mapping[str, Any] | None,
-    tool: ToolSpec,
-) -> list[str]:
-    """A late-bound value that is not compared (its rows or observation are unknown) keeps a channel verify can still
-    check: the re-decoded one when the replay bound a value (a reply's pick: ``user``); else, for a value claimed the
-    user's, one of those the stored question it names offered (its options' channels, its accept/verify candidate's),
-    or, when it names no stored question about the slot, one some stored question about the slot offered (none
-    fails). A filled template takes the template's channel, so only the claim ``user`` is held to the offer. An
-    observation's text relabelled the user's fails."""
-    if binding.get("value") is None:
-        return []
-    replayed = result is not None and not result.is_bottom and bool(result.prov.get("user"))
-    if not replayed and binding.get("channel") != Channel.USER.value:
-        return []
-    if replayed and result is not None and result.channel is not None:
-        expected = {result.channel.value}
-    else:
-        path = tool.slot(name).path
-        about = [q for q in (questions or {}).values() if q.tool == tool.name and q.path == path]
-        named = [q for q in about if q.qid == binding.get("qid")]
-        expected = set()
-        for question in named or about:
-            expected |= {str(o.channel) for o in question.options if o.channel is not None}
-            candidate = question.meta.get("candidate") if isinstance(question.meta, dict) else None
-            if isinstance(candidate, dict) and candidate.get("channel"):
-                expected.add(str(candidate["channel"]))
-        if not expected:
-            return [f"{name}: channel {binding.get('channel')}, but no stored question offered the slot's value"]
-    if binding.get("channel") not in expected:
-        return [f"{name}: channel {binding.get('channel')} is not one the stored offer had ({sorted(expected)})"]
-    return []
+    value = binding.get("value")
+    if rc is None or not isinstance(result, SlotResult) or value is None:
+        return None
+    slot = tool.slot(name)
+    for _ in range(len(result.values) + 1):
+        key = value_key(result.value) if not result.is_bottom else None
+        if key is None or key not in result.values:
+            return None
+        entry = result.entries.get(key)
+        recipe = entry.late if entry is not None else result.late
+        if not recipe or not {"placeholders", "fill", "derive"} & set(recipe):
+            return None  # a value late binding keeps as it is
+        channel = _channel_name(result.channel)
+        if binding.get("label") == result.label and binding.get("channel") == channel \
+                and _fills(value, result.values[key]):  # fmt: skip
+            filled = rekey(result, key, value)
+            return filled.factor if filled.factor is not None else filled.p
+        after = discard_values(slot, result, [key], rc, note="late binding failed")
+        if not after.is_bottom and len(after.values) >= len(result.values):
+            return None
+        result = after
+    return None
 
 
 def _check_values(trace: Trace, ballots: Sequence[tuple[Ballot, list[DecisionResponse]] | None]) -> Check:
@@ -1703,9 +1860,15 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
         return Check(name="policy", ok=True, detail="an open click (Change…, Something else): the clarify is the "
                                                     "user's, not the policy's")  # fmt: skip
     if trace.policy_input is None:
+        if "gate_rounds" in trace.outcome:
+            return Check(name="policy", ok=False, detail="gate_rounds, but no policy input that escalated")
         return Check(name="policy", ok=None, detail="no policy input recorded")
     inp = PolicyInput.model_validate(trace.policy_input)
     result = evaluate(inp, policy)
+    if result.outcome is Outcome.ESCALATE:
+        return _check_escalation(trace, inp, result, policy)
+    if "gate_rounds" in trace.outcome:
+        return Check(name="policy", ok=False, detail=f"gate_rounds, but {result.rule} does not escalate")
     same = result.rule == trace.outcome.get("rule") and result.outcome.value == trace.outcome.get("value")
     if not same and result.outcome is Outcome.EXECUTE and _test_double_capped(trace.outcome, inp):
         return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: test-double backend")
@@ -1716,6 +1879,48 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
     detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
+
+
+def _check_escalation(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy) -> Check:
+    """Replay ``Router._escalate`` (§4.7) on a recorded input the policy escalates. A gate round that took up the
+    Escalator's draft records its own policy input (which escalates no more), so an escalating input is recorded only
+    when the decision ended without one, and the outcome is then exactly (``outcome_doc``) one of:
+
+    - the handoff itself (``escalate``): the Escalator gave no call, or gave one while Jev was unavailable (not bound);
+    - a coverage escalation (``P6`` not speculated, ``P7`` uncovered) without a draft of the chosen tool: the clarify
+      the policy gives without an Escalator (``ask = open``), under the same rule;
+    - no call (the Escalator answered in text) while Jev answered: ``abstain``, reason ``escalated_text``;
+    - a draft whose gate round (``tool.regate_escalation``) re-asked the tool and elected another one: the decision
+      the policy makes of the same input without an Escalator, which never executes, with the gate's rounds recorded
+      after the decision's (``outcome["gate_rounds"]``, which ``redecode`` leaves out).
+
+    The trace's notes, which no hash covers, are not read."""
+    from jevtools.policy import RULE_NOT_SPECULATED
+
+    outcome = trace.outcome
+    coverage = result.reason == "uncovered" or result.rule == RULE_NOT_SPECULATED
+    expected: list[tuple[PolicyResult, str]] = []
+    if "gate_rounds" not in outcome:
+        expected.append((result, "escalated: handed to the Escalator"))
+        if coverage:
+            expected.append((result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"}),
+                             "a coverage escalation without a draft of the chosen tool: clarified as without an "
+                             "Escalator"))  # fmt: skip
+        else:
+            expected.append((result.model_copy(update={"outcome": Outcome.ABSTAIN, "reason": "escalated_text"}),
+                             "escalated: the Escalator answered in text"))  # fmt: skip
+    elif not coverage and policy.tool.regate_escalation and _gate_rounds(trace) is not None:
+        plain = evaluate(inp.model_copy(update={"escalator": False}), policy)
+        if plain.outcome is not Outcome.EXECUTE:
+            expected.append((plain, "escalated, but the gate round did not elect the drafted tool: decided as "
+                                    "without an Escalator"))  # fmt: skip
+    recorded = {k: v for k, v in outcome.items() if k != "gate_rounds"}
+    why = next((why for finished, why in expected if outcome_doc(finished) == recorded), None)
+    if why is None:
+        detail = (f"{result.rule}/escalate is not finished as {outcome.get('rule')}/{outcome.get('value')}: not how "
+                  "Router._escalate ends it")  # fmt: skip
+        return Check(name="policy", ok=False, detail=detail)
+    return Check(name="policy", ok=True, detail=why)
 
 
 def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy, catalog: Catalog | None) -> Check:

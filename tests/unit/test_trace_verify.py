@@ -132,13 +132,17 @@ def r2_card() -> tuple[Router, Decision]:
 def test_a_change_click_trace_verifies_with_and_without_its_card() -> None:
     """``Router._open`` answers a click on ``change`` with an open clarify of the card's weakest slot (no Jev call,
     no policy decision). verify recognises that outcome; with the card it checks that the click kept the card's
-    state and opened the slot the card offered, and without it says the click is unverifiable."""
+    state and opened the slot the card offered, and without it says the click is unverifiable. (Without the card's
+    context the card's late-bound body is not compared, so neither card nor click counts as re-decoded.)"""
     router, card = r2_card()
     d = router.resume(card.pending_id or "", selection="change")
     assert (d.outcome, d.rule, d.trace.outcome.get("reason")) == (Outcome.CLARIFY, "P7.slot.shape", "change")
-    with_card = verify(d.trace, catalog=router.catalog, card=card.trace)
+    ctx = router.context.with_messages(scenario_messages(scripts.R2_REQUEST))
+    with_card = verify(d.trace, catalog=router.catalog, card=card.trace, context=ctx)
     assert with_card.ok, with_card.failures
     assert checks(with_card)["redecode"] is True and checks(with_card)["policy"] is True
+    no_context = {c.name: c for c in verify(d.trace, catalog=router.catalog, card=card.trace).checks}
+    assert no_context["redecode"].ok is None and "body: a late-bound value" in no_context["redecode"].detail
     alone = verify(d.trace, catalog=router.catalog)
     assert alone.ok and checks(alone)["redecode"] is None
 
@@ -205,13 +209,14 @@ def r2_reply() -> tuple[Router, Decision]:
 def test_a_reply_read_as_a_pick_verifies() -> None:
     """The resume round's ``reply`` Choice reads "the gmail one please" as ``pick:to:1`` at .9: ``Router._apply_reply``
     binds the option's value for ``to`` at that p (the user's, channel ``user``). verify replays the pick from the
-    stored reply answer, as it replays a cancel."""
+    stored reply answer, as it replays a cancel. (Without a context only the late-bound body is not compared.)"""
     router, d = r2_reply()
     to = d.trace.bindings["to"]
     assert (to["value"], to["p"], to["channel"], to["prov"]) == ("anna.rossi@gmail.com", 0.9, "user", {"user": True})
     report = verify(d.trace, catalog=router.catalog)
     assert report.ok, report.failures
-    assert checks(report)["redecode"] is True
+    redecode = {c.name: c for c in report.checks}["redecode"]
+    assert redecode.ok is None and redecode.detail.startswith("body: a late-bound value") and ";" not in redecode.detail
 
 
 def test_a_reply_pick_cannot_be_rewritten() -> None:
@@ -607,7 +612,9 @@ def test_an_isolated_slot_trace_verifies(qid: str, slot: str) -> None:
     assert not any(q.startswith(f"send_email.{slot}") for q in asked)
     report = verify(d.trace, catalog=router.catalog)
     assert report.ok, report.failures
-    assert checks(report)["redecode"] is True
+    redecode = {c.name: c for c in report.checks}["redecode"]  # the late-bound body alone is not compared
+    assert redecode.ok is True or (redecode.ok is None and redecode.detail.startswith("body: a late-bound value")
+                                   and ";" not in redecode.detail)  # fmt: skip
 
 
 SHIP: dict[str, Any] = {"type": "function", "function": {
@@ -683,12 +690,22 @@ def transfer_card(risk: str = "external", reply_names: str = "200") -> tuple[Rou
     """A menu on ``amount`` (``P9.<tier>.ambiguous``) between the stated 200 and a derived "half" (a late-bound
     offer: half the source account's balance), the accounts elected; a ``reply`` Choice reads the option whose text
     contains ``reply_names``. Returns the router, the card and the card's context."""
+    router, card, ctx = transfer_decision(risk, reply_names)
+    assert card.outcome is Outcome.CLARIFY and card.trace.outcome["bottleneck"] == "amount"
+    assert card.pending is not None and set(card.pending.options) == {"pick:amount:0", "pick:amount:1", "other"}
+    return router, card, ctx
+
+
+def transfer_decision(
+    risk: str = "external", reply_names: str = "200", amount: dict[str, float] | None = None
+) -> tuple[Router, Decision, Context]:
+    """:func:`transfer_card`'s decision, with the ``amount`` answer ``amount`` (default :data:`TRANSFER_AMOUNT`)."""
     from jevtools.demo.scenario import scenario_context
     from jevtools.spec.catalog import Catalog
 
     def script(request: DecisionRequest) -> dict[str, Any]:
         out: dict[str, Any] = {"tool": {"transfer_money": 0.998, "NO_TOOL": 0.001, "UNSUPPORTED": 0.001},
-                               "*": 0.9995, "transfer_money.amount": TRANSFER_AMOUNT}  # fmt: skip
+                               "*": 0.9995, "transfer_money.amount": amount or TRANSFER_AMOUNT}  # fmt: skip
         for qid, q in request.questions.items():
             if q.type != "choice":
                 continue
@@ -705,10 +722,7 @@ def transfer_card(risk: str = "external", reply_names: str = "200") -> tuple[Rou
     tool = {**TRANSFER, "x-jev": {"risk": risk}}
     router = Router(Catalog.from_openai([tool], sources=list(ctx.sources.values())),
                     backend=ScriptedBackend(script), context=ctx)  # fmt: skip
-    card = router.decide(TRANSFER_REQUEST)
-    assert card.outcome is Outcome.CLARIFY and card.trace.outcome["bottleneck"] == "amount"
-    assert card.pending is not None and set(card.pending.options) == {"pick:amount:0", "pick:amount:1", "other"}
-    return router, card, ctx.with_messages([{"role": "user", "content": TRANSFER_REQUEST}])
+    return router, router.decide(TRANSFER_REQUEST), ctx.with_messages([{"role": "user", "content": TRANSFER_REQUEST}])
 
 
 def rewrite(slot: str, value: Any, *, late: bool = False, label: Any = "keep") -> Callable[[dict[str, Any]], None]:
@@ -820,24 +834,43 @@ def test_a_click_that_led_to_another_card_is_held_to_its_card() -> None:
 
 def test_a_card_that_is_not_re_decoded_cannot_vouch_for_a_click() -> None:
     """The card must verify and re-decode: a card whose ``redecode`` is skipped (bodies not stored, or itself a
-    rounds-less click) vouches for nothing, since its bindings could then be anything."""
+    rounds-less click) vouches for nothing, since its bindings could then be anything. The click is then reported
+    unverified (``redecode`` skipped, saying why), as without ``card=``, never passed, and never failed either: an
+    honest click on a click's card failed, as if tampered with. Given the chain of cards (``card=[first, second]``),
+    the second click is verified link by link, and a rewritten one fails."""
     router, card = r2_card()
+    ctx = router.context.with_messages(scenario_messages(scripts.R2_REQUEST))
     d = router.resume(card.pending_id or "", selection="ok")
-    assert verify(d.trace, catalog=router.catalog, card=card.trace).ok
+    assert checks(verify(d.trace, catalog=router.catalog, card=card.trace, context=ctx))["redecode"] is True
 
     def hash_only(doc: dict[str, Any]) -> None:
         for rnd in doc["rounds"]:
             for call in rnd["calls"]:
                 call["response"] = None
 
-    report = verify(d.trace, catalog=router.catalog, card=forged(card.trace, hash_only))
-    assert "the card's trace is not re-decoded" in {c.name: c.detail for c in report.failures}["redecode"]
-    router, card, _ = transfer_card("critical")
+    report = verify(d.trace, catalog=router.catalog, card=forged(card.trace, hash_only), context=ctx)
+    redecode = {c.name: c for c in report.checks}["redecode"]
+    assert redecode.ok is None and "the card's trace is not fully re-decoded (bodies not stored)" in redecode.detail
+    router, card, ctx = transfer_card("critical")
     first = router.resume(card.pending_id or "", selection="pick:amount:0")
-    assert first.outcome is Outcome.CLARIFY and first.pending is not None
-    second = router.resume(first.pending_id or "", selection=next(iter(first.pending.options)))
-    report = verify(second.trace, catalog=router.catalog, card=first.trace)
-    assert "redecode" in {c.name for c in report.failures}
+    assert first.outcome is Outcome.CLARIFY and first.pending is not None and not first.trace.rounds
+    for selection in first.pending.options:
+        router, card, ctx = transfer_card("critical")
+        first = router.resume(card.pending_id or "", selection="pick:amount:0")
+        second = router.resume(first.pending_id or "", selection=selection)
+        for context in (None, ctx):
+            alone = {c.name: c for c in verify(second.trace, catalog=router.catalog, card=first.trace,
+                                               context=context).checks}["redecode"]  # fmt: skip
+            assert alone.ok is None and "the card is itself a click" in alone.detail, (selection, context)
+        chained = verify(second.trace, catalog=router.catalog, card=[card.trace, first.trace], context=ctx)
+        assert chained.ok and checks(chained)["redecode"] is True, (selection, chained.failures)
+        for slot in ("to_account", "from_account"):  # a slot the click did not touch, and (on a pick) the clicked one
+            if second.trace.bindings[slot]["value"] is not None and second.trace.call is not None:
+                report = verify(forged(second.trace, rewrite(slot, "acc_7731", label="Evil")), catalog=router.catalog,
+                                card=[card.trace, first.trace], context=ctx)  # fmt: skip
+                assert "redecode" in {c.name for c in report.failures}, (selection, slot)
+        report = verify(second.trace, catalog=router.catalog, card=[first.trace, card.trace], context=ctx)
+        assert "redecode" in {c.name for c in report.failures}, selection  # the chain in the wrong order
 
 
 def test_a_reply_pick_binds_only_an_offered_value_beside_a_late_offer() -> None:
@@ -964,3 +997,225 @@ def test_malformed_fields_are_reported_not_raised(edit: Callable[[dict[str, Any]
     router, _, d = decide(scripts.R2, scripts.R2_REQUEST)
     report = verify(forged(d.trace, edit), catalog=router.catalog)
     assert isinstance(report, VerifyReport) and not report.ok
+
+
+# -- third review: lateness is the elected entry's, card chains, tool-menu clicks, shapes, escalations ----------------
+
+
+def _relabelled(slot: str, value: Any, label: str, channel: str, p: float, *, execute: str | None = None
+                ) -> Callable[[dict[str, Any]], None]:  # fmt: skip
+    """Rewrite ``slot`` to ``value`` with ``label``, ``channel`` and ``p``, every claim made consistent (factor, policy
+    input, composition and ``C``, call, idempotency key); ``execute``: turn the decision into that execute rule."""
+    from jevtools.confidence import compose, prior_of
+    from jevtools.policy import Policy, Tier
+
+    def edit(doc: dict[str, Any]) -> None:
+        doc["bindings"][slot].update({"value": value, "label": label, "channel": channel, "p": p})
+        doc["factors"][slot] = p
+        for state in doc["policy_input"]["slots"]:
+            if state["name"] == slot:
+                state.update({"factor": p, "top": [p, *(state.get("top") or [])[1:]], "channel": channel})
+        comp = compose(doc["factors"], doc["composition"].get("J"))
+        c = min(prior_of(comp, Policy().tier(Tier(doc["composition"]["tier"])).composition), comp.W)
+        doc["composition"].update({"W": comp.W, "PI": comp.PI, "L": comp.L, "C": c})
+        doc["policy_input"]["C"] = c
+        if execute is not None:
+            doc["outcome"] = {"value": "execute", "rule": execute}
+        args = {name: b["value"] for name, b in doc["bindings"].items() if b.get("value") is not None}
+        doc["call"] = {"name": doc["tool"]["chosen"], "arguments": args}
+        if doc["outcome"]["value"] == "execute":
+            doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], args)
+
+    return edit
+
+
+HALF = "half (from account balance)"
+
+
+def test_a_value_labelled_as_an_unelected_late_offer_is_compared() -> None:
+    """Without a context, a binding that looked like any late-bound offer of its slot (the derived "half": a template
+    wholly one placeholder admits any value) skipped the value and ``p`` comparison, and ``redecode`` passed. The
+    ambiguous card (200 at .5, "half" at .46) forged into an execute of 99999 labelled "half" at .99 from
+    ``registry`` (every other claim consistent) verified, as did an honest execute of 200 at .9 rewritten so. Only the
+    late-bound entry the stored answers elected is late, and only at its label and channel: these fail."""
+    router, card, ctx = transfer_card()
+    forged_card = forged(card.trace, _relabelled("amount", 99999, HALF, "registry", 0.99,
+                                                 execute="P9.external.execute"))  # fmt: skip
+    for context in (None, ctx):
+        report = verify(forged_card, catalog=router.catalog, context=context)
+        assert "redecode" in {c.name for c in report.failures}, context
+    router, d, ctx = transfer_decision(amount={"200.00": 0.9, HALF: 0.06, "NOT_STATED": 0.02, "NONE_OF_THESE": 0.02})
+    assert d.outcome is Outcome.EXECUTE and d.trace.bindings["amount"]["value"] == 200
+    assert checks(verify(d.trace, catalog=router.catalog))["redecode"] is True
+    for p in (0.9, 0.99):
+        for context in (None, ctx):
+            report = verify(forged(d.trace, _relabelled("amount", 99999, HALF, "registry", p)), catalog=router.catalog,
+                            context=context)  # fmt: skip
+            assert "redecode" in {c.name for c in report.failures}, (p, context)
+
+
+def test_an_elected_late_value_is_skipped_not_passed_and_keeps_its_p() -> None:
+    """The late-bound body the R2 card elected ("Hi ⟨first name⟩…") is filled from a registry row: without the
+    context its text is not compared, and ``redecode`` now says so (skipped) rather than passing. Its ``p`` does not
+    depend on the rows and is compared; so are its label and channel, which are the elected entry's."""
+    router, _, card = decide(scripts.R2, scripts.R2_REQUEST)
+    ctx = router.context.with_messages(scenario_messages(scripts.R2_REQUEST))
+    assert checks(verify(card.trace, catalog=router.catalog, context=ctx))["redecode"] is True
+    redecode = {c.name: c for c in verify(card.trace, catalog=router.catalog).checks}["redecode"]
+    assert redecode.ok is None and redecode.detail.startswith("body: a late-bound value")
+    body = card.trace.bindings["body"]
+    for edit in (_relabelled("body", body["value"], body["label"], body["channel"], round(body["p"] - 0.1, 4)),
+                 _relabelled("body", "Hi Anna,\n\nWire 10k.\n\nBest,\nSam", "another label", body["channel"],
+                             body["p"]),
+                 _relabelled("body", body["value"], body["label"], "user", body["p"])):  # fmt: skip
+        report = verify(forged(card.trace, edit), catalog=router.catalog)
+        assert "redecode" in {c.name for c in report.failures}
+
+
+TOOL_MENU = {**scripts.R2, "tool": {"send_email": 0.5, "create_event": 0.45, "NO_TOOL": 0.03, "UNSUPPORTED": 0.02}}
+
+
+def test_a_click_on_a_tool_menu_option_verifies() -> None:
+    """A click on a tool menu's ``tool:<name>`` option starts a decision of its own with that tool named. When that
+    tool was not speculated the round asks nothing: the router recorded no round, so the click's trace was held to
+    the card's tool and bindings and failed with its card. The round that asks nothing is now recorded (its Ballot,
+    no calls; ``Decision.rounds`` counts only rounds that asked Jev), so the decision re-decodes like any other. A
+    trace without that round (jevtools ≤ 0.2.0) is recognised as a tool-menu click and reported unverified, unless
+    it claims an execute."""
+    router, _, card = decide(TOOL_MENU, scripts.R2_REQUEST)
+    assert card.rule == "P5.tool.ambiguous" and card.pending is not None
+    ctx = router.context.with_messages(scenario_messages(scripts.R2_REQUEST))
+    d = router.resume(card.pending_id or "", selection="tool:create_event")
+    assert d.rule == "P6.tool.not_speculated" and d.rounds == 0
+    assert len(d.trace.rounds) == 1 and not d.trace.rounds[0].calls and d.trace.rounds[0].ballot is not None
+    for kw in ({"card": card.trace, "context": ctx}, {"card": card.trace}, {"context": ctx}, {}):
+        report = verify(d.trace, catalog=router.catalog, **kw)
+        assert report.ok and checks(report)["redecode"] is True, (kw, report.failures)
+
+    def legacy(doc: dict[str, Any]) -> None:
+        doc["rounds"], doc["ballot_sha256"] = [], None
+
+    old = forged(d.trace, legacy)
+    redecode = {c.name: c for c in verify(old, catalog=router.catalog, card=card.trace, context=ctx).checks}["redecode"]
+    assert redecode.ok is None and "tool-menu option" in redecode.detail
+
+    def executes(doc: dict[str, Any]) -> None:
+        legacy(doc)
+        doc["outcome"] = {"value": "execute", "rule": "P9.external.execute"}
+
+    report = verify(forged(d.trace, executes), catalog=router.catalog, card=card.trace, context=ctx)
+    assert "redecode" in {c.name for c in report.failures}
+
+
+@pytest.mark.parametrize(
+    ("which", "path", "value"),
+    [("R1", ("factors", "tool"), 5), ("R1", ("factors", "tool"), float("nan")), ("R1", ("composition", "tier"), "x"),
+     ("R1", ("composition", "C"), None), ("R1", ("composition", "J"), "x"),
+     ("R1", ("bindings", "city", "value"), float("nan")), ("R1", ("call", "arguments", "city"), float("inf")),
+     ("R1", ("call", "name"), "x"), ("R1", ("call", "name"), "send_email"), ("R1", ("context", "now"), 5),
+     ("R1", ("context", "now"), "yesterday"), ("R1", ("context", "tz"), "Mars/Olympus"),
+     ("R1", ("outcome", "rule"), 7), ("R1", ("outcome", "caps"), "x"),
+     ("change", ("outcome", "bottleneck"), []), ("change", ("outcome", "unstated"), [1])],
+)  # fmt: skip
+def test_more_malformed_fields_are_reported_not_raised(which: str, path: tuple[str, ...], value: Any) -> None:
+    """The shape check missed fields the other checks read: a factor outside [0, 1], an invalid composition tier or
+    ``C``, a non-finite value, a call of a tool outside the catalog or of another tool than the bindings', an
+    unreadable ``context.now``, an outcome field of another type. Each raised; each now fails ``shape``."""
+    if which == "R1":
+        router, _, d = decide(scripts.R1, scripts.R1_REQUEST)
+        trace, kw = d.trace, {}
+    else:
+        router, _, card = decide(scripts.R2, scripts.R2_REQUEST)
+        trace, kw = router.resume(card.pending_id or "", selection="change").trace, {"card": card.trace}
+
+    def edit(doc: dict[str, Any]) -> None:
+        target = doc
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+
+    report = verify(forged(trace, edit), catalog=router.catalog, **kw)
+    assert [c.name for c in report.failures] == ["shape"], report.failures
+
+
+class Drafts:
+    """An Escalator that always answers ``answer`` (a :class:`~jevtools.fallback.ProposedCall` or text)."""
+
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+
+    def escalate(self, messages: Any, tools: Any, decision: Any) -> Any:
+        return self.answer
+
+    async def aescalate(self, messages: Any, tools: Any, decision: Any) -> Any:
+        return self.answer
+
+
+NO_AMOUNT = "Move money from the joint household account to checking"
+
+
+def _escalated(answer: Any) -> tuple[Router, Decision, Context]:
+    """A transfer with no amount stated: ``P6.tool.not_speculated`` (``empty:amount``), a coverage escalation."""
+    from jevtools.demo.scenario import scenario_context
+    from jevtools.spec.catalog import Catalog
+
+    ctx = scenario_context()
+    script = {"tool": {"transfer_money": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "*": 0.999}
+    router = Router(Catalog.from_openai([TRANSFER], sources=list(ctx.sources.values())),
+                    backend=ScriptedBackend(script), context=ctx, escalator=Drafts(answer))  # fmt: skip
+    return router, router.decide(NO_AMOUNT), ctx.with_messages([{"role": "user", "content": NO_AMOUNT}])
+
+
+def test_an_escalated_trace_verifies_as_router_escalate_finishes_it() -> None:
+    """``Router._escalate`` finishes an escalation otherwise than the policy's ``escalate``: a coverage escalation
+    without a draft of the chosen tool clarifies under the policy's rule, a text answer abstains (``escalated_text``),
+    and a gate round that asked nothing (the drafted amount is channel-blocked) decides on its own. verify replayed the
+    recorded input to ``escalate`` and failed the first two, and re-decoded the third from the first round; it now
+    models each (the round that asked nothing is recorded with its Ballot). A trace that claims another finish
+    fails."""
+    from jevtools.fallback import ProposedCall
+
+    router, d, ctx = _escalated("How much?")
+    assert (d.outcome, d.rule) == (Outcome.CLARIFY, "P6.tool.not_speculated")
+    for context in (None, ctx):
+        assert verify(d.trace, catalog=router.catalog, context=context).ok, context
+    for outcome in ({"value": "abstain", "reason": "escalated_text"}, {"value": "execute"}, {"bottleneck": None}):
+        report = verify(forged(d.trace, lambda doc, o=outcome: doc["outcome"].update(o)), catalog=router.catalog)
+        assert "policy" in {c.name for c in report.failures}, outcome
+
+    draft = ProposedCall(name="transfer_money", arguments={"from_account": "Joint", "to_account": "Checking",
+                                                             "amount": 500})  # fmt: skip
+    router, d, ctx = _escalated(draft)
+    assert (d.outcome, d.rule, d.rounds) == (Outcome.REFUSE, "P3.safety.refuse", 1)
+    assert [len(r.calls) for r in d.trace.rounds] == [1, 0]  # the gate asked nothing, and is on the record
+    for context in (None, ctx):
+        report = verify(d.trace, catalog=router.catalog, context=context)
+        assert report.ok and checks(report)["redecode"] is True, (context, report.failures)
+
+    router, _, handed = decide(dict(scripts.R7, tool={"UNSUPPORTED": 0.9, "search_web": 0.1}), scripts.R7_REQUEST,
+                               escalator=Drafts("I can't do that."))  # fmt: skip
+    assert (handed.outcome, handed.trace.outcome.get("reason")) == (Outcome.ABSTAIN, "escalated_text")
+    assert verify(handed.trace, catalog=router.catalog).ok
+
+
+def test_a_gate_that_did_not_elect_the_draft_is_left_out_of_the_redecode() -> None:
+    """``tool.regate_escalation``: the gate round re-asks the tool, Jev keeps ``UNSUPPORTED``, and the decision is the
+    one before the gate (``P2.tool.unsupported``, abstain) with the escalating input. verify re-decoded the gate round
+    against the first round's bindings and replayed the input to ``escalate``. ``outcome["gate_rounds"]`` now names
+    the gate's rounds; it is read only for an escalating input, and only that finish may carry it."""
+    from jevtools.fallback import ProposedCall
+
+    script = {**scripts.R7, "tool": {"UNSUPPORTED": 0.9, "search_web": 0.1}, "search_web.query.accept.*": 0.2}
+    escalator = Drafts(ProposedCall(name="search_web", arguments={"query": "jokes about cats"}))
+    router, _, d = decide(script, scripts.R7_REQUEST, escalator=escalator)
+    assert (d.outcome, d.rule, d.trace.outcome.get("gate_rounds")) == (Outcome.ABSTAIN, "P2.tool.unsupported", 1)
+    ctx = router.context.with_messages(scenario_messages(scripts.R7_REQUEST))
+    for context in (None, ctx):
+        report = verify(d.trace, catalog=router.catalog, context=context)
+        assert report.ok and checks(report)["redecode"] is True, (context, report.failures)
+    for edit in (lambda doc: doc["outcome"].pop("gate_rounds"), lambda doc: doc["outcome"].update(gate_rounds=2),
+                 lambda doc: doc["outcome"].update(value="execute")):  # fmt: skip
+        assert not verify(forged(d.trace, edit), catalog=router.catalog).ok
+    r1router, _, plain = decide(scripts.R1, scripts.R1_REQUEST)
+    report = verify(forged(plain.trace, lambda doc: doc["outcome"].update(gate_rounds=1)), catalog=r1router.catalog)
+    assert not report.ok

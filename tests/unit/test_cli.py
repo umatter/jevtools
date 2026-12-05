@@ -325,8 +325,12 @@ def test_verify_ties_a_click_to_its_card(tmp_path: Path) -> None:
     shown = _trace_file(tmp_path, card, "card.json")
     code, out, _ = run("verify", trace, "--card", shown)  # the card's rounds are not re-decoded without a catalog
     assert code == 0 and "SKIP  redecode        needs a catalog to re-decode the card's rounds" in out, out
+    # the card's body is late-bound from a contact row (these sources carry no rows, and there is no context): its
+    # text is not compared, so the card vouches for nothing and the click is unverified (said so), not passed; the
+    # click re-decodes with the card's context in tests/unit/test_trace_verify.py
     code, out, _ = run("verify", trace, "--card", shown, "--catalog", str(CATALOG), "--sources", str(SOURCES))
-    assert code == 0 and "OK    redecode" in out, out
+    assert code == 0 and "SKIP  redecode        the card's trace is not fully re-decoded (body: a late-bound" in out
+    assert "FAIL" not in out, out
     code, out, _ = run("verify", trace, "--card", trace)  # not the card it resumed
     assert code == 1 and "FAIL  redecode" in out
 
