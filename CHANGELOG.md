@@ -9,6 +9,24 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Security
 
+- `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
+  list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
+  negated status (`not_registered`), an `off` flag, a search score or the echoed address's domain; under `filter`,
+  `search`, `query_params`, `variables`, `where` or a `search_*`/`query_*`/`filter_*` key; decoded from a
+  percent-encoded, HTML-escaped, fullwidth or JSON-text argument; or as the same number in another form (`5000.0`,
+  `"5,000.00"` for 5000, which skipped the C3 hold). The history's calls are read in every shape `Guard` reads
+  (LangChain `args`, flat `arguments`, `input`), a tool message tied to no call vouches for nothing, arguments with a
+  duplicate key are refused, tuples nested too deeply are refused instead of raising, and a value the assistant put
+  in a tool call's arguments is the assistant's when the user repeats it. Matching echoes is linear again (a lookup
+  of 3,000 ids answered by 3,000 records: 20.6 s → 1.4 s).
+- `jt.verify` (fourth review): a `C3.check.unstated` card relabelled as the user's number no longer passes (a
+  proposed binding's channel is compared where it can be derived, else `redecode` is SKIP); an omitted argument's
+  unrowed default has its `p` and channel compared; a `Router.check` trace verified with its context no longer fails
+  `ballot_rebuild`; a long `card=` chain, an unhashable composition tier, an out-of-range `context.now` and NaN or
+  malformed stored rounds are reported instead of raised.
+- A profile field whose name holds a secret word (`stripe_api_key`, `access_token`, `credentials`, `bank_pin`) is
+  withheld from Jev, not only the six exact secret names.
+
 - `jt.verify(trace, catalog=…, context=…)` ties the second round of a two-stage decision to the context: it rebuilds
   that round from the compile and round 1's stored `tool` answer, as the router builds it. It used to check only the
   first stage, so a stage-2 option value rewritten with the bindings, call and hashes made consistent passed every

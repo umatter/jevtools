@@ -1099,7 +1099,12 @@ applies. Read-tier tools (never asked) and unspeculated tools (P6) are unaffecte
 Amends §3.5.1 `shareable` (`None` = every profile field is shared): `state.user` never carries a secret, shareable
 or not. The planner drops every top-level profile field a `secret` slot reads (`default_from: user.<field>…`) and
 every field whose name is a §3.3.1 row-1 secret name (`password, token, api_key, apikey, secret, credential`,
-case-insensitive) — `plan.secret_user_fields`, `build_state(..., secret_fields=...)`. FILL's `FillRequest.frozen`
+case-insensitive) — `plan.secret_user_fields`, `build_state(..., secret_fields=...)`. Amended (fourth review): exact
+names let `stripe_api_key`, `access_token`, `credentials` or `passwords` through to Jev and cassettes, so a field is
+also withheld when its name holds a secret word or pair (`kinds.base.secret_named`: password(s), passwd,
+passphrase, pwd, token(s), secret(s), credential(s), apikey, pin, otp, cvv, cvc; api/private/access/secret/auth key,
+client secret; snake, kebab and camel case). Top-level names only: a secret nested in a shared object is sent unless
+`shareable` leaves the object out. Slot-kind inference (§3.3.1 row 1) keeps the exact names. FILL's `FillRequest.frozen`
 leaves out secret arguments (kind `secret` or `prov.secret`). The call, `Decision.slots`, the trace and the pending
 handle still hold the real value (host side; `tool_calls` must carry it). Still open (kinds area):
 `kinds/text.py::_profile_inputs` reads `ctx.user_state()` without these exclusions, so an author template that
@@ -2564,6 +2569,50 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   place after `vouches` was read is still not seen: an observation's `content` and `arguments` must not be mutated
   (the fields are frozen, their containers are not; `all_observations` builds observations afresh on every call).
 
+### Echo forms, call shapes and the cost of matching (2026-12-05, fourth review)
+
+- Cost: `_echoed` scanned every echo with a padded copy of each, per result leaf, per record field and per list
+  item, so a lookup with 3,000 ids answered by 3,000 records took 20.6 s (0.7 s before the part rule). → The echoes
+  are a `context._Echoes` set with a word index built once (the rarest word of a text locates the echoes that may
+  hold it) and a memo per text; `Observation.repeats` is memoized per value, and failure prose is matched against
+  the echoes only in a sentence that reads like a failure. 3,000 ids now take 1.4 s, a 200,000-word argument 0.5 s.
+- A list held the echo beside any other scalar as data, so `{"results": [X, "unknown"]}`, `[X, "no such contact"]`,
+  `[X, 0]`, `[X, "false"]` or `[X, "<timestamp>"]` confirmed X. → A list's other item counts only when it is data of
+  its own by the record test (`context._own_value`, also no status word in a list), and a list of nothing but echoes
+  and failure text fails (vouches for nothing).
+- The record test missed neighbours of the rules above: epoch seconds or milliseconds (2000–2100), RFC 2822/1123
+  dates and ISO times with a zone name are timestamps; a status saying the record is not there (`not_registered`,
+  `unknown`, …), a flag `on`/`off`/`enabled`/`disabled`, a key ending in `score`, `rank`, `relevance`, `confidence`,
+  `similarity`, `distance` or `probability`, and the domain of an echoed address are no data of a record's own. The
+  search-echo keys add `filter`, `search`, `query_params`/`queryParams`, `searchParams`, `variables` (GraphQL) and
+  `where`, and a key whose first word is `query`, `search` or `filter` repeats the call unless its second names
+  results (`search_results` is data). `match` stays out: search tools return their hit under it.
+- Encoded echoes: `_echo_norm` keeps `[a-z0-9@]`, so `email=eve%40evil.example`, `eve&#64;evil.example` or a
+  fullwidth address echoed back decoded grounded the decoded address. → `_echo_texts` adds what a host may decode a
+  string argument to (`unquote`, `unquote_plus`, `html.unescape`, NFKC, up to three layers) and the values of JSON
+  text, for every reader (`repeats`, `confirmed`, `vouches`, `failed_lookup`). Base64 is not decoded (known gap).
+- Numbers were compared as text: `get_fee(amount=5000)` answered by `{"amount": 5000.0}` or `"5,000.00"` made 5000
+  a trusted number and the write ran without the C3 hold. → Each numeric argument (or money text) also echoes as
+  `#<canonical decimal>` (`context._echo_keys`; `_number_key` and `_text_number` moved from `router` to `context`),
+  matched only by a value of the same number.
+- Call shapes: the history's calls were read only as `function.arguments`, so a LangChain `args`, a flat
+  `arguments` or a `function.input` call had no echoes, and a tool message with no `tool_call_id`, or one no call
+  has, had none either: its result vouched for whatever it repeated. → `context.call_arguments` reads a call the
+  way `Guard._parts` reads a proposed one (both use it), the words of any other field of the call count as its
+  echoes, and a tool message tied to no call vouches for nothing (`Observation._unlinked`): what it would only repeat
+  is unknown.
+- Tuples: `_nested_deeper` descended mappings and lists only, so a parsed tool content, an earlier call's arguments
+  or a proposed LangChain `args` nested 3,000 tuples deep raised `RecursionError` (or a pydantic serialization error)
+  instead of being refused or read as `TOO_DEEP`. → Tuples count as containers; a history call nested too deeply,
+  in any shape, keeps only its words.
+- Duplicate keys: Python keeps the last value of a repeated key and `Guard.screen` handed back the raw call, which a
+  first-wins parser in the host runs with the other value. → `context.parse_arguments` refuses arguments with a
+  duplicate key at any depth ("not a JSON object"); an earlier call with one counts as unread, all its words echoes.
+- Relay through tool calls: `router._echoed` read only turn text, so a value the assistant named only in a lookup's
+  arguments, then asked the user to confirm, was the user's once they typed it. → An assistant turn's tool-call
+  arguments count as said by the assistant (`router._said`). A value only a tool result showed, which the user then
+  typed, is still the user's (THREAT_MODEL A2).
+
 ## Remaining safety and usability fixes (2026-12-03)
 
 - §3.3.2 fail-safe tier: a tool whose name's first token is not in the verb table fell to `external`, which executes
@@ -3245,6 +3294,26 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   test_an_escalated_trace_verifies_as_router_escalate_finishes_it,
   ::test_a_gate_that_did_not_elect_the_draft_is_left_out_of_the_redecode, tests/property/test_bind.py::
   test_an_escalated_trace_verifies (no longer xfail).
+- §3.9 verify, a proposed binding's channel (fourth review): the proposed branch compared value and `p` only, so a
+  `C3.check.unstated` card whose `generated` number was relabelled `user` and replayed to `P9.write.execute` passed
+  every check. → The channel is compared where verify can derive it: `router._composed` over the user's turns (the
+  stored round's `request` and `history` without a context; with it, also a trusted lookup's records), the user's
+  after a confirming reply, or `generated`, the least trusted, which claims nothing. A channel taken from a pool
+  candidate (a registry row) is not re-derived: `redecode` is SKIP, never pass.
+- §3.9 verify, an omitted argument whose default needs the sibling's row (fourth review): it was skipped before any
+  comparison. → Without the row its value is still not compared, but its `p` must be an unasked default's (1, or 0
+  when nothing is bound) and its channel the sibling's, `registry` or `author`.
+- §3.9 verify with a context, check rounds (fourth review): round 1 of every `Router.check` trace was rebuilt as a
+  plain compile and failed `ballot_rebuild`. → A round of only the call's `authorized` and `verify` Nouls whose
+  bindings are the proposed call's is not compared with the compile (it was compiled with drafted values the trace
+  does not hold): `ballot_rebuild` is SKIP, and the compile's pools still give the rows an omitted argument's
+  default is compared against.
+- §3.9 verify, shapes (fourth review): a card chain recursed once per link and raised `RecursionError` past ~400
+  links → a chain longer than `trace.MAX_CARD_CHAIN` (16) fails `shape`. A composition tier that is a list or an
+  object raised `TypeError`; a `context.now` out of range in its zone raised `OverflowError`; a NaN or infinity in a
+  stored request or response, or a Ballot whose questions are no objects, raised from `_check_hashes` and
+  `Ballot.from_doc` outside the guard. → All are reported (`shape` or `hashes`); `_check_hashes` and
+  `_shape_problems` run inside the `SHAPE_ERRORS` guard.
 
 ## Proxy hardening and request limits (2026-12-03)
 
