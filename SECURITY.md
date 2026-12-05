@@ -5,6 +5,9 @@ the user's words or the app's own data, untrusted text cannot reach the identity
 payment tool, and every failure ends in something other than `execute`. A way around any of these is a
 vulnerability, and we would like to hear about it before it is public.
 
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) describes the trust boundary, the attackers these properties stop, the
+invariants behind them and the tests that check each one.
+
 ## Reporting a vulnerability
 
 Use GitHub's private vulnerability reporting: **Security → Report a vulnerability** on

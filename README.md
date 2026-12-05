@@ -775,6 +775,7 @@ These are condensed from SPEC §14.
 | [`docs/SPEC.md`](docs/SPEC.md) | the normative protocol (`jevtools/0.1`) |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | where the implementation resolved ambiguities in, or deviates from, the spec |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module map and data flow |
+| [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) | trust boundary, attacker classes, safety invariants and the tests that check them |
 
 - **Examples.** `python examples/01_quickstart_weather.py` runs the spec's walk-through (R1–R7) and prints the
   questions, decision, prompt and trace summary. See [examples/README.md](examples/README.md).
