@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jevtools"
-version = "0.2.0"
+version = "0.3.0"
 description = "Tool calling for TypeSafe's Jev: every argument value is elected from code-built candidate pools."
 readme = "README.md"
 license = "Apache-2.0"

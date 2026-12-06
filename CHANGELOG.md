@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Security
 
 - A critical card is confirmed only by a click: `Router.resume(pending_id, selection=...)`, or a reply that code maps
@@ -469,6 +471,7 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/umatter/jevtools/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/umatter/jevtools/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/umatter/jevtools/releases/tag/v0.1.0
