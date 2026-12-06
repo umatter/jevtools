@@ -496,6 +496,7 @@ def test_trace_store_and_verify(scenario_catalog: Catalog, stubs: list[Any]) -> 
         "composition",
         "decision",
         "policy",
+        "secrets",
     }
     assert d.trace.composition["PI"] == pytest.approx(0.7137312)  # type: ignore[index]
     assert d.trace.bindings["to"]["label"] == "Anna Keller <anna.keller@acme.com>"

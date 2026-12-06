@@ -32,6 +32,7 @@ from jevtools.canonical import nfc
 from jevtools.decision import PendingAction, Prompt, PromptOption
 from jevtools.extract.numbers import canonical_unit
 from jevtools.policy import Tier
+from jevtools.redact import SECRET_MARKER
 from jevtools.spec.infer import default_noun, ref_noun
 from jevtools.spec.models import SlotSpec, ToolSpec
 
@@ -254,9 +255,9 @@ def _item_kind(slot: SlotSpec) -> str | None:
 
 
 def value_text(slot: SlotSpec, binding: Binding) -> str | None:
-    """The rendered value of one slot (``None``: omitted — empty values and secrets)."""
+    """The rendered value of one slot (``None``: omitted — empty values and secrets, a secret slot's or the marker)."""
     value = binding.value
-    if slot.kind == "secret" or _is_empty(value):
+    if slot.kind == "secret" or value == SECRET_MARKER or _is_empty(value):
         return None
     if slot.kind == "list" and isinstance(value, (list, tuple)):
         items = list(binding.items) or [display_value(v) for v in value]
@@ -341,10 +342,16 @@ class AltChoice:
 
 
 def confirm_card(
-    tool: ToolSpec, bindings: Mapping[str, Binding], alternatives: Sequence[AltChoice], *, bottleneck: str | None
+    tool: ToolSpec,
+    bindings: Mapping[str, Binding],
+    alternatives: Sequence[AltChoice],
+    *,
+    bottleneck: str | None,
+    click_required: bool = False,
 ) -> tuple[Prompt, Actions]:
     """Confirm card: ``ok``, one ``alt:<slot>:<i>`` per offered runner-up, ``change`` (opens the bottleneck menu),
-    ``cancel``."""
+    ``cancel``. ``click_required``: the card came back because a free-text reply cannot confirm it; its text ends by
+    saying how to (:data:`~jevtools.templates.CLICK_REQUIRED`)."""
     options = [PromptOption(id="ok", text=ok_text(tool))]
     actions: Actions = {"ok": PendingAction(action="confirm")}
     for alt in alternatives:
@@ -355,7 +362,10 @@ def confirm_card(
                 PromptOption(id="cancel", text=templates.OPTION_CANCEL)]  # fmt: skip
     actions["change"] = PendingAction(action="open", slot=bottleneck)
     actions["cancel"] = PendingAction(action="cancel")
-    return Prompt(kind="confirm", text=confirm_text(tool, bindings), options=options), actions
+    text = confirm_text(tool, bindings)
+    if click_required:
+        text += " " + templates.render(templates.CLICK_REQUIRED, ok=options[0].text, yes=SHORT_CONFIRM[0])
+    return Prompt(kind="confirm", text=text, options=options), actions
 
 
 def noun_short(slot: SlotSpec) -> str:

@@ -45,7 +45,9 @@ messages + tools + Context
 **Router mechanics.** The round loop is written once, as a generator that yields effects (ask Jev, fill, escalate,
 text LLM). `decide` drives it synchronously, with split calls in a thread pool; `adecide` drives it with
 `asyncio.gather`. `resume` either binds a click with no Jev call, or compiles one resume round for a free-text
-reply. Before a delayed call executes, it is revalidated against fresh sources (TOCTOU, §3.8.5).
+reply; a reply Jev reads as a critical card's `ok` confirms nothing, and the card comes back
+(`policy.require_click`, `P9.critical.click_required`). Before a delayed call executes, it is revalidated against
+fresh sources (TOCTOU, §3.8.5).
 
 **Agent loop.** `loop.Agent` calls the router in loop mode once per step (§6). It executes calls through host
 executors with idempotency keys and ingests each result as an `Observation`: a preview goes into the state and the
@@ -80,6 +82,7 @@ src/jevtools/
   prompts.py             confirm cards, clarify/grid/yes-no/tool menus, open questions, natural call rendering (§3.8.4)
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, verify → VerifyReport (§3.9)
+  redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what records hold; secret_tag: id HMAC
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)

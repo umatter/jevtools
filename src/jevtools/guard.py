@@ -43,6 +43,7 @@ from jevtools.candidates import Channel
 from jevtools.context import Context, call_arguments, parse_arguments
 from jevtools.decision import Decision
 from jevtools.policy import Outcome, Tier
+from jevtools.redact import SECRET_MARKER, Redactor
 from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
 from jevtools.spec.catalog import Catalog
 
@@ -55,6 +56,8 @@ HELD_TEXT = (
     "the call is waiting for their confirmation; do not call {tool} again for it."
 )
 UNDECLARED_TEXT = "Not executed: {detail}. Call {tool} again with only the arguments it declares."
+_ESCAPED_MARKER = json.dumps(SECRET_MARKER)[1:-1]
+"""The marker as ``json.dumps`` writes it (``\\u2039secret\\u203a``): a refusal shows it as itself."""
 
 __all__ = ["BLOCKED_TEXT", "HELD_TEXT", "UNDECLARED_TEXT", "Guard", "Screened", "Verdict"]
 
@@ -199,7 +202,12 @@ class Guard:
                 reason = (f"{name} does not take the argument{'s' if len(undeclared) > 1 else ''} "
                           f"{', '.join(repr(p) for p in undeclared)} (its arguments: {names})")  # fmt: skip
             elif slot is not None and decision.rule.startswith("C1"):
-                value = json.dumps(arguments.get(slot), default=str) if slot in arguments else "(missing)"
+                shown = Redactor(self.router.catalog).value(name, slot, arguments.get(slot))  # never echo a secret
+                value = (
+                    json.dumps(shown, default=str).replace(_ESCAPED_MARKER, SECRET_MARKER)
+                    if slot in arguments
+                    else "(missing)"
+                )
                 spec = self.router.catalog.get(name).slot(slot)
                 if slot in arguments and spec.stakes != "identity" and Channel.TOOL_OUTPUT not in spec.channels:
                     # text the tier takes only from the user (a critical tool's): a lookup may well have returned it

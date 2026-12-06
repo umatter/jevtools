@@ -587,7 +587,7 @@ def test_an_unexpected_failure_while_forwarding_returns_jevtools_own_error(monke
     400 ``fallback_bad_request``), never a 500."""
     from jevtools.serve import app as serve_app
 
-    async def broken(self: Any, body: Any, *, reason: str, base: Any = None) -> Any:
+    async def broken(self: Any, body: Any, *, reason: str, base: Any = None, redact: Any = None) -> Any:
         raise RecursionError("maximum recursion depth exceeded")
 
     monkeypatch.setattr(serve_app.ServeState, "forward", broken)
@@ -628,3 +628,41 @@ def test_the_fallback_compiles_the_request_tools_under_one_budget(monkeypatch: p
     monkeypatch.setattr(fallback, "InlineBudget", small)
     names = [t["function"]["name"] for t in forwarded_tools(tools, mode="read")]
     assert names == ["get_a", "get_b", "get_note"] and len(budgets) == 1
+
+
+# -- fourth review: secrets -------------------------------------------------------------------------------------------
+
+API_KEY = "sk-live-SUPERSECRET-123"
+KEYED_PROPS = {
+    "channel": {"type": "string", "enum": ["general", "ops"], "description": "Channel"},
+    "api_key": {"type": "string", "description": "API key", "x-jev": {"default_from": "user.api_key"}},
+}
+KEYED_TOOL = {"type": "function", "function": {"name": "post_update", "description": "Post an update.",
+              "x-jev": {"risk": "write"}, "parameters": {"type": "object", "required": list(KEYED_PROPS),
+                                                         "properties": KEYED_PROPS}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("tools", [[KEYED_TOOL, GET_WEATHER], [GET_WEATHER], [UNCOMPILABLE]])
+def test_the_fallback_llm_never_gets_a_profile_secret_from_the_history(tools: list[Any]) -> None:
+    """Fourth review: the history's executed call carries the profile's API key (the host sends it back), and
+    ``fallback_payload`` copied the messages unchanged while the Escalator and the text LLM got them redacted. The
+    forwarded messages now hold the marker: by the request's catalog, and by the profile's secret values whatever
+    the tool (a tool the request no longer sends, tools that do not compile)."""
+    from jevtools.redact import SECRET_MARKER
+    from tests.serve.support import SCENARIO_CONTEXT
+
+    ctx = dict(SCENARIO_CONTEXT, user={**SCENARIO_CONTEXT["user"], "api_key": API_KEY})
+    config = scenario_config(context=ctx, request_user_fields=["api_key"], fallback_llm=FALLBACK)
+    upstream = Upstream(content="ok")
+    c = TestClient(create_app(config, backend=Failing(JevUnavailable("HTTP 503", status=503)),
+                              fallback_transport=upstream.transport), base_url="http://localhost")  # fmt: skip
+    call = {"id": "call_1", "type": "function", "function": {"name": "post_update", "arguments": json.dumps(
+        {"channel": "ops", "api_key": API_KEY})}}  # fmt: skip
+    messages = [{"role": "user", "content": "Post in ops"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"posted\": true}"},
+                {"role": "user", "content": "And what is the weather?"}]  # fmt: skip
+    msg = message(post(c, tools, messages=messages))
+    assert msg["x_jev"]["outcome"] == "fallback" and len(upstream.requests) == 1
+    sent = upstream.requests[0].content.decode()
+    assert API_KEY not in sent and SECRET_MARKER in sent

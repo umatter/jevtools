@@ -27,9 +27,13 @@ is the decision to emit a call and the values in it:
   echoed lookup argument in `decide`) and A2 (a value only a tool result showed and the user then typed).
 - **Fail closed.** A missing, malformed or failed answer, and any backend error, never ends in `execute`.
 - **Confirmation.** In `decide` and `resume`, a critical call is never executed without a confirmation until the tier
-  is certified: a click on its card, or a free-text reply the backend reads as the card's `ok` (an adversarial or
-  wrong Jev can read any reply that way, A3). `Guard` holds a grounded critical call with `confirm="hold"` (the
-  default); with `confirm="allow"` it runs it, for an agent whose own policy asks the user first (A2).
+  is certified, and only a click confirms it: an option id (`selection=`), or a reply code maps to one (`yes`, `ok`,
+  the button text, an option number). A free-text reply that the backend reads as the card's `ok` brings the card
+  back (`P9.critical.click_required`), certified or not, unless the operator sets `tiers.critical.reply_confirms`
+  (A3); a certified tier still executes a call whose own C clears `auto_execute` (`P9.critical.execute`), which is
+  the call's standing, not the reply's. In the read, write and external tiers such a reading still confirms.
+  `Guard` holds a grounded critical call with `confirm="hold"` (the default); with `confirm="allow"` it runs it, for
+  an agent whose own policy asks the user first (A2).
 
 It does not protect against Jev electing a wrong but nominated value on a read, the tools themselves, the transport
 (TLS is the deployer's), or a host that executes calls jevtools did not allow.
@@ -79,7 +83,7 @@ tests first) and what remains. "In scope" names the SECURITY.md "In scope" bulle
 | `scope:front-door` | getting past the bearer token or the `Host` allow-list, a token in a log or error, an unauthenticated public bind |
 | `scope:principals` | another principal resuming, confirming or clicking a card it did not raise |
 | `scope:fallback` | `fallback_llm` in read mode seeing or returning a write or critical tool, or receiving a never-forwarded request |
-| `scope:secrets` | API keys, withheld profile fields or a secret slot's value sent to a backend or written to cassettes or logs (traces holding a secret slot's value are a known limitation) |
+| `scope:secrets` | API keys, withheld profile fields or a secret slot's value sent to a backend or written to cassettes or logs; a secret slot's value in a trace, `Decision.slots` or another record (only the executable call and the pending handle hold it) |
 
 ### A1. Prompt injection through tool output and retrieved content
 
@@ -239,15 +243,23 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   wrong types, out-of-range numbers, Score levels that do not exist; raises any typed backend error, a 422 naming any
   question, or an arbitrary exception. Reads the state it is sent. May be an offline test double posing as Jev.
 - **Goal.** Get a value of its own into a call, an execute without authorization or after a failure, a critical
-  execute, or secrets from the state.
-- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7 (but see the reply
-  residual below), I12 (secret-named profile fields never in the state), I14.
+  execute, or secrets from the state (or from the records a host keeps: traces, `Decision.slots`, feedback rows,
+  loop observations, which the backend's answers shape).
+- **Stopped by.** I1 (Jev elects among offered labels; unknown labels are ignored), I3, I5, I7 (a reply Jev reads as
+  `ok` does not confirm a critical card), I12 (secret-named profile fields never in the state; a secret slot's value
+  never in a record, the marker `‹secret›` in its place), I14.
 - **Enforced in.** `jevtools.decode.collect_answers`, `jevtools.router.Router._ask`, `jevtools.router.Router._isolate`,
   `jevtools.router.Router._droppable`, `jevtools.decode.dropped_result`, `jevtools.policy.evaluate`,
   `jevtools.policy._p0`, `jevtools.policy._p4`, `jevtools.policy._authorized_missing`,
   `jevtools.policy.Policy.critical_auto_execute`, `jevtools.kinds.base.secret_user_fields`,
   `jevtools.kinds.base.secret_named`,
-  `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`.
+  `jevtools.context.build_state`, `jevtools.backends.base.is_test_double`, `jevtools.router.Router._test_double_capped`,
+  `jevtools.policy.require_click`, `jevtools.router.Router._build`,
+  `jevtools.redact.Redactor`, `jevtools.redact.is_secret_slot`, `jevtools.kinds.base.context_sha256`,
+  `jevtools.kinds.base.context_digests`, `jevtools.context.Context.redacted_doc`, `jevtools.redact.secret_tag`,
+  `jevtools.router.Router._ids`, `jevtools.decision.ToolCall.redacted_arguments`, `jevtools.decision.Decision.to_doc`,
+  `jevtools.trace.redacted_binding`, `jevtools.router._slot_reports`, `jevtools.router._bindings`,
+  `jevtools.router.Router._shown_choices`, `jevtools.router._with_real_values`.
 - **Tests.**
   `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
   `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
@@ -257,16 +269,41 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
   `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
   `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+  `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
   `tests/property/test_bind.py::test_the_backend_cannot_write_a_value`,
   `tests/property/test_bind.py::test_executed_and_carded_calls_bind_only_offered_values`,
-  `tests/property/test_proxy.py::test_a_test_double_without_dev_never_executes_a_non_read_call`;
+  `tests/property/test_proxy.py::test_a_test_double_without_dev_never_executes_a_non_read_call`,
+  `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
+  `tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
+  `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
+  `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
+  `tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`;
   `tests/unit/test_router.py::test_missing_answer_is_a_protocol_failure`,
   `tests/unit/test_router.py::test_5xx_fails_closed_or_escalates`,
   `tests/unit/test_review_engine.py::test_422_on_authorized_fails_closed`,
   `tests/unit/test_review_engine.py::test_secret_profile_fields_are_never_sent_to_jev`,
   `tests/unit/test_review_engine.py::test_secret_named_profile_field_is_not_sent_even_without_a_secret_slot`,
   `tests/unit/test_review_engine.py::test_a_profile_field_whose_name_holds_a_secret_word_is_not_sent`,
-  `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`.
+  `tests/unit/test_test_double_cap.py::test_the_cap_turns_a_non_read_execute_into_a_confirm_card`,
+  `tests/unit/test_critical_click.py::test_a_reply_read_as_ok_brings_back_the_same_card`,
+  `tests/unit/test_critical_click.py::test_a_free_text_yes_on_a_critical_check_card_needs_a_click`,
+  `tests/serve/test_app.py::test_a_free_text_yes_to_a_critical_card_needs_a_click_on_a_real_backend`,
+  `tests/unit/test_secret_redaction.py::test_the_trace_holds_the_marker_and_the_executable_call_the_value`,
+  `tests/unit/test_secret_redaction.py::test_decision_slots_repr_and_str_hold_the_marker`,
+  `tests/unit/test_secret_redaction.py::test_a_pending_handles_repr_holds_the_marker_but_the_handle_the_value`,
+  `tests/unit/test_secret_redaction.py::test_a_default_from_a_secret_field_is_the_marker_in_every_stored_ballot`,
+  `tests/unit/test_secret_redaction.py::test_a_derived_copy_of_a_secret_is_never_shown_on_a_card`,
+  `tests/unit/test_secret_redaction.py::test_feedback_rows_hold_the_marker`,
+  `tests/unit/test_secret_redaction.py::test_progress_lines_from_the_hosts_history_are_redacted`,
+  `tests/unit/test_secret_redaction.py::test_requesters_that_differ_only_in_a_secret_never_share_a_pending_handle`,
+  `tests/unit/test_secret_redaction.py::test_the_agent_runs_each_requesters_call_and_a_call_after_a_rotation`,
+  `tests/unit/test_secret_redaction.py::test_a_secret_in_the_hosts_history_does_not_move_the_context_hash`,
+  `tests/unit/test_secret_redaction.py::test_a_menu_on_a_record_with_a_secret_leaf_shows_the_marker_and_a_click_executes`,
+  `tests/unit/test_secret_redaction.py::test_a_menu_on_a_whole_secret_slot_names_the_default_and_hides_the_rest`,
+  `tests/unit/test_secret_redaction.py::test_the_adapters_metadata_holds_no_secret`,
+  `tests/unit/test_secret_redaction.py::test_a_guard_refusal_never_echoes_a_secret`,
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_card_with_secrets_comes_back_redacted`,
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
     That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
@@ -277,21 +314,26 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   - A NaN probability from a custom backend that bypasses the wire models' validation raises `ValueError` while the
     trace is built instead of failing closed with P0 (documented at `UNVALIDATED_FAULTS` in
     `tests/property/strategies.py`); no call executes. Shipped backends cannot deliver one.
-  - A free-text reply to a card that the backend reads as the card's `ok` confirms it
-    (`jevtools.router.Router._apply_reply`), also on a critical card while the tier is uncertified: only a test
-    double's reading is discounted (`jevtools.router.Router._test_double_capped`). An adversarial or wrong Jev can
-    turn any reply, a refusal included, into the confirmation of an uncertified critical call. Hosts that need a
-    critical call confirmed by a click only should not route free-text replies to critical cards.
-    `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`
-    counts such a reading as a confirmation.
+  - A free-text reply to a read, write or external card that the backend reads as the card's `ok` confirms it
+    (`jevtools.router.Router._apply_reply`): an adversarial or wrong Jev can turn any reply, a refusal included,
+    into the confirmation of the call the card showed (never of another call). Only a test double's reading is
+    discounted there (`jevtools.router.Router._test_double_capped`). A critical card needs a click
+    (`jevtools.policy.require_click`) unless the operator sets `tiers.critical.reply_confirms`, which restores this
+    risk for the critical tier; an operator who sets `reply_confirms = false` on another tier removes it there.
   - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy). A profile field is
     withheld as a secret when its top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`:
     `stripe_api_key`, `access_token`, `credentials`, `bank_pin`); a secret nested in a shared object
     (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it out. Set `shareable`.
   - Secrets stay out of every request to Jev and the Filler, and so out of cassettes, which store only request and
-    response bodies; but a secret slot's value is in the emitted call, `Decision.slots`, the trace's bindings and
-    call, and the pending handle by design (section 6). SECURITY.md lists this as a known limitation, not a
-    vulnerability: store traces and pending stores as you store secrets.
+    response bodies. A secret slot's value (DECISIONS "§3.5.1 / §14 secrets never leave the host":
+    `jevtools.redact.is_secret_slot`) is held only by the executable call (`Decision.call`, `Decision.tool_calls`)
+    and a card's pending handle; every record holds `‹secret›`, and the hashes records carry are over the redacted
+    documents (the history's executed calls included). The ids add an HMAC of the real secrets under the router's
+    `id_key`, never recorded, so two requesters that differ only in a secret never share a pending handle, a trace
+    id or an idempotency key, and no id confirms a guess without the key. A persistent `PendingStore` holds the real
+    value and must store it as a secret (section 6).
+    A secret under a name no secret word marks, read by a slot that is not of kind `secret`, is not detected and is
+    recorded as it is.
   - The test-double cap is on by default only in `jevtools serve`; a library `Router` on a test double executes as
     the policy says unless the host turns the cap on.
 
@@ -455,7 +497,7 @@ In scope: `scope:principals`, `scope:serve-data`.
     (`src/jevtools/eval/tuning.py`). The labels are written by clients: a principal (or, without tokens, any local
     process) can raise and accept critical cards at scale to manufacture the 3,000 accepted cases and move the
     thresholds. Certify only on labels the operator audited, kept apart per principal. A `jevtools.feedback.FeedbackLog`
-    made with `keep_arguments=True` writes the calls' arguments, a secret slot's value included, to its JSONL file.
+    made with `keep_arguments=True` writes the calls' arguments to its JSONL file, a secret slot's as `‹secret›`.
 
 ### A7. LLM drafters inside the pipeline: Escalator and Filler
 
@@ -519,13 +561,21 @@ know what a passing report means.
 - **Goal.** Have an audit accept a call that was not decided as recorded: another argument, a channel relabelled
   `user`, another outcome, a click on a value the card never offered, a value claimed late-bound (or labelled as
   another late-bound offer of its slot), an option rewritten in the second stage of a two-stage round, a stored
-  Score question with levels dropped or cut, an escalation finished otherwise than the router finishes it; or make
-  `jt.verify` raise.
+  Score question with levels dropped or cut, an escalation finished otherwise than the router finishes it, a critical
+  execute on a free-text reply's reading; or make `jt.verify` raise.
 - **Stopped by.** I15. It checks consistency, not authenticity. With a context, verify rebuilds both stages of a
   two-stage round (`jevtools.plan.first_stage`, `jevtools.plan.favoured_tools`, `jevtools.plan.second_stage`). A
   binding is late-bound only when it is the late-bound entry the stored answers elected, at its label, channel and
   `p`. A click is held to its card, and a card that is not re-decoded vouches for nothing (SKIP). An escalation is
-  replayed as `jevtools.router.Router._escalate` finishes it. A malformed field is a failed `shape` check.
+  replayed as `jevtools.router.Router._escalate` finishes it. A confirmed trace with rounds is a reply's, held to
+  `jevtools.policy.require_click`. The policy is replayed only by the policy the trace cites (hash and version): an
+  execute citing another policy fails until that policy is passed, so an edited `trace.policy` cannot turn the
+  replay into a skip, and an execute without a policy input fails unless it is `Router.check`'s grounded call of a
+  non-critical tool. The policy input's tier must be the composition's, without the catalog too, and an execute of
+  a tool verified without the catalog fails `policy` (only the catalog says its tier). A calibrated C is recomputed
+  only with the calibrators (`calibrators=`); without them an execute that names one fails `composition`. A resume
+  round is re-decoded only with the context whose hash the trace records. A malformed field is a failed `shape`
+  check.
 - **Enforced in.** `jevtools.trace.verify`, `jevtools.trace._shape_problems`, `jevtools.trace._check_hashes`,
   `jevtools.trace._redecode_tail`, `jevtools.trace._second_stage_problem`, `jevtools.trace._compare_decoded`,
   `jevtools.trace._elected_late`, `jevtools.trace._fills`, `jevtools.trace._proposed_channel`,
@@ -533,11 +583,22 @@ know what a passing report means.
   `jevtools.trace._check_decision`,
   `jevtools.trace._check_click`, `jevtools.trace._cards`, `jevtools.trace._card_verifies`,
   `jevtools.trace._tool_clicked`, `jevtools.trace._click_problems`, `jevtools.trace._click_offered`,
-  `jevtools.trace._check_policy`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
-  `jevtools.router.Router._round`, `jevtools.kinds.ordinal.stored_levels`.
+  `jevtools.trace._check_policy`, `jevtools.trace._other_policy`, `jevtools.trace._check_grounded`,
+  `jevtools.trace._reply_confirmed`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
+  `jevtools.trace._policy_input_problems`, `jevtools.trace._sibling_rows`, `jevtools.trace._rowless_late_default`,
+  `jevtools.router.Router._round`, `jevtools.kinds.ordinal.stored_levels`, `jevtools.trace._check_secrets`,
+  `jevtools.trace._secret_profile`.
 - **Tests.**
   `tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_without_its_policy_input_fails`,
+  `tests/unit/test_critical_click.py::test_a_forged_tier_fails_without_a_catalog`,
+  `tests/unit/test_critical_click.py::test_a_consistently_relabelled_tier_fails_without_a_catalog`,
+  `tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`,
+  `tests/unit/test_critical_click.py::test_a_resume_trace_is_re_decoded_only_with_its_own_context`,
+  `tests/unit/test_critical_click.py::test_both_honest_paths_verify`,
   `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
   `tests/property/test_bind.py::test_claiming_late_does_not_hide_a_rewritten_value`,
@@ -567,7 +628,11 @@ know what a passing report means.
   `tests/unit/test_trace_verify_malformed.py::test_an_unrowed_default_still_compares_its_p_and_channel`,
   `tests/unit/test_trace_verify_malformed.py::test_a_check_trace_verifies_with_its_context`,
   `tests/unit/test_trace_verify_malformed.py::test_a_long_card_chain_is_reported_not_raised`,
-  `tests/unit/test_trace_verify_malformed.py::test_a_malformed_field_is_reported_never_raised`.
+  `tests/unit/test_trace_verify_malformed.py::test_a_malformed_field_is_reported_never_raised`,
+  `tests/unit/test_secret_redaction.py::test_a_forged_secret_binding_fails`,
+  `tests/unit/test_secret_redaction.py::test_verify_fails_a_self_consistent_trace_whose_ballot_holds_a_secret`,
+  `tests/unit/test_secret_redaction.py::test_verify_fails_a_note_that_quotes_a_secret`,
+  `tests/unit/test_secret_redaction.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`.
 - **Residual risk.**
   - The hashes are not signatures. A forger who rewrites the stored Jev responses themselves, and everything that
     follows from them, produces a trace that verifies: a passing report means "this decision follows from these
@@ -576,7 +641,20 @@ know what a passing report means.
   - Without the context, a late-bound value's text is not recomputed: the binding must be the elected late entry,
     at its label, channel and `p`, but its text is not compared, and `redecode` reports SKIP rather than pass. A
     click verified without `card=`, or against a card that is not re-decoded (hash-only bodies, a late value without
-    the context), is reported SKIP.
+    the context), is reported SKIP. In a resume round, a late default read from a sibling's row (R3's currency from
+    the account) is replayed from the rows of a compile of the given context; without one it is reported SKIP,
+    also when the late default carries most of the mass (an unstated currency) and the replay is a bottom
+    (`tests/unit/test_critical_click.py::test_honest_paths_verify_when_the_late_default_carries_most_of_the_mass`).
+  - verify tells a reply from a click by the trace's shape (a confirmed trace with rounds is a reply's). A forged
+    critical execute on a reply's reading is rejected while it keeps its reply round; recast as a click (its rounds
+    removed), it is caught only with `card=`, the card the click answered, and is otherwise reported SKIP like any
+    click without its card
+    (`tests/unit/test_critical_click.py::test_a_forged_execute_recast_as_a_click_needs_the_card`).
+    Whether the tier is the tool's needs the catalog: without it an execute of a tool fails `policy`, and any other
+    outcome is replayed with the tier it records (the policy input's must be the composition's, and an execute of a
+    tool must record one in both,
+    `tests/unit/test_critical_click.py::test_a_forged_execute_with_both_tiers_nulled_fails_without_a_catalog`).
+    Treat a policy or redecode SKIP on an execute as unverified.
   - The second stage of a two-stage round is rebuilt only with the context; without it, its options are checked
     against the stored Ballot and its hash only. A trace after a 422 isolation in either stage verifies only without
     the context (its trimmed Ballot does not rebuild), so its second stage is never rebuilt.
@@ -671,12 +749,30 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
 `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`.
 
-**I7 (critical is confirm-only until certified; SPEC §3.8.3, §11.4).** While `certified.critical_cases` is below
-3,000, a critical call in `decide` and `resume` executes only on a confirmed card (`P9.critical.confirmed`), whatever
-`auto_execute` or a numeric threshold says: a click, or a free-text reply the backend reads as `ok` (a test double's
-reading excepted; A3). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
+**I7 (critical is confirm-only until certified, and only a click confirms it; SPEC §3.8.3, §11.4; DECISIONS "§3.8.5 a
+critical card needs a click").** While `certified.critical_cases` is below 3,000, a critical call in `decide` and
+`resume` executes only on a card the user clicked (`P9.critical.confirmed`), whatever `auto_execute` or a numeric
+threshold says: an option id, or a reply code maps to one, so the executing decision asks Jev nothing. A free-text
+reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
+unless the operator sets `tiers.critical.reply_confirms`; the answered card is then spent, so one call has one live
+card: `Router.resume` refuses it by id and as a kept `Pending` object, for a click and for a reply, in the router
+that spent it (§6). A resume claims its pending id while it runs, so a second reply to the same card meanwhile is
+refused rather than bringing back a second card, and raising an answered card again (the same request decided once
+more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
+needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
+`tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
+`tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
+`tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
+`tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
+`tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
+`tests/unit/test_critical_click.py::test_a_spent_cards_kept_handle_cannot_raise_a_second_live_card_by_reply`,
+`tests/unit/test_critical_click.py::test_two_concurrent_replies_to_one_critical_card_leave_one_card_and_one_execute`,
+`tests/unit/test_critical_click.py::test_two_threads_replying_to_one_critical_card_leave_one_execute`,
+`tests/unit/test_critical_click.py::test_a_request_sent_again_after_a_click_required_card_leaves_one_live_card`,
+`tests/unit/test_critical_click.py::test_a_request_sent_again_through_a_pending_store_executes_once`,
+`tests/unit/test_critical_click.py::test_a_critical_tier_built_by_hand_needs_a_click_too`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
 
@@ -782,9 +878,30 @@ context overrides", "§7.2.4 profile reads by request tools").** A request may s
 never carries a profile field whose top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`;
 nested secrets are not detected, A3) or a field a secret slot reads, nor a field outside `shareable`; a
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
-carry the backend key.
+carry the backend key. A secret slot's value (a `secret`-kind slot, a slot copying or defaulting to a secret profile
+field or a secret leaf of a sibling record, a record leaf holding one) appears in no record and no request (nor in
+the history the Escalator, the text LLM and `fallback_llm` get, nor, as a strong profile secret value or the value of
+a key with a secret name, in a history call to a tool the catalog lacks; a weak one there is passed on, section 6):
+the trace, `Decision.slots`, the native
+document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
+a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
+holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
+differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
+requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
+A critical card that a free-text reply brings back (I7) is such a record too; its pending handle and the click on
+it carry the real values.
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
-`tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`; the redaction by
+`tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
+`tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
+`tests/property/test_secrets.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`,
+`tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
+`tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
+`tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
+`tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
+`tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`,
+`tests/unit/test_secret_redaction.py::test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret`,
+`tests/unit/test_secret_redaction.py::test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click`,
+`tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
 **I13 (`fallback_llm` in read mode; SPEC §7.2.4).** Only tools that compile on their own to the read tier, under
@@ -805,8 +922,18 @@ asks only the first levels of a Score), reports on and does not raise for traces
 malformed fields, and fails a trace in which one claim was changed: an argument, a binding's value, channel or `p`,
 the outcome or rule, a stored response without its hash, a clicked value the card never offered, a late flag or a
 value labelled as a late-bound offer the answers did not elect, an option of either stage of a two-stage round
-(with the context), a stored Score question with a level dropped or cut before Jev's choice. A proposed binding's
-channel that verify cannot derive, and an unrowed default's value, are reported SKIP, never passed (A9).
+(with the context), a stored Score question with a level dropped or cut before Jev's choice, a critical execute on a
+free-text reply's reading that keeps its reply round
+(`tests/unit/test_critical_click.py::test_a_forged_execute_on_a_reply_fails_verify`), an execute whose cited policy
+version or hash was edited, or that dropped its policy input
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_skip_the_policy_replay`), an execute of a tool
+verified without the catalog, whose tier only the catalog ties to the tool
+(`tests/unit/test_critical_click.py::test_a_consistently_relabelled_tier_fails_without_a_catalog`), and an execute
+whose calibrated C verify cannot recompute without the calibrators
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`). A proposed binding's
+channel that verify cannot derive, an unrowed default's value, a late default in a resume round without the
+context (or with a context whose hash is not the trace's), and a click without its card are reported SKIP, never
+passed (A9).
 `tests/property/test_bind.py::test_a_reply_read_as_a_pick_verifies`,
 `tests/property/test_bind.py::test_tampering_with_a_reply_pick_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_change_click_trace_verifies`,
@@ -846,7 +973,9 @@ user is careless: they click `ok` on every card, and on a menu the option showin
 are not vacuous. The verify properties also forge traces as a careful forger would, recomputing every hash after an
 edit, and run every world again with every round sent in two stages (`STAGED`). `tests/property/test_pending_store.py`
 drives `jevtools.adapters.pending` directly, with `pending_id`s drawn from a small pool so that cards of different
-conversations collide, which the §13 router never produces.
+conversations collide, which the §13 router never produces. `tests/property/test_secrets.py` adds secret slots in
+every form to the drawn tools, with secret values sharing a prefix, so a leak into a record or a request is a
+substring search.
 
 **Profiles** (`tests/property/conftest.py`). `default` runs 60 derandomized examples per property (30 for the
 expensive ones), so CI and every contributor see the same examples. `explore` draws 1,500 fresh random examples:
@@ -883,8 +1012,10 @@ pin the bytes from the Ballot onward. The whole offline suite runs in CI; nothin
 **From SECURITY.md "Known limitations".** `jevtools serve` without tokens has no principal (any client that repeats a
 conversation or echoes a `pending_id` resumes another client's card); `create_app` under your own server has no bind
 check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
-arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked; traces,
-decisions and pending handles hold a secret slot's real value.
+arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked; the
+executable call and a card's pending handle hold a secret slot's real value (every other record holds `‹secret›`), so
+a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks is not
+detected; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
 
 ### Open strict xfails
 
@@ -905,8 +1036,11 @@ must be listed here, with what is wrong.
 - `tests/property/test_bind.py::test_an_escalated_trace_verifies` uses a drafting escalator of its own; it checks
   that honest escalated traces verify, not that a forged escalation fails (the unit tests in
   `tests/unit/test_trace_verify.py` do that).
-- `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified` counts a
-  free-text reply Jev reads as `ok` as a confirmation, and does not exercise `Router.check`.
+- `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified` and
+  `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card` do not
+  exercise `Router.check` (its critical check card is covered by
+  `tests/unit/test_critical_click.py::test_a_free_text_yes_on_a_critical_check_card_needs_a_click`), and model the
+  attack as a backend that reads every reply as the card's `Confirm`.
 - `tests/property/test_fail_closed.py::test_evaluate_execute_requires_every_rule_to_pass` checks the `authorized`
   gate only for policy inputs that name their tier; `test_evaluate_stricter_tier_never_executes_more` excludes
   confirmed calls; `test_slot_sentinel_mass_is_never_renormalized` skips widened slots.
@@ -937,23 +1071,80 @@ must be listed here, with what is wrong.
   as its decoded value (A2).
 - **`Router.check` without `verify`** (the `Guard` default) executes grounded writes with no `authorized` gate (A2, I5).
 - **A value only a tool result showed**, typed by the user afterwards, is the user's in `Guard` (A2).
-- **A free-text reply Jev reads as `ok`** confirms a critical card; an adversarial or wrong Jev can turn any reply
-  into a confirmation (A3, I7).
+- **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
+  operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
+  of the call the card showed (A3, I7).
 - **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
   unless `shareable` leaves it out (A3, I12).
 - **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
 - **Feedback logs are client-written**: certification from `jevtools tune --feedback` on the proxy's log can be
-  manufactured by a client, and `FeedbackLog(keep_arguments=True)` holds secret values (A6).
+  manufactured by a client (A6).
 - **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
   fallback call puts the echoed value on the `registry` channel (A1).
 - **NaN answers** from a backend that bypasses the wire models raise instead of failing closed with P0 (A3).
 - **Exceptions that are not `BackendError`s** propagate out of the router; the proxy answers 500 or forwards (A3).
 - **Confidence is uncalibrated** until `jevtools tune --calibrate` has run; thresholds are priors.
 - **Secret values on the host side.** A secret slot's value is never sent to Jev or the Filler, so it is in no
-  cassette (they store request and response bodies only), but the emitted call, `Decision.slots`, the trace's
-  bindings and call, and pending handles hold it (DECISIONS "§3.5.1 / §14 secrets never leave the host";
-  `tool_calls` must carry it). Store traces and the pending store as you store secrets. SECURITY.md lists this as a
-  known limitation; redacting secret bindings in traces is on the roadmap.
+  cassette (they store request and response bodies only), and every record holds `‹secret›` in its place (DECISIONS
+  "§3.5.1 / §14 secrets never leave the host"). The executable call (`tool_calls` must carry it to run) and a card's
+  pending handle hold the real value: a `PendingStore` that persists handles must store them as secrets. Secret
+  slots are read from the catalog; a secret under another name (`ssn`) in a slot of another kind is recorded as it
+  is (A3). The ids of a decision holding a secret mix in an HMAC under the router's `id_key` (a random per-process
+  key unless the host sets `Router(id_key=...)`, or `[serve] id_key_env` for `jevtools serve`): decisions that differ
+  only in a secret never share an id, and the same decision gets other ids, and so another idempotency key, in
+  another process that does not share the key.
+- **A spent card's kept handle in another process.** The ids a router forgot as spent (a card a free-text reply
+  brought back, I7) are that router's memory: a kept `Pending` object of the answered card resumed in another
+  process, or after a restart, still recompiles there, and a click on the card that raises runs the call under
+  another idempotency key. The pending stores consume a card when it is resumed, so `decide_turn` and
+  `jevtools serve` are not affected; a host that keeps `Pending` objects across processes must drop the answered one
+  (DECISIONS "§3.8.5 a critical card needs a click, review (3)").
+- **Menus between secrets the user did not type.** Choices of a whole-secret slot that would all read `[secret]`
+  are named by their place in the user's messages when the user typed them; others get only a number
+  (`[secret 2]`), which tells them apart but does not say which value it is (I12). The place counts the choices
+  shown and the slot's other pool values the user typed that are one token and a strong secret
+  (`jevtools.redact.strong_secret`); a weak one (a PIN, a word) the menu or card does not show is not counted, so
+  among typed PINs "the 2nd you typed" may skip one the menu left out.
+- **verify's secret scan needs the context, and has limits.** Without it, `jt.verify` finds a secret written into a
+  binding bound from the profile (its label, alternatives, prov) but not one written into a note, a field of its own
+  or a binding the user's text bound. With the context it searches every string but the trace's own digests and ids
+  for the profile's secret values (`jevtools.redact.profile_secrets`: the leaves a secret slot reads, or that sit
+  under a secret name), except a value the conversation itself holds; it reads strings, numbers and mapping keys, and
+  skips only the trace's ids and digests in their own form and the clock at `created_at` and `context.now`. It does
+  not look for a secret shorter than four characters, nor for one written in another form (split, case-changed,
+  encoded). A weak secret (not `jevtools.redact.strong_secret`: a PIN, a date, a short word) is not looked for in
+  the stored rounds, whose requests carry the host's own numbers, in a date or timestamp, or in the bound value,
+  label and alternatives of a slot that is not secret and was bound from another channel than the user's (an enum
+  member, a registry row): there it can equal an honest value. What the router puts in a round is checked
+  structurally (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks
+  (`vault.region`) are not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth and fifth reviews).
+- **One live card per call is held per router.** A second resume of a pending id while one runs is refused
+  (`KeyError`) within one `Router`, a card brought back by a reply is spent when the answered card is raised again,
+  and answering one card of a call spends every other live card of the same call and requester (a card a reply read
+  as neither ok nor cancel brought back, one a reply turn sent again raised). Routers in other processes share none
+  of this: with several workers sharing a pending store, a reply turn sent again to another worker after its card
+  came back can leave two stored cards of one call, one per worker, whose `yes` replies each run it under its own
+  idempotency key. The store links cards by conversation and `pending_id`, not by call; route a conversation to one
+  worker, or deduplicate executions by the call on the host. A host that answers a refused resume by retrying must
+  retry with the decision the running resume returns (DECISIONS "§3.8.5 a critical card needs a click", reviews (4)
+  and (5)).
+- **A profile secret in tool results, free text or weak form.** A call of a catalog tool in the history is redacted
+  at its secret paths only. A call to a tool the catalog lacks has the value under any key with a secret name
+  replaced, whatever it is, and each strong profile secret (`jevtools.redact.strong_secret`: four characters or more,
+  not digits and separators only, and eight or more or not letters only) replaced wherever it stands. A weak secret
+  there (a PIN, a date, a word such as `email`, or an embedded secret under four characters) under a key without a
+  secret name is passed on and covered by the context hash: replacing a value because it equals a weak secret would
+  tell every reader which honest value (an invoice number, a year, an amount) is the secret, an oracle worse than
+  the leak. Arguments that do not read as a JSON object are replaced whole. A tool result or an assistant message
+  that quotes a profile secret is passed on as it is, to Jev (the state's `observations` previews and `history`)
+  and so into the trace's stored rounds, to the Escalator, the text LLM and `fallback_llm`; `jt.verify` does not
+  flag it, since the conversation holds it (A3, A7).
+- **`Router.check` refuses only strong copies.** A proposed call whose argument that is not secret holds a strong
+  profile secret is refused and not recorded (`C5.check.secret`); a weak one (a PIN in a note) is checked like any
+  other value and recorded as proposed (A2).
+- **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
+  of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
+  them (A7).
 - **Traces are not signed** (A9), and `jt.verify` does not re-run normalizers, rebuild a second stage without the
   context, or check an escalator's text.
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take

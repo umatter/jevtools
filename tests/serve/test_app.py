@@ -763,6 +763,34 @@ def test_the_simulator_never_reads_a_free_text_reply_as_a_click() -> None:
     assert done["x_jev"]["backend"] == "simulator" and done["x_jev"]["test_double"] is True
 
 
+def test_a_free_text_yes_to_a_critical_card_needs_a_click_on_a_real_backend() -> None:
+    """DECISIONS "§3.8.5 a critical card needs a click": on a backend that is no test double, a free-text reply Jev
+    reads as the transfer card's ``Confirm`` brings the card back (``P9.critical.click_required``, saying how to
+    confirm); the reply ``yes`` on its own is a click (``parse_short_reply``) and runs the transfer
+    (no Jev call)."""
+
+    def script(req: DecisionRequest) -> Any:
+        confirm = {"Confirm": 0.95, "OTHER": 0.03, "CANCEL": 0.02}  # an adversarial or wrong reading of any reply
+        return {**scripts.R3, "reply": confirm} if "reply" in req.questions else scripts.R3
+
+    history = scenario_messages(scripts.R3_REQUEST)
+    for text in ("yes, go ahead", "NO, cancel"):
+        backend = LiveLike(script, model=MODEL, name="typesafe")
+        c, _ = client(backend=backend)
+        card = message(chat(c, history))
+        assert card["x_jev"]["outcome"] == "confirm" and card["x_jev"]["test_double"] is False
+        turns = [*history, {"role": "assistant", "content": card["content"]}, {"role": "user", "content": text}]
+        again = message(chat(c, turns))
+        assert again["x_jev"]["outcome"] == "confirm" and "tool_calls" not in again, (text, again["x_jev"])
+        assert again["content"] == card["content"] + ' To go ahead, choose "Confirm" or reply "yes" on its own.'
+        assert len(backend.requests) == 2  # Jev read the reply
+        requests = len(backend.requests)
+        done = message(chat(c, [*turns, {"role": "assistant", "content": again["content"]},
+                                {"role": "user", "content": "yes"}]))  # fmt: skip
+        assert done["x_jev"]["outcome"] == "execute" and done["tool_calls"][0]["function"]["name"] == "transfer_funds"
+        assert len(backend.requests) == requests  # the click asked Jev nothing
+
+
 def test_ambient_serve_tokens_never_reach_the_tests() -> None:
     """A developer who exported ``JEVTOOLS_SERVE_TOKENS`` (the README's quick start) still runs a hermetic suite:
     ``tests/conftest.py`` unsets it, so every ``create_app`` here serves without auth."""

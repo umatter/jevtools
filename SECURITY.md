@@ -33,7 +33,8 @@ reporter unless you prefer otherwise.
   write, external or critical tool, including through coreference, history, `resume` or `Guard` grounding.
 - An `execute` after a missing or failed Jev answer, a backend error, or sentinel (`NOT_STATED`, `NONE_OF_THESE`)
   mass.
-- A critical-tier call executed without confirmation while the tier is uncertified.
+- A critical-tier call executed without confirmation while the tier is uncertified, or executed on a confirmation that
+  is only Jev's reading of a free-text reply (unless the operator set `tiers.critical.reply_confirms`).
 - `jevtools serve`: request data that changes another client's pending cards, widens the operator's configuration,
   or leaks secrets, keys or other users' data.
 - `jevtools serve`'s front door: a request that gets past the bearer-token check while tokens are configured or past
@@ -45,8 +46,22 @@ reporter unless you prefer otherwise.
   one returned to the client through the fallback, or a request that docs/SPEC.md §7.2.4 says is never forwarded
   reaching it.
 - Secrets (API keys, profile fields outside `shareable`, the value of a `kind: secret` slot) sent to a backend or
-  written to cassettes or logs. Traces, decisions and pending handles holding a secret slot's value are expected
-  (see "Known limitations").
+  written to cassettes or logs, or an executed call's secret arguments from the history sent to the Escalator or the
+  text LLM. Also a secret slot's value (a `kind: secret` slot, a slot that copies or defaults to a secret profile
+  field or to a secret leaf of a sibling, a record leaf holding one; DECISIONS "§3.5.1 / §14 secrets never leave the
+  host") in a
+  trace, `Decision.slots`, a stored Ballot, a feedback row, a loop observation or entity, a note, `x_jev`, a card's
+  or menu's text, an adapter's message metadata, a `Guard` refusal, `str`/`repr` of a call or decision, or a hash or
+  id a record holds that would confirm a guess (`context_sha256`, a Ballot hash, the call id or idempotency key,
+  a pending store's key), or a record that marks which of several honest values equals a profile secret.
+  Also two requesters, or two checked proposals, that differ only in a secret sharing a pending handle, a trace id or
+  an idempotency key. Only
+  `Decision.call` / `Decision.tool_calls` (the executable call, what a loop ran; `Decision.call` holds it on a card
+  too, and is passed as such to a custom Escalator, while the native document's `call` is redacted unless the
+  decision executed) and the pending handle that resumes a card hold the real value. Also a strong profile secret
+  (`jevtools.redact.strong_secret`), or any value under a key with a secret name, sent to Jev, the Escalator, the
+  text LLM or `fallback_llm` because the history's call that carries it names a tool the catalog lacks, and a
+  `Router.check` proposal whose argument that is not secret carries a strong profile secret being recorded.
 
 ## Out of scope
 
@@ -76,17 +91,54 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
   and critical tools too, and their calls then reach the client unchecked.
-- A `kind: secret` slot's real value is never sent to Jev or the Filler, so it is in no cassette, but the host side
-  keeps it: the emitted call (`tool_calls` must carry it to run), `Decision.slots`, the trace's bindings and call,
-  and the pending handle of a card. Store traces, decisions and the pending store as you store secrets, and keep them
-  out of logs. Redacting secret bindings in traces is on the roadmap. A `FeedbackLog(keep_arguments=True)` writes
-  call arguments, a secret slot's value included, to its log.
+- A secret slot's real value is held in two places, because execution needs it: the executable call
+  (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
+  the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
+  card (`Pending.call` and its options, kept in memory by the router and the proxy's `InMemoryPendingStore`). A
+  `PendingStore` that persists handles must store them as it stores secrets (encrypted at rest, never logged). Every
+  record holds the marker `‹secret›` instead. Which slots are secret is read from the catalog: a profile field no
+  secret word names (`ssn`), read by a slot that is not of kind `secret`, is recorded like any other value (and sent
+  to Jev unless `shareable` leaves it out). The ids of a decision holding a secret mix in an HMAC under the router's
+  `id_key` (a random per-process key unless the host sets one), so they differ between processes that do not share
+  the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`, and `jevtools serve`
+  with several workers or restarts sets `[serve] id_key_env` to a variable holding one key for all of them.
+  `jt.verify` finds a secret written anywhere in a trace only with the context; without it, only where a binding
+  bound from the profile shows one. Its scan looks for profile secrets of at least four characters as written (not
+  split, case-changed or encoded), and for a weak one (a PIN, a date, a short word) not in the stored Jev requests,
+  which carry the host's own numbers, not in a timestamp and not in the value of a slot bound from an enum, a
+  registry row or a tool result. A menu between secrets the user did not type numbers them (`[secret 2]`) without
+  saying which is which, and "the 2nd you typed" counts the strong secrets the user typed, not a PIN the menu left
+  out.
+- Profile secrets reach the backend in some places, which is not a vulnerability report: the user's own text, a
+  tool result or an assistant message that quotes one is sent to Jev (TypeSafe or OpenRouter) as the state's
+  `history` and `observations` previews, kept in the trace's stored requests, and passed to the Escalator, the text
+  LLM and `fallback_llm` as it is. In the history's calls, a call of a catalog tool is redacted at its secret paths;
+  a call to a tool the catalog lacks has the values under keys with a secret name and every strong secret replaced,
+  but a weak secret (a PIN, a date, a word such as `email`, or one under four characters inside a string) under
+  another key is sent: replacing an honest value because it equals a weak secret would tell every reader which
+  value the secret is. Declare the tools whose calls carry secrets in the catalog, with secret slots.
+  `Router.check` refuses a proposal that copies a strong profile secret into an argument that is not secret
+  (`C5.check.secret`), but records a weak one (a PIN in a note) as proposed.
 - A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
   (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
   secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
   out: set `shareable` to the fields Jev needs.
-- A free-text reply that the backend reads as a card's `ok` confirms the card, a critical one included; a wrong or
-  adversarial backend can read a refusal as a confirmation. Only a click is unambiguous.
+- A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
+  adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
+  confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The
+  card such a reply answered is spent in the router that brought it back: a kept `Pending` object of it resumed in
+  another process, or after a restart, recompiles there, and a click on what it raises runs the call under another
+  idempotency key. Drop the answered handle when the card comes back. Within one router a second resume of a pending
+  id while one is running is refused (`KeyError`), and so is the card a reply brought back once the answered card is
+  raised again; answering one card of a call spends every other live card of the same call. Routers in other
+  processes share none of this: with several workers on one pending store, a reply turn sent again to another worker
+  after its card came back can leave two stored cards of one call whose `yes` replies each run it. Route a
+  conversation to one worker, or deduplicate executions by call on the host.
+- `jt.verify` checks consistency, not authenticity, and only with the catalog says whether an execute's tier is the
+  tool's: without `catalog=` an execute of a tool fails its `policy` check (`Router.check`'s grounded call too), a
+  trace of another catalog (`catalog_sha256`) fails `decision`, and a calibrated C needs the calibrators
+  (`calibrators=`, `jevtools verify --calibrators`); given calibrators fitted for a tier, a composition of that tier
+  must name the fitted one.
 - `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
   `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
   you audited.

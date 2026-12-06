@@ -35,9 +35,10 @@ def criteria(backend: ScriptedBackend, qid: str, call: int = 0) -> dict[str, Any
 def verified(
     decision: Decision, router: Router, request: str, *, history: bool = False, context: Context | None = None
 ) -> None:
-    """``jt.verify`` passes on the decision's trace (with the catalog and the decision's context)."""
+    """``jt.verify`` passes on the decision's trace (with the catalog, the decision's context and the router's policy,
+    which an execute is replayed by)."""
     ctx = (context or router.context).with_messages(scenario_messages(request, history=history))
-    report = verify(decision.trace, catalog=router.catalog, context=ctx)
+    report = verify(decision.trace, catalog=router.catalog, context=ctx, policy=router.policy)
     assert report.ok, report.failures
 
 

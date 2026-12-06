@@ -38,7 +38,11 @@ def test_a_resumed_confirm_card_is_logged_with_the_users_verdict(
     (row,) = log.records()
     assert (row.decision_id, row.label, row.tool, row.tier) == (d.decision_id, label, "send_email", "external")
     assert d.confidence is not None and row.C == d.confidence.call and not row.shadow
-    router.resume(d.pending, selection="ok") if selection != "ok" else None  # a second resume logs nothing new
+    if selection != "ok":  # a second resume logs nothing new
+        try:
+            router.resume(d.pending, selection="ok")
+        except KeyError:
+            assert reply is not None  # the reply brought the call back as a new card, which spent this one
     assert len(log.records()) == 1
 
 

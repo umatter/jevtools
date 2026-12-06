@@ -1,0 +1,1220 @@
+"""Secrets never appear in traces or other records (DECISIONS "§3.5.1 / §14 secrets never leave the host").
+
+A secret slot's value (kind ``secret``, a copy of a secret profile field, a record leaf holding one) is recorded as
+``SECRET_MARKER`` in the trace (bindings, call, notes), ``Decision.slots``, feedback rows, the loop's observations and
+entities, and every Ballot document; only the executable call (``Decision.call`` / ``tool_calls``) and the pending
+handle hold the real value. Scripted answers are illustrative [I]; they drive the branches, not Jev accuracy.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from jevtools.backends.scripted import ScriptedBackend
+from jevtools.canonical import canonical_str
+from jevtools.cli import explain
+from jevtools.context import Context
+from jevtools.decision import Decision, Pending, PendingAction, ToolCall, idempotency_key
+from jevtools.errors import PendingScopeError
+from jevtools.feedback import FeedbackLog, FeedbackRecord
+from jevtools.loop import Agent, LoopBudget
+from jevtools.policy import Outcome
+from jevtools.redact import SECRET_MARKER, Redactor
+from jevtools.router import Router
+from jevtools.spec.catalog import Catalog
+from jevtools.trace import Trace, verify
+from jevtools.wire import DecisionRequest
+
+NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
+API_KEY = "sk-live-SUPERSECRET-123"
+PIN = "4321"
+VAULT = "vault-token-77xq"
+PASSWORD = "hunter2pw"
+SECRETS = (API_KEY, PIN, VAULT, PASSWORD)
+REQUEST = "Post in ops that the deploy is done"
+
+PROPS: dict[str, Any] = {
+    "channel": {"type": "string", "enum": ["general", "ops"], "description": "Channel"},
+    "api_key": {"type": "string", "description": "API key", "x-jev": {"default_from": "user.api_key"}},
+    "token": {"type": "string", "description": "Vault token", "x-jev": {"kind": "secret", "default_from":
+                                                                         "user.vault.token"}},
+    "auth": {"type": "object", "description": "Authentication", "required": ["pin", "region"], "properties": {
+        "pin": {"type": "string", "description": "PIN", "x-jev": {"kind": "derived", "default_from": "user.bank_pin"}},
+        "region": {"type": "string", "description": "Region", "x-jev": {"kind": "derived"}, "default": "eu"}}},
+}  # fmt: skip
+POST = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+        "parameters": {"type": "object", "required": list(PROPS), "properties": PROPS}}}  # fmt: skip
+ANSWERS = {"tool": {"post_update": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "post_update.authorized": 0.97,
+           "post_update.channel": {"ops": 0.97}, "*.done_after": 0.97}  # fmt: skip
+USER = {"name": "Sam", "api_key": API_KEY, "bank_pin": PIN, "vault": {"token": VAULT}, "password": PASSWORD}
+
+
+def _tool(**xjev: Any) -> dict[str, Any]:
+    tool = json.loads(json.dumps(POST))
+    tool["function"]["x-jev"] = xjev
+    return tool
+
+
+def _router(tool: dict[str, Any] | None = None, *, script: Any = None, user: dict[str, Any] | None = None,
+            **kw: Any) -> tuple[Router, list[str]]:  # fmt: skip
+    sent: list[str] = []
+    answers = script if script is not None else ANSWERS
+
+    def record(req: DecisionRequest) -> Any:
+        sent.append(canonical_str(req.to_wire()))
+        return answers(req) if callable(answers) else answers
+
+    ctx = Context(now=NOW, user=dict(USER if user is None else user))
+    return Router([tool or POST], backend=ScriptedBackend(record), context=ctx, **kw), sent
+
+
+def _leaks(text: str) -> list[str]:
+    return [s for s in SECRETS if s in text]
+
+
+def _trace_text(d: Decision) -> str:
+    return canonical_str(d.trace.to_doc())
+
+
+REDACTED = {"channel": "ops", "api_key": SECRET_MARKER, "token": SECRET_MARKER,
+            "auth": {"pin": SECRET_MARKER, "region": "eu"}}  # fmt: skip
+REAL = {"channel": "ops", "api_key": API_KEY, "token": VAULT, "auth": {"pin": PIN, "region": "eu"}}
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# The trace, Decision.slots, repr/str, x_jev, ids
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_the_trace_holds_the_marker_and_the_executable_call_the_value() -> None:
+    router, sent = _router()
+    d = router.decide(REQUEST)
+    assert d.outcome is Outcome.EXECUTE
+    assert d.tool_calls[0].arguments == REAL and d.call is not None and d.call.arguments == REAL
+    assert d.trace.call == {"name": "post_update", "arguments": REDACTED}
+    assert {n: b["value"] for n, b in d.trace.bindings.items()} == REDACTED
+    assert _leaks(_trace_text(d)) == [] and _leaks(" ".join(sent)) == []
+    assert _leaks(explain(d.trace)) == []
+
+
+def test_decision_slots_repr_and_str_hold_the_marker() -> None:
+    d = _router()[0].decide(REQUEST)
+    assert {n: r.value for n, r in d.slots.items()} == REDACTED
+    doc = d.to_doc()
+    assert _leaks(canonical_str(doc["slots"])) == []
+    assert doc["tool_calls"][0]["arguments"] == REAL  # the native document's executable call
+    assert d.call is not None and _leaks(str(d.call)) == [] and _leaks(repr(d.call)) == []
+    assert _leaks(repr(d)) == [] and _leaks(repr(d.tool_calls)) == []
+    message = d.to_openai_message()
+    assert _leaks(canonical_str(message["x_jev"])) == []
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == REAL
+
+
+def test_ids_derive_from_the_redacted_arguments() -> None:
+    """A hash of the real arguments would let anyone holding the key (x_jev, logs, the trace) try every PIN. The
+    context hash a record holds is the same for different secrets; the ids are not (an HMAC of the real secrets under
+    the router's ``id_key`` is mixed in), so two requesters never share a pending handle, a trace id or a key."""
+    d = _router()[0].decide(REQUEST)
+    call = d.tool_calls[0]
+    assert call.idempotency_key == idempotency_key(d.trace_id, "post_update", REDACTED) == d.trace.idempotency_key
+    assert call.idempotency_key != idempotency_key(d.trace_id, "post_update", REAL)
+    assert call.redacted().arguments == REDACTED and call.redacted().id == call.id
+    other = _router(user={**USER, "bank_pin": "9999", "api_key": "sk-live-OTHER"})[0].decide(REQUEST)
+    assert other.trace.context["sha256"] == d.trace.context["sha256"]
+    assert other.trace_id != d.trace_id and other.tool_calls[0].idempotency_key != call.idempotency_key
+    again = _router()[0].decide(REQUEST)  # same secrets, same process key: the same ids (a retry dedupes)
+    assert again.trace_id == d.trace_id and again.tool_calls[0].idempotency_key == call.idempotency_key
+
+
+def test_the_id_key_enters_only_the_ids_of_decisions_with_a_secret() -> None:
+    keyed = _router(id_key=b"k" * 32)[0].decide(REQUEST)
+    assert keyed.trace_id != _router()[0].decide(REQUEST).trace_id  # a secret: the key decides the ids
+    assert keyed.trace_id == _router(id_key=b"k" * 32)[0].decide(REQUEST).trace_id  # a host key: stable ids
+    plain = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+             "parameters": {"type": "object", "required": ["channel"],
+                            "properties": {"channel": PROPS["channel"]}}}}  # fmt: skip
+    one = _router(plain, user={"name": "Sam"}, id_key=b"a" * 32)[0].decide(REQUEST)
+    two = _router(plain, user={"name": "Sam"}, id_key="another key")[0].decide(REQUEST)
+    assert one.trace_id == two.trace_id  # no secret: the ids are the plain digest's (golden fixtures unchanged)
+
+
+def test_tool_call_build_without_secret_paths_is_unchanged() -> None:
+    call = ToolCall.build("f", {"a": 1}, trace_id="tr_x")
+    assert call.redacted() is call and call.redacted_arguments == {"a": 1}
+    assert call.idempotency_key == idempotency_key("tr_x", "f", {"a": 1})
+
+
+def test_a_pending_handles_repr_holds_the_marker_but_the_handle_the_value() -> None:
+    """A clarify on a secret slot offers its default as a pick option; the handle resumes with the real value, while
+    ``repr`` (of the handle, and so of the decision) shows the marker and only the keys of the private state. Found by
+    ``tests/property/test_secrets.py`` under ``explore``."""
+    call = ToolCall.build("login", {"user": "sam", "login": PASSWORD}, trace_id="tr_x", secret_paths=[("login",)])
+    options = {"pick:login:0": PendingAction(action="bind", slot="login", value=PASSWORD, label="NOT_STATED"),
+               "pick:user:0": PendingAction(action="bind", slot="user", value="sam", label="sam")}  # fmt: skip
+    pending = Pending.new(pending_id="p", decision_id="d", ballot_sha256="b", created_at=NOW, call=call,
+                          options=options, state={"messages": [{"content": PASSWORD}]})  # fmt: skip
+    assert pending.options["pick:login:0"].value == PASSWORD and pending.call is not None
+    assert pending.call.arguments["login"] == PASSWORD
+    text = repr(pending)
+    assert _leaks(text) == [] and SECRET_MARKER in text and "'sam'" in text and "messages" in text
+
+
+def test_the_context_hash_is_over_the_redacted_profile() -> None:
+    base = Context(now=NOW, user={"name": "Sam", "pin": "1111"})
+    other = Context(now=NOW, user={"name": "Sam", "pin": "2222"})
+    assert base.sha256 == other.sha256
+    one, two = Context(now=NOW, user={"vault": 1}), Context(now=NOW, user={"vault": 2})
+    assert one.digest({"vault"}) == two.digest({"vault"}) and one.sha256 != two.sha256
+    plain = Context(now=NOW, user={"name": "Sam"})
+    from jevtools.canonical import sha256_of
+
+    assert plain.sha256 == sha256_of(plain.to_doc())  # no secret field: the plain document's digest
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# verify: by provenance, with and without the context; forgeries fail
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_an_honest_trace_with_secrets_verifies_with_and_without_the_context() -> None:
+    router, _ = _router()
+    d = router.decide(REQUEST)
+    with_ctx = verify(d.trace, catalog=router.catalog, context=router.context_for(REQUEST), policy=router.policy)
+    assert with_ctx.ok, with_ctx.failures
+    without = verify(d.trace, catalog=router.catalog, policy=router.policy)
+    assert without.ok, without.failures
+    assert {c.name: c.ok for c in without.checks}["redecode"] is True
+    assert {c.name: c.ok for c in without.checks}["secrets"] is True
+
+
+def _forged(trace: Trace, binding: str, value: Any) -> dict[str, Any]:
+    doc = trace.to_doc()
+    doc["bindings"][binding]["value"] = value
+    doc["call"]["arguments"][binding] = value
+    doc["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+    return doc
+
+
+@pytest.mark.parametrize("with_context", [True, False])
+@pytest.mark.parametrize(("binding", "value"), [("api_key", API_KEY), ("api_key", "sk-live-other"),
+                                                 ("auth", {"pin": PIN, "region": "eu"}),
+                                                 ("channel", SECRET_MARKER),
+                                                 ("auth", {"pin": SECRET_MARKER, "region": SECRET_MARKER}),
+                                                 ])  # fmt: skip
+def test_a_forged_secret_binding_fails(binding: str, value: Any, with_context: bool) -> None:
+    """A trace that records a secret's value, or claims a slot that is not secret is one, fails ``secrets`` (and the
+    re-decode, which redacts what it recomputes)."""
+    router, _ = _router()
+    d = router.decide(REQUEST)
+    ctx = router.context_for(REQUEST) if with_context else None
+    report = verify(_forged(d.trace, binding, value), catalog=router.catalog, context=ctx, policy=router.policy)
+    failed = {c.name for c in report.failures}
+    assert "secrets" in failed and "redecode" in failed, report.checks
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Ballots, prompts and defaults that copy a secret profile field
+# --------------------------------------------------------------------------------------------------------------------
+
+LOGIN = {"type": "function", "function": {"name": "sign_in", "description": "Sign in to the portal.",
+         "x-jev": {"risk": "external"}, "parameters": {"type": "object", "required": ["login", "site"],
+         "properties": {"site": {"type": "string", "enum": ["portal", "admin"], "description": "Site"},
+                        "login": {"type": "string", "description": "The login secret",
+                                  "x-jev": {"kind": "span", "default_from": "user.password"}}}}}}  # fmt: skip
+
+
+def test_a_default_from_a_secret_field_is_the_marker_in_every_stored_ballot() -> None:
+    """A slot of any kind that defaults to a secret profile field is asked (``NOT_STATED`` decodes to the default):
+    the stored Ballot, whose hash is in the trace, holds the marker, so neither the Ballot nor its hash reveals it."""
+    script = {"tool": {"sign_in": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "sign_in.authorized": 0.97,
+              "sign_in.site": {"portal": 0.97}, "sign_in.login": {"NOT_STATED": 0.97}}  # fmt: skip
+    router, sent = _router(LOGIN, script=script, user={k: v for k, v in USER.items() if k != "vault"})
+    d = router.decide("Sign me in to the portal")
+    assert d.outcome is Outcome.EXECUTE and d.tool_calls[0].arguments["login"] == PASSWORD
+    assert d.trace.bindings["login"]["value"] == SECRET_MARKER
+    assert _leaks(_trace_text(d)) == [] and _leaks(" ".join(sent)) == []
+    sentinel = d.trace.rounds[0].ballot["questions"][-1]["sentinels"]["NOT_STATED"]  # type: ignore[index]
+    assert sentinel["value"] == SECRET_MARKER and sentinel["secret"] is True
+    for context in (router.context_for("Sign me in to the portal"), None):
+        report = verify(d.trace, catalog=router.catalog, context=context, policy=router.policy)
+        assert report.ok, report.failures
+
+
+def test_a_derived_copy_of_a_secret_is_never_shown_on_a_card() -> None:
+    router, sent = _router(_tool(risk="external", confirm="always"))
+    d = router.decide(REQUEST)
+    assert d.outcome is Outcome.CONFIRM and d.prompt is not None
+    assert _leaks(d.prompt.text) == [] and _leaks(canonical_str(d.to_openai_message())) == []
+    assert _leaks(_trace_text(d)) == [] and _leaks(" ".join(sent)) == []
+    assert d.pending is not None and d.pending.call is not None and d.pending.call.arguments == REAL  # resumes it
+    assert _leaks(repr(d.pending)) == []
+    done = router.resume(d.pending.pending_id, selection="ok")
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments == REAL
+    assert _leaks(_trace_text(done)) == []
+    report = verify(done.trace, catalog=router.catalog, card=d.trace, policy=router.policy)
+    assert report.ok, report.failures
+
+
+def test_check_notes_never_quote_a_proposed_secret() -> None:
+    router, _ = _router(_tool(risk="external"))
+    d = router.check(REQUEST, {"name": "post_update", "arguments": {**REAL, "api_key": "sk-live-proposed-0000"}})
+    assert "sk-live-proposed-0000" not in _trace_text(d) and _leaks(_trace_text(d)) == []
+
+
+def test_the_filler_never_sees_a_secret_copy() -> None:
+    redactor = Redactor(Catalog.from_openai([POST]))
+    assert redactor.paths("post_update") == (("api_key",), ("token",), ("auth", "pin"))
+    assert redactor.holds("post_update", "auth") and not redactor.whole("post_update", "auth")
+    assert not redactor.holds("post_update", "channel")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Feedback rows, the loop's observations and entities
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_feedback_rows_hold_the_marker(tmp_path: Path) -> None:
+    d = _router()[0].decide(REQUEST)
+    record = FeedbackRecord.of(d, "accepted")
+    assert record is not None and record.arguments == REDACTED
+    log = FeedbackLog(tmp_path / "f.jsonl", keep_arguments=True)
+    log.add(d, "accepted")
+    assert _leaks((tmp_path / "f.jsonl").read_text()) == []
+
+
+def test_the_loop_records_no_secret_and_never_sends_one() -> None:
+    """An executed call's arguments become the observation's (``progress`` lines in the next state) and pinned
+    entities: both hold the marker, so the next round sends Jev no secret."""
+    router, sent = _router(script={**ANSWERS, "*.done_after": 0.1})
+    runs: list[dict[str, Any]] = []
+    agent = Agent(router, {"post_update": lambda **kw: runs.append(kw) or {"ok": True}},
+                  budget=LoopBudget(max_steps=2))  # fmt: skip
+    result = agent.run(REQUEST)
+    assert runs and runs[0] == REAL  # the executor got the real values
+    assert len(sent) >= 2 and _leaks(" ".join(sent)) == []
+    assert all(_leaks(canonical_str(o.arguments)) == [] for o in result.observations)
+    assert _leaks(canonical_str(result.entities.to_json())) == []
+    assert all(_leaks(_trace_text(d)) == [] for d in result.decisions)
+
+
+def test_progress_lines_from_the_hosts_history_are_redacted() -> None:
+    """A host (the proxy's client) sends back the executed call with its real arguments: the progress line Jev reads
+    shows the marker."""
+    call = {"id": "call_1", "type": "function", "function": {"name": "post_update", "arguments": json.dumps(REAL)}}
+    messages = [{"role": "user", "content": REQUEST}, {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"posted\": true}"}]  # fmt: skip
+    router, sent = _router()
+    router.decide(messages, mode="loop")
+    assert sent and _leaks(" ".join(sent)) == []
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Requesters that differ only in a secret (second review)
+# --------------------------------------------------------------------------------------------------------------------
+
+KEYED = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+         "x-jev": {"risk": "external", "confirm": "always"},
+         "parameters": {"type": "object", "required": ["channel", "api_key"], "properties": {
+             "channel": PROPS["channel"], "api_key": PROPS["api_key"]}}}}  # fmt: skip
+CTX_A = Context(now=NOW, user={"name": "Sam", "api_key": "sk-TENANT-A"})
+CTX_B = Context(now=NOW, user={"name": "Sam", "api_key": "sk-TENANT-B"})
+
+
+def test_requesters_that_differ_only_in_a_secret_never_share_a_pending_handle() -> None:
+    """One router, two requesters whose profiles differ only in a secret: each card keeps its own handle, a click on
+    A's card (with or without A's context) runs A's call with A's credential, never B's."""
+    router, _ = _router(KEYED)
+    a, b = router.decide(REQUEST, context=CTX_A), router.decide(REQUEST, context=CTX_B)
+    assert a.outcome is Outcome.CONFIRM and b.outcome is Outcome.CONFIRM
+    assert a.trace.context["sha256"] == b.trace.context["sha256"]  # the records cannot tell them apart
+    assert a.pending_id != b.pending_id and a.trace_id != b.trace_id and a.pending_id and b.pending_id
+    done_a = router.resume(a.pending_id, selection="ok", context=CTX_A)
+    assert done_a.outcome is Outcome.EXECUTE and done_a.tool_calls[0].arguments["api_key"] == "sk-TENANT-A"
+    done_b = router.resume(b.pending_id, selection="ok")
+    assert done_b.outcome is Outcome.EXECUTE and done_b.tool_calls[0].arguments["api_key"] == "sk-TENANT-B"
+    assert done_a.tool_calls[0].idempotency_key != done_b.tool_calls[0].idempotency_key
+
+
+def test_the_agent_runs_each_requesters_call_and_a_call_after_a_rotation() -> None:
+    """The Agent dedupes on idempotency keys: two concurrent requesters that differ only in a secret each get their
+    own execution and result, and a call made after the credential rotated is executed, not answered from the
+    earlier (failed) observation."""
+    import asyncio
+
+    received: list[str] = []
+
+    async def post_update(channel: str, api_key: str) -> dict[str, Any]:
+        received.append(api_key)
+        await asyncio.sleep(0.05)
+        return {"ok": api_key != "sk-OLD", "receipt": f"receipt-for-{api_key}"}
+
+    tool = json.loads(json.dumps(KEYED))
+    tool["function"]["x-jev"] = {}
+    router, _ = _router(tool)
+    agent = Agent(router, {"post_update": post_update}, budget=LoopBudget(max_steps=1))
+
+    async def both() -> list[Any]:
+        return list(await asyncio.gather(agent.arun(REQUEST, context=CTX_A), agent.arun(REQUEST, context=CTX_B)))
+
+    ra, rb = asyncio.run(both())
+    assert sorted(received) == ["sk-TENANT-A", "sk-TENANT-B"]
+    assert ra.observations[0].content["receipt"] == "receipt-for-sk-TENANT-A"
+    assert rb.observations[0].content["receipt"] == "receipt-for-sk-TENANT-B"
+    received.clear()
+    host = Agent(router, {"post_update": post_update})
+    for key in ("sk-OLD", "sk-NEW"):
+        d = router.decide(REQUEST, context=Context(now=NOW, user={"api_key": key}))
+        observation = host.execute(d.tool_calls[0])
+        assert observation.content["ok"] is (key == "sk-NEW")
+    assert received == ["sk-OLD", "sk-NEW"]
+
+
+def test_a_secret_in_the_hosts_history_does_not_move_the_context_hash() -> None:
+    """The host sends back an executed call with its real arguments: the context hash records hold redacts them (and
+    a declared observation's), so it is the same whatever the secret; the ids still differ."""
+    from jevtools.context import Observation
+    from jevtools.kinds.base import context_sha256
+
+    catalog = Catalog.from_openai([POST])
+
+    def ctx(pin: str) -> Context:
+        args = {**REAL, "auth": {"pin": pin, "region": "eu"}}
+        call = {"id": "call_1", "type": "function", "function": {"name": "post_update", "arguments": json.dumps(args)}}
+        messages = [{"role": "user", "content": REQUEST}, {"role": "assistant", "content": None, "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "posted"},
+                    {"role": "user", "content": "Now post in general"}]  # fmt: skip
+        observation = Observation(step=1, tool="post_update", content="posted", arguments=args)
+        return Context(messages=messages, now=NOW, user={"name": "Sam"}, observations=[observation])
+
+    one, two = ctx("4321"), ctx("9876")
+    assert one.to_doc() != two.to_doc() and context_sha256(one, catalog) == context_sha256(two, catalog)
+    assert SECRET_MARKER in canonical_str(one.redacted_doc(redact=Redactor(catalog).arguments))
+    assert context_sha256(one, catalog) != context_sha256(ctx("4321").model_copy(update={"locale": "de-CH"}), catalog)
+    plain = Context(now=NOW, messages=[{"role": "user", "content": REQUEST}])
+    assert context_sha256(plain, catalog) == plain.sha256  # nothing to redact: the plain digest
+    router, _ = _router(script={**ANSWERS, "*.done_after": 0.1})
+    d1, d2 = router.decide(one.messages, context=one), router.decide(two.messages, context=two)
+    assert d1.trace.context["sha256"] == d2.trace.context["sha256"] and d1.trace_id != d2.trace_id
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Menus, the native document, adapters and Guard (second review)
+# --------------------------------------------------------------------------------------------------------------------
+
+AUTH_PROPS: dict[str, Any] = {
+    "channel": PROPS["channel"],
+    "auth": {"type": "object", "description": "Authentication", "required": ["pin", "region"], "properties": {
+        "pin": {"type": "string", "description": "PIN", "x-jev": {"kind": "derived", "default_from": "user.bank_pin"}},
+        "region": {"type": "string", "description": "Region", "enum": ["eu", "us"]}}},
+}  # fmt: skip
+AUTH = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+        "parameters": {"type": "object", "required": list(AUTH_PROPS), "properties": AUTH_PROPS}}}  # fmt: skip
+
+
+def _menu_records(d: Decision) -> str:
+    """Every record of a decision a menu reaches: x_jev, the native document, repr, the trace."""
+    return " ".join([canonical_str(d.to_openai_message()), canonical_str(d.to_doc()), repr(d), _trace_text(d)])
+
+
+def test_a_menu_on_a_record_with_a_secret_leaf_shows_the_marker_and_a_click_executes() -> None:
+    """An ambiguous record slot holding a secret leaf: its menu options show the marker (x_jev, the native document,
+    ``repr``), the pending handle binds the real value, and the click executes without a TOCTOU re-plan."""
+    user = {k: v for k, v in USER.items() if k != "vault"}  # a shared object's nested secret is sent (SECURITY.md)
+    router, sent = _router(AUTH, script={**ANSWERS, "post_update.auth.region": {"eu": 0.5, "us": 0.49}}, user=user)
+    d = router.decide(REQUEST)
+    assert d.outcome is Outcome.CLARIFY and d.prompt is not None and d.pending is not None
+    assert SECRET_MARKER in d.prompt.options[0].text and _leaks(_menu_records(d)) == []
+    assert d.pending.options["pick:auth:0"].value == {"pin": PIN, "region": "eu"}
+    done = router.resume(d.pending, selection="pick:auth:0")
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments["auth"] == {"pin": PIN, "region": "eu"}
+    assert not any("TOCTOU" in n for n in done.trace.notes) and _leaks(_trace_text(done)) == []
+    assert _leaks(" ".join(sent)) == []
+
+
+LOGIN_SCRIPT = {"tool": {"sign_in": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "sign_in.authorized": 0.97,
+                "sign_in.site": {"portal": 0.97}, "sign_in.login": {"NOT_STATED": 0.5, "the portal": 0.48}}  # fmt: skip
+
+
+def test_a_menu_on_a_whole_secret_slot_names_the_default_and_hides_the_rest() -> None:
+    """A span slot that defaults to the password, ambiguous between the default and a span: the default shows as
+    its gloss, the span as ``[secret]``; clicking the default executes with the password at once (no TOCTOU
+    re-plan). After the password changed the requester is another one, and the handle refuses to resume."""
+    user = {k: v for k, v in USER.items() if k != "vault"}
+    router, _ = _router(LOGIN, script=LOGIN_SCRIPT, user=user)
+    d = router.decide("Sign me in to the portal")
+    assert d.outcome is Outcome.CLARIFY and d.prompt is not None and d.pending is not None
+    texts = [o.text for o in d.prompt.options]
+    assert "the user's password" in texts[0] and "[secret]" in texts[1] and _leaks(_menu_records(d)) == []
+    assert d.pending.options["pick:login:0"].value == PASSWORD
+    done = router.resume(d.pending, selection="pick:login:0")
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments["login"] == PASSWORD
+    assert not any("TOCTOU" in n for n in done.trace.notes)
+    d = router.decide("Sign me in to the portal")
+    assert d.pending is not None
+    changed = Context(now=NOW, user={**user, "password": "rotated-pw"}, messages="Sign me in to the portal")
+    with pytest.raises(PendingScopeError):
+        router.resume(d.pending, selection="pick:login:0", context=changed)
+
+
+def test_the_native_documents_call_holds_the_marker_unless_it_executes() -> None:
+    router, _ = _router(_tool(risk="external", confirm="always"))
+    card = router.decide(REQUEST)
+    assert card.outcome is Outcome.CONFIRM and card.call is not None and card.call.arguments == REAL
+    assert card.to_doc()["call"]["arguments"] == REDACTED and _leaks(canonical_str(card.to_doc())) == []
+    done = _router()[0].decide(REQUEST)
+    assert done.to_doc()["call"]["arguments"] == REAL and done.to_doc()["tool_calls"][0]["arguments"] == REAL
+    redacted = done.to_doc(redacted=True)
+    assert redacted["call"]["arguments"] == REDACTED and redacted["tool_calls"][0]["arguments"] == REDACTED
+    assert redacted["tool_calls"][0]["idempotency_key"] == done.tool_calls[0].idempotency_key
+
+
+def test_the_adapters_metadata_holds_no_secret() -> None:
+    """LangChain's ``response_metadata`` and pydantic-ai's ``provider_details`` (what checkpointers, LangSmith and
+    Logfire persist) embed the redacted document; the executable call stays in the message's own tool calls."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import to_ai_message
+
+    card = _router(_tool(risk="external", confirm="always"))[0].decide(REQUEST)
+    assert _leaks(canonical_str(to_ai_message(card).response_metadata)) == []
+    done = _router()[0].decide(REQUEST)
+    message = to_ai_message(done)
+    assert _leaks(canonical_str(message.response_metadata)) == [] and message.tool_calls[0]["args"] == REAL
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent as PydanticAgent
+    from pydantic_ai.tools import Tool
+
+    from jevtools.adapters.pydantic_ai import JevModel
+
+    router, _ = _router(_tool(risk="external", confirm="always"))
+
+    def post_update(channel: str, api_key: str, token: str, auth: dict[str, Any]) -> str:
+        """Post a status update."""
+        return "ok"
+
+    result = PydanticAgent(JevModel(router, context=router.context), tools=[Tool(post_update)]).run_sync(REQUEST)
+    assert _leaks(result.all_messages_json().decode()) == []
+
+
+def test_a_guard_refusal_never_echoes_a_secret() -> None:
+    from jevtools.guard import Guard
+
+    guard = Guard([POST], context=Context(now=NOW, user=dict(USER)))
+    call = {"id": "c1", "type": "function", "function": {"name": "post_update", "arguments": json.dumps(REAL)}}
+    verdict = guard.check([{"role": "user", "content": REQUEST}], call)
+    assert not verdict.allowed and verdict.reason is not None and SECRET_MARKER in verdict.reason
+    assert _leaks(verdict.reason) == []
+    screened = guard.screen([{"role": "user", "content": REQUEST}], [call])
+    assert _leaks(json.dumps(screened.refusals)) == []
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# verify reads the stored Ballots and the router's notes (second review)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+    from jevtools.ballot import Ballot
+
+    for rnd in doc["rounds"]:
+        if rnd.get("ballot") is not None:
+            rnd["ballot"].pop("ballot_sha256", None)
+            rnd["ballot"]["ballot_sha256"] = rnd["ballot_sha256"] = Ballot.from_doc(rnd["ballot"]).sha256
+    doc["ballot_sha256"] = doc["rounds"][0]["ballot_sha256"]
+    return doc
+
+
+def test_verify_fails_a_self_consistent_trace_whose_ballot_holds_a_secret() -> None:
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"NOT_STATED": 0.97}}
+    user = {k: v for k, v in USER.items() if k != "vault"}
+    router, _ = _router(LOGIN, script=script, user=user)
+    d = router.decide("Sign me in to the portal")
+    assert d.outcome is Outcome.EXECUTE
+    doc = d.trace.to_doc()
+    sentinel = doc["rounds"][0]["ballot"]["questions"][-1]["sentinels"]["NOT_STATED"]
+    sentinel["value"] = PASSWORD
+    del sentinel["secret"]
+    report = verify(Trace.from_doc(_rehash(doc)), catalog=router.catalog, policy=router.policy)
+    assert {c.name for c in report.failures} == {"secrets"}, report.checks  # self-consistent otherwise
+    doc = d.trace.to_doc()
+    doc["rounds"][0]["ballot"]["state"]["user"] = {"name": "Sam", "password": PASSWORD}
+    report = verify(Trace.from_doc(_rehash(doc)), catalog=router.catalog, policy=router.policy)
+    assert "secrets" in {c.name for c in report.failures}
+
+
+@pytest.mark.parametrize("note", [f"check: api_key proposed {API_KEY!r}; offered []",
+                                  f"check: api_key proposed {SECRET_MARKER!r}; offered [{API_KEY!r}]",
+                                  f"TOCTOU: auth.pin: {PIN!r} no longer available"])  # fmt: skip
+def test_verify_fails_a_note_that_quotes_a_secret(note: str) -> None:
+    router, _ = _router()
+    d = router.decide(REQUEST)
+    doc = d.trace.to_doc()
+    doc["notes"] = [note]
+    report = verify(Trace.from_doc(doc), catalog=router.catalog, policy=router.policy)
+    assert "secrets" in {c.name for c in report.failures}, report.checks
+    doc["notes"] = [f"check: api_key proposed {SECRET_MARKER!r}; offered []",
+                    "TOCTOU: auth.pin: a secret value no longer available"]  # fmt: skip
+    report = verify(Trace.from_doc(doc), catalog=router.catalog, policy=router.policy)
+    assert {c.name: c.ok for c in report.checks}["secrets"] is True
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# TOCTOU of a record re-checks its leaves (second review)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_toctou_rechecks_a_records_registry_leaf(remove: bool) -> None:
+    """A confirmed record with a registry email leaf executes while the row exists and re-plans once it is gone."""
+    from tests import scenario_sources
+    from tests.scenario import fixtures
+    from tests.support import SCENARIO_NOW
+
+    bob = "Bob Meier <bob.meier@muster.ch>"
+    item = {"type": "object", "required": ["email"], "properties": {"email": {"type": "string", "format": "email"},
+            "role": {"type": "string", "enum": ["required", "optional"]}}}  # fmt: skip
+    fn = {"name": "invite", "description": "Invite someone to the review.", "x-jev": {"risk": "external",
+          "confirm": "always"}, "parameters": {"type": "object", "properties": {"guest": item},
+          "required": ["guest"]}}  # fmt: skip
+    script = {
+        "tool": {"invite": 0.99, "NO_TOOL": 0.005, "UNSUPPORTED": 0.005},
+        "invite.authorized": 0.99,
+        "invite.guest.email": {bob: 0.97},
+        "invite.guest.role": {"optional": 0.97, "NOT_STATED": 0.03},
+    }
+    contacts = scenario_sources.contacts()
+    catalog = Catalog.from_openai([{"type": "function", "function": fn}], sources=[contacts])
+    request = "Invite Bob as optional"
+    ctx = Context(messages=request, now=SCENARIO_NOW, locale="en-CH", sources=[contacts])
+    router = Router(catalog, backend=ScriptedBackend(script), context=ctx)
+    d = router.decide(request)
+    assert d.outcome is Outcome.CONFIRM and d.pending is not None
+    later = ctx
+    if remove:
+        rows = [r for r in scenario_sources.CONTACT_ROWS if "bob.meier" not in str(r)]
+        later = Context(messages=request, now=SCENARIO_NOW, locale="en-CH", sources=[fixtures.contacts(rows)])
+    done = router.resume(d.pending.pending_id, selection="ok", context=later)
+    if remove:
+        assert done.outcome is not Outcome.EXECUTE
+        assert "TOCTOU: guest.email: 'bob.meier@muster.ch' no longer available" in done.trace.notes
+    else:
+        assert done.outcome is Outcome.EXECUTE and not any("TOCTOU" in n for n in done.trace.notes)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Third review: copies of a secret leaf, check ids, the escalator's history, menus, verify's scan
+# --------------------------------------------------------------------------------------------------------------------
+
+LEAF_PROPS: dict[str, Any] = {
+    "channel": PROPS["channel"],
+    "creds": {"type": "object", "description": "Credentials", "required": ["key", "region"], "properties": {
+        "key": {"type": "string", "description": "Key", "x-jev": {"kind": "secret", "default_from": "user.api_key"}},
+        "region": {"type": "string", "description": "Region", "x-jev": {"kind": "derived"}, "default": "eu"}}},
+    "header": {"type": "string", "description": "Auth header", "x-jev": {"default_from": "creds.key"}},
+}  # fmt: skip
+LEAF = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+        "x-jev": {"risk": "external", "confirm": "always"},
+        "parameters": {"type": "object", "required": list(LEAF_PROPS), "properties": LEAF_PROPS}}}  # fmt: skip
+
+
+def test_a_late_default_copying_a_secret_leaf_of_a_sibling_is_secret() -> None:
+    """``header`` defaults to ``creds.key``, a secret leaf of a record that is not secret itself: the copy is
+    secret, so neither the card, the records nor feedback show it, and the honest trace verifies either way."""
+    catalog = Catalog.from_openai([LEAF])
+    assert Redactor(catalog).paths("post_update") == (("creds", "key"), ("header",))
+    whole = json.loads(json.dumps(LEAF))
+    whole["function"]["parameters"]["properties"]["header"]["x-jev"]["default_from"] = "creds"
+    assert ("header",) in Redactor(Catalog.from_openai([whole])).paths("post_update")
+    router, sent = _router(LEAF, script={**ANSWERS, "post_update.header": {"NOT_STATED": 0.97}},
+                           user={"name": "Sam", "api_key": API_KEY})  # fmt: skip
+    card = router.decide(REQUEST)
+    assert card.outcome is Outcome.CONFIRM and card.prompt is not None and card.pending is not None
+    assert _leaks(card.prompt.text) == [] and _leaks(_menu_records(card)) == []
+    assert _leaks(canonical_str(card.to_doc(redacted=True))) == [] and _leaks(" ".join(sent)) == []
+    assert card.slots["header"].value == SECRET_MARKER
+    done = router.resume(card.pending, selection="ok")
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments["header"] == API_KEY
+    assert _leaks(_trace_text(done)) == []
+    record = FeedbackRecord.of(done, "accepted")
+    assert record is not None and _leaks(canonical_str(record.arguments)) == []
+    for context in (router.context_for(REQUEST), None):
+        report = verify(card.trace, catalog=router.catalog, context=context, policy=router.policy)
+        assert report.ok, report.failures
+
+
+TWO_PASSWORDS = "Sign me in to the portal, my password is alpha-pw-1 (if that fails try beta-pw-2)"
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_two_checked_proposals_that_differ_only_in_a_secret_get_two_keys_and_both_run(checked: bool) -> None:
+    """The call id hashes the redacted arguments, so the HMAC the ids mix in covers the proposal's secrets: the
+    Agent runs each proposal, never answering the second with the first's observation."""
+    script = {"sign_in.authorized": 0.97, "sign_in.site.verify.0": 0.97, "sign_in.login.verify.0": 0.97}
+    router, _ = _router(LOGIN, script=script, user={"name": "Sam", "password": PASSWORD})
+    runs: list[str] = []
+    agent = Agent(router, {"sign_in": lambda **kw: runs.append(kw["login"]) or {"ok": kw["login"] == "beta-pw-2"}})
+    keys = []
+    for pw in ("alpha-pw-1", "beta-pw-2"):
+        d = router.check(TWO_PASSWORDS, {"name": "sign_in", "arguments": {"site": "portal", "login": pw}},
+                         verify=checked)  # fmt: skip
+        assert d.outcome is Outcome.EXECUTE, (d.rule, d.trace.notes)
+        assert d.trace.call is not None and d.trace.call["arguments"]["login"] == SECRET_MARKER
+        keys.append(d.tool_calls[0].idempotency_key)
+        agent.execute(d.tool_calls[0])
+    assert keys[0] != keys[1] and runs == ["alpha-pw-1", "beta-pw-2"]
+
+
+def test_guard_gives_two_proposals_that_differ_only_in_a_secret_two_keys() -> None:
+    from jevtools.guard import Guard
+
+    user = {"name": "Sam", "password": PASSWORD}
+    guard = Guard([LOGIN], context=Context(now=NOW, user=user), backend=ScriptedBackend(LOGIN_SCRIPT))
+    keys = set()
+    for pw in ("alpha-pw-1", "beta-pw-2"):
+        call = {"id": "c1", "type": "function",
+                "function": {"name": "sign_in", "arguments": json.dumps({"site": "portal", "login": pw})}}  # fmt: skip
+        verdict = guard.check([{"role": "user", "content": TWO_PASSWORDS}], call)
+        assert verdict.decision.tool_calls, verdict.decision.rule
+        keys.add(verdict.decision.tool_calls[0].idempotency_key)
+    assert len(keys) == 2
+
+
+def _history_with_an_executed_call() -> list[dict[str, Any]]:
+    """The host sends back the executed call with its real arguments (the PIN and the vault token were bound from
+    the profile, never typed), then asks for something else."""
+    call = {"id": "call_1", "type": "function", "function": {"name": "post_update", "arguments": json.dumps(REAL)}}
+    return [{"role": "user", "content": REQUEST}, {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{\"posted\": true}"},
+            {"role": "user", "content": "Now tell me a joke"}]  # fmt: skip
+
+
+def test_the_escalator_and_the_text_llm_never_see_a_secret_from_the_history() -> None:
+    from jevtools.backends.errors import BackendError
+
+    seen: list[str] = []
+
+    class Escalator:
+        def escalate(self, messages: Any, tools: Any, decision: Any) -> str:
+            seen.append(canonical_str(list(messages)))
+            return "I could not do that."
+
+        async def aescalate(self, messages: Any, tools: Any, decision: Any) -> str:
+            return self.escalate(messages, tools, decision)
+
+    class Text:
+        def complete(self, messages: Any) -> str:
+            seen.append(canonical_str(list(messages)))
+            return "A joke."
+
+        async def acomplete(self, messages: Any) -> str:
+            return self.complete(messages)
+
+    def down(req: DecisionRequest) -> Any:
+        raise BackendError("upstream down")
+
+    d = _router(script=down, escalator=Escalator())[0].decide(_history_with_an_executed_call())
+    assert d.content == "I could not do that." and len(seen) == 1
+    abstain = {"tool": {"NO_TOOL": 0.97, "post_update": 0.02, "UNSUPPORTED": 0.01}}
+    d = _router(script=abstain, text_llm=Text())[0].decide(_history_with_an_executed_call())
+    assert d.content == "A joke." and len(seen) == 2
+    assert all(_leaks(s) == [] and SECRET_MARKER in s for s in seen), seen
+
+
+def test_a_menu_between_two_typed_secrets_tells_them_apart_without_the_values() -> None:
+    """Two passwords the user typed, Jev torn between them: the options name each one's place in the user's
+    messages (not ``[secret]`` twice), show neither value, and each click runs the one it names."""
+    request = "Sign me in to the portal with the password beta-pw-2 or else alpha-pw-1"
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"alpha-pw-1": 0.5, "beta-pw-2": 0.48}}
+    router, _ = _router(LOGIN, script=script, user={"name": "Sam", "password": PASSWORD})
+    d = router.decide(request)
+    assert d.outcome is Outcome.CLARIFY and d.prompt is not None and d.pending is not None
+    texts = [o.text for o in d.prompt.options[:2]]
+    assert len(set(texts)) == 2 and not any(pw in " ".join(texts) for pw in ("alpha-pw-1", "beta-pw-2"))
+    by_text = {o.text: d.pending.options[o.id].value for o in d.prompt.options[:2]}
+    assert by_text == {texts[0]: "alpha-pw-1", texts[1]: "beta-pw-2"}
+    assert "2nd you typed" in texts[0] and "1st you typed" in texts[1]
+    done = router.resume(d.pending, selection=d.prompt.options[1].id)
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments["login"] == "beta-pw-2"
+
+
+FORGERIES: dict[str, tuple[Any, bool]] = {
+    # name: (edit of the trace document, caught without the context too)
+    "label": (lambda doc: doc["bindings"]["api_key"].update(label=API_KEY), True),
+    "alternatives": (lambda doc: doc["bindings"]["api_key"].update(alternatives=[{"label": API_KEY, "p": 0.1}]), True),
+    "prov": (lambda doc: doc["bindings"]["api_key"]["prov"].update(mention={"text": API_KEY, "span": [0, 5]}), True),
+    "display": (lambda doc: doc["bindings"]["channel"].update(display=f"ops ({API_KEY})"), False),
+    "note": (lambda doc: doc["notes"].append(f"api_key = {API_KEY}"), False),
+    "nested pin": (lambda doc: doc["notes"].append(f"pin {PIN} used"), False),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("with_context", [True, False])
+@pytest.mark.parametrize("name", list(FORGERIES))
+def test_verify_finds_a_profile_secret_written_anywhere(name: str, with_context: bool) -> None:
+    """Third review: the ``secrets`` check read only the values, the stored Ballots and the router's notes. A binding
+    bound from the profile now shows no value in its label, alternatives or prov, and with the context every string
+    of the trace is searched for the profile's secret values (outside digests and ids)."""
+    router, _ = _router()
+    d = router.decide(REQUEST)
+    context = router.context_for(REQUEST)
+    assert verify(d.trace, catalog=router.catalog, context=context, policy=router.policy).ok
+    edit, structural = FORGERIES[name]
+    doc = d.trace.to_doc()
+    edit(doc)
+    report = verify(Trace.from_doc(doc), catalog=router.catalog, context=context if with_context else None,
+                    policy=router.policy)  # fmt: skip
+    failed = "secrets" in {c.name for c in report.failures}
+    assert failed is (with_context or structural), report.checks
+
+
+def test_verify_does_not_flag_a_secret_the_user_typed_or_digits_inside_a_digest() -> None:
+    """A user who types their own PIN: it is in the request and its Ballot, the user's words, so the scan skips a
+    value the conversation holds. A short secret's digits inside a hash or an id are never read."""
+    router, _ = _router(user={**USER, "bank_pin": "0000"})
+    d = router.decide(f"{REQUEST}, my pin is 0000 if it asks")
+    report = verify(d.trace, catalog=router.catalog, context=router.context_for(f"{REQUEST}, my pin is 0000 if it "
+                    "asks"), policy=router.policy)  # fmt: skip
+    assert report.ok, report.failures
+    from jevtools.trace import _profile_secret_leaks
+
+    d = _router()[0].decide(REQUEST)
+    hexes = {d.trace.trace_id, d.trace.idempotency_key, d.trace.context["sha256"]}
+    for digest in hexes:
+        tail = str(digest).rsplit("_", 1)[-1].removeprefix("sha256:")
+        context = Context(now=NOW, user={"name": "Sam", "bank_pin": tail[:6]}, messages=REQUEST)
+        assert _profile_secret_leaks(d.trace, context, Redactor(Catalog.from_openai([POST]))) == []
+    leaky = Context(now=NOW, user={"name": "Sam", "bank_pin": "Status"}, messages=REQUEST)
+    doc = d.trace.to_doc()
+    doc["notes"].append("Status: done")
+    assert _profile_secret_leaks(Trace.from_doc(doc), leaky, Redactor(Catalog.from_openai([POST]))) == [
+        "notes[0]: holds a secret value of the profile"
+    ]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Fourth review: honest traces verify, and secrets stay out of every record and request
+# --------------------------------------------------------------------------------------------------------------------
+
+USER_PW = {k: v for k, v in USER.items() if k != "vault"}
+
+
+def _verifies(d: Decision, router: Router, request: str, **kw: Any) -> None:
+    for context in (router.context_for(request), None):
+        report = verify(d.trace, catalog=router.catalog, context=context, policy=router.policy, **kw)
+        assert report.ok, (context is not None, report.failures)
+
+
+@pytest.mark.parametrize("login", [{"NOT_STATED": 0.5, "the portal": 0.48}, {"NOT_STATED": 0.8, "the portal": 0.18}])
+def test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click(login: dict[str, float]) -> None:
+    """Fourth review: a secret slot bound from the profile recorded its runner-up's label in the trace's
+    ``alternatives`` (the span ``the portal``, or a typed password), and the third review's check then failed the
+    honest card and its click. A secret slot's alternatives are now recorded as the marker."""
+    router, _ = _router(LOGIN, script={**LOGIN_SCRIPT, "sign_in.login": login}, user=USER_PW)
+    request = "Sign me in to the portal"
+    d = router.decide(request)
+    assert d.outcome in (Outcome.CLARIFY, Outcome.CONFIRM) and d.pending is not None
+    assert all(a["label"] == SECRET_MARKER for a in d.trace.bindings["login"]["alternatives"])
+    _verifies(d, router, request)
+    option = "pick:login:0" if d.outcome is Outcome.CLARIFY else "ok"
+    done = router.resume(d.pending, selection=option)
+    assert done.outcome is Outcome.EXECUTE and done.tool_calls[0].arguments["login"] == PASSWORD
+    _verifies(done, router, request, card=d.trace)
+
+
+def test_a_typed_runner_up_password_is_the_marker_in_the_bindings() -> None:
+    request = "Sign me in to the portal with beta-pw-2 or my usual one"
+    router, _ = _router(LOGIN, script={**LOGIN_SCRIPT, "sign_in.login": {"NOT_STATED": 0.8, "beta-pw-2": 0.18}},
+                        user=USER_PW)  # fmt: skip
+    d = router.decide(request)
+    assert "beta-pw-2" not in canonical_str(d.trace.bindings) and d.slots["login"].value == SECRET_MARKER
+    _verifies(d, router, request)
+
+
+def test_a_checked_secret_proposal_verifies_with_its_verify_question() -> None:
+    """Fourth review: ``Router.check(verify=True)`` on a secret slot compared the redacted argument with the real
+    value the ``verify`` question carried ("verified another value"); both sides are now compared redacted."""
+    script = {"sign_in.authorized": 0.97, "sign_in.site.verify.0": 0.97, "sign_in.login.verify.0": 0.97}
+    router, _ = _router(LOGIN, script=script, user={"name": "Sam", "password": PASSWORD})
+    for checked in (True, False):
+        d = router.check(TWO_PASSWORDS, {"name": "sign_in", "arguments": {"site": "portal", "login": "beta-pw-2"}},
+                         verify=checked)  # fmt: skip
+        assert d.outcome is Outcome.EXECUTE, (checked, d.rule)
+        _verifies(d, router, TWO_PASSWORDS)
+
+
+def test_a_confirm_cards_alternative_on_a_whole_secret_slot_shows_no_value() -> None:
+    """Fourth review: the confirm card offered ``alpha-pw-1 instead`` (x_jev, the redacted native document) while
+    menus hide even typed secrets. The alternative is named as a menu names it, and its click binds the value."""
+    tool = json.loads(json.dumps(LOGIN))
+    tool["function"]["x-jev"] = {"risk": "external", "confirm": "always"}
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"beta-pw-2": 0.75, "alpha-pw-1": 0.24}}
+    router, _ = _router(tool, script=script, user={"name": "Sam", "password": PASSWORD})
+    d = router.decide("Sign me in to the portal with the password beta-pw-2 or else alpha-pw-1")
+    assert d.outcome is Outcome.CONFIRM and d.prompt is not None and d.pending is not None
+    records = " ".join([canonical_str(d.to_openai_message()), canonical_str(d.to_doc(redacted=True)), repr(d.pending),
+                        canonical_str(d.prompt.model_dump())])  # fmt: skip
+    assert "alpha-pw-1" not in records and "beta-pw-2" not in records
+    assert "alpha-pw-1" not in canonical_str(d.trace.bindings)  # the bound typed value keeps its label (the user's)
+    alt = next(o for o in d.prompt.options if o.id.startswith("alt:login"))
+    assert "2nd you typed" in alt.text
+    done = router.resume(d.pending, selection=alt.id)
+    assert done.call is not None and done.call.arguments["login"] == "alpha-pw-1"
+
+
+def test_typed_secrets_that_prefix_each_other_are_told_apart_by_their_place() -> None:
+    """Fourth review: the place of a typed secret was found by substring, so ``alpha-pw-1`` was found inside
+    ``alpha-pw-1x`` and the labels were swapped: the option named "the 2nd" ran the other password."""
+    from jevtools.router import _told_apart
+
+    request = "Sign me in to the portal with the password alpha-pw-1x, or else alpha-pw-1"
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"alpha-pw-1": 0.5, "alpha-pw-1x": 0.48}}
+    router, _ = _router(LOGIN, script=script, user={"name": "Sam", "password": PASSWORD})
+    d = router.decide(request)
+    assert d.outcome is Outcome.CLARIFY and d.prompt is not None and d.pending is not None
+    by_text = {o.text: d.pending.options[o.id].value for o in d.prompt.options[:2]}
+    assert {("1st you typed" in t, v) for t, v in by_text.items()} == {(True, "alpha-pw-1x"), (False, "alpha-pw-1")}
+    second = next(o for o in d.prompt.options[:2] if "2nd you typed" in o.text)
+    assert router.resume(d.pending, selection=second.id).tool_calls[0].arguments["login"] == "alpha-pw-1"
+    ctx = Context(now=NOW, messages="PIN 123456 at work; at home it is 1234")
+    assert _told_apart(["1234", "123456"], ctx) == ["[secret, the 2nd you typed]",
+                                                    "[secret, the 1st you typed]"]  # fmt: skip
+
+
+@pytest.mark.parametrize("user", [{**USER, "bank_pin": "2026"}, {**USER, "bank_pin": "12"}, {**USER, "bank_pin": "09"},
+                                  {**USER, "bank_pin": "eu"}, {**USER, "vault": {"token": VAULT, "region": "eu"}},
+                                  {**USER, "vault": {"token": VAULT, "user": "Sam"}}])  # fmt: skip
+def test_the_profile_scan_passes_honest_traces(user: dict[str, Any]) -> None:
+    """Fourth review: the scan for profile secrets failed honest traces: a short or numeric secret matched the
+    clock (``created_at``, ``now``), and every leaf of a secret field counted as secret (the vault's ``region``,
+    which the call also carries). It now searches only the leaves a secret slot reads or whose own key is secret,
+    of at least four characters, and never an ISO timestamp."""
+    router, _ = _router(user=user)
+    d = router.decide(REQUEST)
+    report = verify(d.trace, catalog=router.catalog, context=router.context_for(REQUEST), policy=router.policy)
+    assert report.ok, report.failures
+
+
+def test_verifys_report_never_quotes_a_secret_it_finds() -> None:
+    """Fourth review: a note quoting a secret was reported with its first 40 characters (the secret's start, or a
+    whole PIN): ``jevtools verify`` printed it to CI logs. The report names the note's index."""
+    router, _ = _router()
+    d = router.decide(REQUEST)
+    for note in (f"check: api_key proposed '{API_KEY}'; offered []", f"TOCTOU: auth.pin: {PIN} changed"):
+        doc = d.trace.to_doc()
+        doc["notes"].append(note)
+        for context in (router.context_for(REQUEST), None):
+            report = verify(Trace.from_doc(doc), catalog=router.catalog, context=context, policy=router.policy)
+            details = " ".join(c.detail for c in report.failures)
+            assert "secrets" in {c.name for c in report.failures} and "notes[" in details
+            assert API_KEY[:8] not in details and PIN not in details, details
+
+
+def test_the_profile_scan_reads_slots_whose_names_end_in_id() -> None:
+    """Fourth review: the scan skipped every key ending in ``_id`` at any depth, so a slot ``channel_id`` (its
+    binding and its argument) was never read. Only the trace's own digests and ids are skipped now."""
+    props = {("channel_id" if k == "channel" else k): v for k, v in PROPS.items()}
+    tool = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+            "parameters": {"type": "object", "required": list(props), "properties": props}}}  # fmt: skip
+    script = {**ANSWERS, "post_update.channel_id": {"ops": 0.97}}
+    router, _ = _router(tool, script=script)
+    d = router.decide(REQUEST)
+    context = router.context_for(REQUEST)
+    assert verify(d.trace, catalog=router.catalog, context=context, policy=router.policy).ok
+    doc = d.trace.to_doc()
+    doc["bindings"]["channel_id"]["display"] = f"ops ({API_KEY})"
+    report = verify(Trace.from_doc(doc), catalog=router.catalog, context=context, policy=router.policy)
+    assert "secrets" in {c.name for c in report.failures}, report.checks
+
+
+ROTATE_HISTORY = [
+    {"role": "user", "content": "Rotate my API key"},
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
+        "name": "rotate_key", "arguments": json.dumps({"api_key": API_KEY, "note": f"old key {API_KEY} retired"})}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"rotated\": true}"},
+    {"role": "user", "content": REQUEST},
+]  # fmt: skip
+"""The host sends back an executed call to a tool the current catalog does not have, carrying a profile secret."""
+CHANNEL_ONLY = {"type": "function", "function": {"name": "post_update", "description": "Post a status update.",
+                "parameters": {"type": "object", "required": ["channel"],
+                               "properties": {"channel": PROPS["channel"]}}}}  # fmt: skip
+
+
+def test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret() -> None:
+    """Fourth review: redaction was keyed on the catalog, so a history call to a tool the catalog lacks sent a
+    withheld profile secret to Jev (a progress line), the trace and the Escalator, and moved the context hash. Any
+    secret profile value in a history call's arguments is now the marker, whatever the tool."""
+    from jevtools.backends.errors import BackendError
+    from jevtools.kinds.base import context_sha256
+
+    router, sent = _router(CHANNEL_ONLY, script={**ANSWERS, "*.done_after": 0.1}, user=USER_PW)
+    d = router.decide(ROTATE_HISTORY, mode="loop")  # (no vault: this catalog would share it, SECURITY.md)
+    assert sent and _leaks(" ".join(sent)) == [] and SECRET_MARKER in " ".join(sent)
+    assert _leaks(_trace_text(d)) == []
+    catalog = router.catalog
+    one = Context(now=NOW, user=dict(USER_PW), messages=ROTATE_HISTORY)
+    other = [json.loads(json.dumps(m).replace(API_KEY, "sk-live-ANOTHER-456")) for m in ROTATE_HISTORY]
+    two = Context(now=NOW, user={**USER_PW, "api_key": "sk-live-ANOTHER-456"}, messages=other)
+    assert context_sha256(one, catalog) == context_sha256(two, catalog)
+    seen: list[str] = []
+
+    class Escalator:
+        def escalate(self, messages: Any, tools: Any, decision: Any) -> str:
+            seen.append(canonical_str(list(messages)))
+            return "I could not do that."
+
+        async def aescalate(self, messages: Any, tools: Any, decision: Any) -> str:
+            return self.escalate(messages, tools, decision)
+
+    def down(req: DecisionRequest) -> Any:
+        raise BackendError("upstream down")
+
+    d = _router(CHANNEL_ONLY, script=down, escalator=Escalator(), user=USER_PW)[0].decide(ROTATE_HISTORY)
+    assert d.content == "I could not do that." and seen and _leaks(seen[0]) == []
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Fifth review: the profile scrub is no oracle, verify's scan, typed-secret places, check, store scopes
+# --------------------------------------------------------------------------------------------------------------------
+
+FIND = {"type": "function", "function": {"name": "find_invoice", "description": "Look up an invoice.",
+        "x-jev": {"risk": "read"}, "parameters": {"type": "object", "required": ["invoice"], "properties": {
+            "invoice": {"type": "string", "description": "Invoice number"}}}}}  # fmt: skip
+
+
+def _history(calls: list[tuple[str, dict[str, Any]]], first: str, last: str) -> list[dict[str, Any]]:
+    """A user turn, the assistant's tool calls ``(tool, arguments)`` with their results, and the next request."""
+    sent = [{"id": f"c{i}", "type": "function", "function": {"name": tool, "arguments": json.dumps(arguments)}}
+            for i, (tool, arguments) in enumerate(calls)]  # fmt: skip
+    results = [{"role": "tool", "tool_call_id": f"c{i}", "content": '{"status": "open"}'} for i in range(len(calls))]
+    return [{"role": "user", "content": first}, {"role": "assistant", "content": None, "tool_calls": sent}, *results,
+            {"role": "user", "content": last}]  # fmt: skip
+
+
+def test_an_honest_value_equal_to_a_pin_is_not_singled_out() -> None:
+    """Fifth review: every history call's arguments were scrubbed of any value equal to a profile secret, catalog
+    tools included, so of three invoices the user listed the one a progress line hid was the PIN, in the Jev request
+    and the stored trace alike. A catalog tool's call is redacted at its secret paths only; a tool the catalog lacks
+    has a weak secret (a PIN) left alone, a value under a secret name replaced whatever it is, and a strong secret
+    replaced wherever it stands; a number is never turned into the marker."""
+    pin = "7351"
+    history = _history([("find_invoice", {"invoice": n}) for n in ("1180", pin, "9024")],
+                       "Look up invoices 1180, 7351 and 9024", "Thanks. Now look up 4410")  # fmt: skip
+    script = {"tool": {"find_invoice": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "find_invoice.invoice": {
+        "4410": 0.97}}  # fmt: skip
+    router, sent = _router(FIND, script=script, user={"name": "Sam", "card_pin": pin})
+    d = router.decide(history)
+    progress = json.loads(sent[0])["state"]["progress"]
+    assert [line.split("→")[0].strip() for line in progress] == [
+        f'Step {i}: find_invoice(invoice="{n}")' for i, n in enumerate(("1180", pin, "9024"), start=1)
+    ]
+    assert SECRET_MARKER not in _trace_text(d) and SECRET_MARKER not in " ".join(sent)
+    redactor = Redactor.of(router.catalog, {"name": "Sam", "card_pin": "2024", "bank_pin": "2500", "api_key": API_KEY,
+                                            "otp_channel": "email", "pin": "1"})  # fmt: skip
+    assert redactor.arguments("find_invoice", {"invoice": "2024"}) == {"invoice": "2024"}
+    foreign = {
+        "invoice": "INV-2024",
+        "n": 2024,
+        "amount": 2500,
+        "page": 1,
+        "channel": "email",
+        "pin": "2500",
+        "note": f"rotated {API_KEY} today",
+        "key": API_KEY,
+        "creds": {"password": 1234},
+    }
+    assert redactor.arguments("legacy_lookup", foreign) == {
+        "invoice": "INV-2024",
+        "n": 2024,
+        "amount": 2500,
+        "page": 1,
+        "channel": "email",
+        "pin": SECRET_MARKER,
+        "note": f"rotated {SECRET_MARKER} today",
+        "key": SECRET_MARKER,
+        "creds": {"password": SECRET_MARKER},
+    }
+
+
+def test_the_profile_scrub_leaves_honest_history_values_to_the_fallback_llm() -> None:
+    """Fifth review: secret-named metadata (``otp_channel``, ``password_changed``) and short or numeric secrets made
+    ``fallback_payload`` forward ``list_events`` with its date and page as the marker and a report text with its
+    year cut out. Calls to catalog tools keep their honest values."""
+    from jevtools.serve.fallback import fallback_payload
+
+    events = {"type": "function", "function": {"name": "list_events", "description": "List events.", "parameters": {
+        "type": "object", "properties": {"date": {"type": "string", "description": "Day"},
+                                         "page": {"type": "integer", "description": "Page"}}}}}  # fmt: skip
+    profile = {"otp_channel": "email", "password_changed": "2026-01-15", "pin": "1", "card_pin": "2024"}
+    catalog = Catalog.from_openai([events])
+    history = _history([("list_events", {"date": "2026-01-15", "page": 1})], "What is on 2026-01-15?", "next page")
+    body = fallback_payload({"messages": history}, model="m", tools=[], max_tokens=10, options={},
+                            redact=Redactor.of(list(catalog), profile).arguments)  # fmt: skip
+    call = body["messages"][1]["tool_calls"][0]["function"]
+    assert json.loads(call["arguments"]) == {"date": "2026-01-15", "page": 1}
+
+
+def test_verify_passes_an_honest_enum_value_equal_to_a_pin() -> None:
+    """Fifth review: a PIN equal to an enum member (a tax year) failed the profile scan on the bound value, its label
+    and the call, which hold the author's enum value, not a copy of the PIN."""
+    report = {
+        "type": "function",
+        "function": {
+            "name": "tax_report",
+            "description": "Show the tax summary for a year.",
+            "x-jev": {"risk": "read"},
+            "parameters": {
+                "type": "object",
+                "required": ["year", "format"],
+                "properties": {
+                    "year": {"type": "string", "enum": ["2024", "2025", "2026"], "description": "Tax year"},
+                    "format": {"type": "string", "enum": ["pdf", "csv"], "description": "File format"},
+                },
+            },
+        },
+    }
+    script = {"tool": {"tax_report": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "tax_report.authorized": 0.97,
+              "tax_report.year": {"2025": 0.97}, "tax_report.format": {"pdf": 0.97}}  # fmt: skip
+    router, _ = _router(report, script=script, user={"name": "Sam", "card_pin": "2025"})
+    request = "Build last year's tax report as a PDF"
+    d = router.decide(request)
+    assert d.outcome is Outcome.EXECUTE and d.call is not None and d.call.arguments["year"] == "2025"
+    checked = verify(d.trace, catalog=router.catalog, context=router.context_for(request))
+    assert checked.ok, checked.failures
+
+
+@pytest.mark.parametrize("raw", [
+    f'{{"api_key": "{API_KEY}", "api_key": "{API_KEY}"}}', json.dumps(json.dumps({"api_key": API_KEY})),
+    f'{{"api_key": "{API_KEY}"}} ok', json.dumps([API_KEY])])  # fmt: skip
+def test_history_arguments_that_do_not_parse_are_never_forwarded(raw: str) -> None:
+    """Fifth review: a history call whose arguments do not read as a JSON object (a duplicate key, double-encoded or
+    trailing text, an array) was returned unchanged, so the Escalator, the text LLM and ``fallback_llm`` got the
+    secret and the context hash covered it. The whole field is the marker."""
+    from jevtools.kinds.base import context_sha256
+    from jevtools.router import _messages
+    from jevtools.serve.fallback import fallback_payload
+
+    history = [{"role": "user", "content": "Rotate my API key"},
+               {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+                   "name": "rotate_key", "arguments": raw}}]},
+               {"role": "tool", "tool_call_id": "c1", "content": "{\"rotated\": true}"},
+               {"role": "user", "content": REQUEST}]  # fmt: skip
+    catalog = Catalog.from_openai([CHANNEL_ONLY])
+    body = fallback_payload({"messages": history}, model="m", tools=[], max_tokens=10, options={},
+                            redact=Redactor.of(list(catalog), USER_PW).arguments)  # fmt: skip
+    assert _leaks(canonical_str(body["messages"])) == []
+    ctx = Context(now=NOW, user=dict(USER_PW), messages=history)
+    assert _leaks(canonical_str(_messages(ctx, catalog))) == []
+    other = [json.loads(json.dumps(m).replace(API_KEY, "sk-live-ANOTHER-456")) for m in history]
+    two = Context(now=NOW, user={**USER_PW, "api_key": "sk-live-ANOTHER-456"}, messages=other)
+    assert context_sha256(ctx, catalog) == context_sha256(two, catalog)
+
+
+def test_resolver_state_hides_profile_secrets_of_calls_outside_the_catalog() -> None:
+    """Fifth review: ``ResolveContext.get_state`` (the extension resolvers' state) still redacted by the catalog
+    alone."""
+    from jevtools.kinds.base import ResolveContext
+    from jevtools.policy import Policy
+
+    ctx = Context(now=NOW, user=dict(USER_PW), messages=ROTATE_HISTORY)
+    state = ResolveContext(ctx=ctx, catalog=Catalog.from_openai([CHANNEL_ONLY]), policy=Policy()).get_state()
+    assert _leaks(canonical_str(state)) == [] and SECRET_MARKER in canonical_str(state["progress"])
+
+
+def _forged_doc(trace: Trace, edit: Any) -> Trace:
+    doc = json.loads(trace.to_json())
+    edit(doc)
+    return Trace.from_doc(doc)
+
+
+@pytest.mark.parametrize("where", ["bindings.now", "bindings.created_at", "sources", "sources-key", "resumed_from",
+                                   "catalog_sha256", "int-pin", "key"])  # fmt: skip
+def test_verify_finds_a_profile_secret_in_the_places_it_skipped(where: str) -> None:
+    """Fifth review: the profile scan skipped any key named ``now`` or ``created_at`` at any depth, every value of
+    ``context.sources``, ``resumed_from`` and ``catalog_sha256`` whatever they held, number leaves and mapping keys.
+    It now skips only the clock at its own places and the ids and digests in their own form."""
+    router, _ = _router(CHANNEL_ONLY, user=USER)
+    d = router.decide(REQUEST)
+    context = router.context_for(REQUEST)
+    assert verify(d.trace, catalog=router.catalog, context=context).ok
+    edits = {
+        "bindings.now": lambda doc: doc["bindings"]["channel"].update(now=API_KEY),
+        "bindings.created_at": lambda doc: doc["bindings"]["channel"].update(created_at=API_KEY),
+        "sources": lambda doc: doc["context"]["sources"].update(stash=API_KEY),
+        "sources-key": lambda doc: doc["context"]["sources"].update({API_KEY: None}),
+        "resumed_from": lambda doc: doc.update(resumed_from=API_KEY),
+        "catalog_sha256": lambda doc: doc.update(catalog_sha256=API_KEY),
+        "int-pin": lambda doc: doc["bindings"]["channel"].update(extra=int(PIN)),
+        "key": lambda doc: doc["bindings"]["channel"].update({API_KEY: 1}),
+    }
+    forged = _forged_doc(d.trace, edits[where])
+    report = verify(forged, catalog=router.catalog, context=context)
+    assert "secrets" in {c.name for c in report.failures}, report.checks
+
+
+def test_a_card_names_a_typed_secret_by_its_place_among_all_the_user_typed() -> None:
+    """Fifth review: the place was counted among the choices shown, so with three passwords typed, a card offering
+    the third as its one alternative (and a menu of the first and the third) named it "the 2nd", which the user reads
+    as the second they typed. The place now counts every secret-like value of the slot's pool the user typed."""
+    request = "Sign me in to the portal with alpha-pw-1, or beta-pw-2, or else gamma-pw-3"
+    tool = json.loads(json.dumps(LOGIN))
+    tool["function"]["x-jev"] = {"risk": "external", "confirm": "always"}
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"alpha-pw-1": 0.70, "gamma-pw-3": 0.25, "beta-pw-2": 0.04}}
+    router, _ = _router(tool, script=script, user={"name": "Sam", "password": PASSWORD})
+    d = router.decide(request)
+    assert d.prompt is not None and d.pending is not None
+    alt = next(o for o in d.prompt.options if o.id.startswith("alt:login"))
+    assert d.pending.options[alt.id].value == "gamma-pw-3" and "3rd you typed" in alt.text
+    script = {**LOGIN_SCRIPT, "sign_in.login": {"alpha-pw-1": 0.5, "gamma-pw-3": 0.45, "beta-pw-2": 0.04}}
+    router, _ = _router(LOGIN, script=script, user={"name": "Sam", "password": PASSWORD})
+    d = router.decide(request)
+    assert d.outcome is Outcome.CLARIFY and d.prompt is not None and d.pending is not None
+    named = {d.pending.options[o.id].value: o.text for o in d.prompt.options if o.id.startswith("pick:")}
+    assert "1st you typed" in named["alpha-pw-1"] and "3rd you typed" in named["gamma-pw-3"]
+
+
+NOTE = {"type": "function", "function": {"name": "post_note", "description": "Post a note to the team channel.",
+        "parameters": {"type": "object", "required": ["text"], "properties": {
+            "text": {"type": "string", "description": "Note text"}}}}}  # fmt: skip
+
+
+def test_a_checked_call_that_copies_a_profile_secret_out_is_refused_and_not_recorded() -> None:
+    """Fifth review: a proposer that wrote the API key into a note's text (the injected-host-LLM exfiltration shape)
+    got a confirm card whose trace, ``x_jev``, redacted document and ``explain`` kept the key, and the router's own
+    trace failed verify. Such a call is refused (``C5.check.secret``) and not recorded."""
+    from jevtools.router import RULE_CHECK_SECRET
+
+    router, _ = _router(NOTE, script={"post_note.authorized": 0.97})
+    request = "Post a note that the deploy is done"
+    d = router.check(request, {"name": "post_note", "arguments": {"text": f"deploy done, key {API_KEY}"}})
+    assert (d.outcome, d.rule, d.call, d.tool_calls) == (Outcome.REFUSE, RULE_CHECK_SECRET, None, [])
+    for text in (_trace_text(d), canonical_str(d.to_openai_message()), canonical_str(d.to_doc(redacted=True)),
+                 explain(d.trace), repr(d)):  # fmt: skip
+        assert _leaks(text) == []
+    assert verify(d.trace, catalog=router.catalog, context=router.context_for(request)).ok
+    plain = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done"}})
+    assert plain.rule != RULE_CHECK_SECRET
+    said = f"Post a note with my key {API_KEY}"  # the user's own words: theirs to send
+    assert router.check(said, {"name": "post_note", "arguments": {"text": API_KEY}}).rule != RULE_CHECK_SECRET
+
+
+def test_a_pending_scope_is_no_hash_a_pin_can_be_checked_against() -> None:
+    """Fifth review: the pending-store scope hashed the plain profile, so a store key and the ``x_jev`` pending id
+    gave the PIN in 10^4 tries. The secret fields enter it only through an HMAC under the router's id key: without
+    the key, guesses cannot be checked; workers that share a key share scopes; a profile without secrets is keyless."""
+    from jevtools.adapters.pending import pending_scope
+    from jevtools.canonical import jsonable, sha256_of
+
+    one, two = _router(id_key=b"a" * 32)[0], _router(id_key=b"a" * 32)[0]
+    assert pending_scope(one) == pending_scope(two) and pending_scope(one) != pending_scope(_router()[0])
+    other = one.context.model_copy(update={"user": {**USER, "bank_pin": "9999"}})
+    assert pending_scope(one, other) != pending_scope(one)
+    ctx = one.context
+    unkeyed = {"user": jsonable(ctx.user), "tz": ctx.tz, "locale": ctx.locale, "include_system": ctx.include_system,
+               "shareable": None, "sources": {}, "tools": sorted(one.catalog.names)}  # fmt: skip
+    assert pending_scope(one) != sha256_of(unkeyed)
+    plain = Context(now=NOW, user={"name": "Sam"})
+    assert pending_scope(_router(id_key=b"a" * 32)[0], plain) == pending_scope(_router()[0], plain)

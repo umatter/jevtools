@@ -123,15 +123,26 @@ def test_on_a_test_double_a_free_text_confirmation_shows_the_card_again() -> Non
 
 
 def test_a_free_text_confirmation_still_executes_on_a_real_backend() -> None:
+    """The cap leaves a real backend's reading of a reply alone. A critical card needs a click whatever the backend
+    (DECISIONS "§3.8.5 a critical card needs a click"), so this runs where the operator lets a reply confirm one."""
+
     def script(req: Any) -> Any:
         confirm = {"Confirm": 0.95, "OTHER": 0.03, "CANCEL": 0.02}
         return {**scripts.R3, "reply": confirm} if "reply" in req.questions else scripts.R3
 
-    router = demo_router(LiveLike(script, model="~typesafe/jev-latest"), test_double_cap=True)
+    opted = Policy.from_dict({"tiers": {"critical": {"reply_confirms": True}}})
+    router = demo_router(LiveLike(script, model="~typesafe/jev-latest"), test_double_cap=True, policy=opted)
     d = router.decide(scenario_messages(scripts.R3_REQUEST))
     assert d.outcome is Outcome.CONFIRM and d.rule != "P9.critical.test_double"
     r = router.resume(d.pending_id or "", reply="yes please go ahead")
     assert (r.outcome, r.rule) == (Outcome.EXECUTE, "P9.critical.confirmed")
+    # an external card: a reply still confirms it by default
+    r2 = demo_router(LiveLike(lambda req: {**scripts.R2, "reply": SEND_REPLY} if "reply" in req.questions
+                              else scripts.R2, model="~typesafe/jev-latest"), test_double_cap=True)  # fmt: skip
+    card = r2.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    assert card.outcome is Outcome.CONFIRM and card.pending_id is not None
+    sent = r2.resume(card.pending_id, reply="sure, go ahead with that")
+    assert (sent.outcome, sent.rule) == (Outcome.EXECUTE, "P9.external.confirmed")
 
 
 def test_the_simulator_never_confirms_a_capped_card_from_free_text() -> None:

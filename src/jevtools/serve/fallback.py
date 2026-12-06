@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from jevtools.context import Redact, redacted_turn
 from jevtools.policy import Tier
 from jevtools.spec.catalog import Catalog, strip_xjev, to_raw
 from jevtools.spec.schema import InlineBudget
@@ -202,13 +203,17 @@ def _tool_choice(choice: Any, names: set[str]) -> Any:
 
 
 def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[str, Any]], max_tokens: int,
-                     options: Mapping[str, Any], max_tokens_param: str = "max_tokens") -> dict[str, Any]:  # fmt: skip
+                     options: Mapping[str, Any], max_tokens_param: str = "max_tokens",
+                     redact: Redact | None = None) -> dict[str, Any]:  # fmt: skip
     """The ``chat/completions`` body sent to ``fallback_llm``: the configured ``model``, the messages with
-    ``x_jev`` stripped, the forwarded ``tools``, the allow-listed caller parameters and one token limit (sent as
-    ``max_tokens_param``), then ``options``."""
+    ``x_jev`` stripped (and, with ``redact(tool, arguments)``, the arguments of the tool calls the history carries
+    redacted, as the Escalator gets them: ``jevtools.redact.Redactor.of(catalog, profile).arguments``), the forwarded
+    ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
+    ``options``."""
     payload: dict[str, Any] = {"model": model}
-    payload["messages"] = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping)
-                           else m for m in body.get("messages") or []]  # fmt: skip
+    messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
+                for m in body.get("messages") or []]  # fmt: skip
+    payload["messages"] = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
     for key, valid in FORWARDED_PARAMS.items():
         if key in body and valid(body[key]):
             payload[key] = body[key]

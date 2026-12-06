@@ -9,6 +9,71 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Security
 
+- A critical card is confirmed only by a click: `Router.resume(pending_id, selection=...)`, or a reply that code maps
+  to an option ("yes", "ok", the button text, an option number). A free-text reply that Jev reads as the card's
+  `ok` no longer executes a critical call: a wrong or adversarial Jev could read "NO, cancel" on the R3 transfer
+  card as a confirmation. (A certified tier still auto-executes a call whose own C clears `auto_execute`.) The same
+  card comes back (`P9.critical.click_required`) and says to choose "Confirm" or reply "yes"; the card the reply
+  answered is spent, so two clicks cannot run the call twice: `Router.resume` refuses it by id and as a kept
+  `Pending` object (`KeyError`), for a click and for a reply, within the router that spent it. A reply read as
+  cancel or as a change works as before.
+  This covers free-text replies to `Router.check` cards too, and `jt.verify` fails a trace that executes a critical
+  call on such a reading while it keeps its reply round (recast as a click, it needs `card=`), and the honest traces
+  of both paths verify on the stock R3 card (DECISIONS "§3.8.5 a critical card needs a click" and its review).
+- `jt.verify`: an execute is replayed only by the policy it cites. A forged execute whose `trace.policy` version or
+  hash was edited used to skip the policy replay, which passes; it now fails until the policy it cites is passed as
+  `policy=`, as does an execute that dropped its policy input (only `Router.check`'s grounded call of a non-critical
+  tool executes without one). A policy input whose tier is not the composition's fails without the catalog too.
+- A secret slot's value no longer appears in any record a host keeps or prints: the trace (bindings, call, hashes,
+  notes), `Decision.slots`, `str`/`repr` of a call or decision, `x_jev` and the card's text, stored Ballots,
+  `FeedbackLog` rows (also with `keep_arguments=True`), the `Agent` loop's observations, progress lines and pinned
+  entities, and `jevtools explain` / `jevtools verify` output. Only the executable call (`Decision.call`,
+  `Decision.tool_calls`) and a card's pending handle hold it; a `PendingStore` that persists handles must store them
+  as secrets. The context hash and the call's idempotency key no longer let a holder of the trace confirm a guessed
+  secret. A `derived` copy of a secret, and a slot of another kind that defaults to one, are treated as secret too
+  (a derived copy was shown on confirm cards; a `NOT_STATED` default carried the secret in the stored Ballot and so
+  in the trace, though never in the request sent to Jev, which carries a sentinel's text only). Clarify and grid
+  menus, the LangChain and pydantic-ai message metadata, the native document's `call` on a card, `Guard`'s refusal
+  text and `Router.check` notes show the marker too.
+  `jt.verify` checks a redacted binding by provenance, with or without the context, and its new `secrets` check
+  fails a trace that records a secret slot's value (in a binding, the call, a stored Ballot's sentinel or
+  `state.user`, or the router's notes about the slot) or hides a non-secret value behind the marker.
+  Decisions that differ only in a secret never share a pending id, trace id or idempotency key: on an earlier build
+  of this change one router keyed two requesters' cards on one pending id (a click on one card ran the other
+  requester's call with their credential), and the `Agent` answered one requester's call with the other's result.
+  This also holds for two proposals `Router.check` or `Guard` gets that differ only in a secret (they shared one
+  idempotency key, so the `Agent` ran the first and answered the second with its result). A slot that defaults to a
+  secret leaf of a sibling record (`default_from: creds.key`) is secret too (it was shown on the card and recorded
+  in full). The Escalator and the text LLM get the history's tool calls with the marker at their secret paths, as
+  Jev's progress lines do. A menu between two secrets the user typed names each by its place in the user's
+  messages instead of showing `[secret]` twice. With the context, `jt.verify`'s `secrets` check also finds a profile
+  secret written anywhere in the trace (a note, a label, a field of its own), and without it a binding bound from
+  the profile must show no value in its label, alternatives or prov. `jevtools serve` reads an `id_key` from the
+  variable `[serve] id_key_env` names, so workers that share a pending store give a call one idempotency key (the
+  tool-set routers derived from a router now keep its `id_key`).
+- `jt.verify` (third review of the critical click): an execute of a tool must record the tool's tier in both its
+  policy input and its composition; with both nulled, a forged critical execute on a reply passed without the
+  catalog as an external one. The honest card, reply and click traces of a transfer whose currency the request
+  leaves out (the account's late default carries most of the mass) verify without the context (the value reported
+  unchecked), where they failed `redecode`.
+- Fourth review of 0.3, critical click and `jt.verify`: a resume claims its pending id while it runs, so two replies
+  to one critical card resumed at once (two threads, a gathered `aresume`) no longer bring back two live cards whose
+  clicks ran the call twice under two idempotency keys: the second is refused (`KeyError`). The same request sent
+  again after a card came back spends the card it came back as. `jt.verify` fails an execute of a tool verified
+  without the catalog (only the catalog ties its tier, and so its rule, to the tool; a consistently relabelled tier
+  passed), recomputes a calibrated C only with the calibrators (`verify(calibrators=...)`, `jevtools verify
+  --calibrators`; an execute whose composition names a calibrator fails without them, where C was free), and
+  re-decodes a resume round only with the context whose hash the trace records.
+- Fourth review of 0.3, secrets: `fallback_llm` gets the history's tool calls redacted, as the Escalator does; a
+  history call to a tool the catalog lacks no longer sends a profile secret to Jev, the trace, the Escalator or the
+  fallback, nor moves the context hash (any secret value of the profile in a history call's arguments is the marker,
+  whatever the tool). A secret slot's runner-up is the marker in the trace's alternatives, and a confirm card's
+  alternative of a whole-secret slot is named as a menu names it, never by its value. Honest traces that `jt.verify`
+  failed now verify: a profile-default secret with a runner-up (card and click), `Router.check(verify=True)` on a
+  secret slot, and traces whose profile holds a short or numeric secret (it matched the clock) or a secret field with
+  a non-secret part (`vault.region`). verify's scan reads slots named `*_id`, and its report names a note by index
+  instead of quoting the secret. A menu between typed secrets that prefix each other names each by its right place.
+
 - `Guard` / `Router.check` (fourth review): a lookup's echo no longer grounds a write when the result holds it in a
   list beside a status word, failure text, 0, a flag or a timestamp; beside an epoch or RFC 2822 timestamp, a
   negated status (`not_registered`), an `off` flag, a search score or the echoed address's domain; under `filter`,
@@ -110,6 +175,46 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   offer of its slot (an ambiguous transfer card forged into an execute of 99999 as "half (from account balance)")
   no longer verifies, and an elected late value whose text is not compared makes `redecode` SKIP, not pass.
 
+### Breaking
+
+- Secret values are redacted in every record (DECISIONS "§3.5.1 / §14 secrets never leave the host"). For a tool with
+  a secret slot (kind `secret`, or a slot that copies or defaults to a secret profile field): `Decision.slots` values
+  and alternatives, the trace's bindings and `call`, the native document's `call` on a card (`Decision.to_doc()`
+  keeps the real value only in an executed call; `to_doc(redacted=True)` redacts that too), menu options, and a
+  stored `NOT_STATED` default hold `‹secret›` (`jevtools.redact.SECRET_MARKER`) instead of the value. The LangChain
+  and pydantic-ai adapters embed the redacted document in message metadata. The call's `id` and `idempotency_key`
+  are computed from the redacted arguments and a `trace_id` that, for a decision holding a secret, mixes in an HMAC
+  of the real secrets under `Router(id_key=...)` (default: a random per-process key): such ids change, and they
+  differ between processes unless every process sets the same `id_key`, which a host that dedupes on idempotency
+  keys across restarts must do. `ToolCall` gains `secret_paths` (dumped only when non-empty). A context whose
+  profile has a secret field, or whose history carries an executed call's secret arguments, hashes with the marker
+  in their place: its `context_sha256` changes, and `jt.verify` with the context reports a `context` mismatch on a
+  trace recorded before this release. Decisions, traces and ids without secrets are byte for byte as they are
+  without this change (it moves no golden fixture; the `reply_confirms` key below does).
+- A free-text reply Jev reads as a critical card's `ok` no longer confirms it (rule `P9.critical.click_required`,
+  outcome `confirm`); hosts that relied on it get the card back. `[tiers.critical] reply_confirms = true` in
+  `policy.toml` restores the 0.2.0 behaviour; the new key `tiers.<tier>.reply_confirms` (default `true` for read,
+  write and external, `false` for critical) changes the default policy's hash, so stored traces and the golden
+  fixtures cite a new `policy.sha256` (and the ids derived from it).
+- `jt.verify` and `jevtools verify` without a catalog fail every execute of a tool (`policy`: only the catalog ties
+  the tier, and so the rule replayed, to the tool), `Router.check`'s grounded call (`C2.check.grounded`) included;
+  a trace of another catalog than the one given (`catalog_sha256`) fails `decision`. A golden trace that verified
+  with the trace file alone (R1, R2-click) now needs `--catalog`.
+- An execute whose composition names a calibrator fails `composition` unless verify is given the calibrators
+  (`calibrators=`, `jevtools verify --calibrators`); given calibrators fitted for a tier, a composition of that tier
+  must name the fitted one.
+- `Router.resume`/`aresume` raise `KeyError` for a second resume of a pending id while one runs (a click as well as
+  a reply), and for a card spent because another card of the same call was answered (resuming a card spends every
+  other live card of its call and requester) or because a reply brought the same call back as a new card.
+- `jevtools.templates.SECRET_TYPED` reads "[secret, the 2nd you typed]", counted over the secret-like values of the
+  slot's pool the user typed, not "of these in your messages" over the choices shown.
+- History calls to catalog tools are redacted at their secret paths only (no profile value is scrubbed from them);
+  calls to tools the catalog lacks have values under secret-named keys and strong profile secrets replaced, and
+  arguments that do not read as a JSON object replaced whole: such contexts hash differently than in 0.3 previews.
+- `adapters.pending.pending_scope` hashes the profile with its secret fields as the marker plus an HMAC of them under
+  the router's `id_key`: stored cards of a requester with a secret field are misses for workers that do not share
+  the key.
+
 ### Added
 
 - `docs/THREAT_MODEL.md`: the trust boundary, the attacker classes, invariants I1–I15 with the property tests that
@@ -118,6 +223,19 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jevtools.context.unconfirmed_echoes`, `Observation.unconfirmed` and `jevtools.context.MAX_NESTING`.
 - `Observation.repeats`, `Observation.confirmed`, `Observation.echoes`, `jevtools.context.search_echo_key` and
   `jevtools.context.TOO_DEEP`.
+- The critical click: `jevtools.policy.require_click`, `CLICK_REQUIRED_BAND`, `Policy.reply_confirms(tier)`,
+  `TierPolicy.reply_confirms` (`tiers.<tier>.reply_confirms` in `policy.toml`) and `jevtools.templates.CLICK_REQUIRED`.
+- Secret redaction: the module `jevtools.redact` (`SECRET_MARKER`, `Redactor`, `secret_tag`, `secret_paths`,
+  `is_secret_slot`, `secret_field`, `secret_slot_fields`, `redact_value`, `marker_paths`, `under`, `ID_KEY`),
+  `Router(id_key=...)`, `ToolCall.secret_paths` and `ToolCall.redacted()`, `Decision.to_doc(redacted=True)`,
+  `Context.redacted_doc`, `jevtools.kinds.base.context_digests`, the `redact=` keyword of
+  `jevtools.context.build_state` and `Observation.progress_line`, `jevtools.templates.SECRET_TYPED` and
+  `SECRET_NTH`, and `[serve] id_key_env` (`FrontDoorConfig.load_id_key`). Also `jevtools.redact.profile_secrets`,
+  `strong_secret`, `scrub`, `secret_pattern` and `MIN_SECRET_TEXT`, `Redactor.of(catalog, user)`, `Redactor(secrets=)`
+  with `Redactor.secrets`, `Redactor.profile` and `Redactor.tools`, `jevtools.context.redacted_turn`, the
+  `calibrators=` keyword of `jt.verify` and `jevtools verify --calibrators`, the `redact=` keyword of
+  `jevtools.serve.fallback.fallback_payload`, and `RULE_CHECK_SECRET` (`C5.check.secret`: `Router.check` refuses a
+  proposal that copies a strong profile secret into an argument that is not secret, and records no call).
 - `jevtools.guard.UNDECLARED_TEXT`, `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`,
   `jevtools.context.result_text`, `RULE_CHECK_UNDECLARED` (`C4.check.undeclared`) and the optional `arguments` of
   `jevtools.context.looks_failed`.
@@ -160,6 +278,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Fixed
 
+- Confirming a card whose call holds a `derived` or `secret` value, or clicking a menu option that binds a slot's
+  `NOT_STATED` default (a secret one included), no longer raises the card once more: the TOCTOU revalidation
+  (`default_revalidate`) reported such a value "no longer available" because no source lists it, so the `ok` or the
+  click re-planned and showed an extra card. It now skips derived and secret slots, accepts a value equal to the
+  slot's current default, and checks record and union slots leaf by leaf (a record whose registry row was removed
+  still re-plans; a record a click bound whole is checked leaf by leaf when it holds a secret).
 - `Router.check` (and so `jt.Guard`) no longer hangs on a tool with an ordinal argument (an integer with small bounds,
   such as a rating). `jt.verify(trace, catalog=…)` without a context no longer hangs on a trace that decoded an
   ordinal slot: it reads the Score's levels from the stored question, and accepts them only if they are the levels

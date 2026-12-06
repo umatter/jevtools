@@ -323,8 +323,11 @@ d = router.resume(d.pending_id, selection="pick:to:0")
 print(d.outcome, d.rule, d.usage.jev_calls)   # execute P9.external.confirmed 0
 ```
 
-Confirm cards offer `ok`, `alt:<slot>:<i>` (runner-up values), `change` and `cancel`. Before any delayed call
-executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
+Confirm cards offer `ok`, `alt:<slot>:<i>` (runner-up values), `change` and `cancel`. A reply that names an option
+("yes", "ok", the button text, an option number, "cancel") counts as a click. A critical card is confirmed only by a
+click: a longer reply that Jev reads as its `ok` brings the same card back (`P9.critical.click_required`), saying to
+choose "Confirm" or reply "yes" (`[tiers.critical] reply_confirms = true` lets such a reply confirm). Before any
+delayed call executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
 
 ## Integration
 
@@ -470,7 +473,9 @@ response = client.chat.completions.create(model="jevtools", messages=messages, t
 - **Host check.** A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` (any port), the bind host or a
   name in `[serve] allowed_hosts` is a 400 `invalid_host`, which stops DNS rebinding from a web page.
   An app you serve yourself (`create_app` under your own uvicorn or gunicorn, e.g. workers sharing a `store`) has
-  no bind host and no bind refusal: list its names in `allowed_hosts` and configure tokens yourself.
+  no bind host and no bind refusal: list its names in `allowed_hosts` and configure tokens yourself. Workers that
+  share a `store` also share `[serve] id_key_env`, the variable holding the key the ids of a decision with a secret
+  mix in; without it each process draws its own, and the same call gets another idempotency key in each worker.
 - **Bind refusal.** With a non-loopback `--host` (`0.0.0.0`, a LAN address) and no tokens, `jevtools serve` refuses
   to start, unless `--insecure-no-auth` (or `[serve] insecure_no_auth = true`) says so; it then logs a warning.
 - **Limits** (`[serve.limits]`): body 2 MiB (413 `request_too_large`, enforced while reading), 1,000 messages,
@@ -647,7 +652,7 @@ open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain tra
 |---|---|
 | `jevtools lint CATALOG [--sidecar F] [--sources F] [--filler] [--strict]` | one line per tool and slot: tier, kind, candidate source, `OK`/`WEAK`/`WARN`/`ERROR`; exit 1 on an `ERROR` (`--strict`: any finding); `jt.lint` in code |
 | `jevtools explain TRACE [--policy F]` | a readable account of a decision: bindings, alternatives, sentinels, factors, thresholds, rounds |
-| `jevtools verify TRACE [--catalog F --sources F --context F --policy F]` | replay a trace without the model; exit 1 on any failed check |
+| `jevtools verify TRACE [--catalog F --sources F --context F --policy F --card F --calibrators F]` | replay a trace without the model; exit 1 on any failed check (an execute needs `--catalog`) |
 | `jevtools probe [--backend auto] [--no-smoke]` | 19 live requests (16 with `--no-smoke`; more when a rejected size is halved; plus `GET /v1/models` on TypeSafe), of up to 400 questions and 8,000-character fields, that measure undocumented wire limits and cache them for the validator |
 | `jevtools serve --config jevtools.toml [--host H --port P] [--insecure-no-auth]` | the OpenAI-compatible proxy (extra `serve`) |
 | `jevtools eval DATASET [--backend B] [--replays N] [--out report.json]` | run a labelled dataset and report the SPEC §11.2 metrics |
@@ -755,7 +760,8 @@ These are condensed from SPEC §14.
   is not implemented). Planning is next-step only.
 - **Latency compounds.** A round costs about 0.4–2 s. Widen, fill, resume turns and loop steps each add one.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
-  sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secrets, are not.
+  sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secret slots and secret profile fields,
+  are not; a secret the user typed or a tool result quoted travels with that text (SECURITY.md).
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
   extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
   one card at once can both resume it.
