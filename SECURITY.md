@@ -22,8 +22,8 @@ reporter unless you prefer otherwise.
 
 | Version | Supported |
 |---|---|
-| 0.2.x | yes |
-| 0.1.x | no |
+| 0.4.x | yes |
+| 0.3.x and earlier | no |
 
 ## In scope
 

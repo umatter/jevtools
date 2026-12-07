@@ -851,7 +851,7 @@ Retail still loses most of its held calls this way: 18 of 94 card replies were a
 differ by less than one-trial variance; a single slice moves by ±10 points between replays.
 
 **After the property-test fixes (2026-12-05).** The guard rows were run again on main 52ddb44, which adds the fixes
-in CHANGELOG [Unreleased]: failed lookups and echoed arguments no longer ground a write, undeclared arguments are
+in CHANGELOG 0.3.0: failed lookups and echoed arguments no longer ground a write, undeclared arguments are
 refused (`C4.check.undeclared`), and an argument a proposed call leaves out is bound as omitted instead of blocking
 the call. Same harness, slices, LLM and simulated customer; the gpt-4.1-mini rows were not rerun. The guard solved
 23 of 60 (retail 7 and 4, airline 12) in 175 write checks with 142 cards, 28 executions and 5 blocks; 24 of 124

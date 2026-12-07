@@ -9,7 +9,7 @@ typed questions (Choice, Noul = yes/no, Score) and never returns text. The core 
 code builds a finite candidate pool for every argument, and Jev *elects* one candidate per slot. The rule holds
 only if no argument value can come from anywhere except a nominated candidate, so never add a code path that
 synthesizes a value. With an Escalator configured, a pool may also hold values an LLM drafted (`generated` channel);
-Jev still elects them, and write-side identity slots never take them. The package is v0.3.0 with protocol
+Jev still elects them, and write-side identity slots never take them. The package is v0.4.0 with protocol
 `jevtools/0.1`. Live Jev results (OpenRouter) are in `docs/BENCH.md`, each with its date and cost; every other number
 in the docs, fixtures and examples comes from scripted answers, the `LexicalSimulator` or the benchmark oracle, so
 never present such a number as evidence of Jev's accuracy.
