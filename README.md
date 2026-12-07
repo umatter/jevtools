@@ -763,8 +763,10 @@ These are condensed from SPEC §14.
   sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secret slots and secret profile fields,
   are not; a secret the user typed or a tool result quoted travels with that text (SECURITY.md).
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
-  extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
-  one card at once can both resume it.
+  extra round when a card is not found. It must implement `SharedPendingStore` (`atomic()`, a critical section
+  across the instances, and an atomic `take(key)`), or two instances answering one card at once can both resume it;
+  `jevtools.adapters.pending_sqlite.SqlitePendingStore` does, for instances on one host. Give every instance one
+  `[serve] id_key_env`.
 - **Undocumented API limits** (label length, id charset, question cap) are guessed conservatively. Run
   `jevtools probe` once per backend.
 

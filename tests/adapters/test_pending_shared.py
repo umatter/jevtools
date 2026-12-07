@@ -1,0 +1,369 @@
+"""Pending cards shared by several routers (DECISIONS "§7.2.4 pending cards across processes"): workers that share a
+pending store resume a card once, link the cards of one call so that answering one consumes the others, refuse a kept
+handle another router answered, order consumptions without a clock, and never evict a young mark.
+
+Each router here stands for a worker in another process: it shares nothing with the others but the store (and the
+``id_key``, as workers sharing a store must). ``test_pending_sqlite.py`` runs the same races in real processes.
+Answers are scripted: nothing here is evidence about Jev's accuracy."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+
+from jevtools.adapters import pending as P
+from jevtools.adapters.pending import (
+    InMemoryPendingStore,
+    SharedPendingStore,
+    ask_mark,
+    asked_key,
+    call_key,
+    consumed_key,
+    decide_turn,
+    remember,
+)
+from jevtools.decision import Decision, Pending
+from jevtools.demo.scenario import demo_router
+from jevtools.router import Router
+from tests.adapters.support import cards
+from tests.scenario import scripts
+from tests.scenario.fixtures import scenario_messages, scenario_router
+from tests.unit.test_critical_click import ARGS, MODEL, READ_AS_OK, LiveLike, ctx, reading
+
+ID_KEY = b"k" * 32
+"""The key every worker sharing a store is given (``[serve] id_key_env``)."""
+
+
+def worker(store: Any = None, script: Any = None) -> Router:
+    """A worker's router over the §13 R3 world (a critical transfer whose free-text "yes" brings the card back), with
+    the shared ``id_key`` and, when given, the shared ``pending_store``."""
+    backend = LiveLike(script if script is not None else reading(READ_AS_OK), model=MODEL)
+    return demo_router(backend, id_key=ID_KEY, **({"pending_store": store} if store is not None else {}))
+
+
+REQUEST: list[dict[str, Any]] = [{"role": "user", "content": scripts.R3_REQUEST}]
+
+
+def _yes(messages: list[dict[str, Any]], card: Decision) -> list[dict[str, Any]]:
+    assert card.prompt is not None
+    return [*messages, {"role": "assistant", "content": card.prompt.text}, {"role": "user", "content": "yes"}]
+
+
+def _executed(router: Router, messages: list[dict[str, Any]], store: Any) -> list[str]:
+    """The idempotency keys a turn executes (none when it raises ``KeyError``, a refused resume)."""
+    try:
+        done = decide_turn(router, messages, context=ctx(router), store=store)
+    except KeyError:
+        return []
+    return [call.idempotency_key or "" for call in done.tool_calls]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# one live card per call, across workers
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("first", ["came_back", "again"])
+@pytest.mark.parametrize("routers", ["plain", "pending_store"])
+def test_a_reply_turn_sent_again_to_another_worker_executes_once(first: str, routers: str) -> None:
+    """The fifth review's race across two workers: the reply turn comes back as a ``click_required`` card on worker A,
+    the client sends the same reply turn again to worker B, which finds the answered card consumed and raises a second
+    card of the same call. Before, each worker's router knew only its own card, and "yes" on each ran the transfer
+    twice under two idempotency keys. The store links the cards by call: the first "yes" consumes both."""
+    store = InMemoryPendingStore()
+    a, b = (worker(store if routers == "pending_store" else None) for _ in range(2))
+    d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    assert d.prompt is not None
+    shown = [*REQUEST, {"role": "assistant", "content": d.prompt.text}, {"role": "user", "content": "sure, go ahead"}]
+    came_back = decide_turn(a, shown, context=ctx(a), store=store)
+    again = decide_turn(b, shown, context=ctx(b), store=store)
+    assert came_back.rule == "P9.critical.click_required" and again.pending_id != came_back.pending_id
+    assert again.call is not None and again.call.arguments == ARGS
+    assert cards(store) == 4
+    order = [(a, came_back), (b, again)] if first == "came_back" else [(b, again), (a, came_back)]
+    executed = [key for router, card in order for key in _executed(router, _yes(shown, card), store)]
+    assert len(executed) == 1, executed
+
+
+@pytest.mark.parametrize("first", ["came_back", "again"])
+@pytest.mark.parametrize("routers", ["plain", "pending_store"])
+def test_a_request_sent_again_to_another_worker_executes_once(first: str, routers: str) -> None:
+    """The fourth review's race across two workers: the card comes back on worker A, and the first request sent
+    again to worker B raises the answered card again (the same id). Whichever card the client says "yes" to first,
+    the call runs once: with routers sharing the store, B's raising spends the card A brought back (its "yes" is
+    refused and leaves B's card, the call's live one); without, the first "yes" consumes both cards of the call."""
+    store = InMemoryPendingStore()
+    a, b = (worker(store if routers == "pending_store" else None) for _ in range(2))
+    d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    assert d.prompt is not None
+    shown = [*REQUEST, {"role": "assistant", "content": d.prompt.text}, {"role": "user", "content": "sure, go ahead"}]
+    came_back = decide_turn(a, shown, context=ctx(a), store=store)
+    again = decide_turn(b, REQUEST, context=ctx(b), store=store)
+    assert came_back.rule == "P9.critical.click_required" and again.pending_id == d.pending_id
+    replies = [(a, _yes(shown, came_back)), (b, _yes(REQUEST, again))]
+    if first == "again":
+        replies.reverse()
+    executed = [key for router, messages in replies for key in _executed(router, messages, store)]
+    assert len(executed) == 1, executed
+
+
+def test_answering_one_card_of_a_call_consumes_every_card_of_it_in_the_store() -> None:
+    """Two conversations of one requester that raise a card for the same call, on two workers: a click on one
+    consumes the other in the store, so its "yes" is a fresh turn (another card), never a second execution."""
+    store = InMemoryPendingStore()
+    a, b = worker(), worker()
+    other = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "Hello."}, *REQUEST]
+    one = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    two = decide_turn(b, other, context=ctx(b), store=store)
+    assert one.call is not None and two.call is not None and one.call.arguments == two.call.arguments
+    assert one.pending_id != two.pending_id and cards(store) == 4
+    assert len(_executed(a, _yes(REQUEST, one), store)) == 1
+    assert cards(store) == 0
+    assert _executed(b, _yes(other, two), store) == []
+
+
+def test_a_turn_still_deciding_when_a_card_of_its_call_was_consumed_stores_nothing() -> None:
+    """A late twin by call: a turn of another conversation (another ``pending_id``) that was deciding when a card of
+    the same call was consumed raises a card that is not stored, as a late twin of the conversation or the
+    ``pending_id`` is not. A turn started after the consumption stores its card."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2, id_key=ID_KEY)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    one, two = [{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]
+
+    def with_id(pid: str) -> Decision:
+        assert card.pending is not None
+        return card.model_copy(update={"pending": card.pending.model_copy(update={"pending_id": pid})})
+
+    remember(store, one, with_id("pnd_a"), scope="me", mark=ask_mark(store, one, "me"), id_key=ID_KEY)
+    mark = ask_mark(store, two, "me")  # the other conversation's turn starts deciding
+    text = card.to_openai_message()["content"]
+    reply = [*one, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+    assert P._match(router, reply, "auto", store, None, "me") is not None
+    assert remember(store, two, with_id("pnd_b"), scope="me", mark=mark, id_key=ID_KEY) == []
+    assert cards(store) == 0
+    later = ask_mark(store, two, "me")
+    assert len(remember(store, two, with_id("pnd_b"), scope="me", mark=later, id_key=ID_KEY)) == 2
+
+
+def test_a_call_key_reveals_nothing_without_the_id_key() -> None:
+    """The call key is an HMAC under the router's ``id_key``: another key gives another store key, and the key is no
+    unkeyed hash of the call that a guess of its arguments (a secret among them) could be checked against."""
+    router, _ = scenario_router(scripts.R2)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    assert card.pending is not None and card.pending.call is not None
+    call = card.pending.call
+    mine, theirs = call_key(ID_KEY, "me", call), call_key(b"x" * 32, "me", call)
+    assert mine != theirs and mine != call_key(ID_KEY, "you", call)
+    from jevtools.canonical import jsonable, sha256_of
+
+    digest = sha256_of(jsonable(call.arguments))
+    assert digest not in mine and mine not in (digest, sha256_of(["me", call.name, digest]))
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# a router's spent ids and claims, shared through its pending_store
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_kept_handle_of_a_card_another_worker_answered_is_refused() -> None:
+    """Worker A answers card d with a free-text "yes", which brings it back under a new id: d is spent. Before, worker
+    B (another process, or a restart) knew nothing of it, so a click on d's kept ``Pending`` recompiled the call there
+    and a click on what it raised ran the transfer under another idempotency key. The spent mark lives in the shared
+    store, so every router refuses the handle."""
+    store = InMemoryPendingStore()
+    a, b = worker(store), worker(store)
+    d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    assert d.pending is not None
+    back = a.resume(d.pending_id or "", reply="sure, go ahead")
+    assert back.rule == "P9.critical.click_required" and back.pending is not None
+    kept = Pending.model_validate_json(d.pending.model_dump_json())  # the handle as the host stored it
+    for kwargs in ({"selection": "ok"}, {"reply": "yes go ahead please"}):
+        with pytest.raises(KeyError, match="was answered"):
+            b.resume(kept, **kwargs)  # type: ignore[arg-type]
+    done = a.resume(back.pending_id or "", selection="ok")
+    assert done.tool_calls and done.tool_calls[0].arguments == ARGS
+
+
+def test_a_card_raised_again_on_another_worker_spends_the_card_it_came_back_as() -> None:
+    """Raising the answered card again (the same request decided once more, the same id) makes it live and spends the
+    card the reply brought it back as, whichever worker raised it: one call keeps one live card."""
+    store = InMemoryPendingStore()
+    a, b = worker(store), worker(store)
+    d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    back = a.resume(d.pending_id or "", reply="sure, go ahead")
+    assert back.rule == "P9.critical.click_required" and back.pending is not None
+    again = b.decide(scenario_messages(scripts.R3_REQUEST))
+    assert again.pending_id == d.pending_id and again.pending is not None
+    with pytest.raises(KeyError):
+        a.resume(back.pending, selection="ok")
+    assert b.resume(again.pending, selection="ok").tool_calls
+
+
+def test_answering_one_card_of_a_call_spends_another_workers_card_of_it() -> None:
+    """Two workers raise cards of the same call for the same requester (another ``now``, so another id). A click on
+    one spends the other in the shared store: its kept handle is refused on its own worker."""
+    store = InMemoryPendingStore()
+    a, b = worker(store), worker(store)
+    one = a.decide(scenario_messages(scripts.R3_REQUEST))
+    now = b.context.now
+    assert now is not None
+    later = b.context.model_copy(update={"now": now + timedelta(seconds=5)})
+    two = b.decide(scenario_messages(scripts.R3_REQUEST), context=later)
+    assert one.pending_id != two.pending_id and one.call is not None and two.call is not None
+    assert one.call.arguments == two.call.arguments == ARGS
+    assert a.resume(one.pending_id or "", selection="ok").tool_calls
+    with pytest.raises(KeyError, match="was answered"):
+        b.resume(two.pending_id or "", selection="ok")
+
+
+def test_two_workers_resuming_one_card_at_once_refuse_the_second() -> None:
+    """The per-router resume claim across workers: while worker A's resume of a card waits on Jev, worker B's resume
+    of the same kept handle is refused (``KeyError``) before it asks anything."""
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    store = InMemoryPendingStore()
+    from tests.unit.test_critical_click import _drifting
+
+    a, b = worker(store, _drifting(hold)), worker(store)
+    d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    assert d.pending is not None
+    results: list[Any] = []
+    first = threading.Thread(target=lambda: results.append(a.resume(d.pending_id or "", reply="sure, go ahead")))
+    first.start()
+    assert started.wait(timeout=5)
+    try:
+        with pytest.raises(KeyError, match="being resumed"):
+            b.resume(d.pending, reply="yes go ahead please")  # type: ignore[arg-type]
+    finally:
+        release.set()
+        first.join(timeout=5)
+    assert len(results) == 1 and results[0].rule == "P9.critical.click_required"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the store: an atomic section, clock-free ordering, eviction
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _AtomicStore:
+    """A custom shared store: ``get``/``put``/``delete``/``take`` must each run inside ``atomic()``, which must never
+    be entered twice at once (it stands for a transaction or a lock held across processes)."""
+
+    items: dict[str, Pending] = field(default_factory=dict)
+    depth: int = 0
+    sections: int = 0
+
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        assert self.depth == 0, "atomic() entered twice"
+        self.depth += 1
+        self.sections += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+
+    def _inside(self) -> None:
+        assert self.depth == 1, "store accessed outside atomic()"
+
+    def get(self, key: str) -> Pending | None:
+        self._inside()
+        return self.items.get(key)
+
+    def put(self, key: str, pending: Pending) -> None:
+        self._inside()
+        self.items[key] = pending
+
+    def delete(self, key: str) -> None:
+        self._inside()
+        self.items.pop(key, None)
+
+    def take(self, key: str) -> Pending | None:
+        self._inside()
+        return self.items.pop(key, None)
+
+
+def test_every_store_access_runs_inside_the_stores_atomic_section() -> None:
+    """A store shared by processes defines ``atomic()``; matching, claiming, consuming, remembering and a router's
+    spent marks and claims then each run inside it, and it is never nested. Before, the adapters held only a lock of
+    their own process, so ``remember`` and the claim were not atomic across workers."""
+    store = _AtomicStore()
+    assert isinstance(store, SharedPendingStore)
+    a, b = worker(store), worker(store)
+    d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    shown = _yes(REQUEST, d)[:-1] + [{"role": "user", "content": "sure, go ahead"}]
+    came_back = decide_turn(a, shown, context=ctx(a), store=store)
+    again = decide_turn(b, shown, context=ctx(b), store=store)
+    executed = _executed(a, _yes(shown, came_back), store) + _executed(b, _yes(shown, again), store)
+    assert len(executed) == 1 and store.sections > 0 and store.depth == 0
+
+
+def test_a_twin_behind_another_conversation_is_late_however_far_the_clocks_disagree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A twin with the consumed card's ``pending_id`` behind another conversation was late only if the consumption's
+    clock read at or after the turn's start, so a consuming worker whose clock is an hour behind let the twin be
+    stored, and a retried reply naming the ``pending_id`` resumed it. A store with ``atomic()`` numbers consumptions
+    and the start of turns from one counter instead."""
+    store = InMemoryPendingStore()
+    router, _ = scenario_router(scripts.R2)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    assert card.pending is not None
+    with_id = card.model_copy(update={"pending": card.pending.model_copy(update={"pending_id": "pnd_x"})})
+    one, two = [{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]
+    remember(store, one, with_id, scope="me", mark=ask_mark(store, one, "me"))
+    mark = ask_mark(store, two, "me")  # B's turn starts deciding, on a worker whose clock is right
+    behind = datetime.now(timezone.utc) - timedelta(hours=1)
+    monkeypatch.setattr(P, "_stamp", lambda: behind)  # the consuming worker's clock is an hour behind
+    text = card.to_openai_message()["content"]
+    reply = [*one, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+    assert P._match(router, reply, "auto", store, "pnd_x", "me") is not None
+    monkeypatch.undo()
+    assert remember(store, two, with_id, scope="me", mark=mark) == []
+    assert cards(store) == 0
+
+
+def test_eviction_never_drops_a_mark_younger_than_its_ttl() -> None:
+    """Past ``max_entries`` the store evicted its oldest entries, consumption marks included, so a flood of cards
+    from other conversations dropped a mark early and a late twin was stored. Expired entries go first, then the
+    oldest cards; a young mark stays, and ``len`` counts cards."""
+    store = InMemoryPendingStore(max_entries=8)
+    router, _ = scenario_router(scripts.R2)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    assert card.pending is not None
+    with_id = card.model_copy(update={"pending": card.pending.model_copy(update={"pending_id": "pnd_a"})})
+    one = [{"role": "user", "content": "one"}]
+    remember(store, one, with_id, scope="me", mark=ask_mark(store, one, "me"))
+    mark = ask_mark(store, one, "me")  # a twin's turn starts deciding
+    text = card.to_openai_message()["content"]
+    reply = [*one, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+    assert P._match(router, reply, "auto", store, None, "me") is not None
+    for i in range(12):  # other conversations' cards flood the store
+        flood = card.model_copy(update={"pending": card.pending.model_copy(update={"pending_id": f"pnd_{i}"})})
+        remember(store, [{"role": "user", "content": f"flood {i}"}], flood, scope="me")
+        assert len(store) <= 8
+    assert asked_key(one, "me") in store and consumed_key("pnd_a", "me") in store
+    assert remember(store, one, with_id.model_copy(update={"pending": with_id.pending.model_copy(  # type: ignore[union-attr]
+        update={"pending_id": "pnd_b"})}), scope="me", mark=mark) == []  # fmt: skip
+
+
+def test_the_in_memory_store_implements_the_shared_protocol() -> None:
+    """``InMemoryPendingStore`` defines ``take`` and ``atomic`` under its own lock, so a threaded host gets the same
+    guarantees a multi-process one gets from a shared store."""
+    store = InMemoryPendingStore()
+    assert isinstance(store, SharedPendingStore)
+    with store.atomic(), store.atomic():  # re-entrant within a thread
+        store.put("k", Pending.new(pending_id="p", decision_id="d", ballot_sha256="0" * 64))
+    assert store.take("k") is not None and store.take("k") is None
