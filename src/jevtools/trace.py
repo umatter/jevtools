@@ -882,12 +882,12 @@ def _click_problems(
     - the one slot the user clicked (``prov.user``, channel ``user``, ``p = 1``), whose value the card offered
       (:func:`_click_offered`), or that slot left ``⊥missing`` at ``p = 0`` (:func:`_unbound`: a clicked late-bound
       offer whose value failed to bind), which cannot execute and is not compared;
-    - after such a click, a value recomputed from it (:func:`_recomputable`: the card's binding names a late-bound
-      offer of the card's rounds, or the slot's ``default_from`` names the clicked slot), at the card's channel. Only
-      the card's rounds and the catalog say which slots those are, never the click's trace. With the card's context
-      the click is replayed on the card's re-decode (:func:`_replayed_click`) and each such value, ``p`` and channel
-      is compared with the replay (so is a recomputable value the click left at the card's); without it they are
-      not checked, which the result says.
+    - after such a click, a value recomputed from it (:func:`_recomputable`: the card's binding is the late-bound
+      offer the card's rounds elected and its recipe reads the clicked slot, or the slot's ``default_from`` names the
+      clicked slot), at the card's channel. Only the card's rounds and the catalog say which slots those are, never
+      the click's trace. With the card's context the click is replayed on the card's re-decode
+      (:func:`_replayed_click`) and each such value, ``p`` and channel is compared with the replay (so is a
+      recomputable value the click left at the card's); without it they are not checked, which the result says.
 
     A card that was itself a click's outcome is held to the decode its options were built from: the cards before it
     (``earlier``) re-decoded and their clicks replayed (:func:`_card_decode`).
@@ -999,18 +999,27 @@ def _unbound(binding: Mapping[str, Any]) -> bool:
 def _recomputable(
     tool: ToolSpec | None, name: str, before: Mapping[str, Any], clicked: Sequence[str], redecoded: _Redecoded
 ) -> bool:
-    """A value a click on another slot recomputes (``decode.rebuild_tool``): one the card bound from the late-bound
-    entry its own rounds elected (a template, a derivation: :func:`_elected_late`), or a ``default_from`` of the
-    clicked slot (:func:`~jevtools.plan.sibling_source`). Neither the click's nor the card's ``late`` flag is read:
-    both are claims of a trace."""
+    """A value a click on another slot recomputes (``decode.rebuild_tool``): a ``default_from`` of the clicked slot
+    (:func:`~jevtools.plan.sibling_source`), or one the card bound from the late-bound entry its own rounds elected
+    (a template, a derivation: :func:`_elected_late_entry`) whose recipe reads the clicked slot or such a default.
+    A late-bound value that reads neither (an observation handle, a template over another slot) is filled again
+    from what the card filled it from, so it stays the card's and is compared with it. Neither the click's nor the
+    card's ``late`` flag is read: both are claims of a trace."""
+    from jevtools.kinds.late import late_dependencies
     from jevtools.plan import sibling_source
 
     if tool is None or not clicked or name not in tool.slot_names:
         return False
-    source = sibling_source(tool, tool.slot(name))
-    if source is not None and source[0] in clicked:
+    defaults = [s.name for s in tool.slots if (source := sibling_source(tool, s)) is not None and source[0] in clicked]
+    moved = {*clicked, *defaults}  # the clicked slot, and the defaults ``_refresh_late_defaults`` re-resolves from it
+    if name in defaults:
         return True
-    return _elected_late(tool, name, before, redecoded.rc) is not None
+    elected = _elected_late_entry(tool, name, before, redecoded.rc)
+    if elected is None:
+        return False
+    recipe = elected[1]
+    reads = late_dependencies(recipe) | {str(path).split(".", 1)[0] for path in (recipe.get("fill") or {}).values()}
+    return bool(reads & moved)
 
 
 def _replayed_click(
@@ -2080,15 +2089,23 @@ def _channel_name(channel: Any) -> str | None:
 
 
 def _elected_late(tool: ToolSpec, name: str, binding: Mapping[str, Any], rc: ResolveContext | None) -> float | None:
-    """The ``p`` the binding of slot ``name`` has when it is the late-bound value the stored answers elected, filled;
-    ``None`` when it is not. Replays ``decode.late_bind`` on the slot's result before late binding (``decode_tool``
-    keeps it in ``rc.cache["slot_results"]``; late binding without the rows discards it): the elected entry must be a
-    late-bound one (a template, a derivation, an observation handle), and the binding its template filled
-    (:func:`_fills`) at its label and channel, re-keyed to the filled value (``decode.rekey``: its ``p`` is the
-    entry's mass, pooled with an equal value). An entry the router could not fill (a row lacking the attribute) is
-    discarded and the next elected entry taken, as late binding does; the walk stops at the first value late
-    binding keeps as it is (any binding of it is compared). Taken from the stored rounds only: neither the binding's
-    ``late`` flag nor any other late-bound offer of the slot makes it late."""
+    """:func:`_elected_late_entry`'s ``p``."""
+    elected = _elected_late_entry(tool, name, binding, rc)
+    return elected[0] if elected is not None else None
+
+
+def _elected_late_entry(
+    tool: ToolSpec, name: str, binding: Mapping[str, Any], rc: ResolveContext | None
+) -> tuple[float, Mapping[str, Any]] | None:
+    """``(p, recipe)``: the ``p`` the binding of slot ``name`` has when it is the late-bound value the stored answers
+    elected, filled, and that entry's late recipe; ``None`` when it is not. Replays ``decode.late_bind`` on the slot's
+    result before late binding (``decode_tool`` keeps it in ``rc.cache["slot_results"]``; late binding without the rows
+    discards it): the elected entry must be a late-bound one (a template, a derivation, an observation handle), and the
+    binding its template filled (:func:`_fills`) at its label and channel, re-keyed to the filled value
+    (``decode.rekey``: its ``p`` is the entry's mass, pooled with an equal value). An entry the router could not fill (a
+    row lacking the attribute) is discarded and the next elected entry taken, as late binding does; the walk stops at
+    the first value late binding keeps as it is (any binding of it is compared). Taken from the stored rounds only:
+    neither the binding's ``late`` flag nor any other late-bound offer of the slot makes it late."""
     from jevtools.decode import discard_values, rekey
 
     cache = rc.cache.get("slot_results") if rc is not None else None
@@ -2109,7 +2126,7 @@ def _elected_late(tool: ToolSpec, name: str, binding: Mapping[str, Any], rc: Res
         if binding.get("label") == result.label and binding.get("channel") == channel \
                 and _fills(value, result.values[key]):  # fmt: skip
             filled = rekey(result, key, value)
-            return filled.factor if filled.factor is not None else filled.p
+            return (filled.factor if filled.factor is not None else filled.p), recipe
         after = discard_values(slot, result, [key], rc, note="late binding failed")
         if not after.is_bottom and len(after.values) >= len(result.values):
             return None
