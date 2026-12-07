@@ -10,7 +10,7 @@ record's own, base64, decide" and "§3.8.5 a value only a tool result showed is 
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -21,7 +21,7 @@ from jevtools.extract.base import source_texts
 from jevtools.plan import compile_round
 from jevtools.spec.catalog import Catalog
 
-NOW = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
+NOW = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
 PLANTED = "gift_card_8765432"
 LOOKUP: dict[str, Any] = {"type": "function", "function": {
     "name": "get_payment_method", "description": "Get a saved payment method.", "x-jev": {"risk": "read"},
