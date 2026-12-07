@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import logging
 import math
 import re
 import threading
 import time
+import unicodedata
 import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -40,12 +42,16 @@ from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, displ
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, confidence
 from jevtools.context import (
+    MAX_NESTING,
+    TOO_DEEP,
     Context,
     Message,
     Mode,
     Observation,
     Turn,
+    _nested_deeper,
     _number_key,
+    _structured,
     _text_number,
     call_arguments,
     parse_arguments,
@@ -254,8 +260,11 @@ class _Session:
     loop: bool = False
     """A resume (or recompile) of a prompt raised in loop mode: the round still asks ``done_after`` (§6.1)."""
     unstated: tuple[str, ...] = ()
-    """Slots of a checked write-side call holding a number only the proposer states (``C3.check.unstated``):
-    confirming the card makes their values the user's."""
+    """Slots of a checked write-side call the card holds: a number only the proposer states (``C3.check.unstated``)
+    or a value only an untrusted tool result showed before the user typed it (:attr:`relayed`). Confirming the card
+    makes their values the user's."""
+    relayed: tuple[str, ...] = ()
+    """Those of :attr:`unstated` held for a value only a tool result showed (``C6.check.relayed``)."""
     checked: bool = False
     """The decision checks a call another component proposed (:meth:`Router.check`), or follows a reply to such a
     decision's card: its card records it (``pending.state["checked"]``)."""
@@ -538,9 +547,11 @@ class Router:
         picks: dict[str, tuple[Any, list[Candidate]]] = {}
         ungrounded: list[str] = []
         unstated: list[str] = []
+        relayed: list[str] = []
         observations = s.ctx.all_observations()
         by_step = {o.step: o for o in observations}
         sources = _grounding_sources(s.ctx, observations)
+        shown_first = _ToolShown(s.ctx, sources) if tool.tier >= Tier.WRITE else None
         for slot in tool.slots:
             if slot.name not in proposed.arguments:
                 if slot.required and resolve_default(tool, slot, s.ctx) is None:
@@ -565,6 +576,14 @@ class Router:
             echoed = [m is not None and m.effective_channel is Channel.USER and _echoed(m.value, s.ctx, sources)
                       for m in matched]  # fmt: skip
             matched = [None if e else m for m, e in zip(matched, echoed, strict=True)]
+            # a value the user typed after only an untrusted tool result had shown it keeps that origin: a write's
+            # identity or amount slot holding one is shown on a card (C6.check.relayed), never run unseen
+            if shown_first is not None and any(sp.stakes == "identity" or sp.is_quantity for sp in slot.walk()):
+                traced = [_as_relayed(m) if m is not None and m.effective_channel is Channel.USER
+                          and shown_first.relayed(m.value) else m for m in matched]  # fmt: skip
+                if any(t is not m for t, m in zip(traced, matched, strict=True)):
+                    relayed.append(slot.name)
+                matched = traced
             # a key of a free-form object is data the proposer wrote: grounded like a string
             loose = [k for k in _open_keys(fitted, slot.json_schema) if _grounded_leaf("", k, sources) is None]
             if loose:
@@ -580,10 +599,13 @@ class Router:
                 picks[slot.name] = (fitted, [m for m in matched if m is not None])
                 if any(_unstated(m) for m in matched if m is not None):
                     unstated.append(slot.name)
-        # a number only the proposer states never runs a write-side call: it is shown for confirmation
-        hold = tool.tier >= Tier.WRITE and bool(unstated)
+        # a number only the proposer states, or a value only an untrusted tool result showed before the user typed
+        # it, never runs a write-side call: it is shown for confirmation
+        hold = tool.tier >= Tier.WRITE and bool(unstated or relayed)
         if unstated:
             s.notes.append(f"check: numbers neither the user nor a trusted lookup states: {', '.join(unstated)}")
+        if relayed:
+            s.notes.append(f"check: values only a tool result showed before the user typed them: {', '.join(relayed)}")
         if ungrounded:
             s.notes.append(f"check: not supported by the conversation or a trusted source: {', '.join(ungrounded)}")
             blocked = PolicyResult(outcome=Outcome.CLARIFY, rule=RULE_CHECK_UNGROUNDED, bottleneck=ungrounded[0],
@@ -623,9 +645,12 @@ class Router:
             # an argument the call leaves out was not asked: its default, else omitted (never a decoded value)
             td = bind_unasked(td, [sl.name for sl in tool.slots if sl.name not in proposed.arguments], rc)
             state.decoded = with_decision(state.decoded, td)
-        held = PolicyResult(outcome=Outcome.CONFIRM, rule=RULE_CHECK_UNSTATED, bottleneck=unstated[0],
-                            shape="out_of_pool", ask="confirm", reason="unstated") if hold else None  # fmt: skip
-        s.unstated = tuple(unstated) if hold else ()
+        holding = [*unstated, *relayed]
+        rule, why = (RULE_CHECK_UNSTATED, "unstated") if unstated else (RULE_CHECK_RELAYED, "relayed")
+        held = PolicyResult(outcome=Outcome.CONFIRM, rule=rule, bottleneck=holding[0], shape="out_of_pool",
+                            ask="confirm", reason=why) if hold else None  # fmt: skip
+        s.unstated = tuple(holding) if hold else ()
+        s.relayed = tuple(relayed) if hold else ()
         critical = tool.tier >= Tier.CRITICAL
         grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
                                 ask="confirm" if critical else None, reason="grounded")  # fmt: skip
@@ -650,10 +675,12 @@ class Router:
         held: PolicyResult,
         unstated: Sequence[str],
     ) -> PolicyResult:
-        """The policy's verdict on a verified write-side call that carries numbers only the proposer states: an
-        execute or a confirm becomes the ``C3.check.unstated`` confirmation. Their ``generated`` channel is outside an
-        identity slot's allow-list, and that I2 violation is not an injection when the proposer's numbers are its only
-        cause: the policy then decides without it (an ``authorized`` doubt still abstains), capped at confirm."""
+        """The policy's verdict on a verified write-side call that carries numbers only the proposer states, or
+        values only an untrusted tool result showed before the user typed them: an execute or a confirm becomes the
+        ``C3.check.unstated`` (``C6.check.relayed``) confirmation. Their ``generated`` (``tool_output``) channel is
+        outside an identity slot's allow-list, and that I2 violation is not an injection when the held values are its
+        only cause: the policy then decides without it (an ``authorized`` doubt still abstains), capped at
+        confirm."""
         td = state.decoded.decision if state.decoded is not None else None
         if result.outcome is Outcome.REFUSE and result.reason == "channel_violation" and td is not None:
             violating = {sl.name for sl in tool.slots for r in [td.slots.get(sl.name)]
@@ -665,7 +692,7 @@ class Router:
                 flags = [f for f in inp.flags if f != "channel_violation"]
                 result = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), self.policy)
         if result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM):
-            return held.model_copy(update={"caps": [*result.caps, "unstated"]})
+            return held.model_copy(update={"caps": [*result.caps, str(held.reason)]})
         return result
 
     def resume(
@@ -1342,7 +1369,8 @@ class Router:
         if action.action == "confirm":
             s.confirmed_call = _call_key(handle.call) if handle.call is not None else None
             s.confirmed_by_reply = reply is not None
-            # the card showed the proposer's numbers (C3.check.unstated): the user's ok makes those values the user's
+            # the card showed the proposer's numbers (C3.check.unstated) or values only a tool result had shown
+            # (C6.check.relayed): the user's ok makes those values the user's
             td0 = state.decoded.decision if state.decoded is not None else None
             for name in s.unstated:
                 held = td0.slots.get(name) if td0 is not None else None
@@ -1822,7 +1850,8 @@ class Router:
             decoded=state.decoded if state is not None else None, ballot=state.ballot if state is not None else None,
             comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
             state.decoded is not None else None, inp), resumed_from=s.resumed_from, notes=s.notes,
-            unstated=s.unstated if result.rule == RULE_CHECK_UNSTATED else (), card_rounds=s.card_rounds,
+            unstated=[n for n in s.unstated if n not in s.relayed] if result.rule in _HOLDS else (),
+            relayed=s.relayed if result.rule in _HOLDS else (), card_rounds=s.card_rounds,
             gate_rounds=s.gate_rounds,
         )  # fmt: skip
         if self.trace_key is not None:
@@ -2392,6 +2421,142 @@ def _echoed(value: Any, ctx: Context, sources: _Sources) -> bool:
     return False
 
 
+_DIGITS = re.compile(r"\d[\d,]*(?:\.\d+)?")
+"""A number as a tool result writes it (``4,812.50``, ``2291``)."""
+_GROUPED = re.compile(r"\d{1,3}(?:[ ,.'\u2019]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?")
+"""A number in any grouping a tool result may write it in (``4.812,50``, ``4 812.50``, ``1'250'000``), read after
+NFKC folding (so a no-break or narrow space is a space): :func:`_number_readings`."""
+_SMALL_WHOLE = 1000
+"""Whole numbers below this are not traced to a tool result (:class:`_ToolShown`): counts and small round sums
+(``2`` bags, ``3`` nights, ``100``) stand in nearly every result, so the user saying one is no copy of it."""
+_COMPACT_CHARS = 6
+"""The shortest value (letters and digits only, holding a digit) :class:`_ToolShown` also matches with every space,
+separator and punctuation mark dropped (``CH9300762011623852957`` against ``CH93 0076 2011 6238 5295 7``)."""
+_SHOWN_ROUNDS = 3
+"""How many layers of HTML escaping :func:`_shown_forms` undoes (``&amp;#67;`` → ``&#67;`` → ``C``)."""
+
+
+def _unmasked(text: str) -> str:
+    """``text`` as a reader sees it: HTML entities unescaped (up to :data:`_SHOWN_ROUNDS` layers), Unicode
+    compatibility forms folded (NFKC: fullwidth digits, no-break spaces) and format characters (Unicode category
+    ``Cf``: zero-width spaces and joiners, bidi marks, soft hyphens) dropped. A tool result written in any of these
+    forms is shown to the assistant LLM, and so to the user, as the plain value."""
+    for _ in range(_SHOWN_ROUNDS):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9@]+", "", text.lower())
+
+
+def _shown_forms(text: str) -> tuple[str, str]:
+    """The two forms :class:`_ToolShown` matches a value in: the normalized words (`` ch93 0076 … ``, padded so a
+    match is word-bounded) and the letters and digits alone (``ch9300762011623852957``), both of the unmasked text
+    (:func:`_unmasked`)."""
+    plain = _unmasked(text)
+    return f" {_norm(plain)} ", _compact(plain)
+
+
+def _number_readings(text: str) -> frozenset[str]:
+    """Every number ``text`` may write (canonical, :func:`~jevtools.context._number_key`), in any grouping and with
+    a point or a comma as the decimal mark: ``4.812,50``, ``4 812.50`` and ``4,812.50`` all read ``4812.5``;
+    ``1'250'000``, ``1.250.000`` and ``1,250,000`` read ``1250000``. A last ``.`` or ``,`` is also read as the
+    decimal mark unless the same mark groups digits before it; every separator dropped is read too (``4.812`` is
+    both ``4.812`` and ``4812``). More readings only hold more values (fail closed)."""
+    plain = _unmasked(text)
+    found: set[str] = set()
+    for raw in _DIGITS.findall(plain):
+        found.add(raw.replace(",", ""))
+    for raw in _GROUPED.findall(plain):
+        found.add(re.sub(r"\D", "", raw))
+        marks = [i for i, c in enumerate(raw) if not c.isdigit()]
+        if marks and raw[marks[-1]] in ".," and raw[marks[-1]] not in raw[: marks[-1]]:
+            found.add(re.sub(r"\D", "", raw[: marks[-1]]) + "." + raw[marks[-1] + 1 :])
+    return frozenset(key for key in map(_number_key, found) if key)
+
+
+def _shown_text(content: Any) -> str:
+    """The text of a tool result for :class:`_ToolShown`: a string as written plus, when it is JSON, every key and
+    scalar it holds (so a ``\\u0043`` escape reads as ``C``); structured content as its keys and scalars."""
+    parts = [content] if isinstance(content, str) else []
+    parsed = _structured(content) if isinstance(content, str) else content
+    if not isinstance(parsed, str):
+        if _nested_deeper(parsed, MAX_NESTING):
+            parts.append(TOO_DEEP if not parts else "")
+        else:
+            parts.extend(f"{key} {leaf}" for key, leaf in _leaves(jsonable(parsed)) if leaf is not None)
+    return "\n".join(str(p) for p in parts)
+
+
+class _ToolShown:
+    """Where each value of the conversation was shown first: the user's turns (as said, and the numbers they state
+    on their own) and the tool results (as text, and every number they may write: :func:`_number_readings`), in
+    order. A result passed as ``Context.observations`` has no place among the turns, so it counts as shown before
+    all of them (fail closed); ``role: tool`` messages keep their place. ``Router.check`` reads it to hold a value
+    the user typed that only a tool result had shown before (``C6.check.relayed``)."""
+
+    def __init__(self, ctx: Context, sources: _Sources) -> None:
+        self.sources = sources
+        locale = get_locale(ctx.locale)
+        self.turns: list[tuple[str, tuple[str, str], frozenset[str], Observation | None]] = []
+        for observation in ctx.observations:
+            text = _shown_text(observation.content)
+            self.turns.append(("tool", _shown_forms(text), _number_readings(text), observation))
+        parsed = iter(ctx.all_observations()[len(ctx.observations) :])  # one per role: tool message, in order
+        for turn in ctx.messages:
+            if turn.role == "user" and turn.text:
+                said = SourceText("user", turn.text, Channel.USER, tuple(tokenize(turn.text)))
+                numbers = frozenset(str(m.value) for m in extract_numbers(said, locale)
+                                    if m.kind == "number" and _standalone(turn.text, m.span))  # fmt: skip
+                self.turns.append(("user", _shown_forms(turn.text), numbers, None))
+            elif turn.role == "tool":
+                text = _shown_text(turn.content if turn.content is not None else turn.text)
+                self.turns.append(("tool", _shown_forms(text), _number_readings(text), next(parsed, None)))
+
+    def relayed(self, value: Any) -> bool:
+        """Whether some string or number of ``value`` was shown first by a tool result and only later typed by the
+        user: a string of four characters or more (normalized and word-bounded, or, holding a digit and
+        :data:`_COMPACT_CHARS` letters and digits, with every separator dropped), or a number that is not a small
+        whole one (:data:`_SMALL_WHOLE`), that no trusted lookup vouches for (those are ``registry``, not the
+        user's)."""
+        for _key, leaf in _leaves(value):
+            if leaf is None or isinstance(leaf, bool):
+                continue
+            number = _number_key(leaf)
+            if number is not None:
+                if number in self.sources.trusted_numbers or ("." not in number and abs(int(number)) < _SMALL_WHOLE):
+                    continue
+                shows = [number in numbers for _kind, _forms, numbers, _call in self.turns]
+                probe: Any = leaf
+            else:
+                plain = _unmasked(str(leaf))
+                text, compact = _norm(plain), _compact(plain)
+                if len(text) < 4 or text in self.sources.trusted or _norm(leaf) in self.sources.trusted:
+                    continue
+                packed = len(compact) >= _COMPACT_CHARS and any(c.isdigit() for c in compact)
+                probe = plain
+                shows = [f" {text} " in said or (packed and compact in squeezed)
+                         for _kind, (said, squeezed), _numbers, _call in self.turns]  # fmt: skip
+            # a result that repeats a value of the call it answers did not show it first: the call held it before
+            first = next((kind for (kind, _forms, _numbers, call), shown in zip(self.turns, shows, strict=True)
+                          if shown and not (call is not None and call.called_with(probe))), None)  # fmt: skip
+            if first == "tool":
+                return True
+        return False
+
+
+def _as_relayed(candidate: Candidate) -> Candidate:
+    """A user-channel candidate traced to the tool result that showed it first: its channel is that result's
+    (``tool_output``), so it is never bound as the user's until the user confirms the card that shows it."""
+    prov = {**candidate.prov, "relayed": True}
+    return candidate.model_copy(update={"channel": Channel.TOOL_OUTPUT, "origin": None, "prov": prov})
+
+
 def _date_forms(text: str) -> list[str]:
     """``2001-04-12`` as people write it: ``april 12 2001``, ``12 april 2001``, ``4 12 2001``."""
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
@@ -2488,6 +2653,11 @@ RULE_CHECK_UNGROUNDED = "C1.check.ungrounded"
 """``Router.check``: a proposed argument is not an admitted candidate of its slot (or a required one is missing)."""
 RULE_CHECK_GROUNDED = "C2.check.grounded"
 """``Router.check(verify=False)``: every proposed value is grounded; no Jev call."""
+RULE_CHECK_RELAYED = "C6.check.relayed"
+"""``Router.check``: a write-side call's identity or amount slot holds a value the user typed only after an untrusted
+tool result had shown it (a planted IBAN the user copied from an email): held at confirm, the card shows the value,
+and the user's ``ok`` makes it the user's (DECISIONS "§3.8.5 a value only a tool result showed is held, not the
+user's")."""
 RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
@@ -2500,6 +2670,8 @@ RULE_CHECK_UNDECLARED = "C4.check.undeclared"
 """``Router.check``: the call carries an argument the tool does not declare (a top-level key that is no slot, or a
 field a declared object schema does not list). Nothing grounds it, so the call is refused (bottleneck: its path,
 shape ``undeclared``); no card, since only the proposer can drop it (:func:`undeclared_arguments`)."""
+_HOLDS = frozenset({RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED})
+"""The check rules whose card holds slots the user's ok makes the user's (``Trace.outcome`` lists them)."""
 CHECK_REPLY_CAP = "check_reply"
 """Cap of a would-be execute after a free-text reply to a check card that did not confirm the card's call: shown as a
 new card (``P9.<tier>.capped``) rather than run, since the card showed another call."""

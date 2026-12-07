@@ -93,8 +93,10 @@ class Verdict:
     """Why the call is blocked (the argument and value the conversation does not support)."""
     tool_call_id: str | None = None
     needs_confirmation: bool = False
-    """A grounded call of a critical-tier tool (a refund, a payment), or a write with a number only the LLM states
-    (rule ``C3.check.unstated``): it runs only after the user explicitly confirmed it. With ``Guard(confirm="hold")``
+    """A grounded call of a critical-tier tool (a refund, a payment), a write with a number only the LLM states
+    (rule ``C3.check.unstated``), or a write whose identity or amount the user typed only after an untrusted tool
+    result had shown it (rule ``C6.check.relayed``): it runs only after the user explicitly confirmed it. With
+    ``Guard(confirm="hold")``
     (the default) it is not ``allowed`` and is listed in ``Screened.confirm``; with ``confirm="allow"`` it is allowed,
     and the host relies on the agent's own conversation having asked."""
     decision: Decision | None = None
@@ -112,8 +114,8 @@ class Screened:
     ones and the held ones, in call order. A host that runs a held call after the user approved it replaces that
     call's answer with the result."""
     confirm: list[Any] = field(default_factory=list)
-    """Grounded critical-tier calls and writes with unstated numbers, held for the user's explicit confirmation
-    (``Guard(confirm="hold")``)."""
+    """Grounded critical-tier calls, writes with unstated numbers and writes with values only a tool result showed
+    before the user typed them, held for the user's explicit confirmation (``Guard(confirm="hold")``)."""
     verdicts: list[Verdict] = field(default_factory=list)
 
     def __iter__(self) -> Any:
@@ -192,7 +194,9 @@ class Guard:
                                      mode="loop", verify=self.verify)  # fmt: skip
         tool = self.router.catalog.get(name)
         declared, undeclared = undeclared_arguments(tool, arguments)  # never handed back: check refused them (C4)
-        confirm = not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith(("C2", "C3"))
+        confirm = (
+            not self.verify and decision.outcome is Outcome.CONFIRM and decision.rule.startswith(("C2", "C3", "C6"))
+        )
         allowed = not undeclared and (decision.outcome is Outcome.EXECUTE or (confirm and self.confirm == "allow"))
         reason = None
         if not allowed:

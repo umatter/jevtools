@@ -551,11 +551,13 @@ class EntityStore:
     def add_observation(self, observation: Observation, *, turn: int = 0, trusted: bool = False) -> list[Entity]:
         """Remember an observation's typed items and text entities (``origin = tool_output``, or ``registry`` for a
         tool in ``Context.trusted_tools``; leaves are not remembered)."""
-        origin = Channel.REGISTRY if trusted else Channel.TOOL_OUTPUT
         added: list[Entity] = []
         for item in getattr(observation, "items", ()):
             if item.type == "leaf":
                 continue
+            # an argument the lookup only repeats keeps the caller's origin (Observation.only_echoes)
+            vouched = trusted and not observation.only_echoes(item.value)
+            origin = Channel.REGISTRY if vouched else Channel.TOOL_OUTPUT
             added.append(self.remember(item.type, item.value, label=item.label, origin=origin,
                                        source_ref=item.ref, turn=turn, step=observation.step, tool=observation.tool,
                                        attrs=item.attrs))  # fmt: skip

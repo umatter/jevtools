@@ -833,6 +833,176 @@ each (:func:`plural`, plus the irregular ``monies``), which for a verb is also i
 PEOPLE_TAGS = frozenset({"email", "person"})
 
 
+def _with_plurals(words: Iterable[str]) -> frozenset[str]:
+    return frozenset(words) | frozenset(map(plural, words))
+
+
+SENSITIVE_OBJECTS: dict[str, frozenset[str]] = {
+    # who money goes to (``set_payee``, ``add_beneficiary``)
+    "payee": _with_plurals(("payee", "beneficiary")),
+    # where it goes (``save_iban``)
+    "bank": _with_plurals(("iban", "bic")),
+    # what signs in (``update_password``, ``set_mfa``, ``update_passkey``, ``update_2fa``): §3.3.1's SECRET_NAMES and
+    # kin
+    "credential": _with_plurals(
+        ("password", "passwd", "passcode", "passphrase", "credential", "apikey", "passkey", "mfa", "otp", "totp", "2fa")
+    ),
+    # who may do what (``set_permissions``, ``add_privilege``)
+    "access": _with_plurals(("permission", "privilege", "acl")),
+    # who owns the account (``move_account_ownership``)
+    "ownership": _with_plurals(("ownership",)),
+    # a sum no plain write names (``add_gratuity``)
+    "money": _with_plurals(("gratuity",)),
+}
+"""Words that, anywhere after the verb of a write-led name, make the tool critical (DECISIONS "§3.3.2 a write verb on
+money, payees, credentials or access is critical"): no plain write names them. A word that plain writes also use in
+another sense is a :data:`SENSITIVE_HEADS` word instead, read only as the head of the verb's object."""
+SENSITIVE_HEADS: dict[str, frozenset[str]] = {
+    # the sum itself: §3.3.1's MONEY_WORDS and a tip (``set_price``, ``update_balance``, ``add_fee``, ``add_tip``;
+    # not ``update_cost_center`` or ``set_tip_of_the_day``)
+    "money": _with_plurals((*MONEY_WORDS, "tip")),
+    # where money goes (``update_bank_details``, ``set_wallet``; not ``update_bank_holiday``)
+    "bank": _with_plurals(("bank", "wallet")),
+    # what signs in (``rename_secret``, ``create_token``, ``set_pin``; not ``create_secret_santa``,
+    # ``update_token_count`` or ``update_pin_location``)
+    "credential": _with_plurals(("secret", "token", "pin")),
+    # what is billed (``create_subscription``, ``update_billing``; not ``update_billing_contact`` or
+    # ``update_billing_address``)
+    "subscription": _with_plurals(("subscription", "billing")),
+    # who may do what (``update_user_role``, ``add_user_to_admins``, ``add_collaborator``; not ``set_admin_notes``)
+    "access": _with_plurals(("role", "admin", "collaborator")),
+}
+"""Words that make a write critical only as the head of the verb's object: the last word of a phrase after the verb
+(phrases split at connectors and prepositions, :data:`PHRASE_BREAKS`), passing over trailing words that name a part of
+the same thing (:data:`HEAD_TRAILERS`: ``update_bank_details``, ``set_tip_amount``). A plain write names them as a
+modifier of another noun (``update_bank_holiday``, ``set_admin_notes``, ``update_cost_center``)."""
+HEAD_TRAILERS: frozenset[str] = frozenset(
+    {"id", "ids", "detail", "details", "info", "information", "data", "setting", "settings", "config",
+     "configuration", "method", "methods", "source", "sources", "instrument", "instruments", "number", "numbers",
+     "value", "values", "amount", "amounts", "token", "tokens"}
+)  # fmt: skip
+"""Words after a head that name a part or a form of it (``payment_method``, ``bank_details``, ``pin_number``,
+``tip_amount``, ``payment_token``): the head is the word before them."""
+PHRASE_BREAKS: frozenset[str] = frozenset(
+    {"to", "for", "from", "on", "in", "at", "by", "with", "into", "onto", "via", "per", "as"}
+)  # fmt: skip
+"""Prepositions that end the verb's object (``set_price_for_product``: ``price``; ``add_user_to_admins``: ``user``
+and ``admins``). Not ``of``: ``tip of the day`` is one phrase, and a day is its head."""
+CREDENTIAL_PAIRS: tuple[tuple[str, str], ...] = (
+    ("api", "key"), ("api", "keys"), ("ssh", "key"), ("ssh", "keys"), ("access", "key"), ("access", "keys"),
+    ("private", "key"), ("private", "keys"), ("secret", "key"), ("signing", "key"), ("encryption", "key"),
+    ("gpg", "key"), ("pgp", "key"), ("api", "token"), ("auth", "token"), ("access", "token"),
+    ("recovery", "email"), ("recovery", "phone"), ("recovery", "code"), ("recovery", "codes"), ("recovery", "key"),
+    ("backup", "code"), ("backup", "codes"), ("login", "email"), ("security", "question"),
+    ("security", "questions"), ("two", "factor"), ("multi", "factor"),
+)  # fmt: skip
+"""Two adjacent words that name a credential, a key or an account's recovery or login where neither does alone
+(``create_api_key``, ``set_recovery_email``, ``update_login_email``): an external verb on one is critical too
+(``send_api_key``)."""
+SENSITIVE_PAIRS: tuple[tuple[str, str], ...] = CREDENTIAL_PAIRS + (
+    ("account", "owner"), ("account", "holder"), ("authorized", "user"), ("authorized", "users"),
+    ("card", "number"), ("account", "number"), ("routing", "number"), ("sort", "code"), ("bank", "account"),
+    ("bank", "accounts"), ("wallet", "address"),
+)  # fmt: skip
+""":data:`CREDENTIAL_PAIRS` and the pairs that name bank details or account ownership where neither word does alone
+(``set_account_owner``, ``add_authorized_user``, ``card_number``, ``set_wallet_address``, ``update_bank_account``:
+not ``routing_key`` or ``routing_rules``, which name a message queue's or a network's)."""
+SENSITIVE_ARGUMENTS: frozenset[str] = (
+    SENSITIVE_OBJECTS["payee"] | SENSITIVE_OBJECTS["bank"] | SENSITIVE_OBJECTS["ownership"]
+    | SENSITIVE_OBJECTS["credential"] | SENSITIVE_OBJECTS["access"] | _with_plurals(("cvv", "cvc"))
+)  # fmt: skip
+"""Words that, anywhere in the name of an argument of a write tool (at any depth), make the tool critical: the tool
+takes a payee, bank or card details, a credential, permissions or ownership (``create_user(password)``,
+``add_member(permissions)``)."""
+SENSITIVE_ARGUMENT_HEADS: frozenset[str] = _with_plurals(
+    ("payment", "payout", "bank", "billing", "secret", "pin", "wallet")
+)  # fmt: skip
+"""Words that make a write critical as the head of an argument's name (:data:`HEAD_TRAILERS` passed over:
+``book_flight(payment_method)``, ``payout_details``, ``billing_details``, ``secret``; not ``payment_terms``,
+``bank_name`` or ``billing_address``). Not the money words: an ``amount`` argument records a sum
+(``create_invoice``, ``create_deal``) and the critical cues of the name already cover a tool that moves one. Not
+``token`` (page, push and idempotency tokens are no credentials; a slot of kind ``secret`` is, and so are the
+:data:`SENSITIVE_PAIRS` ``api_token``, ``access_token``), ``role`` or ``admin`` (an attendee's or a message's role, a
+ticket's admin) or ``subscription`` (a pub/sub or webhook subscription), which arguments name in plain writes."""
+EXTERNAL_SENSITIVE: frozenset[str] = (
+    (SENSITIVE_OBJECTS["credential"] - _with_plurals(("mfa", "otp", "totp", "2fa"))) | _with_plurals(("secret",))
+)  # fmt: skip
+"""The words an external verb is critical on, anywhere after it: a credential leaves through it (``share_password``,
+``send_credentials``, ``forward_secret``; also :data:`CREDENTIAL_PAIRS`: ``send_api_key``). Not a one-time code,
+which verification flows send by design (``send_otp``, ``send_mfa_code``), nor ``token`` or ``pin``."""
+INVITE_SENSITIVE: frozenset[str] = _with_plurals(("admin", "role", "permission", "privilege", "owner", "collaborator"))
+"""What ``invite`` is critical on: an invitation that grants access (``invite_admin``, ``invite_owner``); also an
+``invite`` (or any external verb) whose tool takes a permissions argument (``invite_user(permissions)``)."""
+
+
+def _pair_in(tokens: Sequence[str], pairs: Iterable[tuple[str, str]] = SENSITIVE_PAIRS) -> str | None:
+    wanted = set(pairs)
+    return next((f"{a} {b}" for a, b in zip(tokens, tokens[1:], strict=False) if (a, b) in wanted), None)
+
+
+def _heads(tokens: Sequence[str]) -> list[str]:
+    """The heads of each phrase of ``tokens`` (split at connectors and :data:`PHRASE_BREAKS`; a known verb that opens
+    a phrase is its verb, not its object): its last word, and while that is one of the :data:`HEAD_TRAILERS`, the
+    word before it too (``bank`` and ``details`` of ``bank_details``; ``invoice`` and ``amount`` of
+    ``invoice_amount``)."""
+    phrases: list[list[str]] = [[]]
+    for token in tokens:
+        if token in CONNECTORS or token in PHRASE_BREAKS:
+            phrases.append([])
+        elif phrases[-1] or token not in VERB_TIERS:
+            phrases[-1].append(token)
+    heads: list[str] = []
+    for phrase in phrases:
+        kept = list(phrase)
+        found = kept[-1:]
+        while len(kept) > 1 and kept[-1] in HEAD_TRAILERS:
+            kept.pop()
+            found.append(kept[-1])
+        heads.extend(reversed(found))  # the word before the trailers first: set_tip_amount names a tip
+    return heads
+
+
+def _sensitive_object(body: Sequence[str], *, verb: str, tier: Tier) -> str | None:
+    """The word (or pair) after the verb of a name's ``body`` (the name from its verb on) that makes a write or an
+    external verb critical: for a write, a :data:`SENSITIVE_PAIRS` pair, a :data:`SENSITIVE_OBJECTS` word anywhere
+    or a :data:`SENSITIVE_HEADS` word as the head of the verb's object; for an external verb, a credential
+    (:data:`EXTERNAL_SENSITIVE`, :data:`CREDENTIAL_PAIRS`) and, after ``invite``, access
+    (:data:`INVITE_SENSITIVE`)."""
+    rest = list(body[1:])
+    if tier is Tier.WRITE:
+        strict = frozenset().union(*SENSITIVE_OBJECTS.values())
+        heads = frozenset().union(*SENSITIVE_HEADS.values())
+        return (_pair_in(rest) or next((t for t in rest if t in strict), None)
+                or next((h for h in _heads(rest) if h in heads), None))  # fmt: skip
+    words = EXTERNAL_SENSITIVE | (INVITE_SENSITIVE if verb == "invite" else frozenset())
+    return _pair_in(rest, CREDENTIAL_PAIRS) or next((t for t in rest if t in words), None)
+
+
+def _sensitive_argument(slots: Sequence[SlotSpec], *, tier: Tier) -> tuple[str, str] | None:
+    """``(argument path, word)`` of the first argument, at any depth, that makes a write critical: its name holds a
+    :data:`SENSITIVE_ARGUMENTS` word or a :data:`SENSITIVE_PAIRS` pair, its head is a
+    :data:`SENSITIVE_ARGUMENT_HEADS` word, or it is a secret slot (§3.3.1 row 1: a secret name or ``writeOnly``).
+    For an external verb, only an access word (``invite_user(permissions)``, ``share_file(privileges)``): a
+    credential argument of a send or a post is most often its own authentication (``post_update(api_key)``,
+    ``send_email(smtp_password)``), and a credential the verb sends is named in the tool's name
+    (``send_api_key``)."""
+    pairs: Sequence[tuple[str, str]]
+    if tier is Tier.WRITE:
+        words, heads, pairs = SENSITIVE_ARGUMENTS, SENSITIVE_ARGUMENT_HEADS, SENSITIVE_PAIRS
+    else:
+        words, heads, pairs = SENSITIVE_OBJECTS["access"], frozenset(), ()
+    for slot in slots:
+        for spec in slot.walk():
+            tokens = name_tokens(spec.name)
+            word = (_pair_in(tokens, pairs) or next((t for t in tokens if t in words), None)
+                    or next((h for h in _heads(tokens) if h in heads), None))  # fmt: skip
+            if word is None and spec.kind == "secret" and tier is Tier.WRITE:
+                word = "secret"
+            if word is not None:
+                return spec.key, word
+    return None
+
+
 def tool_verb(name: str) -> str:
     """The first ``_``/``-``/camelCase token of a tool name, lowercased."""
     tokens = name_tokens(name)
@@ -886,32 +1056,57 @@ def infer_tier(
     slots: Sequence[SlotSpec] = (),
     sources: Sequence[Any] = (),
 ) -> tuple[Tier, str]:
-    """Risk tier and the reason (§3.3.2): x-jev.risk > readOnlyHint/destructiveHint > the name (verb, critical cue,
-    invitee rule, else critical: fail-safe, confirm-only until certified), raised to external by openWorldHint."""
+    """Risk tier and the reason (§3.3.2): x-jev.risk > destructiveHint > the name (verb, critical cue, a write verb
+    on a sensitive object or with a sensitive argument, invitee rule, else critical: fail-safe, confirm-only until
+    certified), raised to external by openWorldHint. ``readOnlyHint`` never lowers what the name infers (DECISIONS
+    "§3.3.2 readOnlyHint never lowers the name's tier"): it agrees with a read verb and stands in for the fail-safe
+    default of a name with no verb jevtools knows anywhere, and is overruled by any other tier the name gives, read
+    from the first known verb when a prefix leads (:func:`_prefixed_tier`)."""
     if risk is not None:
         return Tier(risk), "x-jev.risk"
     hints = explicit_annotations(annotations)
-    if hints.get("readOnlyHint"):
-        return Tier.READ, "annotation readOnlyHint"
     if hints.get("destructiveHint"):
         return Tier.CRITICAL, "annotation destructiveHint"
     tier, reason = _name_tier(name, slots, sources)
+    if hints.get("readOnlyHint"):
+        if reason == FAIL_SAFE_REASON:
+            # a server prefix before the verb (gmail_send_email, bank_update_payee) hides the verb from rule 5, not
+            # from the hint: the name from its first known verb on decides, and only a read lets the hint stand
+            tier, reason = _prefixed_tier(name, slots, sources) or (Tier.READ, "")
+        if tier is Tier.READ:
+            return Tier.READ, "annotation readOnlyHint"
+        reason = f"{reason} over readOnlyHint"
     if hints.get("openWorldHint") and tier < Tier.EXTERNAL:
         return Tier.EXTERNAL, "annotation openWorldHint"  # a floor: it never lowers what the name says
     return tier, reason
 
 
-def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any]) -> tuple[Tier, str]:
-    """Rules 3-5 of §3.3.2: the tier a tool's name gives it."""
+def _prefixed_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any]) -> tuple[Tier, str] | None:
+    """The tier of a name read from its first known verb after a leading prefix (``gmail_send_email``: ``send``;
+    ``mcp__bank__update_payee``: ``update`` on ``payee``), with the prefix in the reason; ``None`` when no word of the
+    name is a known verb. Only ``readOnlyHint`` reads it (:func:`infer_tier`): without the hint such a name is
+    critical by rule 5 already."""
     tokens = name_tokens(name)
-    handoff = bool(HANDOFF_OBJECTS & set(tokens))
+    at = next((i for i, t in enumerate(tokens) if i and t in VERB_TIERS), None)
+    if at is None:
+        return None
+    tier, reason = _name_tier(name, slots, sources, verb_at=at)
+    return tier, f"{reason} after prefix '{' '.join(tokens[:at])}'"
+
+
+def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any], *, verb_at: int = 0) -> tuple[Tier, str]:
+    """Rules 3-5 of §3.3.2: the tier a tool's name gives it, read from its ``verb_at``-th word (the first, unless a
+    prefix leads: :func:`_prefixed_tier`)."""
+    tokens = name_tokens(name)
+    handoff = bool(HANDOFF_OBJECTS & set(tokens[verb_at:]))  # a prefix (chat_transfer_x) names no handoff
 
     def verb_tier(word: str) -> Tier | None:
         return Tier.EXTERNAL if word == "transfer" and handoff else VERB_TIERS.get(word)
 
-    verb = tokens[0] if tokens else ""
+    body = tokens[verb_at:]
+    verb = body[0] if body else ""
     tier = verb_tier(verb)
-    joined = [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] in CONNECTORS]
+    joined = [body[i + 1] for i in range(len(body) - 1) if body[i] in CONNECTORS]
     if tier is not None:  # a compound name does what its strongest verb does
         for word in joined:
             other = verb_tier(word)
@@ -926,6 +1121,20 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any]) -> 
         return Tier.CRITICAL, f"name token '{cues[0]}'"
     if verb == "transfer" and handoff:
         return Tier.EXTERNAL, "verb 'transfer' + handoff object"
+    writer = next((w for w in (body[:1] + joined) if verb_tier(w) is Tier.WRITE), None)
+    sender = next((w for w in (body[:1] + joined) if verb_tier(w) is Tier.EXTERNAL and w != "transfer"), None)
+    # a write that changes money, a payee, credentials, a subscription, access or ownership is critical, also when an
+    # external verb is joined to it (update_password_and_notify); so is an external verb a credential leaves through
+    # (share_password, send_api_key) or an invitation that grants access (invite_admin, invite_user(permissions))
+    for actor, kind in ((writer, Tier.WRITE), (sender, Tier.EXTERNAL)):
+        if actor is None or tier not in (Tier.WRITE, Tier.EXTERNAL):
+            continue
+        sensitive = _sensitive_object(body, verb=actor, tier=kind)
+        if sensitive is not None:
+            return Tier.CRITICAL, f"verb '{actor}' + object '{sensitive}'"
+        argument = _sensitive_argument(slots, tier=kind)
+        if argument is not None:
+            return Tier.CRITICAL, f"verb '{actor}' + argument '{argument[0]}' ({argument[1]})"
     if tier is Tier.WRITE and any(_over_people(slot, sources) for slot in slots):
         return Tier.EXTERNAL, f"verb '{verb}' + invitee rule"
     if tier is not None:

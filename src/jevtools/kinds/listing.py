@@ -167,7 +167,7 @@ def object_candidates(item: SlotSpec, rc: ResolveContext) -> list[Candidate]:
     for obs in rc.ctx.all_observations():
         if obs.status != "ok":
             continue
-        channel = Channel.REGISTRY if obs.tool in trusted and obs.vouches else Channel.TOOL_OUTPUT
+        vouching = obs.tool in trusted and obs.vouches
         for path, obj in _objects(jsonable(obs.content), "$"):
             if not all(obj.get(k) not in (None, "") for k in required):
                 continue
@@ -176,6 +176,8 @@ def object_candidates(item: SlotSpec, rc: ResolveContext) -> list[Candidate]:
             if key in seen:
                 continue
             seen.add(key)
+            # an object holding an argument the lookup only repeats carries the caller's value (only_echoes)
+            channel = Channel.REGISTRY if vouching and not obs.only_echoes(value, path) else Channel.TOOL_OUTPUT
             others = ", ".join(field_note(k, v) for k, v in obj.items() if k not in value and noted(v))[:240]
             display = ", ".join(str(v) for v in value.values())
             text = f"An entry of the {obs.tool} result (step {obs.step})" + (f": {others}." if others else ".")

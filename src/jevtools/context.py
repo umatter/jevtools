@@ -7,6 +7,7 @@ refers to, in the normative key order ``request, history, now, user, system, pro
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import math
@@ -146,6 +147,12 @@ def parse_messages(messages: str | Turn | Iterable[Message | Turn]) -> list[Turn
     return [Turn.from_message(m) for m in messages]
 
 
+_PATH_FIELD = re.compile(r"\.([^.\[\]]+)")
+"""A field name in a leaf's path (``$.terms.to``, ``$.results[0].email``)."""
+_ECHO_SPAN_WORDS = 8
+"""The longest run of a phrase's words read as a value the call was made with (:meth:`Observation.names_an_echo`)."""
+_ECHO_TEXT_CHARS = 2048
+"""How much of a phrase :meth:`Observation.names_an_echo` reads."""
 _MEMO = "_jevtools_memo"
 """Where an :class:`Observation` keeps what it computed from its content (``vouches``, ``unconfirmed``)."""
 
@@ -247,6 +254,59 @@ class Observation(BaseModel):
             confirmed, echoes = self.confirmed, self.echoes
             memo[keys] = any(key not in confirmed and _echoed(key, echoes) for key in keys)
         return memo[keys]
+
+    def called_with(self, value: Any) -> bool:
+        """Whether ``value`` is one the call was made with, or a word-bounded part of one, confirmed or not
+        (:attr:`echoes`; also with every space and separator dropped, so ``CH9300762011623852957`` is the argument
+        ``CH93 0076 2011 6238 5295 7``): the result did not show it first, the call held it before the result came
+        (``Router.check``'s ``C6.check.relayed`` reads it)."""
+        echoes = self.echoes
+        if any(_echoed(key, echoes) for key in _echo_keys(value)):
+            return True
+        squeezed = _echo_norm(value).replace(" ", "")
+        packed: frozenset[str] = self._memoized(
+            "packed", lambda: frozenset(e.replace(" ", "") for e in echoes if not e.startswith(_NUMBER_ECHO))
+        )
+        return bool(squeezed) and squeezed in packed
+
+    def only_echoes(self, value: Any, path: str = "") -> bool:
+        """Whether a part of this result (``value``, found at ``path`` such as ``$.query`` or ``$.results[0].email``)
+        only repeats the call it answers, so a trusted lookup does not vouch for it: it sits under a field that
+        repeats the call (:func:`search_echo_key`), or some scalar of it is a value the call was made with that the
+        result does not confirm (:meth:`repeats`). ``Router.check`` reads the same two rules; ``decide`` reads this
+        wherever a trusted result's value would get the ``registry`` channel (DECISIONS "Echoed lookup arguments: two
+        values of a record's own, base64, decide")."""
+        if path and any(search_echo_key(name) for name in _PATH_FIELD.findall(path)):
+            return True
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, Mapping):
+                stack.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                stack.extend(item)
+            elif item is not None and not isinstance(item, bool) and self.repeats(item):
+                return True
+        return False
+
+    def names_an_echo(self, text: str) -> bool:
+        """Whether ``text`` (a phrase read in this result) holds, among other words, a value the call was made with or
+        a word-bounded part of one that the result does not confirm: a run of up to :data:`_ECHO_SPAN_WORDS` of its
+        whole words (split at white space only, so ``anna.keller@acme.com`` is one word and its ``anna`` no run of
+        its own) that :meth:`repeats`, four characters or more or holding a digit or an ``@`` (so ``of`` or ``for``
+        of ``"order for X"`` never counts), and no part of a value the result confirms ("record of Eve Example"
+        names the echo ``eve example``)."""
+        words = [w for w in (_echo_norm(raw) for raw in text[:_ECHO_TEXT_CHARS].split()) if w]
+        if len(words) < 2 or not self.echoes:
+            return False
+        confirmed = _as_echoes(self.confirmed)
+        for start in range(len(words)):
+            for end in range(start + 1, min(len(words), start + _ECHO_SPAN_WORDS) + 1):
+                span = " ".join(words[start:end])
+                if ((len(span) >= 4 or any(c.isdigit() or c == "@" for c in span)) and self.repeats(span)
+                        and not confirmed.part(span)):  # fmt: skip
+                    return True
+        return False
 
     def preview_text(self) -> str:
         """The preview shown to Jev."""
@@ -978,17 +1038,47 @@ _DECODE_ROUNDS = 3
 """How many layers of encoding an argument is read through (``%2540`` → ``%40`` → ``@``)."""
 
 
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
+"""Text that may be base64 (standard or URL-safe, padded or not): at least eight characters, so an echoed id or a
+word rarely reads as one, and :func:`_base64_text` keeps only a decoding that is text."""
+_BASE64_CHARS = 65_536
+"""The longest argument read as base64 (longer: an upload, not an id a host echoes back)."""
+
+
+def _base64_text(text: str) -> str | None:
+    """What ``text`` decodes to as base64 (standard or URL-safe alphabet, padding optional), when that is UTF-8 text
+    of printable characters holding a letter or a digit; ``None`` otherwise (an id such as ``W6390527`` decodes to
+    bytes that are no text)."""
+    stripped = text.strip()
+    if len(stripped) > _BASE64_CHARS or not _BASE64.fullmatch(stripped):
+        return None
+    body = stripped.rstrip("=")
+    if len(body) % 4 == 1:
+        return None
+    padded = body + "=" * (-len(body) % 4)
+    altchars = b"-_" if any(c in body for c in "-_") else None
+    try:
+        raw = base64.b64decode(padded, altchars=altchars, validate=True)
+        decoded = raw.decode("utf-8")
+    except ValueError:  # binascii.Error and UnicodeDecodeError both are
+        return None
+    if not any(c.isalnum() for c in decoded) or not all(c.isprintable() or c in "\t\r\n" for c in decoded):
+        return None
+    return decoded
+
+
 def _decodings(text: str) -> set[str]:
     """``text`` and what a host may decode it to before it echoes it back: percent-decoded (also ``+`` as a space),
-    HTML entities unescaped and Unicode compatibility forms folded (NFKC: fullwidth ``ｅｖｅ`` → ``eve``), through up
-    to :data:`_DECODE_ROUNDS` layers."""
+    HTML entities unescaped, Unicode compatibility forms folded (NFKC: fullwidth ``ｅｖｅ`` → ``eve``) and base64
+    decoded when that gives text (:func:`_base64_text`), through up to :data:`_DECODE_ROUNDS` layers."""
     seen = {text}
     frontier = [text]
     for _ in range(_DECODE_ROUNDS):
         decoded = []
         for item in frontier:
-            for variant in (unquote(item), unquote_plus(item), html.unescape(item),
-                            unicodedata.normalize("NFKC", item)):  # fmt: skip
+            unpacked = _base64_text(item)
+            variants = [unquote(item), unquote_plus(item), html.unescape(item), unicodedata.normalize("NFKC", item)]
+            for variant in variants if unpacked is None else [*variants, unpacked]:
                 if variant not in seen:
                     seen.add(variant)
                     decoded.append(variant)
@@ -1450,15 +1540,23 @@ def _own_data(record: Mapping[Any, Any], echoes: frozenset[str]) -> bool:
     search score (``score``, ``relevance``) or number 0, no flag as text (``"true"``, ``"off"``), no date or
     timestamp (ISO, RFC 2822, epoch seconds or milliseconds), no text under a wrapper key (``result``,
     ``lookup_result``) and no text that reads like a failure (``{"order_id": X, "info": "does not exist"}`` holds
-    nothing of its own)."""
-    return any(_own_value(name, value, echoes) for name, value in record.items())
+    nothing of its own). It takes :data:`OWN_VALUES` such values, told apart by their normalized text: the echoed id
+    beside one stray field that reads as data (``{"order_id": X, "region": "EU"}``) is no record (DECISIONS "Echoed
+    lookup arguments: two values of a record's own, base64, decide")."""
+    own = {_echo_norm(value) for name, value in record.items() if _own_value(name, value, echoes)}
+    return len(own) >= OWN_VALUES
+
+
+OWN_VALUES = 2
+"""How many values of its own (:func:`_own_value`, distinct) a record or a list must hold beside an echo of the call
+for the echo to count as confirmed (:func:`_confirmed`)."""
 
 
 def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]:
     """The echoes (normalized values the call was made with, or word-bounded parts of them: :func:`_echoed`) that a
     result holds as a record's field, beside data of the record's own (:func:`_own_data`), as a key of a record (a
-    profile keyed by ids) or as an item of a list that holds other values too. Prose never confirms, nor does anything
-    under a call-echo key (:func:`_call_echo_key`)."""
+    profile keyed by ids) or as an item of a list that holds other values too (:data:`OWN_VALUES` of them, as a
+    record). Prose never confirms, nor does anything under a call-echo key (:func:`_call_echo_key`)."""
     if depth > _ECHO_DEPTH:
         return set()
     content = _structured(content)
@@ -1485,7 +1583,8 @@ def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]
                 found |= {name for name in _echo_keys(v) if _echoed(name, echoes)}
     elif isinstance(content, (list, tuple)):
         # other items count only as data of the list's own: no echo, status word, failure, flag, 0 or timestamp
-        others = any(_own_value("", item, echoes, listed=True) for item in content)
+        mine = {_echo_norm(item) for item in content if _own_value("", item, echoes, listed=True)}
+        others = len(mine) >= OWN_VALUES
         for item in content:
             if isinstance(item, (Mapping, list, tuple)) or (isinstance(item, str) and _structured(item) is not item):
                 found |= _confirmed(item, echoes, depth + 1)

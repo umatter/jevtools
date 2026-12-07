@@ -32,6 +32,20 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   rows appended to the file certified auto-execution (DECISIONS "§11.3 feedback rows are signed by the host").
   `--key-env` also refuses a repeated signed row, and `tune()` on a `FeedbackLog.report` keeps the rule by default:
   it certifies only when the log's key authenticated every row. Deleting rows from the file is not detected.
+- `Router.check` and `Guard` hold a value the user typed that only an untrusted tool result had shown before (an
+  IBAN an injected email planted, copied by the user into "Pay EUR 4812.50 to CH93 …"): a write, external or
+  critical call carrying one in an identity or amount slot is confirmed under the new rule `C6.check.relayed`, on a
+  card that shows the value, instead of running grounded (`C2.check.grounded`). The user's `ok` makes it the user's.
+  Whole numbers below 1000 are not traced (DECISIONS "§3.8.5 a value only a tool result showed is held, not the
+  user's"). The hold reads the value in any form the result writes it (other spacing or separators, zero-width
+  characters, HTML entities, fullwidth, `4.812,50`, `1'250'000`), and reads results passed as `Context.observations`
+  as shown before every turn; a result that only repeats a value of its own call did not show it first.
+- `decide` reads a trusted lookup in its history as `Router.check` does: a value of the call that the result only
+  repeats (in a field, under a field that repeats the call, or named in its text) stays `tool_output`, so a drafted
+  or fallback call's argument is no longer laundered into `registry`.
+- The record test asks for two values of a record's (or a list's) own beside an echoed argument, not one, and an
+  argument a host base64-decodes before echoing it is read as its decoded value (DECISIONS "Echoed lookup arguments:
+  two values of a record's own, base64, decide").
 
 ### Breaking
 
@@ -48,6 +62,26 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `certify=True` for a log you audited. Other reports certify as before.
 - The eval harness scores a backend that raises as a backend failure (stage `backend`, `P0.backend.fail_closed`), as
   the router now decides it, instead of stage `error`; `raise_errors=True` no longer re-raises it.
+- Tier inference: a write verb whose object, in the tool's name, is money, a payee, bank details, a credential, a
+  subscription, permissions or roles, or account ownership, or a write tool with an argument naming a payment
+  method, a payee, bank or card details, a credential, billing details, permissions or ownership (or a `secret`
+  slot), is `critical`, not `write` (`set_payee`, `update_password`, `create_api_key`, `create_subscription`,
+  `add_tip`, `book_flight(payment_method)`). Plain writes keep their tier (`update_order_status`, `create_invoice`,
+  `rename_file`). Declare `x-jev.risk: write` to keep a tool `write` (DECISIONS "§3.3.2 a write verb on money,
+  payees, credentials or access is critical").
+- Words plain writes also use in another sense (`bank`, `wallet`, `token`, `secret`, `pin`, `subscription`,
+  `billing`, `role`, `admin`, `collaborator` and the money words) make a write critical only as the head of the
+  verb's object (`update_bank_details`, `set_price_for_product`, `add_tip`), so `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `set_admin_notes`, `update_cost_center` and `update_billing_address`
+  stay `write`; account takeover writes (`set_pin`, `update_passkey`, `update_2fa`, `set_recovery_email`,
+  `update_login_email`, `set_wallet_address`, `add_collaborator`, `add_authorized_user`) and an external verb a
+  credential leaves through or an invitation that grants access (`share_password`, `send_api_key`, `invite_admin`,
+  `invite_user(permissions)`) are `critical`.
+- An MCP `readOnlyHint: true` no longer lowers the tier the name gives: `send_email` annotated read-only is
+  `external`, `process_payment` `critical` (reason `… over readOnlyHint`). Behind a server prefix the name is read
+  from its first known verb: `gmail_send_email` and `slack_post_message` annotated read-only are `external`,
+  `bank_update_payee` `critical`. It still gives `read` to a name with no known verb. With both `readOnlyHint` and
+  `destructiveHint`, the tool is critical (DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier").
 
 ### Added
 
@@ -64,11 +98,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 - `jevtools serve` compiles a request's tools, and tiers the tools it forwards to `fallback_llm`, in a worker thread
   instead of on the event loop (DECISIONS "§7.2.4 the proxy compiles off the event loop").
+- A check trace's outcome carries `relayed` (the slots a `C6.check.relayed` card held) beside `unstated`, and
+  `jt.verify` replays the hold; `Verdict.needs_confirmation` and `Screened.confirm` cover `C6`.
+- The τ² guard agent (`python -m jevtools.bench.tau2_agent`) runs a held `C6` card's call on the customer's yes with
+  `--guard-verify off`, as it runs `C2` and `C3` cards.
 
 ### Fixed
 
 - Routers the proxy derives for a request's tools (`adapters._router.derive_router`) dropped the feedback log, so
   `jevtools serve` logged no row for a confirm card raised by a request that carried tools.
+- `decide`: an address or a code a trusted search found became `tool_output` when it shared a word with the query
+  (`anna.keller@acme.com` found by `search_contacts(query="Anna Keller")`); a phrase around an echoed argument is
+  now read by its whole words (DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide").
 
 ## [0.3.0] - 2026-12-06
 

@@ -367,7 +367,7 @@ def guard_agent_class() -> Any:
                 return out
             if decision.outcome is Outcome.CONFIRM and decision.prompt and decision.prompt.text:
                 self.pending = decision.pending
-                held = not self.verify and tc is not None and decision.rule.startswith(("C2", "C3"))
+                held = not self.verify and tc is not None and decision.rule.startswith(("C2", "C3", "C6"))
                 self.held = tc if held else None
                 out = AssistantMessage(role="assistant", content=decision.prompt.text)
                 state.messages.append(out)

@@ -44,7 +44,8 @@ behaviour and records it here. Format: `§section: issue → decision`.
 - §3.3.1 extractors: `ipv6` and `hostname` formats use `regex:` extractors (the extractor vocabulary has no names
   for them).
 - §3.3.2: several explicit MCP hints → table order: `readOnlyHint` (read), then `destructiveHint` (critical), then
-  `openWorldHint` (external); the invitee rule applies only to verb-derived `write` tiers.
+  `openWorldHint` (external); the invitee rule applies only to verb-derived `write` tiers. (Amended: `destructiveHint`
+  first, and `readOnlyHint` never lowers the name's tier — "§3.3.2 readOnlyHint never lowers the name's tier".)
 - §3.4.2: "history (trusted origin only)" → a `history` candidate is admitted only if its `origin` channel is also
   admitted (or trusted); critical-tier quantity/money slots allow `user` and `registry`. (Amended: a missing origin
   is traced, not trusted — Review fixes, "§3.4.2 / §4.2.1: history candidates inherit a traced origin".)
@@ -2913,6 +2914,7 @@ all of these too.
   `Router.check` reads `unconfirmed`. Known gap, not closed here: `decide` binds its own calls' arguments from
   candidates, but a lookup in its history whose argument came from elsewhere (a drafted `generated` value, a
   fallback LLM's call) still puts an echoed value on the `registry` channel through `extract.base.source_texts`.
+  (Closed in "Echoed lookup arguments: two values of a record's own, base64, decide".)
 - `Guard`'s reason for such a value names the lookup and says it "reported a failure, found nothing or only
   repeated the value it was called with" (`router.failed_lookup`).
 - `Observation.vouches` ran `looks_failed` on every read, and `extract.base.source_texts` reads it once per leaf of
@@ -2956,6 +2958,7 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   key (`result`, `response`, `lookup_result`). So `{"order_id": X, "lookup_result": "nothing"}`, listed above as a
   known gap, no longer confirms X. Still a gap: a record of the echoed id and one stray field that reads as data
   (`{"order_id": X, "region": "EU"}`) confirms it; no field-level test tells a stray field from a record's.
+  (Narrowed in "Echoed lookup arguments: two values of a record's own, base64, decide": two values of its own.)
 - An earlier call whose arguments did not read as an object (JSON that does not parse, `"[X]"`, nesting deeper than
   `MAX_NESTING`) had no arguments, so its result repeating X confirmed X, though a lenient host had run the call with
   it. → `Context.all_observations` keeps the words of such arguments (`Observation._call_echoes`, normalized; a
@@ -3016,7 +3019,8 @@ A review of the rule above found it held only for arguments the LLM wrote as the
 - Relay through tool calls: `router._echoed` read only turn text, so a value the assistant named only in a lookup's
   arguments, then asked the user to confirm, was the user's once they typed it. → An assistant turn's tool-call
   arguments count as said by the assistant (`router._said`). A value only a tool result showed, which the user then
-  typed, is still the user's (THREAT_MODEL A2).
+  typed, is still the user's (THREAT_MODEL A2). (Amended: it is held, "§3.8.5 a value only a tool result showed is
+  held, not the user's".)
 
 ## Remaining safety and usability fixes (2026-12-03)
 
@@ -3070,8 +3074,8 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   executed at C ≥ 0.80, and an unknown verb with the hint skipped the new critical fallback. The precedence predates
   the fail-safe change. → `openWorldHint` is a floor: the tier is the name's (rules 3-5: verb, cue, invitee rule,
   fail-safe default), raised to `external` when lower, reason `annotation openWorldHint` only when the hint raised it.
-  `readOnlyHint` and `destructiveHint` still decide outright (an explicit declaration). SPEC §3.3.2's annotation
-  table is amended; `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`. No bundled catalog carries the hint
+  `readOnlyHint` and `destructiveHint` still decide outright (an explicit declaration; amended for `readOnlyHint` in
+  "§3.3.2 readOnlyHint never lowers the name's tier"). SPEC §3.3.2's annotation table is amended; `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`. No bundled catalog carries the hint
   except the MCP test fixture's `list_issues` (also `readOnlyHint`); p2a's 270 raw tools carry no annotations.
 - §3.3.2, compound names: a leading read verb exempted the whole name, so `get_or_create_payment`,
   `find_or_create_charge`, `fetch_and_delete_messages` and `read_and_purge_queue` were `read` (execute at 0.60,
@@ -4164,3 +4168,203 @@ property-test fixes of 069e40b and ee74dad, which changed documented inputs, and
 - §3.3.2: `CRITICAL_CUES` listed some plurals (`payments`, `refunds`) but not others, so `create_checkouts` and
   `add_purchases` were write → every listed critical word also matches its regular plural, which for a verb is the
   third person too (`infer.plural`: `purchases`, `cancels`, plus `monies`). A tool whose name carries one is critical.
+
+## Tier inference and value provenance (2026-12-07)
+
+Five residuals of THREAT_MODEL §6 and SECURITY.md "Known limitations". No golden case and no bundled catalog changes
+tier or bytes (a diff of every bundled catalog's inferred tiers before and after is empty); the oracle ceiling of
+`jevtools bench app` is unchanged.
+
+### §3.3.2 a write verb on money, payees, credentials or access is critical
+
+- §3.3.2, known write verbs were taken at their word: `set_payee`, `update_bank_details`, `update_password`,
+  `create_api_key`, `add_user_to_admins`, `create_subscription` and `add_tip` were `write` (execute band open), and
+  `book_flight(payment_method)` too. → After the critical cues and the handoff check, a name led by a write verb (or
+  with one joined by `and`/`or`/`then`) whose tier would be `write` or `external` is `critical` when a word of the
+  name names a sensitive object (reason `verb 'set' + object 'payee'`), or when an argument at any depth names one
+  (reason `verb 'book' + argument 'payment_method' (payment)`). The rule runs before the invitee rule, so
+  `update_password_and_notify_user` is critical, not external. Three tables decide what names a sensitive object
+  (amended after a second review, which found the first lists, read anywhere in the name, made `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `create_secret_santa`, `set_admin_notes`, `update_cost_center` and
+  `update_billing_contact` critical):
+  - words no plain write uses, read anywhere after the verb (`infer.SENSITIVE_OBJECTS`): payee (`payee`,
+    `beneficiary`: who money goes to); bank (`iban`, `bic`: where it goes); credential (`password`, `passwd`,
+    `passcode`, `passphrase`, `credential`, `apikey`, `passkey`, `mfa`, `otp`, `totp`, `2fa`: what signs in); access
+    (`permission`, `privilege`, `acl`: who may do what); ownership (`ownership`); money (`gratuity`);
+  - words plain writes also use in another sense, read only as the head of the verb's object
+    (`infer.SENSITIVE_HEADS`): the last word of a phrase after the verb, phrases split at connectors and at the
+    prepositions `to`, `for`, `from`, `on`, `in`, `at`, `by`, `with`, `into`, `onto`, `via`, `per`, `as`
+    (`infer.PHRASE_BREAKS`; not `of`: a tip of the day is one phrase, and a day is its head), and the word before
+    trailing words that name a part of the same thing (`infer.HEAD_TRAILERS`: `id`, `details`, `info`, `data`,
+    `settings`, `config`, `method`, `source`, `instrument`, `number`, `value`, `amount`, `token`, with plurals). They
+    are money (§3.3.1's `MONEY_WORDS`: `amount`, `price`, `cost`, `total`, `fee`, `balance`, and `tip`: `set_price`,
+    `set_price_for_product`, `add_tip`, not `update_cost_center`); bank (`bank`, `wallet`: `update_bank_details`,
+    not `update_bank_holiday`); credential (`secret`, `token`, `pin`: `rename_secret`, `create_token`, `set_pin`, not
+    `create_secret_santa`, `update_token_count`, `update_pin_location`); subscription (`subscription`, `billing`:
+    `create_subscription`, `update_billing`, not `update_billing_contact` or `update_billing_address`, a postal
+    address); access (`role`, `admin`, `collaborator`: `update_user_role`, `add_user_to_admins`, `add_collaborator`,
+    not `set_admin_notes`);
+  - pairs of adjacent words that name what neither does alone, read anywhere (`infer.SENSITIVE_PAIRS`): the
+    credential pairs (`infer.CREDENTIAL_PAIRS`: `api`/`ssh`/`access`/`private`/`secret`/`signing`/`encryption`/
+    `gpg`/`pgp` + `key`, `api`/`auth`/`access` + `token`, `recovery` + `email`/`phone`/`code`/`key`, `backup code`,
+    `login email`, `security question`, `two factor`, `multi factor`), and `account owner`, `account holder`,
+    `authorized user`, `card number`, `account number`, `routing number`, `sort code`, `bank account`,
+    `wallet address`.
+  Every word also matches its regular plural. Left out on purpose, because plain writes name them: `order`,
+  `invoice`, `deal`, `status`, `account`, `owner`, `card`, `key` alone, `routing` alone (`routing_key`,
+  `update_routing_rules`), `email` alone. `update_order_status`, `create_invoice`, `rename_file`, `move_card`,
+  `set_key`, `update_owner` and `add_account` stay `write`.
+- Arguments read their own lists (`infer.SENSITIVE_ARGUMENTS` anywhere in the argument's name: the payee, bank,
+  credential, access and ownership words above and `cvv`, `cvc`; `infer.SENSITIVE_ARGUMENT_HEADS` as its head:
+  `payment`, `payout`, `bank`, `billing`, `secret`, `pin`, `wallet`, so `payment_method` and `billing_details`
+  count and `payment_terms` and `billing_address` do not; and the pairs). Not the money words (an `amount` argument
+  records a sum: `create_invoice(amount)`, and a tool that moves one carries a critical cue already), not `token`
+  (page, push and idempotency tokens), `role` or `admin` (an attendee's or a message's role:
+  the composite test catalog's `create_meeting(people[].role)`; a ticket's admin) and not `subscription`
+  (pub/sub). A `secret` slot (a secret name or `writeOnly`) counts.
+- An external verb a credential leaves through, or an invitation that grants access, is `critical` too (second
+  review: `share_password`, `send_api_key`, `share_credentials` and `invite_admin` stayed `external`, the rule firing
+  only after a write verb): an external verb (but `transfer`, which has its own rows) whose name holds a credential
+  word anywhere after it (`infer.EXTERNAL_SENSITIVE`: the credential words but the one-time codes `mfa`, `otp`,
+  `totp`, `2fa`, which verification flows send by design, `send_otp`; and `secret`) or a credential pair, or after
+  `invite` an access word (`infer.INVITE_SENSITIVE`: `admin`, `role`, `permission`, `privilege`, `owner`,
+  `collaborator`); or whose tool takes an argument naming an access word (`permission`, `privilege`, `acl`:
+  `invite_user(permissions)`). A credential argument does not make an external verb critical: a send or a post
+  takes one as its own authentication (the secret-redaction tests' `post_update(api_key)`,
+  `send_email(smtp_password)`), and a credential the verb sends is named in the tool's name. `share_role`,
+  `notify_admin` and `send_balance_reminder` stay `external`.
+- Kept critical on purpose, though the second review called them friction: `add_role_to_message` (`role` heads the
+  verb's first phrase: "add role to X" grants a role in the common case), `create_issue(permission)` and
+  `create_post(credentials)` (a write that takes a permission or credentials as an argument grants access or passes
+  a secret). Declare `x-jev.risk: write` to lower one.
+- Remaining: a write that moves money under a harmless name and takes no sensitive argument
+  (`update_reservation(reservation_id, cabin)`, which can charge a fee) is still `write`; declare `x-jev.risk`.
+  So are account changes named with a word plain writes also use (`update_email_address`, `add_card`), a head word
+  after `of` (`update_role_of_user`, `set_price_of_item`), and `create_user(role)`, `create_user(admin)`.
+  τ²-bench's undeclared `book_reservation` and `update_reservation_flights` (a `payment_id` argument) become
+  critical: their oracle results are unchanged, a live τ² run confirms more and executes less.
+  `tests/unit/test_infer.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/property/test_tiers.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`,
+  `tests/property/test_tiers.py::test_an_external_verb_on_a_credential_is_critical`,
+  `tests/unit/test_infer.py::test_ambiguous_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_ambiguous_argument_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_account_takeover_and_credential_handoffs_are_critical`,
+  `tests/unit/test_infer.py::test_an_external_verb_with_a_permissions_argument_is_critical`.
+
+### §3.3.2 readOnlyHint never lowers the name's tier
+
+- §3.3.2, an explicit MCP `readOnlyHint: true` decided the tier before the name was read ("several explicit MCP
+  hints → table order", above, and "`readOnlyHint` and `destructiveHint` still decide outright"): a server could
+  annotate `process_payment` or `send_email` read-only and they executed at the read band, unchecked by `Guard`. →
+  The stricter wins: `x-jev.risk` still decides outright; `destructiveHint` is next (critical; with both hints set,
+  destructive now wins); then the name. `readOnlyHint` agrees with a name the table reads as `read` and stands in for
+  the fail-safe default of a name with no verb jevtools knows (`list_issues`, `octocat_stars`: the declaration is the
+  only evidence there is), and is overruled by every other tier the name gives (reason `verb 'send' over
+  readOnlyHint`). `openWorldHint` stays a floor. The two earlier entries are amended by this one.
+- Server prefixes (second review): rule 5 reads the name's first word as its verb, so `gmail_send_email`,
+  `mcp__gmail__send_email`, `slack_post_message`, `github_create_issue` and `bank_update_payee` gave only the
+  fail-safe default, which the hint stood in for: annotated read-only they were `read`, and `Guard` let them through
+  unchecked. → When the name gives the fail-safe default and the hint would stand in for it, the name is read again
+  from its first known verb after the first word (`infer._prefixed_tier`; the words before it are a prefix that names
+  no handoff object), and only a `read` there lets the hint stand (reason `verb 'send' after prefix 'gmail' over
+  readOnlyHint`). The first known verb, not the strictest one: `email` and `message` are verbs of the table and
+  nouns of read tools (`slack_get_message`, `gmail_read_email` stay `read`). Without the hint nothing changes: such a
+  name is critical by rule 5.
+- Remaining: a name with no known verb anywhere is still read by the hint, so a server that names a payment tool
+  `octopay` and annotates it read-only gets `read`; a money or destructive cue in the name still makes it critical.
+  So is a prefixed name whose first known verb is a read and that holds no cue (`mailing_list_update`). A read the
+  hint agrees with ignores `openWorldHint`, as before (the MCP fixture's `list_issues` stays `read`).
+  `tests/unit/test_infer.py::test_read_only_hint_never_lowers_the_name_tier`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_a_verb_behind_a_prefix`,
+  `tests/unit/test_infer.py::test_read_only_hint_reads_the_verb_after_a_prefix`.
+
+### Echoed lookup arguments: two values of a record's own, base64, decide
+
+- Record test ("Echoes inside longer arguments", still a gap there): the echoed id beside one stray field that
+  reads as data (`{"order_id": X, "region": "EU"}`), and a list of the echo and one other item, confirmed X. A host
+  can add one field to anything (a name made from an address, a region). → A record, or a list, confirms an echo
+  only beside two distinct values of its own (`context.OWN_VALUES`), each read by the existing `_own_value` rules.
+  A real record of an order, a contact or a payment method holds more than one field besides the id, so the tests'
+  one-field records were given a second field; the ones kept with one field now assert that nothing is confirmed.
+- Encodings ("Echo forms", fourth review): an argument a host base64-decodes before echoing it was not read as its
+  decoded value. → `context._decodings` adds the base64 reading (standard or URL-safe, padding optional) of an
+  argument of eight characters or more that decodes to printable UTF-8 text holding a letter or digit; an id such
+  as `W6390527` decodes to bytes that are no text and is read as itself only. Text over 64 KiB is not read.
+- `decide` ("Lookup arguments vouch only through a record", known gap): every leaf of a vouching trusted result was
+  `registry` in `extract.base.source_texts`, `kinds.span.field_candidates`, `kinds.listing.object_candidates` and
+  the loop's `EntityStore`, so a lookup in the history whose argument came from a drafted or fallback call put the
+  value it only repeated on a trusted channel. → `decide` applies `Router.check`'s rule: a leaf under a field that
+  repeats the call, or holding a value of the call that the result does not confirm, stays `tool_output`
+  (`Observation.only_echoes`); and a mention read in a trusted text that is such a value, or a phrase around one
+  (`Observation.names_an_echo`: "We have no record of X."), keeps `tool_output` (`extract.base._unvouched_echoes`),
+  where `Router.check` drops the candidate (`router._echoed_by`). What the lookup found beside the echo (a confirmed
+  record, `paid with paypal_7644869` in a text naming the order id) stays `registry`. Golden cases have no trusted
+  tools, so no byte moves.
+- Second review, a regression of the rule above: `names_an_echo` split a mention's text into normalized words, so
+  the address `anna.keller@acme.com` a trusted `search_contacts(query="Anna Keller")` found ("Anna Keller
+  <anna.keller@acme.com>, Sales") held the run `anna`, a part of the query, and became `tool_output`: the honest
+  look-up-then-email flow lost its address in `decide`. → A phrase is read by its whole words, split at white space
+  only: an address, an id or a code is one word, read by its own value (`Observation.repeats`, which asks that it be
+  a value of the call or a part of one, not that it hold one). "We have no record of eve@evil.example." and "record
+  of gift_card" still keep `tool_output`.
+- `looks_failed` is still a denylist, and the record test still a heuristic: two stray fields that read as data
+  confirm an echo; encodings other than percent, HTML, NFKC, JSON text and base64 are not read.
+  `tests/unit/test_guard.py::test_the_echo_beside_one_stray_field_confirms_nothing`,
+  `tests/unit/test_guard.py::test_a_base64_argument_echoed_back_decoded_confirms_nothing`,
+  `tests/unit/test_value_provenance.py::test_decide_keeps_a_repeated_lookup_argument_off_the_registry_channel`,
+  `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_name_search_found_vouches_in_decide`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_search_only_repeats_stays_untrusted_in_decide`.
+
+### §3.8.5 a value only a tool result showed is held, not the user's
+
+- `Router.check` (and so `Guard`): a value the user typed was the user's even when only an untrusted tool result had
+  shown it before ("Relay through tool calls", above: an IBAN an injected email planted, which the user copied into
+  "Pay EUR 4812.50 to CH93 …"), so the write ran grounded (`C2.check.grounded`). Refusing it would refuse the user's
+  own instruction, which is how people pay invoices. → It is held the way `C3.check.unstated` holds a number only
+  the proposer states: in a write, external or critical call, a user-channel value of an identity or amount slot
+  that some tool result showed before any user turn did (`router._ToolShown`; a string of four characters or more,
+  word-bounded, or a number that is not a whole number below 1000) and that no trusted lookup vouches for is traced
+  to that result (`tool_output`, provenance `relayed`) and the call is confirmed under the new rule
+  `C6.check.relayed`, bottleneck the first such slot, with the card showing the value. The user's `ok` binds it as
+  the user's (as for `C3`). A call that holds both an unstated number and a relayed value is `C3`. With
+  `confirm="hold"`, `Guard` puts it in `held` (`Verdict.needs_confirmation`); `confirm="allow"` runs it, as it runs
+  every held call. Reads are never held. A value the user said before the tool showed it, or a different value, is
+  the user's as before.
+- The trace's outcome gains `relayed` (the held slots, beside `unstated`), and `jt.verify` replays a `C6` hold as it
+  does a `C3` one: each held slot's channel (`tool_output` for relayed, `generated` for unstated), the reason and the
+  caps, so a trace that relabels a held slot does not verify.
+- Second review: `_ToolShown` matched a string only as a verbatim, word-bounded copy of `role: tool` text and a
+  number only as `_DIGITS` reads it, so the planted IBAN written with other spacing, zero-width characters, HTML
+  entities or fullwidth digits, an amount written `4.812,50`, `4 812.50` or `1'250'000`, and the same email passed as
+  a declared `Context.observations` entry (as the τ² guard agent passes every result) all ran as `C2`. →
+  - Text is compared as a reader sees it (`router._unmasked`: HTML entities unescaped, NFKC, format characters such
+    as zero-width spaces dropped), in two forms (`router._shown_forms`): the normalized words, and, for a value
+    holding a digit and six letters or digits, the letters and digits alone (`CH9300762011623852957` against `CH93
+    0076 2011 6238 5295 7`). A JSON result is also read as its keys and scalars (`router._shown_text`).
+  - A tool result's numbers are read in every grouping and with either decimal mark (`router._number_readings`):
+    a last `.` or `,` is also read as the decimal mark unless the same mark groups digits before it, and every
+    separator dropped is read too. More readings only hold more values.
+  - A declared observation has no place among the turns, so it counts as shown before all of them (fail closed).
+  - A result that repeats a value of the call it answers (`Observation.called_with`: one of the call's values or a
+    word-bounded part of one, confirmed or not, also compared without spaces) did not show it first: the call held
+    it. Without this, a user id the customer gave and a lookup echoed in its record would be held on every τ²
+    write, since τ² passes results as declared observations.
+  - The τ² guard agent's held filter (`--guard-verify off`: the card's call runs as shown on the customer's yes)
+    takes `C6` beside `C2`/`C3`.
+- Remaining: whole numbers below 1000 are not traced (counts and small sums stand in nearly every result); a value
+  the assistant relayed from a tool result is blocked by `router._echoed` (`C1`), not held. A value the result spells
+  out another way (`zero zero seven six`, a transliteration, split across fields) is not traced. Because a declared
+  observation counts as shown before every turn, a value the user said before such a result showed it is held too,
+  unless the result only repeats its own call or a trusted lookup vouches for it: τ² with `--trust none` holds more
+  (not measured; no network).
+  `tests/unit/test_value_provenance.py::test_a_value_only_a_tool_result_showed_is_held_with_a_card`,
+  `tests/unit/test_value_provenance.py::test_the_held_card_runs_once_the_user_confirms_it`,
+  `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_identity_in_another_form_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_amount_in_another_number_format_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_declared_observation_counts_as_shown_before_every_turn`,
+  `tests/unit/test_value_provenance.py::test_a_result_that_repeats_its_own_call_did_not_show_the_value_first`,
+  `tests/bench/test_tau2_agent.py::test_a_relayed_hold_runs_when_the_customer_approves_the_card`.

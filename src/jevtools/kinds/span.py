@@ -204,7 +204,7 @@ def field_candidates(slot: SlotSpec, rc: ResolveContext) -> list[Candidate]:
     for obs in rc.ctx.all_observations():
         if obs.status != "ok":
             continue
-        channel = Channel.REGISTRY if obs.tool in trusted and obs.vouches else Channel.TOOL_OUTPUT
+        vouching = obs.tool in trusted and obs.vouches
         for path, key, value, siblings in _fields(jsonable(obs.content), "$", None):
             if (
                 key is None
@@ -217,6 +217,8 @@ def field_candidates(slot: SlotSpec, rc: ResolveContext) -> list[Candidate]:
             if not text or text in seen:
                 continue
             seen.add(text)
+            # an argument the lookup only repeats is the caller's own value, not the lookup's (Observation.only_echoes)
+            channel = Channel.REGISTRY if vouching and not obs.only_echoes(value, path) else Channel.TOOL_OUTPUT
             ref = f"obs:{obs.step}:{path}"
             out.append(Candidate(
                 value=text, channel=channel,
