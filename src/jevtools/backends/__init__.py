@@ -11,6 +11,7 @@ from jevtools.backends.cassette import Cassette, CassetteMiss
 from jevtools.backends.errors import (
     BackendConfigError,
     BackendError,
+    BackendFault,
     JevAuthError,
     JevNotFound,
     JevProtocolError,
@@ -26,6 +27,7 @@ __all__ = [
     "DEFAULT_SYNONYMS",
     "Backend",
     "BackendConfigError",
+    "BackendFault",
     "BackendError",
     "Cassette",
     "CassetteMiss",

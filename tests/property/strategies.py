@@ -841,9 +841,9 @@ UNVALIDATED_FAULTS = ("nan",)
 """Faults only a custom backend that bypasses the wire models' validation (``model_construct``) can produce: a NaN
 probability, Noul or Score. The wire models forbid non-finite numbers (``allow_inf_nan=False``) and
 ``DecisionResponse.from_json`` rejects them, so no shipped backend delivers one. Opt in with
-``answer_plans(fault_kinds=QUESTION_FAULTS + UNVALIDATED_FAULTS)``. (As of this writing the router raises
-``ValueError`` from ``trace.call_record`` hashing such a response instead of returning a P0 decision; no call
-executes.)"""
+``answer_plans(fault_kinds=QUESTION_FAULTS + UNVALIDATED_FAULTS)``. The router re-validates every response against
+the wire models, so such a response is a protocol error and its round fails closed (P0; DECISIONS "§8.4 a backend
+that raises or returns garbage")."""
 FATAL_FAULTS = frozenset({"omit", "wrong_type", "out_of_range", "nan", "score_out_of_range"})
 """Faults the §8.2 answer-shape guards reject (``decode.collect_answers``: a missing answer, a type mismatch, a
 probability outside [0, 1] or NaN, a Score outside its levels): the round fails closed. The other faults (an unknown

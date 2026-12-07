@@ -4,11 +4,13 @@ calibration records, replays and report persistence. (Scripted numbers test the 
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from jevtools.backends.cassette import CassetteMiss
 from jevtools.backends.errors import JevUnavailable
 from jevtools.backends.scripted import ScriptedBackend
 from jevtools.eval import harness
@@ -147,10 +149,23 @@ def test_backend_failure_and_harness_errors() -> None:
         router = scenario_router(scripts.R1)[0]
         return Router(router.catalog, backend=Failing(RuntimeError("boom")), context=router.context)
 
-    [error] = harness.run([c], broken_factory).records
-    assert (error.stage, error.outcome, error.error) == ("error", "error", "RuntimeError: boom")
-    with pytest.raises(RuntimeError, match="boom"):
-        harness.run([c], broken_factory, raise_errors=True)
+    # a backend that crashes fails closed as in production (DECISIONS "§8.4 a backend that raises or returns
+    # garbage"): a backend failure (P0), counted as one, never a harness error; raise_errors does not turn it back
+    for raise_errors in (False, True):
+        [crashed] = harness.run([c], broken_factory, raise_errors=raise_errors).records
+        assert (crashed.outcome, crashed.rule, crashed.stage) == ("abstain", "P0.backend.fail_closed", "backend")
+        assert crashed.trace is not None and "RuntimeError: boom" in json.dumps(crashed.trace)
+
+    def missing_factory(c: EvalCase) -> Router:
+        router = scenario_router(scripts.R1)[0]
+        return Router(router.catalog, backend=Failing(CassetteMiss("sha256:0", Path("x.jsonl"))),
+                      context=router.context)  # fmt: skip
+
+    # jevtools' own loud signals (a replay cassette's miss) still surface as harness errors
+    [error] = harness.run([c], missing_factory).records
+    assert (error.stage, error.outcome) == ("error", "error") and (error.error or "").startswith("CassetteMiss")
+    with pytest.raises(CassetteMiss):
+        harness.run([c], missing_factory, raise_errors=True)
     with pytest.raises(ValueError):
         harness.run([c], factory, replays=0)
 

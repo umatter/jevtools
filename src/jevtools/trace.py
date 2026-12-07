@@ -10,6 +10,8 @@ Ballot, option values, channels, the composition and the policy rule.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -131,9 +133,14 @@ class Trace(BaseModel):
     resumed_from: str | None = None
     notes: list[str] = Field(default_factory=list)
     policy_input: dict[str, Any] | None = None
+    signature: str | None = None
+    """``hmac-sha256:<hex>``: the HMAC-SHA256 of the canonical document without this field under the host's trace
+    key (:func:`sign_trace`; ``Router(trace_key=...)``), checked by ``verify(key=...)``. An unsigned trace has no
+    ``signature`` key at all, so its document is the one jevtools wrote before signing existed (DECISIONS "§3.9
+    signed traces")."""
 
     def to_doc(self) -> dict[str, Any]:
-        """The trace document in normative key order."""
+        """The trace document in normative key order (``signature`` last, and only when the trace is signed)."""
         comp = self.composition
         tool = self.tool
         return {
@@ -150,7 +157,7 @@ class Trace(BaseModel):
                                                       for k, v in comp.items()},
             "flags": list(self.flags), "outcome": dict(self.outcome), "call": jsonable(self.call),
             "idempotency_key": self.idempotency_key, "resumed_from": self.resumed_from, "notes": list(self.notes),
-            "policy_input": self.policy_input,
+            "policy_input": self.policy_input, **({} if self.signature is None else {"signature": self.signature}),
         }  # fmt: skip
 
     def to_json(self) -> bytes:
@@ -161,6 +168,36 @@ class Trace(BaseModel):
     def from_doc(cls, doc: Mapping[str, Any]) -> Trace:
         """Load a stored trace document."""
         return cls.model_validate(dict(doc))
+
+
+SIGNATURE_PREFIX = "hmac-sha256:"
+"""The scheme of a trace signature (:func:`sign_trace`)."""
+
+
+def trace_key_bytes(key: bytes | str) -> bytes:
+    """A trace key as bytes (a ``str`` as its UTF-8 encoding); an empty key is refused (:class:`ValueError`)."""
+    raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not raw:
+        raise ValueError("a trace key must not be empty")
+    return raw
+
+
+def sign_trace(trace: Trace, key: bytes | str) -> str:
+    """The signature of ``trace`` under ``key``: ``hmac-sha256:`` and the hex HMAC-SHA256 of the canonical JSON of
+    its document without ``signature`` (:meth:`Trace.to_json` of the unsigned trace), so the document, its key order
+    and rounding included, is what is signed (DECISIONS "§3.9 signed traces")."""
+    unsigned = trace.model_copy(update={"signature": None}).to_json()
+    return SIGNATURE_PREFIX + hmac.new(trace_key_bytes(key), unsigned, hashlib.sha256).hexdigest()
+
+
+def signature_problem(trace: Trace, key: bytes | str) -> str | None:
+    """Why ``trace`` is not signed by ``key`` (its ``signature`` missing or another key's, or the document changed
+    since it was signed), or ``None``. Compared in constant time."""
+    if trace.signature is None:
+        return "the trace is not signed"
+    if not hmac.compare_digest(trace.signature.encode("utf-8"), sign_trace(trace, key).encode("utf-8")):
+        return "the signature is not this key's over this document"
+    return None
 
 
 def _round_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
@@ -374,6 +411,7 @@ def verify(
     policy: Policy | None = None,
     card: CardArg = None,
     calibrators: Mapping[str, IsotonicCalibrator] | None = None,
+    key: bytes | str | None = None,
 ) -> VerifyReport:
     """Re-check a trace with the model out of the loop (§3.9): (1) body hashes, (2) re-decoding the stored
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
@@ -390,6 +428,11 @@ def verify(
     ``calibrators`` (by tier, as the router was given them) recompute a calibrated ``C``: an execute whose
     composition names a calibrator fails ``composition`` without it.
 
+    ``key`` (the host's trace key, ``Router(trace_key=...)``) checks authenticity (DECISIONS "§3.9 signed traces"):
+    the ``signature`` check fails when the trace, or a card given with ``card=``, is unsigned, signed under another
+    key, or changed since it was signed. Without a key a signed trace reports ``signature`` skipped and an unsigned
+    one has no ``signature`` check (it verifies as before signing existed): consistency, not authenticity.
+
     Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared (a trace whose
     first decoded round is a resume is re-decoded with the context only when its hash is the trace's). Without
     one, the text of a late-bound value (filled from rows or an observation) is not compared, and ``redecode`` is
@@ -405,11 +448,15 @@ def verify(
     else is checked.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
+    key = trace_key_bytes(key) if key is not None else None  # an empty key is the caller's error, raised
     if isinstance(card, Sequence) and not isinstance(card, (Trace, Mapping, str)) and len(card) > MAX_CARD_CHAIN:
         detail = f"card: a chain of {len(card)} cards (at most {MAX_CARD_CHAIN} are verified)"
         return VerifyReport(checks=[Check(name="shape", ok=False, detail=detail)])
     checks: list[Check] = []
     try:
+        signed = _check_signature(trace, card, key)
+        if signed is not None:
+            checks.append(signed)
         checks += _check_hashes(trace)
         shape = _shape_problems(trace, catalog)
         if shape:
@@ -419,6 +466,17 @@ def verify(
         detail = f"a field verify reads has the wrong shape ({type(exc).__name__}: {str(exc)[:200]})"
         return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail=detail)])
     return VerifyReport(checks=checks)
+
+
+def _check_signature(trace: Trace, card: CardArg, key: bytes | str | None) -> Check | None:
+    """The ``signature`` check: with ``key``, the trace and every card trace given must be signed by it; without
+    one, a signed trace says so (skipped) and an unsigned one gets no check."""
+    if key is None:
+        return None if trace.signature is None else Check(name="signature", ok=None, detail="signed; no key given")
+    shown, earlier = _cards(card)
+    traces = [("trace", trace), *((f"card {i}", c) for i, c in enumerate([*earlier, *([shown] if shown else [])], 1))]
+    problems = [f"{label}: {problem}" for label, t in traces if (problem := signature_problem(t, key)) is not None]
+    return Check(name="signature", ok=not problems, detail="; ".join(problems))
 
 
 MAX_CARD_CHAIN = 16
@@ -2140,7 +2198,9 @@ def _string_leaves(value: Any) -> Iterator[str]:
 
 
 _ID_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
-    (): frozenset({"trace_id", "decision_id", "idempotency_key", "catalog_sha256", "ballot_sha256", "resumed_from"}),
+    (): frozenset(
+        {"trace_id", "decision_id", "idempotency_key", "catalog_sha256", "ballot_sha256", "resumed_from", "signature"}
+    ),
     ("context",): frozenset({"sha256"}),
     ("context", "sources"): frozenset({"*"}),
     ("rounds", "[]"): frozenset({"ballot_sha256"}),
@@ -2150,8 +2210,8 @@ _ID_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
 profile scan does not read when they have the form of an id or a digest (:data:`_ID_FORM`): a slot or argument whose
 name ends in ``_id`` is read like any other, and so is an id field holding anything else."""
 
-_ID_FORM = re.compile(r"[a-z]+_[0-9a-f]{8,64}|sha256:[0-9a-f]{64}")
-"""An id the router derives (``tr_…``, ``pnd_…``, ``idem_…``) or a digest (``sha256:<hex>``)."""
+_ID_FORM = re.compile(r"[a-z]+_[0-9a-f]{8,64}|sha256:[0-9a-f]{64}|hmac-sha256:[0-9a-f]{64}")
+"""An id the router derives (``tr_…``, ``pnd_…``, ``idem_…``), a digest (``sha256:<hex>``) or a signature."""
 
 _CLOCK_FIELDS = frozenset({("created_at",), ("context", "now")})
 """Where the trace records the clock (read like any other string when it is no ISO timestamp)."""
@@ -2657,5 +2717,8 @@ __all__ = [
     "call_record",
     "composition_doc",
     "outcome_doc",
+    "sign_trace",
+    "signature_problem",
+    "trace_key_bytes",
     "verify",
 ]

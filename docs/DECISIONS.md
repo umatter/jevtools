@@ -339,6 +339,52 @@ behaviour and records it here. Format: `§section: issue → decision`.
   abstain with rule `P1.tool.no_tool` (reason `tool_choice_none`).
 - §8.2/§8.3: the HTTP constructors honour `JEVTOOLS_MODEL` when no model is passed; a missing key raises
   `BackendConfigError` (a `BackendError`); HTTP 400 is a plain `BackendError` (not retried).
+- §8.4 a backend that raises or returns garbage (2026-12-07): §8.4 names the typed errors a backend raises, but a
+  custom backend (any object with `decide`/`adecide`, a `module:factory` in `jevtools serve`) can raise anything, and
+  one that builds its answer with `model_construct` skips the wire models' checks. A `KeyError` from such a backend
+  propagated out of `Router.decide` (the proxy answered 500, or forwarded the turn to `fallback_llm`), and a `NaN`
+  probability raised in decoding → `Router._call`/`_acall` catch every `Exception` the backend object raises
+  (`Router._failed`): a `BackendError` keeps its type; any other becomes a `BackendFault` (a new `BackendError`;
+  message `backend raised <Type>: <first 300 characters>`, the original as `__cause__`, logged with its traceback on
+  the `jevtools.router` logger), and the round fails closed with P0 like any backend error, recorded in the trace.
+  This holds in a split round's worker threads and gathered tasks too. A `JevtoolsError` that is not a backend error
+  (a `Cassette` miss) and every `BaseException` (`KeyboardInterrupt`, cancellation) still propagate, as does any
+  exception raised by jevtools' own code outside the backend call: a programming error surfaces and is not read as
+  an outage. A returned value is re-checked before decoding (`router._received`): one that is not a
+  `DecisionResponse`, does not validate against the wire models when dumped and re-read, or holds a non-finite
+  number anywhere is a `JevProtocolError` (P0). Otherwise the round decodes the response the wire models validated:
+  the response itself when it equals that copy (every honest response: used and recorded as it is, so traces and
+  golden fixtures do not move), the validated copy when it does not (a `model_construct` response whose answers are
+  plain dicts validates when dumped, and the decoder crashed on the dicts with an `AttributeError`, out of the router
+  and a 500 through the proxy). The decoder never reads an object the wire models did not build.
+  `adapters.openai.error_response` maps a `BackendFault` to 503 `jev_unavailable`, naming the exception type and
+  never echoing its text. A test double's deliberate signal must be a `JevtoolsError` to keep propagating: the golden
+  replay's `GoldenMismatch` (a changed request) is now `JevtoolsError` and `AssertionError`, as `CassetteMiss` is
+  `JevtoolsError` and `LookupError`; as a plain `AssertionError` it became a P0 decision and
+  `tests/golden/test_golden.py::test_a_changed_request_is_caught` passed nothing. The eval harness scores a backend
+  that raises as production decides it: stage `backend`, `P0.backend.fail_closed`, counted in `backend_failures`
+  (it was stage `error`, `outcome="error"`); `raise_errors=True` re-raises only what still comes out of the decision
+  (jevtools' own errors, a cassette miss), and the backend's traceback is on the `jevtools.router` logger. Tests:
+  `tests/unit/test_fail_closed_edges.py` (`::test_the_golden_replay_mismatch_propagates`,
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`),
+  `tests/eval/test_harness.py::test_backend_failure_and_harness_errors`, `tests/serve/test_fail_closed_edges.py`;
+  properties `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` (now requires a P0 decision
+  and no exception), `::test_rejected_answer_shapes_fail_closed` (now with a `NaN` answer) and
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`.
+- §3.9 signed traces (2026-12-07): `jt.verify` recomputes the hashes and replays the policy, so it shows a trace
+  agrees with itself; whoever can write the trace store can rewrite a trace and its hashes together, and verify
+  cannot tell → `Router(trace_key=...)` (bytes, or a str read as UTF-8; empty is a `ValueError`) signs every trace it
+  writes: `Trace.signature = "hmac-sha256:<64 hex>"`, an HMAC-SHA256 under the key of the trace's canonical document
+  with `signature` left out (`trace.sign_trace`). `signature` is the document's last key and is written only when
+  set, so an unsigned trace is byte-identical to before. `jt.verify(..., key=...)` and `jevtools verify --key-env VAR`
+  (the key is read from the environment, never from an argument) add a `signature` check that fails when the trace
+  or any card trace given with `card=` is unsigned, signed under another key, or changed since
+  (`trace.signature_problem`, `hmac.compare_digest`). Without a key, an unsigned trace verifies as before (no
+  `signature` check) and a signed one shows `signature` as SKIP ("signed; no key given"). The key is shared by the
+  processes whose traces one audit verifies; `derive_router` passes it on. A signature does not make a trace true:
+  the host that holds the key can still sign what it likes, and the key's custody is the operator's. Tests:
+  `tests/unit/test_trace_signing.py`; property `tests/property/test_bind.py::
+  test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
 
 ## Kinds, extractors, sources (extract, sources, kinds/*)
 
@@ -873,6 +919,34 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - Version `"<base>+tuned.<12 hex>"` (digest of the base policy hash and the tuning notes); re-tuning replaces the
   suffix. The TOML writer omits `None` (TOML has no null) and verifies the text reads back as the same policy.
 - `hysteresis` comes from the report's replays when there are several, else the base policy's.
+- §11.3 feedback rows are signed by the host (2026-12-07): `jevtools tune --feedback` certified the critical tier
+  (`tiers.critical.auto_execute`) from a JSONL file anyone who could write it could fill: 3,000 forged `accepted`
+  rows certified auto-execution, and nothing tied a row to a decision the host made or to who answered it →
+  `FeedbackLog(path, key=...)` writes two more fields, `principal` (who answered the card; in `jevtools serve` the
+  bearer token's name) and `trace_id` (the card's `Decision.trace_id`, which `x_jev` carries), and `sig`, an
+  HMAC-SHA256 under the key of the row's canonical JSON without `sig` (`feedback.sign_row`). Without a key a row is
+  written byte-for-byte as before. `jevtools serve` writes the rows itself (the router logs the verdict when it
+  resumes a card it served; no endpoint accepts rows) and signs them with the key `[serve] feedback_key_env` names
+  (at least 16 characters, read from the environment; too short stops the proxy without quoting it). Request routers
+  derived from the request's tools now keep the log (they dropped it before, so the proxy logged no row for a
+  request that carried tools). `jevtools tune --feedback` then: with `--key-env VAR`, refuses (exit 2) a log with any
+  row the key did not sign (`feedback.unsigned_rows`), naming the count; with `--trusted-log`, takes the rows as
+  they are (the operator audited the file); with neither, tunes the thresholds but does not certify the critical
+  tier (`tune(certify=...)`: the certification records 0 cases and the reason). `--principal NAME` (repeatable) keeps
+  only the rows those principals answered, and the critical rows are counted per principal in the output, so one
+  principal cannot quietly supply most of the 3,000. Rows are signed one by one, so a file writer without the key can
+  still copy a genuine row: `--key-env` also refuses a log in which a signature repeats (`feedback.replayed_rows`,
+  exit 2). The Python API keeps the same rule: `FeedbackLog.report` records `meta.authenticated` (the log has a key
+  and every row is signed by it, unchanged and once), and `tune(certify=None)`, the new default, does not certify the
+  critical tier from a feedback report unless it is authenticated; `certify=True` is the caller's declaration that it
+  audited the log (what `--trusted-log` passes), and data that is no feedback report (an eval report, a list of
+  records the caller assembled) certifies as before. Not covered, and left to the custody of the file: deleting rows
+  (a file writer can drop the `cancelled` critical rows and keep the genuine `accepted` ones, which biases the bound
+  toward certification) and truncating the log. A hash chain would catch a deletion in the middle but not at the tail,
+  and it breaks when several proxy workers append to one file; keep the log append-only and writable by the proxy
+  alone. Tests: `tests/unit/test_feedback_signing.py`,
+  `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`;
+  property `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`.
 
 ### Experiments (§11.2 E1–E10)
 
@@ -903,7 +977,9 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - "Escalate with no escalator": the router never returns `escalate` without an escalator (it abstains or asks
   instead), so the proxy forwards to `fallback_llm` the decisions the policy would have escalated: P0, P2
   (`UNSUPPORTED`) and diffuse shapes (P5/P9); also tool-compile failures and unexpected exceptions. A `NO_TOOL`
-  abstain is served (text LLM or empty). An escalator's handoff (text or proposed call) is served.
+  abstain is served (text LLM or empty). An escalator's handoff (text or proposed call) is served. (Amended: an
+  exception the decision raises is answered and never forwarded — "§8.4 a backend that raises or returns garbage"
+  in the Engine section and "§7.2.4 an exception is never forwarded" in "Proxy hardening and request limits".)
 - Forwarding drops `jevtools`, `stream`, `stream_options`; strips `x_jev`/`x-jev` from messages and `x-jev` from tool
   schemas (`strip_xjev`); replaces `model` when `fallback_llm.model` is set; merges `fallback_llm.options`. An
   upstream non-2xx is passed through with its status; a transport failure returns the mapped Jev error (or
@@ -919,7 +995,9 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
   include_system`; `policy`/`calibrators` paths are relative to the TOML file.
 - Gaps: `conversation_id` is accepted but the proxy keeps no entity store in v0.1; planning runs on the event loop
   (async Jev calls are concurrent, CPU-bound compile is not) — run several workers for throughput;
-  `POST /v1/messages` (Anthropic) is v0.2.
+  `POST /v1/messages` (Anthropic) is v0.2. (Amended: compiling the request's tools now runs in a worker thread —
+  "§7.2.4 the proxy compiles off the event loop" in "Proxy hardening and request limits"; planning a round still
+  runs on the loop.)
 
 ## Merge (cross-module integration)
 
@@ -3817,7 +3895,9 @@ override) and a fix to the τ² guard harness.
   error bodies were relayed as they were, and malformed input or answers gave a 500. One bogus `x-jev` key made a
   request `bad_tool`, and the upstream's `send_money` call came back as `tool_calls` → only read-tier tools are
   forwarded by default (`[fallback_llm] tools = "read"`; `"all"` is the old behaviour as an explicit opt-in, warned
-  about at startup). Each tool is compiled on its own: one that does not compile has no known tier and is not
+  about at startup; amended: `"all"` relays a call to a tool that is not read-tier only when `Router.check` executes
+  it — "§7.2.4 graceful degradation, `tools = "all"` relays only checked calls" below). Each tool is compiled
+  on its own: one that does not compile has no known tier and is not
   forwarded, nor is a tool whose name fails `^[a-zA-Z0-9_-]{1,64}$`, whose schema is not an object, or whose name
   appears twice. A returned call to a tool that was not forwarded, a non-function call, a call whose name is not a
   string, a call whose arguments are not a string or object, and the legacy `function_call` are dropped and listed in
@@ -3835,7 +3915,8 @@ override) and a fix to the τ² guard harness.
   rebuilt from typed known fields only. Evidence:
   tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call,
   ::test_only_read_tier_tools_are_forwarded_by_default, ::test_mixed_calls_keep_the_forwarded_ones_and_the_text,
-  ::test_duplicate_tool_names_are_never_forwarded, ::test_tools_all_forwards_every_valid_tool_and_relays_its_calls,
+  ::test_duplicate_tool_names_are_never_forwarded,
+  ::test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call,
   ::test_tools_all_is_announced_at_startup, ::test_streaming_fallback_never_streams_a_dropped_call,
   ::test_the_legacy_function_call_field_is_never_relayed, ::test_the_callers_model_is_ignored,
   ::test_a_fallback_llm_without_a_model_fails_at_startup, ::test_the_cli_reports_a_fallback_llm_without_a_model,
@@ -3853,6 +3934,39 @@ override) and a fix to the τ² guard harness.
   ::test_a_malformed_call_to_a_forwarded_tool_is_dropped, ::test_invalid_tool_names_and_schemas_are_never_forwarded,
   ::test_a_64_char_name_and_a_tool_without_parameters_are_forwarded,
   ::test_an_endpoint_config_instance_is_still_accepted_as_fallback_llm.
+- §7.2.4 graceful degradation, `tools = "all"` relays only checked calls (2026-12-07): `"all"` forwarded write and
+  critical tools to the fallback LLM and relayed every call it returned to them, so a down or raising Jev let an LLM
+  write a `send_money` call no Jev round had seen (SECURITY.md listed it as a known limitation) → the LLM still sees
+  every valid tool, but a returned call to a tool that is not read-tier (compiled on its own, as before) reaches the
+  client only when `Router.check` on the request's compiled router, with the request's context and verification,
+  executes it (`ServeState._judged`): the call's tool must be in that catalog and its arguments a JSON object, the
+  values must be grounded in the conversation's candidates, and Jev must answer `authorized` and `verify`. The check
+  takes a Jev round, so with Jev down, failing or raising no such call is relayed; a critical call is never relayed
+  without certification (`Router.check` only confirms it); a check card is not served, since its values were written
+  by the LLM. A call that is not executed is dropped as before and listed in `x_jev.dropped_calls`; every judged call
+  is listed in `x_jev.checked_calls` as `{"name", "outcome", "rule"}` (`unchecked` when there is no compiled router,
+  the tool is not in its catalog or the arguments are not an object; `error` when the check raised). A message left
+  with no call takes the fixed template and `finish_reason = "stop"` (`serve.fallback.checked_answer`). Read-tier
+  calls are relayed as with `"read"`. Breaking for `"all"` users who relied on unchecked relays. Tests:
+  `tests/serve/test_fallback.py::test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call`,
+  `::test_tools_all_relays_a_write_call_only_when_router_check_executes_it`,
+  `::test_tools_all_never_relays_a_write_call_while_jev_is_down`,
+  `tests/serve/test_fail_closed_edges.py::test_a_backend_that_raises_degrades_to_the_fallback_and_its_write_call_is_dropped`;
+  property `tests/property/test_proxy.py::
+  test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`.
+- §7.2.4 an exception is never forwarded (2026-12-07): any exception out of the decision was mapped and, with
+  `fallback_llm` configured, forwarded, so a jevtools bug or a backend's raw exception ended as an LLM-written answer
+  → a backend's exceptions are failed rounds now ("§8.4 a backend that raises or returns garbage" in the Engine
+  section: a P0 decision, degraded or answered 503 like any Jev failure), and anything still raised is jevtools' own:
+  logged and answered with its mapped error (500 `jevtools_internal` for an unknown exception), never forwarded.
+  Tests: `tests/serve/test_fail_closed_edges.py::test_an_exception_jevtools_raises_is_a_500_and_never_forwarded`,
+  `::test_a_backend_that_raises_is_a_503_never_a_500`.
+- §7.2.4 the proxy compiles off the event loop (2026-12-07): compiling a request's tools (`router_for`: schema
+  inference, tiering, pools) and tiering the tools forwarded to `fallback_llm` ran on the event loop, so one large
+  catalog stalled every other request on that worker → both run in a worker thread (`anyio.to_thread.run_sync`),
+  as does `Router.check` on a fallback call. Planning and decoding a round still run on the loop (their Jev calls are
+  awaited concurrently); several workers remain the way to scale CPU. Test:
+  `tests/serve/test_fail_closed_edges.py::test_the_request_tools_compile_off_the_event_loop`.
 
 **Request context overrides.**
 

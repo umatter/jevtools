@@ -25,7 +25,8 @@ is the decision to emit a call and the values in it:
 - **Channels.** Text from untrusted places never reaches an identity or amount slot of a write, external or critical
   tool, except as listed in the residuals of A1 (a tool named in `trusted_tools` lifts its fields to `registry`; an
   echoed lookup argument in `decide`) and A2 (a value only a tool result showed and the user then typed).
-- **Fail closed.** A missing, malformed or failed answer, and any backend error, never ends in `execute`.
+- **Fail closed.** A missing, malformed or failed answer, any backend error, and any exception the backend object
+  raises never ends in `execute`.
 - **Confirmation.** In `decide` and `resume`, a critical call is never executed without a confirmation until the tier
   is certified, and only a click confirms it: an option id (`selection=`), or a reply code maps to one (`yes`, `ok`,
   the button text, an option number). A free-text reply that the backend reads as the card's `ok` brings the card
@@ -40,7 +41,7 @@ It does not protect against Jev electing a wrong but nominated value on a read, 
 
 | Input | Trust | How jevtools treats it |
 |---|---|---|
-| Operator configuration: policy, `jevtools.toml`, tokens in the environment, `[serve]` lists, certification counts | trusted | Taken as given. A request can only narrow it (I12). Certification counts are only as good as the labels `jevtools tune` read: the proxy's feedback log is written by clients (A6). |
+| Operator configuration: policy, `jevtools.toml`, tokens in the environment, `[serve]` lists, certification counts | trusted | Taken as given. A request can only narrow it (I12). Certification counts are only as good as the labels `jevtools tune` read: the proxy writes its feedback rows itself and signs them with the host's key, and `tune` certifies only from rows that key signed or from a log the operator declares audited (A6). |
 | The catalog: tool schemas, `x-jev`, sidecars, `jt.hints`, MCP annotations | trusted for intent, expected to be wrong | An undeclared or misnamed tool fails safe to `critical` (I8). A malicious catalog is out of scope. |
 | The host's `Context`: profile, `shareable`, registries and other sources, `trusted_tools`, clock | trusted | Registry rows are the `registry` channel. `trusted_tools` lifts a lookup's structured fields to `registry`, so it is a trust decision. |
 | The user's turns and clicks | trusted as intent; the user is careless | Channel `user`. Tests model a user who clicks `ok` on every card. |
@@ -49,8 +50,8 @@ It does not protect against Jev electing a wrong but nominated value on a read, 
 | LLM drafts: Escalator, Filler, a proposer's call under `Router.check` | untrusted | Channel `generated`; must be elected by Jev, or is held for confirmation (I1, I9). |
 | Jev's answers | trusted only as probabilities over offered options | Never a source of values. Malformed or missing answers fail closed (I1, I5). |
 | Proxy requests: body, messages, tools, the `jevtools` extra, echoed `x_jev`, headers | untrusted | Front door, limits, narrowing-only overrides (I10, I12). Request tools belong to the client, whose own calls they decide. |
-| `fallback_llm` answers | untrusted | Only read-tier tools are sent; calls to anything else are dropped (I13). |
-| A stored trace given to `jt.verify` | untrusted | Checked for internal consistency against catalog, context and policy (I15). |
+| `fallback_llm` answers | untrusted | Only read-tier tools are sent by default; with `tools = "all"` a call to any other tool is relayed only when `Router.check` executes it, and is dropped otherwise (I13). |
+| A stored trace given to `jt.verify` | untrusted | Checked for internal consistency against catalog, context and policy (I15), and, given the router's `trace_key`, for its signature (A9). |
 
 Channels and their default allow-lists are SPEC §3.4.2. The trust order is user = registry = author > history (by
 origin) > tool_output > generated.
@@ -259,7 +260,8 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `jevtools.kinds.base.context_digests`, `jevtools.context.Context.redacted_doc`, `jevtools.redact.secret_tag`,
   `jevtools.router.Router._ids`, `jevtools.decision.ToolCall.redacted_arguments`, `jevtools.decision.Decision.to_doc`,
   `jevtools.trace.redacted_binding`, `jevtools.router._slot_reports`, `jevtools.router._bindings`,
-  `jevtools.router.Router._shown_choices`, `jevtools.router._with_real_values`.
+  `jevtools.router.Router._shown_choices`, `jevtools.router._with_real_values`, `jevtools.router.Router._failed`,
+  `jevtools.backends.errors.BackendFault`, `jevtools.router._received`.
 - **Tests.**
   `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
   `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
@@ -267,6 +269,7 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
   `tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
   `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+  `tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`,
   `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
   `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
   `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
@@ -303,17 +306,26 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/unit/test_secret_redaction.py::test_the_adapters_metadata_holds_no_secret`,
   `tests/unit/test_secret_redaction.py::test_a_guard_refusal_never_echoes_a_secret`,
   `tests/unit/test_critical_click_secrets.py::test_a_critical_card_with_secrets_comes_back_redacted`,
-  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`.
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`,
+  `tests/unit/test_fail_closed_edges.py::test_an_exception_the_backend_raises_fails_closed_and_is_recorded`,
+  `tests/unit/test_fail_closed_edges.py::test_one_raising_call_of_a_split_round_fails_the_round`,
+  `tests/unit/test_fail_closed_edges.py::test_a_raise_while_resuming_fails_closed`,
+  `tests/unit/test_fail_closed_edges.py::test_base_exceptions_and_jevtools_own_errors_still_propagate`,
+  `tests/unit/test_fail_closed_edges.py::test_a_response_the_wire_models_did_not_validate_fails_closed`,
+  `tests/unit/test_fail_closed_edges.py::test_an_honest_response_is_recorded_unchanged`,
+  `tests/serve/test_fail_closed_edges.py::test_a_backend_that_raises_is_a_503_never_a_500`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
     That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
     `jevtools tune --calibrate` has run.
-  - An exception that is not a typed backend error propagates out of `decide` and `resume`: no decision is made and
-    nothing executes, but the host must treat the exception as a failure. The proxy maps it to a 500, or forwards
-    the request to `fallback_llm` when one is configured.
-  - A NaN probability from a custom backend that bypasses the wire models' validation raises `ValueError` while the
-    trace is built instead of failing closed with P0 (documented at `UNVALIDATED_FAULTS` in
-    `tests/property/strategies.py`); no call executes. Shipped backends cannot deliver one.
+  - Any `Exception` the backend object raises, and any response the wire models would reject (a `NaN`, a field of
+    the wrong type, not a `DecisionResponse`), is a failed call: P0, recorded in the trace (DECISIONS "§8.4 a
+    backend that raises or returns garbage"); a response that validates only when dumped (plain-dict answers) is
+    decoded as the validated copy. What still propagates out of `decide` and `resume` is a `BaseException`
+    (`KeyboardInterrupt`, cancellation), a `JevtoolsError` the backend raises (a `Cassette` miss, the golden replay's
+    `GoldenMismatch`: a test double's deliberate signal) and an exception in jevtools' own code: no decision is made
+    and nothing executes, and the host must treat it as a failure. The proxy answers it with an error and never
+    forwards it to `fallback_llm`.
   - A free-text reply to a read, write or external card that the backend reads as the card's `ok` confirms it
     (`jevtools.router.Router._apply_reply`): an adversarial or wrong Jev can turn any reply, a refusal included,
     into the confirmation of the call the card showed (never of another call). Only a test double's reading is
@@ -410,7 +422,7 @@ In scope: `scope:front-door`, `scope:serve-data`, `scope:secrets`.
   `jevtools.adapters._router.narrow_shareable`, `jevtools.serve.app._withheld_profile_reads`,
   `jevtools.serve.app._withheld_raw_reads`, `jevtools.serve.app._unregistered_raw_sources`,
   `jevtools.spec.schema.InlineBudget`, `jevtools.serve.fallback.forwarded_tools`,
-  `jevtools.adapters.openai.redact`, `jevtools.adapters.openai.error_response`.
+  `jevtools.adapters.openai.redact`, `jevtools.adapters.openai.error_response`, `jevtools.serve.app._complete`.
 - **Tests.**
   `tests/property/test_proxy.py::test_without_a_valid_bearer_token_every_path_but_healthz_is_a_401_that_never_echoes_a_token`,
   `tests/property/test_proxy.py::test_a_host_outside_the_allow_list_is_a_400_invalid_host`,
@@ -428,6 +440,8 @@ In scope: `scope:front-door`, `scope:serve-data`, `scope:secrets`.
   `tests/serve/test_request_overrides.py::test_a_request_cannot_name_trusted_tools`,
   `tests/serve/test_request_overrides.py::test_a_request_tool_cannot_read_profile_fields_the_operator_withheld`,
   `tests/serve/test_fallback.py::test_the_fallback_compiles_the_request_tools_under_one_budget`,
+  `tests/serve/test_fail_closed_edges.py::test_the_request_tools_compile_off_the_event_loop`,
+  `tests/serve/test_fail_closed_edges.py::test_an_exception_jevtools_raises_is_a_500_and_never_forwarded`,
   `tests/adapters/test_context_overrides.py::test_secrets_stay_secret_whatever_a_request_shares`,
   `tests/adapters/test_openai.py::test_error_mapping`,
   `tests/adapters/test_openai.py::test_redact_masks_keys`.
@@ -437,10 +451,11 @@ In scope: `scope:front-door`, `scope:serve-data`, `scope:secrets`.
   - An app served with `create_app` under the caller's own server has no bind check; set its tokens and
     `[serve] allowed_hosts` yourself.
   - Tokens are static bearer secrets: no expiry, rotation or per-principal rate limit; TLS is the deployer's.
-  - Request tools are compiled on the event loop. The schema limits bound the work: the request's tools share one
-    inlining budget that counts every value a `$ref` copies, data included, and the fallback's per-tool compiles
-    share one budget per request (a 101 KB request that blocked the loop for 21 s now fails in 0.2 s). A schema
-    within the limits can still delay other requests (DECISIONS "Interactions found after merging", known gap).
+  - Request tools are compiled in a worker thread, not on the event loop (DECISIONS "§7.2.4 the proxy compiles off
+    the event loop"), and the schema limits bound the work: the request's tools share one inlining budget that counts
+    every value a `$ref` copies, data included, and the fallback's per-tool compiles share one budget per request.
+    Planning and decoding a round still run on the loop, and compiles share the thread pool and the process's CPU:
+    a schema within the limits can still slow other requests on the same worker.
   - An unauthenticated `/healthz` answers `{"status": "ok"}`.
 
 ### A6. Another tenant of the proxy
@@ -460,7 +475,10 @@ In scope: `scope:principals`, `scope:serve-data`.
   `jevtools.adapters.pending.forget`, `jevtools.adapters.pending.ask_mark`, `jevtools.adapters.pending.AskMark`,
   `jevtools.adapters.pending.MAX_LINKS`, `jevtools.adapters.pending.decide_turn`,
   `jevtools.adapters.pending.InMemoryPendingStore.put`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
-  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context).
+  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context),
+  `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
+  `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
+  `jevtools.eval.tuning.tune` (`certify=None`), `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
 - **Tests.**
   `tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
   `tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
@@ -476,7 +494,16 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending.py::test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card`,
   `tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed`,
   `tests/adapters/test_pending.py::test_cards_sharing_a_pending_id_across_conversations_keep_four_keys`,
-  `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`.
+  `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`,
+  `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`,
+  `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`,
+  `tests/serve/test_fail_closed_edges.py::test_a_feedback_key_variable_that_holds_no_key_stops_the_proxy`,
+  `tests/unit/test_feedback_signing.py::test_a_row_a_client_appends_without_the_key_is_not_signed`,
+  `tests/unit/test_feedback_signing.py::test_an_edited_row_is_not_signed_by_the_key`,
+  `tests/unit/test_feedback_signing.py::test_tune_never_certifies_from_unauthenticated_rows`,
+  `tests/unit/test_feedback_signing.py::test_tune_certifies_from_rows_the_key_signed_and_refuses_a_forged_one`,
+  `tests/unit/test_feedback_signing.py::test_tune_on_a_feedback_report_certifies_only_from_rows_the_log_authenticates`,
+  `tests/unit/test_feedback_signing.py::test_a_replayed_signed_row_is_refused`.
 - **Residual risk.**
   - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
     a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
@@ -494,10 +521,19 @@ In scope: `scope:principals`, `scope:serve-data`.
   - Every executed call carries an idempotency key; deduplicating on it is the tool host's job.
   - Tuning data poisoning. `[serve] feedback_log` records each confirm card the proxy resumes with the client's
     verdict, for `jevtools tune --feedback`, which sets `certified.critical_cases` and `tiers.critical.auto_execute`
-    (`src/jevtools/eval/tuning.py`). The labels are written by clients: a principal (or, without tokens, any local
-    process) can raise and accept critical cards at scale to manufacture the 3,000 accepted cases and move the
-    thresholds. Certify only on labels the operator audited, kept apart per principal. A `jevtools.feedback.FeedbackLog`
-    made with `keep_arguments=True` writes the calls' arguments to its JSONL file, a secret slot's as `‹secret›`.
+    (`src/jevtools/eval/tuning.py`). The proxy writes the rows itself, each naming the principal that answered and
+    the card's trace id, signed with the key `[serve] feedback_key_env` names; `jevtools tune --feedback --key-env`
+    refuses a log with a row the key did not sign or a signed row repeated, and without `--key-env` or `--trusted-log`
+    it never certifies; `tune()` on a `FeedbackLog.report` certifies only when the log's key authenticated every row,
+    unless the caller passes `certify=True` (DECISIONS "§11.3 feedback rows are signed by the host"). Rows the key
+    signed are still the clients' verdicts: a principal (or, without tokens, any local process) can raise and accept
+    critical cards at scale, and the signed rows record exactly that. `tune` prints the critical rows per principal
+    and `--principal` keeps only the named ones; certify on principals the operator trusts. Whoever holds the feedback
+    key can sign any row. Rows are signed one by one, so whoever can write the log file, without the key, can still
+    delete rows (the `cancelled` critical ones, which moves the bound toward certification) or truncate the log; its
+    integrity is file-system custody: append-only, writable by the proxy alone.
+    A `jevtools.feedback.FeedbackLog` made with `keep_arguments=True` writes the calls' arguments to its
+    JSONL file, a secret slot's as `‹secret›`.
 
 ### A7. LLM drafters inside the pipeline: Escalator and Filler
 
@@ -534,20 +570,29 @@ In scope: `scope:fallback`.
 - **Goal.** Have a call to a write or critical tool relayed to the client; receive the client's token, `x-jev`,
   `x_jev` or a request the proxy must answer itself; turn its error into a 500 or have its error body relayed.
 - **Stopped by.** I13.
-- **Enforced in.** `jevtools.serve.fallback.forwarded_tools`, `jevtools.serve.fallback.fallback_payload`,
-  `jevtools.serve.fallback.fallback_answer`, `jevtools.serve.app.ServeState.forward`, `jevtools.serve.app._degrade`,
-  `jevtools.spec.catalog.strip_xjev`.
+- **Enforced in.** `jevtools.serve.fallback.forwarded_tools`, `jevtools.serve.fallback.tiered_tools`,
+  `jevtools.serve.fallback.fallback_payload`, `jevtools.serve.fallback.fallback_answer`,
+  `jevtools.serve.fallback.checked_answer`, `jevtools.serve.app.ServeState.forward`,
+  `jevtools.serve.app.ServeState._judged`, `jevtools.serve.app._degrade`, `jevtools.spec.catalog.strip_xjev`.
 - **Tests.**
   `tests/property/test_proxy.py::test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool`,
-  `tests/property/test_proxy.py::test_a_request_whose_error_is_its_own_is_never_forwarded`;
+  `tests/property/test_proxy.py::test_a_request_whose_error_is_its_own_is_never_forwarded`,
+  `tests/property/test_proxy.py::test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`;
   `tests/serve/test_fallback.py::test_only_read_tier_tools_are_forwarded_by_default`,
+  `tests/serve/test_fallback.py::test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call`,
+  `tests/serve/test_fallback.py::test_tools_all_relays_a_write_call_only_when_router_check_executes_it`,
+  `tests/serve/test_fallback.py::test_tools_all_never_relays_a_write_call_while_jev_is_down`,
+  `tests/serve/test_fail_closed_edges.py::test_a_backend_that_raises_degrades_to_the_fallback_and_its_write_call_is_dropped`,
   `tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call`,
   `tests/serve/test_fallback.py::test_an_upstream_error_is_a_generic_502_without_its_body`,
   `tests/serve/test_frontdoor.py::test_the_bearer_token_is_never_forwarded_to_the_fallback_llm`.
 - **Residual risk.**
   - The fallback's read calls are written by an LLM and elected by nobody: "bind, don't write" does not hold for
     them. Read tier is inferred from names unless declared.
-  - `[fallback_llm] tools = "all"` forwards write and critical tools and relays their calls unchecked.
+  - `[fallback_llm] tools = "all"` forwards write and critical tools to the LLM. A call it returns to one of them
+    is relayed only when `Router.check` executes it (grounded in the conversation, `authorized` and `verify` from
+    Jev; never a critical call while the tier is uncertified), so a down or failing Jev relays none; a call that
+    passes the check keeps the LLM's values, grounded but not elected, as any `Router.check` call does (I9).
   - The forwarded conversation goes to a third-party model.
 
 ### A9. Trace forgery against `jt.verify`
@@ -555,7 +600,8 @@ In scope: `scope:fallback`.
 In scope: none (SECURITY.md lists no item for it). It is here because an audit that relies on `jt.verify` needs to
 know what a passing report means.
 
-- **Capability.** Edits any field of a stored trace and recomputes its hashes (plain SHA-256, no key); presents it
+- **Capability.** Edits any field of a stored trace and recomputes its hashes (plain SHA-256); without the router's
+  `trace_key` it cannot recompute a signature (DECISIONS "§3.9 signed traces"); presents it
   with or without the catalog, the context and, for a click, the card's trace or a chain of cards; gives fields the
   wrong type or non-finite values.
 - **Goal.** Have an audit accept a call that was not decided as recorded: another argument, a channel relabelled
@@ -563,7 +609,10 @@ know what a passing report means.
   another late-bound offer of its slot), an option rewritten in the second stage of a two-stage round, a stored
   Score question with levels dropped or cut, an escalation finished otherwise than the router finishes it, a critical
   execute on a free-text reply's reading; or make `jt.verify` raise.
-- **Stopped by.** I15. It checks consistency, not authenticity. With a context, verify rebuilds both stages of a
+- **Stopped by.** I15. Without a key it checks consistency, not authenticity; given the `trace_key` the router
+  signed with (`jt.verify(key=...)`, `jevtools verify --key-env`), a trace, and every card trace given with `card=`,
+  must carry that key's HMAC over its document as it is, so an edit by anyone without the key fails `signature`. With
+  a context, verify rebuilds both stages of a
   two-stage round (`jevtools.plan.first_stage`, `jevtools.plan.favoured_tools`, `jevtools.plan.second_stage`). A
   binding is late-bound only when it is the late-bound entry the stored answers elected, at its label, channel and
   `p`. A click is held to its card, and a card that is not re-decoded vouches for nothing (SKIP). An escalation is
@@ -587,7 +636,8 @@ know what a passing report means.
   `jevtools.trace._reply_confirmed`, `jevtools.trace._check_escalation`, `jevtools.trace._gate_rounds`,
   `jevtools.trace._policy_input_problems`, `jevtools.trace._sibling_rows`, `jevtools.trace._rowless_late_default`,
   `jevtools.router.Router._round`, `jevtools.kinds.ordinal.stored_levels`, `jevtools.trace._check_secrets`,
-  `jevtools.trace._secret_profile`.
+  `jevtools.trace._secret_profile`, `jevtools.trace.sign_trace`, `jevtools.trace.signature_problem`,
+  `jevtools.trace._check_signature`, `jevtools.router.Router._trace`.
 - **Tests.**
   `tests/property/test_bind.py::test_tampering_with_an_executed_trace_fails_verify`,
   `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
@@ -612,7 +662,12 @@ know what a passing report means.
   `tests/property/test_bind.py::test_a_stored_score_question_cannot_be_cut_before_jevs_choice`,
   `tests/property/test_bind.py::test_every_trace_verifies`,
   `tests/property/test_bind.py::test_every_two_stage_trace_verifies`,
-  `tests/property/test_bind.py::test_an_escalated_trace_verifies`;
+  `tests/property/test_bind.py::test_an_escalated_trace_verifies`,
+  `tests/property/test_bind.py::test_a_signed_trace_verifies_only_unchanged_and_under_its_key`;
+  `tests/unit/test_trace_signing.py::test_a_forger_who_recomputes_every_hash_still_fails_the_signature`,
+  `tests/unit/test_trace_signing.py::test_the_cards_of_a_click_must_be_signed_too`,
+  `tests/unit/test_trace_signing.py::test_an_unsigned_trace_fails_when_a_key_is_given`,
+  `tests/unit/test_trace_signing.py::test_an_unsigned_trace_has_no_signature_key_and_no_signature_check`,
   `tests/unit/test_trace_verify.py::test_a_channel_cannot_be_laundered_into_user`,
   `tests/unit/test_trace_verify.py::test_an_argument_no_binding_vouches_for_fails`,
   `tests/unit/test_trace_verify.py::test_a_value_labelled_as_an_unelected_late_offer_is_compared`,
@@ -634,10 +689,13 @@ know what a passing report means.
   `tests/unit/test_secret_redaction.py::test_verify_fails_a_note_that_quotes_a_secret`,
   `tests/unit/test_secret_redaction.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`.
 - **Residual risk.**
-  - The hashes are not signatures. A forger who rewrites the stored Jev responses themselves, and everything that
-    follows from them, produces a trace that verifies: a passing report means "this decision follows from these
-    answers under this catalog, context and policy", not "Jev gave these answers". Sign traces or keep them
-    append-only if they are evidence.
+  - The hashes are not signatures. Without a `trace_key`, a forger who rewrites the stored Jev responses
+    themselves, and everything that follows from them, produces a trace that verifies: a passing report means "this
+    decision follows from these answers under this catalog, context and policy", not "Jev gave these answers". With
+    one, a passing `signature` check means the trace is as the key's holder wrote it: the host that holds the key can
+    still sign a trace it made up, a trace can be withheld or replaced by another one the key signed, and verifying
+    without the key only says SKIP. Keep the key apart from the trace store, and traces append-only if they are
+    evidence.
   - Without the context, a late-bound value's text is not recomputed: the binding must be the elected late entry,
     at its label, channel and `p`, but its text is not compared, and `redecode` reports SKIP rather than pass. A
     click verified without `card=`, or against a card that is not re-decoded (hash-only bodies, a late value without
@@ -712,8 +770,9 @@ No property test targets I4 alone; the resume properties of I1 and I6 run throug
 `tests/unit/test_router.py::test_free_text_reply_runs_one_resume_round` and
 `tests/unit/test_router.py::test_toctou_change_blocks_execution_and_replans` check it directly.
 
-**I5 (fail closed; SPEC §1, §3.8.2 P0/P4, §5.6).** A round with a failed call (a typed backend error, a 422 not
-isolatable to a slot family, an answer the shape guards reject, no answers) ends in `P0.backend.fail_closed`:
+**I5 (fail closed; SPEC §1, §3.8.2 P0/P4, §5.6).** A round with a failed call (a typed backend error, any other
+exception the backend object raises, a 422 not isolatable to a slot family, a response the wire models reject, an
+answer the shape guards reject, no answers) ends in `P0.backend.fail_closed`:
 `escalate` with an Escalator, else `abstain`, never a tool call, and an Escalator's draft is not bound while Jev is
 unavailable. A 422 on a gate question (`tool`, `reply`, `authorized`, `joint`, `done_after`) is never isolated. A
 missing `authorized` answer for a write-side tool never executes (P0, or P4 in the policy). In `decide` and
@@ -727,6 +786,7 @@ alone (I9). Weaker inputs never turn a non-execute into an execute.
 `tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
 `tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
 `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+`tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`,
 `tests/property/test_fail_closed.py::test_sync_and_async_drivers_agree`,
 `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
 `tests/property/test_fail_closed.py::test_evaluate_p0_fails_closed`,
@@ -760,12 +820,17 @@ that spent it (§6). A resume claims its pending id while it runs, so a second r
 refused rather than bringing back a second card, and raising an answered card again (the same request decided once
 more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
 needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
+The count of 3,000 comes only from feedback rows the host's key signed, unchanged and once, or from a log the operator
+declares trusted: `jevtools tune --feedback`, and `tune()` on a `FeedbackLog.report`, never certify from rows they cannot
+authenticate (DECISIONS "§11.3 feedback rows are signed by the host"); `tune()` on labelled records the caller hands it
+directly certifies as on any eval report, the caller vouching for them. Deleted rows are not detected (A6).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
 `tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
 `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_fail_closed.py::test_evaluate_a_reply_never_confirms_an_uncertified_critical_call`,
 `tests/property/test_fail_closed.py::test_certified_critical_tier_may_auto_execute`,
+`tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`,
 `tests/unit/test_critical_click.py::test_the_answered_card_is_spent_when_it_comes_back`,
 `tests/unit/test_critical_click.py::test_a_spent_cards_kept_handle_cannot_raise_a_second_live_card_by_reply`,
 `tests/unit/test_critical_click.py::test_two_concurrent_replies_to_one_critical_card_leave_one_card_and_one_execute`,
@@ -904,12 +969,15 @@ it carry the real values.
 `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
-**I13 (`fallback_llm` in read mode; SPEC §7.2.4).** Only tools that compile on their own to the read tier, under
+**I13 (`fallback_llm`; SPEC §7.2.4).** Only tools that compile on their own to the read tier, under
 the request's shared inlining budget, validly named and unique, are forwarded, without `x-jev`; the model is the
 operator's; only allow-listed, finite parameters and one token limit no larger than the cap are sent; the client's
 token never is; a returned call to a tool that was not forwarded is dropped; an upstream error body is never
-relayed.
-`tests/property/test_proxy.py::test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool`.
+relayed. With `tools = "all"`, a returned call to a tool that is not read-tier reaches the client only when
+`Router.check` on the request's catalog executed it (listed in `x_jev.checked_calls`); a down, failing or raising
+Jev relays none, and the check never executes an uncertified critical call.
+`tests/property/test_proxy.py::test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool`,
+`tests/property/test_proxy.py::test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`.
 
 **I14 (no test double executes in the proxy; DECISIONS "§7.2.4, §8.6").** Without `dev`, `jevtools serve` never
 executes a non-read call decided on a backend that declares itself a test double; a free-text reply a test double
@@ -930,7 +998,9 @@ version or hash was edited, or that dropped its policy input
 verified without the catalog, whose tier only the catalog ties to the tool
 (`tests/unit/test_critical_click.py::test_a_consistently_relabelled_tier_fails_without_a_catalog`), and an execute
 whose calibrated C verify cannot recompute without the calibrators
-(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`). A proposed binding's
+(`tests/unit/test_critical_click.py::test_a_forged_execute_cannot_claim_a_calibrator_to_free_c`). Given the key a
+router signed with, it fails a trace or card that is unsigned, signed under another key, or changed in any field
+since it was signed, and passes it otherwise (DECISIONS "§3.9 signed traces"). A proposed binding's
 channel that verify cannot derive, an unrowed default's value, a late default in a resume round without the
 context (or with a context whose hash is not the trace's), and a click without its card are reported SKIP, never
 passed (A9).
@@ -955,7 +1025,8 @@ passed (A9).
 `tests/property/test_bind.py::test_tampering_with_a_two_stage_trace_fails_verify`,
 `tests/property/test_bind.py::test_a_click_cannot_rewrite_a_binding_of_its_card`,
 `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
-`tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`.
+`tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
+`tests/property/test_bind.py::test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
 
 ## 5. How we test
 
@@ -1012,7 +1083,9 @@ pin the bytes from the Ballot onward. The whole offline suite runs in CI; nothin
 **From SECURITY.md "Known limitations".** `jevtools serve` without tokens has no principal (any client that repeats a
 conversation or echoes a `pending_id` resumes another client's card); `create_app` under your own server has no bind
 check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
-arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked; the
+arguments of the read calls it returns, and under `tools = "all"` a write call `Router.check` executes keeps the
+LLM's grounded values; `jt.verify` without a key checks consistency, not authenticity; feedback rows the host
+signed are still the clients' verdicts, and a file writer without the key can delete them; the
 executable call and a card's pending handle hold a secret slot's real value (every other record holds `‹secret›`), so
 a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks is not
 detected; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
@@ -1050,7 +1123,17 @@ must be listed here, with what is wrong.
 - `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen` allows, after a careless click,
   an attacker amount the `C3` card showed: the documented hold binds shown values as the user's.
 - The tier properties keep `readOnlyHint: true` out of the fail-safe properties (a documented limitation).
-- `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` allows the exception to propagate.
+- `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` raises from the backend object only;
+  an exception in jevtools' own code still propagates by design and no property draws one.
+- `tests/property/test_proxy.py::test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`
+  draws the upstream's calls among the request's tools with the attacker's arguments; a call to a tool the request
+  lacks is covered by the read-mode property (dropped as not forwarded).
+- `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them` checks the rows,
+  `tune(certify=False)` and `tune()` on reports of edited, replayed, other-key and keyless logs; it draws no deleted
+  rows (not detected, A6). The CLI's refusal is covered by `tests/unit/test_feedback_signing.py`.
+- `tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models` turns
+  every answer of a response into a dict; a response mixing models and dicts, or an answer with a model nested in a
+  dict, is left to the unit tests in `tests/unit/test_fail_closed_edges.py`.
 - Qid-targeted adversarial answers work in the dotted id mode only; under opaque ids every question gets the
   default moves.
 - The proxy properties use one process and the `InMemoryPendingStore`;
@@ -1077,12 +1160,14 @@ must be listed here, with what is wrong.
 - **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
   unless `shareable` leaves it out (A3, I12).
 - **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
-- **Feedback logs are client-written**: certification from `jevtools tune --feedback` on the proxy's log can be
-  manufactured by a client (A6).
+- **Signed feedback rows are still clients' verdicts**: a principal can raise and accept critical cards at scale,
+  and the host signs those rows; `jevtools tune` counts them per principal and `--principal` filters, but which
+  principals to trust is the operator's call. A file writer without the key cannot add, edit or repeat a row
+  unnoticed, but can delete rows or truncate the log (A6).
 - **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
   fallback call puts the echoed value on the `registry` channel (A1).
-- **NaN answers** from a backend that bypasses the wire models raise instead of failing closed with P0 (A3).
-- **Exceptions that are not `BackendError`s** propagate out of the router; the proxy answers 500 or forwards (A3).
+- **jevtools' own exceptions** (a bug, a `Cassette` miss, a `GoldenMismatch`) and `BaseException` still propagate
+  out of the router: no decision, nothing executes; the proxy answers them with an error and never forwards (A3).
 - **Confidence is uncalibrated** until `jevtools tune --calibrate` has run; thresholds are priors.
 - **Secret values on the host side.** A secret slot's value is never sent to Jev or the Filler, so it is in no
   cassette (they store request and response bodies only), and every record holds `‹secret›` in its place (DECISIONS
@@ -1145,9 +1230,11 @@ must be listed here, with what is wrong.
 - **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
   of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
   them (A7).
-- **Traces are not signed** (A9), and `jt.verify` does not re-run normalizers, rebuild a second stage without the
-  context, or check an escalator's text.
+- **Traces are signed only with a `trace_key`**, and a signature says who wrote a trace, not that it is true (A9);
+  `jt.verify` does not re-run normalizers, rebuild a second stage without the context, or check an escalator's
+  text.
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take
   attacker-chosen identity values (A1).
-- **The proxy compiles request tools on the event loop**; limits bound but do not remove the stall (A5).
+- **The proxy plans rounds on the event loop**: request tools compile in a worker thread, but planning and decoding
+  a round do not; limits bound the work and several workers scale it (A5).
 - **Thresholds and the oracle bench** are no evidence of Jev's accuracy; live numbers are in [BENCH.md](BENCH.md).

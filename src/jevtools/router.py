@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import math
 import re
 import threading
 import time
@@ -31,7 +33,7 @@ from typing import Any
 
 from jevtools import templates
 from jevtools.backends.base import Backend, is_test_double
-from jevtools.backends.errors import BackendError, JevProtocolError, JevValidationError
+from jevtools.backends.errors import BackendError, BackendFault, JevProtocolError, JevValidationError
 from jevtools.ballot import Ballot, BallotOption, BallotQuestion
 from jevtools.budget import TokenEstimator
 from jevtools.candidates import CANCEL, NO_TOOL, Candidate, Channel, Pool, display_value, least_trusted, value_key
@@ -79,7 +81,7 @@ from jevtools.decode import (
     with_decision,
     with_tool,
 )
-from jevtools.errors import PendingScopeError
+from jevtools.errors import JevtoolsError, PendingScopeError
 from jevtools.extract.base import Mention, Mentions, SourceText, run_extractors, trusted_leaf
 from jevtools.extract.locales import get_locale
 from jevtools.extract.numbers import extract as extract_numbers
@@ -138,7 +140,7 @@ from jevtools.spec.catalog import Catalog, ToolLike, strip_xjev
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.spec.schema import fit_schema, validate
-from jevtools.trace import RoundRecord, StoreBodies, Trace, build_trace, call_record
+from jevtools.trace import RoundRecord, StoreBodies, Trace, build_trace, call_record, sign_trace, trace_key_bytes
 from jevtools.validate import Limits, cached_limits
 from jevtools.wire import Answer, DecisionRequest, DecisionResponse, NoulAnswer
 
@@ -147,6 +149,8 @@ Revalidator = Callable[[ToolDecode, Context], list[str]]
 LIVE_MAX = 256
 """Pending decisions (handles and click-resume state) kept in memory: expired ones are dropped on every insert, the
 oldest beyond this bound are evicted (a handle no longer held is safely recompiled on resume)."""
+_log = logging.getLogger("jevtools.router")
+
 REPLY_PREFIXES = ("say ", "tell her ", "tell him ", "tell them ")
 WIDEN_STAGES = ("bucket", "hierarchy")
 """Coverage-round stages (§4.6): ranking pages plus a group Choice, then the items of the top groups."""
@@ -331,6 +335,12 @@ class Router:
     key is used (:data:`jevtools.redact.ID_KEY`): the ids of a decision without a secret never depend on it, but
     those of one with a secret differ between processes, so a host that dedupes on idempotency keys across restarts
     sets the same ``id_key`` (32 random bytes kept as a secret) on every process.
+
+    ``trace_key`` signs every trace the router writes (DECISIONS "§3.9 signed traces"): the trace carries
+    ``signature``, an HMAC-SHA256 of its canonical document under the key (:func:`~jevtools.trace.sign_trace`), and
+    ``jt.verify(trace, key=...)`` fails a trace that is unsigned, signed under another key or changed since. Use a key
+    of its own (32 random bytes, kept as a secret, never the ``id_key``), shared by the processes whose traces one
+    audit verifies. Without it traces are unsigned and byte-identical to those of earlier versions.
     """
 
     def __init__(
@@ -352,6 +362,7 @@ class Router:
         feedback: FeedbackLog | None = None,
         test_double_cap: bool = False,
         id_key: bytes | str | None = None,
+        trace_key: bytes | str | None = None,
     ) -> None:
         self.context = context or Context()
         sources = list(self.context.sources.values())
@@ -370,6 +381,7 @@ class Router:
         self.feedback = feedback
         self.test_double_cap = test_double_cap
         self.id_key = id_key.encode("utf-8") if isinstance(id_key, str) else id_key or ID_KEY
+        self.trace_key = trace_key_bytes(trace_key) if trace_key is not None else None
         self.pendings: dict[str, Pending] = {}
         self._live: dict[str, _Live] = {}
         self._spent: dict[str, str] = {}
@@ -762,17 +774,33 @@ class Router:
         start = time.perf_counter()
         try:
             response = self.backend.decide(request)
-        except BackendError as exc:
-            return CallResult(None, exc, _ms(start))
-        return CallResult(response, None, _ms(start))
+        except Exception as exc:  # noqa: BLE001 - the backend object's failure is a failed call (P0), see _failed
+            return CallResult(None, self._failed(exc), _ms(start))
+        return _received(response, start)
 
     async def _acall(self, request: DecisionRequest) -> CallResult:
         start = time.perf_counter()
         try:
             response = await self.backend.adecide(request)
-        except BackendError as exc:
-            return CallResult(None, exc, _ms(start))
-        return CallResult(response, None, _ms(start))
+        except Exception as exc:  # noqa: BLE001 - as in _call
+            return CallResult(None, self._failed(exc), _ms(start))
+        return _received(response, start)
+
+    def _failed(self, exc: Exception) -> BackendError:
+        """The backend error a call that raised ``exc`` fails with (DECISIONS "§8.4 a backend that raises or returns
+        garbage"): a typed :class:`BackendError` as it is; any other ``Exception`` raised by the backend object (a
+        custom backend's bug, a raw transport or parser error, in a split round's worker thread or a gathered task
+        alike) as a :class:`BackendFault`, logged with its traceback, so the round fails closed (P0) and the trace
+        records it. A :class:`~jevtools.errors.JevtoolsError` that is no backend error (a replay cassette's miss) is
+        jevtools' own loud signal and propagates, as does every ``BaseException`` (``KeyboardInterrupt``, a
+        cancelled task). Exceptions raised by jevtools' own code outside the backend call are not caught."""
+        if isinstance(exc, BackendError):
+            return exc
+        if isinstance(exc, JevtoolsError):
+            raise exc
+        _log.warning("jevtools: the backend %s raised %s; the round fails closed (P0)", self.backend_name,
+                     type(exc).__name__, exc_info=exc)  # fmt: skip
+        return BackendFault.of(exc)
 
     def _stored(self, decision: Decision) -> Decision:
         if self.trace_store is not None and decision.trace is not None:
@@ -1789,7 +1817,7 @@ class Router:
         comp: Composition | None,
         call: ToolCall | None,
     ) -> Trace:
-        return build_trace(
+        trace = build_trace(
             ids=ids, policy=self.policy, catalog=self.catalog, context=s.ctx, rounds=s.rounds,
             decoded=state.decoded if state is not None else None, ballot=state.ballot if state is not None else None,
             comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
@@ -1797,6 +1825,9 @@ class Router:
             unstated=s.unstated if result.rule == RULE_CHECK_UNSTATED else (), card_rounds=s.card_rounds,
             gate_rounds=s.gate_rounds,
         )  # fmt: skip
+        if self.trace_key is not None:
+            trace.signature = sign_trace(trace, self.trace_key)
+        return trace
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1806,6 +1837,47 @@ class Router:
 
 def _ms(start: float) -> int:
     return int((time.perf_counter() - start) * 1000)
+
+
+def _received(response: Any, start: float) -> CallResult:
+    """The result of a call that returned ``response``: a failed call (:class:`JevProtocolError`, P0) when it is no
+    :class:`DecisionResponse` or does not validate against the wire models when dumped and re-read (a custom backend
+    that built it with ``model_construct``: a NaN probability, Noul or Score, a non-finite cost, a field of the wrong
+    type). Otherwise the call carries the response the wire models validated, which is ``response`` itself when it
+    equals it (every honest response: recorded unchanged) and the validated copy when it does not (answers built as
+    plain dicts), so the decoder never reads an object the wire models did not build."""
+    validated = _validated(response)
+    if isinstance(validated, str):
+        return CallResult(None, JevProtocolError(validated), _ms(start))
+    return CallResult(response if validated == response else validated, None, _ms(start))
+
+
+def _validated(response: Any) -> DecisionResponse | str:
+    """``response`` as the wire models validate it, or why it is no valid wire response."""
+    if not isinstance(response, DecisionResponse):
+        return f"the backend returned {type(response).__name__}, not a DecisionResponse"
+    try:
+        doc = response.model_dump(warnings=False)
+        validated = DecisionResponse.model_validate(doc)
+    except Exception as exc:  # noqa: BLE001 - whatever a malformed model raises is a protocol error
+        return f"the backend's response breaks the wire protocol ({type(exc).__name__}: {str(exc)[:200]})"
+    if not _finite(doc):
+        return "the backend's response breaks the wire protocol (a number that is not finite)"
+    return validated
+
+
+def _finite(node: Any) -> bool:
+    """Every float in ``node`` (nested mappings and lists) is finite."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return True
 
 
 def _asked(rounds: Sequence[RoundRecord]) -> int:

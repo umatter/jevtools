@@ -47,7 +47,7 @@ from jevtools.policy import (
 )
 from jevtools.qid import FIXED_QIDS, sanitize_segment, sanitize_tool_name
 from jevtools.router import Router
-from jevtools.wire import ChoiceAnswer, NoulAnswer
+from jevtools.wire import ChoiceAnswer, DecisionResponse, NoulAnswer
 from tests.property import strategies as S
 
 EPS = 1e-9
@@ -506,8 +506,10 @@ def test_escalator_draft_after_a_failed_round_is_never_bound(
             event(f"failed round, outcome {step.decision.outcome.value}")
 
 
-SHAPE_FAULTS = tuple(sorted(S.FATAL_FAULTS - set(S.UNVALIDATED_FAULTS)))
-"""The answer shapes §8.2 rejects that a shipped backend can deliver (no NaN: see ``S.UNVALIDATED_FAULTS``)."""
+SHAPE_FAULTS = tuple(sorted(S.FATAL_FAULTS))
+"""The answer shapes §8.2 rejects, the NaN only a backend that bypasses the wire models delivers included
+(``S.UNVALIDATED_FAULTS``; the router re-validates every response, DECISIONS "§8.4 a backend that raises or returns
+garbage")."""
 
 
 @given(S.worlds(stated=True), S.cooperative_plans(), st.sampled_from(SHAPE_FAULTS),
@@ -517,7 +519,8 @@ def test_rejected_answer_shapes_fail_closed(
 ) -> None:
     """§8.2 answer-shape guards (``decode.collect_answers``) and §3.8.2 P0, one guard at a time: a confident,
     cooperative Jev (which would execute) breaks every answer of one family in one way — omits it, answers with the
-    wrong primitive, puts a probability outside [0, 1] on a Choice, Noul or Score, or a Score outside its levels.
+    wrong primitive, puts a probability outside [0, 1] on a Choice, Noul or Score, a Score outside its levels, or a
+    NaN that only a backend bypassing the wire models' validation can deliver.
     Every decision whose rounds carried such an answer ends in ``P0.backend.fail_closed`` without a tool call: a
     guard that lets the answer through to decoding (where a slot might merely clarify, or an out-of-range mass
     count as confidence) is caught, which the mixed faults of :func:`test_failed_rounds_fail_closed` reach only
@@ -529,6 +532,35 @@ def test_rejected_answer_shapes_fail_closed(
             event(f"{fault} applied")
             assert step.decision.rule == RULE_FAIL_CLOSED, (fault, step.decision.rule)
             assert step.decision.outcome is Outcome.ABSTAIN and step.decision.tool_calls == []
+
+
+def _plain_dict_answers(backend: S.AdversarialBackend) -> S.AdversarialBackend:
+    """``backend`` answering with responses built by ``model_construct`` whose answers are plain dicts (each answer's
+    dump): what a custom backend that skips the wire models' validation may return."""
+    respond = backend._respond
+
+    def dicts(request: Any, occurrence: Any) -> Any:
+        response, applied = respond(request, occurrence)
+        answers = {q: a.model_dump() for q, a in response.answers.items()}
+        raw = DecisionResponse.model_construct(model=response.model, answers=answers, usage=response.usage, id=None,
+                                               provider=None)  # fmt: skip
+        return raw, applied
+
+    backend._respond = dicts  # type: ignore[method-assign]
+    return backend
+
+
+@given(S.worlds(stated=True), S.answer_plans(fault_kinds=S.QUESTION_FAULTS + S.UNVALIDATED_FAULTS))
+def test_a_response_of_plain_dict_answers_decides_as_its_validated_models(world: S.World, plan: S.AnswerPlan) -> None:
+    """DECISIONS "§8.4 a backend that raises or returns garbage": the router decodes only what the wire models
+    validate. The same answers delivered as plain dicts in a ``model_construct``-built response (which used to crash
+    the decoder with an ``AttributeError``, out of the router) are decided exactly as the answers built as models:
+    the same outcome, rule and tool calls, and a fault the guards reject (a NaN included) fails closed either way."""
+    as_models = world.decide(world.backend(plan))
+    as_dicts = world.decide(_plain_dict_answers(world.backend(plan)))
+    event(f"outcome {as_models.outcome.value}")
+    assert (as_dicts.outcome, as_dicts.rule) == (as_models.outcome, as_models.rule)
+    assert [(c.name, c.arguments) for c in as_dicts.tool_calls] == [(c.name, c.arguments) for c in as_models.tool_calls]
 
 
 @given(S.worlds(stated=True), S.cooperative_plans(), user_actions)
@@ -656,24 +688,25 @@ def test_backend_exceptions_never_execute(
 ) -> None:
     """CLAUDE.md "Fail closed": "any backend error must never lead to `execute`", for exceptions that are not typed
     ``BackendError``s too (a custom backend's bug, a raw transport or parser error; §8.4 names only the typed ones).
-    The router may let such an exception propagate out of ``decide``/``adecide``/``resume``/``aresume`` (no decision
-    at all) or fail closed, but a decision made while the backend raised is never ``execute``, whether the request
+    DECISIONS "§8.4 a backend that raises or returns garbage": such an exception never propagates out of
+    ``decide``/``adecide``/``resume``/``aresume``; the call fails as a ``BackendFault``, so a decision made while the
+    backend raised fails closed (P0, ``abstain``, no tool call) and its trace records the fault, whether the request
     was a single call, one of a split round's thread-pool calls, or a gathered async call. A confident, cooperative
     Jev answers everything else, so the run would execute without the exception."""
     backend = RaisingBackend(world.backend(plan), exc, selector, occurrences)
     router = world.router(backend)
     steps: list[Step] = []
-    try:
-        if use_async:
-            asyncio.run(aconverse(router, backend, world.messages, actions, steps))
-        else:
-            converse(router, backend, world.messages, actions, steps)
-    except exc as caught:
-        event("exception propagated")
-        assert backend.raised and "backend exploded" in str(caught)
+    if use_async:
+        asyncio.run(aconverse(router, backend, world.messages, actions, steps))
+    else:
+        converse(router, backend, world.messages, actions, steps)
     for step in steps:
         if step.raised:
-            assert step.decision.outcome is not Outcome.EXECUTE and step.decision.tool_calls == []
+            event("backend raised")
+            d = step.decision
+            assert (d.rule, d.outcome, d.tool_calls) == (RULE_FAIL_CLOSED, Outcome.ABSTAIN, []), (d.rule, d.outcome)
+            errors = [c.error or "" for r in d.trace.rounds for c in r.calls]
+            assert any(f"backend raised {exc.__name__}" in e for e in errors), errors
 
 
 FREE_TEXT = ("go ahead and do it", "never mind", "NO, cancel", "Sure, why not.", "don't do that")
@@ -1170,3 +1203,74 @@ def test_policy_inputs_reach_execute_in_every_tier(tier: Tier) -> None:
                                "certified": {"critical_cases": CRITICAL_CERTIFICATION_CASES}})  # fmt: skip
     find(policy_inputs(tiers=(tier,), confirmed=False), lambda i: evaluate(i, policy).outcome is Outcome.EXECUTE,
          settings=settings(max_examples=3000, database=None, phases=[Phase.explicit, Phase.generate]))  # fmt: skip
+
+
+@st.composite
+def feedback_rows(draw: st.DrawFn) -> Any:
+    """Feedback rows of every tier and label, with or without a principal and a trace id."""
+    from datetime import datetime, timedelta, timezone
+
+    from jevtools.feedback import LABELS, FeedbackRecord
+
+    p = st.floats(0.0, 1.0)
+    return FeedbackRecord(
+        decision_id=draw(st.from_regex(r"dec_[0-9a-f]{8}", fullmatch=True)),
+        at=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=draw(st.integers(0, 10**7))),
+        label=draw(st.sampled_from(LABELS)), tool=draw(st.sampled_from(["pay", "send_email", "get_weather"])),
+        arguments=draw(st.dictionaries(st.sampled_from(["to", "amount"]), st.one_of(st.text(max_size=8),
+                                                                                   st.integers()), max_size=2)),
+        outcome=draw(st.sampled_from(["confirm", "execute"])), rule="P9.critical.confirm",
+        tier=draw(st.sampled_from([t.value for t in Tier])), composition="MIN_L_J", C=draw(p), W=draw(p), PI=draw(p),
+        L=draw(p), J=draw(st.one_of(st.none(), p)), shadow=draw(st.booleans()),
+        principal=draw(st.one_of(st.none(), st.sampled_from(["alice", "bob"]))),
+        trace_id=draw(st.one_of(st.none(), st.from_regex(r"tr_[0-9a-f]{8}", fullmatch=True))),
+    )  # fmt: skip
+
+
+@given(st.lists(feedback_rows(), min_size=1, max_size=6), st.binary(min_size=1, max_size=32),
+       st.binary(min_size=1, max_size=32), st.data())  # fmt: skip
+def test_feedback_rows_certify_only_as_the_host_signed_them(
+    rows: list[Any], key: bytes, other: bytes, data: st.DataObject
+) -> None:
+    """I7 and DECISIONS "§11.3 feedback rows are signed by the host": the critical tier is certified from feedback rows
+    only when they are the host's. A row the host's key signed passes ``unsigned_rows`` after a JSON round trip; a
+    row another key signed, an unsigned row, and a signed row with any one field changed afterwards (the verdict, the
+    principal, the trace it is bound to, a confidence part) never do, so ``jevtools tune --feedback --key-env``
+    refuses the log; and ``tune(certify=False)``, what it runs on rows it cannot authenticate, never certifies."""
+    from hypothesis import assume
+
+    from jevtools.eval import tune
+    from jevtools.feedback import FeedbackLog, FeedbackRecord, replayed_rows, sign_row, unsigned_rows
+
+    assume(key != other)
+    signed = [r.model_copy(update={"sig": sign_row(r, key)}) for r in rows]
+    loaded = [FeedbackRecord.model_validate_json(r.model_dump_json()) for r in signed]
+    assert unsigned_rows(loaded, key) == []
+    assert len(unsigned_rows(loaded, other)) == len(rows)
+    assert len(unsigned_rows([r.model_copy(update={"sig": None}) for r in loaded], key)) == len(rows)
+    i = data.draw(st.integers(0, len(loaded) - 1), label="edited row")
+    field = data.draw(st.sampled_from(["label", "principal", "trace_id", "C", "tier", "decision_id"]), label="field")
+    row = loaded[i]
+    changed = {"label": "accepted" if row.label != "accepted" else "edited",
+               "principal": "mallory" if row.principal != "mallory" else None,
+               "trace_id": "tr_ffffffff" if row.trace_id != "tr_ffffffff" else None,
+               "C": 1.0 if row.C != 1.0 else 0.0, "tier": "critical" if row.tier != "critical" else "read",
+               "decision_id": row.decision_id + "0"}[field]  # fmt: skip
+    edited = [*loaded[:i], row.model_copy(update={field: changed}), *loaded[i + 1 :]]
+    assert [r.decision_id for r in unsigned_rows(edited, key)] == [edited[i].decision_id], field
+    report = FeedbackLog("unused.jsonl").report(loaded)
+    assert not tune(report, certify=False).certification.certified
+    # the Python API keeps the rule by default: a feedback report certifies only when the log's key authenticated
+    # every row, unchanged and once (a copy of a genuine row, which a file writer can append without the key, is not)
+    j = data.draw(st.integers(0, len(loaded) - 1), label="replayed row")
+    replayed = [*loaded, loaded[j]]
+    assert replayed_rows(replayed) and unsigned_rows(replayed, key) == []
+    distinct = len({r.sig for r in loaded}) == len(loaded)
+    assert FeedbackLog("unused.jsonl", key=key).report(loaded).meta["authenticated"] is distinct
+    for unauthenticated in (FeedbackLog("unused.jsonl").report(loaded),
+                            FeedbackLog("unused.jsonl", key=other).report(loaded),
+                            FeedbackLog("unused.jsonl", key=key).report(edited),
+                            FeedbackLog("unused.jsonl", key=key).report(replayed)):  # fmt: skip
+        assert unauthenticated.meta["authenticated"] is False
+        cert = tune(unauthenticated).certification
+        assert not cert.certified and cert.cases == 0

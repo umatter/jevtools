@@ -7,6 +7,69 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- A custom backend that raises an exception that is no `BackendError` (a `KeyError`, a raw transport error), or
+  returns a response the wire models would reject (a `NaN` probability, a field of the wrong type, not a
+  `DecisionResponse` at all), now fails the round closed with P0, recorded in the trace. Before, the exception left
+  `Router.decide`, `resume` and their async twins, and `jevtools serve` answered 500 or forwarded the turn to
+  `fallback_llm`; a `NaN` raised while the trace was built. The exception becomes a `BackendFault` (logged with its
+  traceback); the proxy answers it 503 `jev_unavailable` without echoing its text. A response whose answers are
+  plain dicts (built with `model_construct`) is decoded as the copy the wire models validate; it used to crash the
+  decoder with an `AttributeError`. Exceptions in jevtools' own code, a `Cassette` miss and `BaseException` still
+  propagate (DECISIONS "§8.4 a backend that raises or returns garbage").
+- `[fallback_llm] tools = "all"` no longer relays the fallback LLM's calls to write and critical tools unchecked: such
+  a call reaches the client only when `Router.check` on the request's tools executes it (grounded in the
+  conversation, Jev's `authorized` and `verify` asked, a critical call only once the tier is certified). While Jev is
+  down none does. Every judged call is listed in `x_jev.checked_calls` (DECISIONS "§7.2.4 graceful degradation,
+  `tools = "all"` relays only checked calls").
+- Traces can be signed: `Router(trace_key=...)` adds an HMAC-SHA256 `signature`, and `jt.verify(key=...)` /
+  `jevtools verify --key-env VAR` fail a trace (or a card given with `card=`) that is unsigned, signed under another
+  key, or changed since. A forger who recomputes every hash no longer passes (DECISIONS "§3.9 signed traces").
+- Feedback rows for tuning are the host's: `jevtools serve` writes them itself, with the principal that answered and
+  the card's trace id, signed with the key `[serve] feedback_key_env` names, and `jevtools tune --feedback` certifies
+  the critical tier only from rows its `--key-env` key signed, or from a log declared `--trusted-log`. Before, 3,000
+  rows appended to the file certified auto-execution (DECISIONS "§11.3 feedback rows are signed by the host").
+  `--key-env` also refuses a repeated signed row, and `tune()` on a `FeedbackLog.report` keeps the rule by default:
+  it certifies only when the log's key authenticated every row. Deleting rows from the file is not detected.
+
+### Breaking
+
+- `[fallback_llm] tools = "all"` drops a returned call to a tool that is not read-tier unless `Router.check` executes
+  it (above); deployments that relied on unchecked relays get fewer calls back, and none while Jev is down.
+- `jevtools serve` never forwards a turn to `fallback_llm` after an exception the decision raised: a backend's
+  exceptions are failed rounds now, and anything else is answered with its error (500 `jevtools_internal` for an
+  unknown one).
+- `jevtools tune --feedback` without `--key-env` or `--trusted-log` tunes the thresholds but no longer certifies the
+  critical tier (`certified.critical_cases` is 0, with the reason); `--key-env` refuses a log with unsigned or
+  repeated rows (exit 2).
+- `jevtools.eval.tune(...)` takes `certify=None` by default: a report from `FeedbackLog.report` whose rows the log's
+  key did not all authenticate (a log without a key included) no longer certifies the critical tier; pass
+  `certify=True` for a log you audited. Other reports certify as before.
+- The eval harness scores a backend that raises as a backend failure (stage `backend`, `P0.backend.fail_closed`), as
+  the router now decides it, instead of stage `error`; `raise_errors=True` no longer re-raises it.
+
+### Added
+
+- `Router(trace_key=...)`, `Trace.signature`, `jevtools.trace.sign_trace`, `signature_problem`, `trace_key_bytes`;
+  `jt.verify(..., key=...)` and `jevtools verify --key-env VAR`. Unsigned traces are byte-identical to before.
+- `FeedbackLog(path, key=...)` writes `principal`, `trace_id` and `sig` on each row (`jevtools.feedback.sign_row`,
+  `unsigned_rows`); without a key rows are as before. `[serve] feedback_key_env` (at least 16 characters).
+- `jevtools tune --feedback`: `--key-env VAR`, `--trusted-log`, `--principal NAME` (repeatable), and a count of
+  critical rows per principal; `tune(..., certify=...)`.
+- `jevtools.feedback.replayed_rows`; `FeedbackLog.report` records `meta.authenticated`.
+- `jevtools.backends.BackendFault`, the `BackendError` an exception that is no typed error is wrapped in.
+
+### Changed
+
+- `jevtools serve` compiles a request's tools, and tiers the tools it forwards to `fallback_llm`, in a worker thread
+  instead of on the event loop (DECISIONS "§7.2.4 the proxy compiles off the event loop").
+
+### Fixed
+
+- Routers the proxy derives for a request's tools (`adapters._router.derive_router`) dropped the feedback log, so
+  `jevtools serve` logged no row for a confirm card raised by a request that carried tools.
+
 ## [0.3.0] - 2026-12-06
 
 ### Security

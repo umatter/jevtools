@@ -8,10 +8,12 @@ label calls by answering confirm cards.
 ## 1. Wire it up
 
 ```python
+import os
+
 import jevtools as jt
 from jevtools.feedback import FeedbackLog
 
-log = FeedbackLog("feedback.jsonl")                      # arguments are not stored (keep_arguments=True to keep them)
+log = FeedbackLog("feedback.jsonl", key=os.environ["JEVTOOLS_FEEDBACK_KEY"])  # signs each row; no arguments stored
 router = jt.Router(tools, backend=jt.backends.auto(), policy=jt.Policy(shadow=True), feedback=log)
 
 decision = router.decide(messages)
@@ -20,7 +22,9 @@ router.resume(decision.pending, selection="ok")          # or "cancel", another 
 ```
 
 The proxy does the same with `feedback_log = "feedback.jsonl"` and a policy file with `shadow = true` in
-`jevtools.toml`. Optionally, give the router an Escalator (`escalator=OpenAICompatibleEscalator("openai/gpt-4o-mini")`)
+`jevtools.toml`; it writes the rows itself (no client can add one) and signs them with the key the variable
+`[serve] feedback_key_env` names (`feedback_key_env = "JEVTOOLS_FEEDBACK_KEY"`, at least 16 characters; generate
+one with `python -c "import secrets; print(secrets.token_hex(32))"` and keep it out of the TOML). Optionally, give the router an Escalator (`escalator=OpenAICompatibleEscalator("openai/gpt-4o-mini")`)
 so values no extractor finds can be drafted (README "Benchmarks": BFCL and When2Call gains, a few more calls where
 none fits).
 
@@ -36,6 +40,9 @@ outcome and rule, whether the card was shown only because of shadow mode, and th
 | `cancelled` | the user cancelled | wrong |
 | `undone` | logged by the app (`log.add(decision, "undone")`) when a user reverts an executed call | wrong |
 
+With a key, each row also names the `principal` that answered the card (the proxy's bearer token name), the card's
+`trace_id`, and `sig`, an HMAC-SHA256 of the row under the key: a row appended by anyone without the key, or edited
+afterwards, fails the check in `jevtools tune --key-env`. Without a key rows have none of the three.
 Arguments are dropped unless `keep_arguments=True`: they usually hold personal data, and tuning does not use them.
 Cards resumed in another process than the one that showed them are not labelled (the card lives in the router).
 
@@ -58,8 +65,17 @@ external budgets.
 ## 4. Tune and switch
 
 ```bash
-jevtools tune --feedback feedback.jsonl --out tuned/
+jevtools tune --feedback feedback.jsonl --key-env JEVTOOLS_FEEDBACK_KEY --out tuned/
 ```
+
+`--key-env` names the variable that holds the log's key: a log with any row the key did not sign, or a signed row
+repeated, is refused (exit 2, nothing tuned). `--trusted-log` instead takes the rows as they are, for a log you
+audited yourself. With neither, the thresholds are tuned but the critical tier is never certified. In Python,
+`jevtools.eval.tune(log.report())` follows the same rule: it certifies only when `log` has the key and every row is
+signed by it (`certify=True` is your word that you audited the log). The signatures do not reveal deleted rows, so
+keep the log append-only and writable by the proxy alone. The output counts the critical rows per principal;
+`--principal NAME` (repeatable) keeps only the rows those principals answered, so a single client cannot supply the
+3,000 critical labels unnoticed.
 
 It tunes on the older 80% and applies the current and the tuned policy to the newest 20%:
 
