@@ -83,7 +83,8 @@ src/jevtools/
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, verify → VerifyReport (§3.9)
   redact.py              which slots and profile values are secret; Redactor: the outward view every sent or recorded
-                         text goes through (SECRET_MARKER for each profile secret); secret_tag: id HMAC
+                         text goes through (SECRET_MARKER for each profile secret), the requester view (only a
+                         secret beyond guessing hidden), restore of a marker an LLM copied; secret_tag: id HMAC
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)

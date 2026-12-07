@@ -366,6 +366,26 @@ class Decision(BaseModel):
     trace: Any = None
     """The :class:`jevtools.trace.Trace` warrant; not part of the native document."""
 
+    _hidden: frozenset[str] = PrivateAttr(default=frozenset())
+    """The profile secrets the router hid from every record (:attr:`jevtools.redact.Redactor.secrets`; in memory
+    only): the card or menu text and the handoff text show them to the requester, the records do not."""
+
+    def hide(self, secrets: Iterable[str]) -> Decision:
+        """Mark the profile secrets every record of this decision hides (:meth:`to_doc` with ``redacted``,
+        ``repr``), though the requester's card, menu and handoff text show them (DECISIONS "§3.5.1 / §14 the
+        requester sees no hidden value"); returns this decision."""
+        self._hidden = frozenset(secrets)
+        return self
+
+    def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
+        """``repr`` is a record (logs keep it): the prompt and the handoff text with every hidden secret the
+        marker."""
+        for key, value in super().__repr_args__():
+            if key in ("prompt", "content") and self._hidden and value is not None:
+                value = value.model_copy(update=scrub(value.model_dump(), self._hidden, doc=True)) \
+                    if key == "prompt" else scrub(value, self._hidden)  # fmt: skip
+            yield key, value
+
     @model_validator(mode="after")
     def _only_execute_emits(self) -> Decision:
         if self.tool_calls and self.outcome is not Outcome.EXECUTE:
@@ -387,7 +407,8 @@ class Decision(BaseModel):
         secrets). The secrets of ``call`` (:mod:`jevtools.redact`) are the marker unless the outcome is execute: a
         proposal on a card is no call anyone executes, and the pending handle holds what a resume needs. With
         ``redacted`` (what the adapters embed in message metadata, which checkpointers and tracing tools persist; the
-        executable copy travels in the message's own tool calls) ``tool_calls`` and ``call`` hold the marker too."""
+        executable copy travels in the message's own tool calls) ``tool_calls`` and ``call`` hold the marker too, and
+        so does the prompt wherever a profile secret the records hide stands in it (:meth:`hide`)."""
         executable = self.outcome is Outcome.EXECUTE and not redacted
         call = self.call if self.call is None or executable else self.call.redacted()
         return {
@@ -403,7 +424,9 @@ class Decision(BaseModel):
             "slots": {name: report.to_doc() for name, report in self.slots.items()},
             "gates": {name: _r(p) for name, p in self.gates.items()},
             "flags": list(self.flags),
-            "prompt": jsonable(self.prompt) if self.prompt is not None else None,
+            "prompt": (scrub(jsonable(self.prompt), self._hidden, doc=True) if redacted else jsonable(self.prompt))
+            if self.prompt is not None
+            else None,
             "pending_id": self.pending_id,
             "rounds": self.rounds,
             "usage": jsonable(self.usage),

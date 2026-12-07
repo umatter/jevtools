@@ -353,7 +353,7 @@ def confirm_card(
     """Confirm card: ``ok``, one ``alt:<slot>:<i>`` per offered runner-up, ``change`` (opens the bottleneck menu),
     ``cancel``. ``click_required``: the card came back because a free-text reply cannot confirm it; its text ends by
     saying how to (:data:`~jevtools.templates.CLICK_REQUIRED`). ``secret_value``: a value holds a secret of the
-    profile, shown as the marker; the text says so (:data:`~jevtools.templates.SECRET_VALUE_NOTE`)."""
+    profile beyond guessing, shown as the marker; the text says so (:data:`~jevtools.templates.SECRET_VALUE_NOTE`)."""
     options = [PromptOption(id="ok", text=ok_text(tool))]
     actions: Actions = {"ok": PendingAction(action="confirm")}
     for alt in alternatives:

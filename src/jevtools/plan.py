@@ -172,9 +172,9 @@ def compile_round(
     questions, tools = builder.build(policy)
     if reply_options:
         questions.append(reply_question(reply_options))
-    questions = [q.scrubbed(redactor.scrub, limits.label_max) for q in questions]
+    questions = [q.scrubbed(redactor.scrub, limits) for q in questions]
     questions, tools, cut_notes = _apply_budget(builder, questions, tools, state, limits, policy)
-    questions = [q.scrubbed(redactor.scrub, limits.label_max) for q in questions]  # a rebuilt shortlist too
+    questions = [q.scrubbed(redactor.scrub, limits) for q in questions]  # a rebuilt shortlist too
     ballot = Ballot(
         catalog_sha256=catalog.sha256, context_sha256=context_sha256(ctx, catalog), policy_version=policy.version,
         mode=mode,
@@ -191,7 +191,7 @@ def followup_ballot(base: Ballot, questions: Sequence[BallotQuestion], *, mode: 
     because the state is unchanged (I4). The questions are scrubbed of the profile secrets ``base`` hides
     (:meth:`~jevtools.ballot.BallotQuestion.scrubbed`), as the round-1 questions were."""
     scrub = base.scrubber()
-    questions = [q.scrubbed(scrub, limits.label_max) for q in questions]
+    questions = [q.scrubbed(scrub, limits) for q in questions]
     ballot = base.model_copy(update={"mode": mode, "questions": list(questions),
                                      "calls": split_calls(questions, base.state, limits)})  # fmt: skip
     ballot = Ballot.model_validate(ballot.model_dump()).hiding(base)

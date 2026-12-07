@@ -62,6 +62,9 @@ reporter unless you prefer otherwise.
   (`jevtools.redact.strong_secret`), or any value under a key with a secret name, sent to Jev, the Escalator, the
   text LLM or `fallback_llm` because the history's call that carries it names a tool the catalog lacks, and a
   `Router.check` proposal whose argument that is not secret carries a strong profile secret being recorded.
+  Also an outcome, a card, a menu, `x_jev` or a `Router.check` verdict that differs because a value the requester
+  wrote equals a profile secret a requester could guess (a PIN, a CVV, a short password), when Jev and the LLMs
+  answer the marker as they answer the value (DECISIONS "§3.5.1 / §14 the requester sees no hidden value").
 
 ## Out of scope
 
@@ -116,10 +119,19 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   inside a longer token, a date or a time; one equal to a text the catalog or jevtools' own templates hold (it would
   not be hidden at all, since hiding it would hide that text); one stored under a name whose last word is no secret word (`password_hash`) and not
   declared; and what the surrounding words give away. A value that equals a profile secret is hidden even when it
-  is honest (an invoice number equal to a PIN): a read runs with it, a write, external or critical call shows a card
-  that says a hidden value is in it (cap `secret_value`). IBAN is not a secret word: an IBAN is shared to be paid.
-  `Router.check` refuses a proposal that copies any profile secret the user did not type into an argument that is
-  not secret (`C5.check.secret`).
+  is honest (an invoice number equal to a PIN), and the call runs with it. IBAN is not a secret word: an IBAN is
+  shared to be paid.
+- What the requester sees (the outcome, cards, menus, `x_jev`, replies, `Router.check`'s verdict) hides only a
+  profile secret beyond guessing (`jevtools.redact.unguessable`: 12 characters or more and 64 bits of guess space
+  by character classes; a long dictionary phrase counts as beyond guessing, a PIN, a CVV or a card number does not).
+  The requester wrote the text it sees, and a requester-visible difference for a guessable secret would let it find
+  the secret by trying values. So only a secret beyond guessing caps a write, external or critical call at a card
+  that says a hidden value is in it (cap `secret_value`), and `Router.check` refuses only a copy of such a secret
+  that the user did not type (`C5.check.secret`); a proposer that copies a PIN into a note is decided like any
+  other, with the copy shown as `‹secret›` in every record. Jev and the LLMs read the hidden view, so a live model
+  that answers `‹secret›` differently from the value, or remarks on it, can still give the requester a statistical
+  signal; an LLM reply that copies the marker gets the value back only when the conversation holds exactly one
+  hidden secret and shows the marker for no other reason.
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The

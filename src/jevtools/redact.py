@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import secrets
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -275,17 +276,57 @@ def secret_pattern(text: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![0-9A-Za-z]){re.escape(text)}(?![0-9A-Za-z])")
 
 
-def scrub(value: Any, texts: Iterable[str]) -> Any:
+VALUE_KEYS = frozenset({"value", "values", "arguments", "content", "user", "entities", "late", "default"})
+"""The keys under which a document holds values (a binding's or an option's value, a call's arguments, a message's
+or a tool result's content, the profile and the entity store): under one of these every number is a value, whatever
+the keys below it are called."""
+
+STRUCTURAL_KEYS = frozenset({
+    "span", "step", "round", "index", "anchor", "latency_ms", "usage", "p", "confidence", "probabilities", "noul",
+    "factor", "factors", "gates", "C", "W", "PI", "L", "J", "top", "tools", "alternatives", "answers", "sentinels",
+    "card_rounds", "gate_rounds",
+})  # fmt: skip
+"""The keys under which a document the router writes holds its own structure: a mention's ``span``, an observation's
+``step``, a round number, ``usage`` and ``latency_ms``, probabilities. :func:`scrub` with ``doc`` leaves the numbers
+under one of these alone (but under a :data:`VALUE_KEYS` key below it, such as a runner-up's ``value``): hiding
+them would corrupt the document, and the marker in a span would put the secret's offset beside the clear end of the
+span (DECISIONS "§3.5.1 / §14 secrets in every outward text"). ``jt.verify``'s profile scan skips the same numbers."""
+
+_VALUE, _DOC, _META = 0, 1, 2
+"""How :func:`_scrub` treats the numbers of a part of a value: all of them (a value), all but under a
+:data:`STRUCTURAL_KEYS` key (a document), none but under a :data:`VALUE_KEYS` key (structure)."""
+
+
+DOCUMENT = _DOC
+"""The mode of a whole document the router writes (:func:`number_mode`)."""
+
+
+def scrubs_numbers(mode: int) -> bool:
+    """Whether the numbers of a part of mode ``mode`` are hidden (:func:`number_mode`)."""
+    return mode != _META
+
+
+def number_mode(mode: int, key: str) -> int:
+    """The mode of the numbers under ``key`` in a part of mode ``mode`` (:data:`_VALUE`, :data:`_DOC`,
+    :data:`_META`)."""
+    if mode == _VALUE or key in VALUE_KEYS:
+        return _VALUE
+    return _META if mode == _META or key in STRUCTURAL_KEYS else _DOC
+
+
+def scrub(value: Any, texts: Iterable[str], *, doc: bool = False) -> Any:
     """``value`` with every whole-token occurrence (:func:`secret_pattern`) of one of ``texts`` of at least
     :data:`MIN_SECRET_TEXT` characters replaced by :data:`SECRET_MARKER`, in every string and mapping key, and every
-    number whose text is one of them replaced by it (a copy). Longer texts are replaced first."""
+    number whose text is one of them replaced by it (a copy). Longer texts are replaced first. ``doc``: ``value`` is
+    a document the router writes, whose numbers under a :data:`STRUCTURAL_KEYS` key are left alone."""
     exact = frozenset(t for t in texts if len(t) >= MIN_SECRET_TEXT)
     if not exact:
         return value
-    return _scrub(value, exact, [secret_pattern(t) for t in sorted(exact, key=lambda t: (-len(t), t))])
+    patterns = [secret_pattern(t) for t in sorted(exact, key=lambda t: (-len(t), t))]
+    return _scrub(value, exact, patterns, _DOC if doc else _VALUE)
 
 
-def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]]) -> Any:
+def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]], mode: int = _VALUE) -> Any:
     if isinstance(value, str):
         for pattern in patterns:
             value = pattern.sub(SECRET_MARKER, value)
@@ -293,12 +334,13 @@ def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
-        return SECRET_MARKER if _number_text(value) in exact else value
+        return SECRET_MARKER if mode != _META and _number_text(value) in exact else value
     if isinstance(value, Mapping):
-        return {(_scrub(k, exact, patterns) if isinstance(k, str) else k): _scrub(v, exact, patterns)
+        return {(_scrub(k, exact, patterns) if isinstance(k, str) else k):
+                _scrub(v, exact, patterns, number_mode(mode, str(k)))
                 for k, v in value.items()}  # fmt: skip
     if isinstance(value, (list, tuple)):
-        return [_scrub(v, exact, patterns) for v in value]
+        return [_scrub(v, exact, patterns, mode) for v in value]
     return value
 
 
@@ -323,6 +365,36 @@ def strong_secret(text: str) -> bool:
     date, an amount), and either at least eight characters long or not letters only (``hunter22``, ``pdf-export``,
     an API key; not ``email``)."""
     return len(text) >= 4 and not _NUMERIC_TEXT.fullmatch(text) and (len(text) >= 8 or not text.isalpha())
+
+
+UNGUESSABLE_BITS = 64
+"""The guess space, in bits, from which a profile secret counts as beyond guessing (:func:`unguessable`)."""
+
+UNGUESSABLE_MIN = 12
+"""The fewest characters of a secret beyond guessing (:func:`unguessable`)."""
+
+
+def unguessable(text: str) -> bool:
+    """Whether a secret is beyond guessing, so that an outcome the writer of an input sees may depend on whether the
+    input holds it: at least :data:`UNGUESSABLE_MIN` characters, and at least :data:`UNGUESSABLE_BITS` bits of
+    guess space counted from its character classes (digits, lower case, upper case, anything else): an API key, a
+    long random token; not a PIN, a card's number or a password of a few words' length.
+
+    Any such outcome is an equality test: a refusal (``C5.check.secret``), a card (cap ``secret_value``) or a text
+    that shows the marker in place of a value the requester wrote tells them that the value is the secret, and a
+    requester that can try hundreds of values per request finds a PIN, a security code or a dictionary password in a
+    few dozen requests (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"). Records and the texts sent out
+    hide every profile secret (:attr:`Redactor.secrets`); only what the requester sees is limited to these."""
+    if len(text) < UNGUESSABLE_MIN:
+        return False
+    classes = (
+        (10, any(c.isdigit() for c in text)),
+        (26, any(c.islower() for c in text)),
+        (26, any(c.isupper() for c in text)),
+        (33, any(not c.isalnum() for c in text)),
+    )
+    alphabet = sum(size for size, present in classes if present)
+    return alphabet > 1 and len(text) * math.log2(alphabet) >= UNGUESSABLE_BITS
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -410,6 +482,17 @@ def _foreign(value: Any) -> Any:
     return value
 
 
+def _unmark(value: Any, secret: str) -> Any:
+    """``value`` with every marker in a string or key replaced by ``secret`` (a copy)."""
+    if isinstance(value, str):
+        return value.replace(SECRET_MARKER, secret)
+    if isinstance(value, Mapping):
+        return {(_unmark(k, secret) if isinstance(k, str) else k): _unmark(v, secret) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unmark(v, secret) for v in value]
+    return value
+
+
 class Redactor:
     """The secret paths of a catalog's tools, and the outward view of everything a decision sends or records
     (module docstring; DECISIONS "§3.5.1 / §14 secrets in every outward text").
@@ -417,18 +500,28 @@ class Redactor:
     ``secrets``: the profile secret texts every outward-bound text hides (:func:`hidden_secrets` of
     :func:`profile_secrets`; ``None``: no profile is known). :meth:`scrub` replaces each whole-token occurrence of one
     by the marker, wherever it stands: the conversation (:meth:`outward`), the Jev state and Ballots, the records
-    (:meth:`value`, :meth:`arguments`), cards and menus (:meth:`prompt`), the context hash (:meth:`outward_doc`).
-    Hiding every copy is what keeps the marker from being an oracle: no clear copy stays beside it to tell which
-    honest value it was. ``declared``: the host's ``Context.secret_fields``."""
+    (:meth:`value`, :meth:`arguments`), the context hash (:meth:`outward_doc`). Hiding every copy is what keeps the
+    marker from being an oracle for whoever reads those: no clear copy stays beside it to tell which honest value it
+    was.
+
+    What the requester sees (cards, menus, the handoff texts, ``x_jev``, ``Router.check``'s outcome) is another
+    reader, one who may have written the hidden value: a marker there, or an outcome that depends on it, would tell
+    them which value they wrote is the secret. So that side depends only on ``unguessable``, the profile secrets
+    beyond guessing (:func:`unguessable`; every one, a catalog text too), and an LLM's reply that copied the marker
+    gets the value back (:meth:`restore`; DECISIONS "§3.5.1 / §14 the requester sees no hidden value").
+    ``declared``: the host's ``Context.secret_fields``."""
 
     def __init__(self, catalog: Iterable[ToolSpec] | None, secrets: Iterable[str] | None = None, *,
-                 declared: Iterable[str] = ()) -> None:  # fmt: skip
+                 declared: Iterable[str] = (), unguessable: Iterable[str] = ()) -> None:  # fmt: skip
         self._tools = {tool.name: tool for tool in catalog or ()}
         self.fields = secret_slot_fields(self._tools.values())
         self._paths: dict[str, tuple[Path, ...]] = {}
         self.profile = secrets is not None
         """A profile's secrets were given (:meth:`of`): calls to tools the catalog lacks are redacted too."""
         self.secrets = frozenset(t for t in secrets or () if len(t) >= MIN_SECRET_TEXT and t != SECRET_MARKER)
+        self.unguessable = frozenset(t for t in unguessable if t != SECRET_MARKER)
+        """The profile secrets beyond guessing (:func:`unguessable`), catalog texts included: the only ones an
+        outcome or a text the requester sees may depend on."""
         self.declared = tuple(declared)
         self._patterns = [secret_pattern(t) for t in sorted(self.secrets, key=lambda t: (-len(t), t))]
 
@@ -443,7 +536,8 @@ class Redactor:
             declared, user = (*declared, *user.secret_fields), user.user
         tools = list(catalog or ())
         found = profile_secrets(user, tools, declared)
-        return cls(tools, hidden_secrets(found, tools), declared=declared)
+        return cls(tools, hidden_secrets(found, tools), declared=declared,
+                   unguessable=[t for t in found if unguessable(t)])  # fmt: skip
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:
@@ -486,9 +580,51 @@ class Redactor:
             return value
         return _scrub(value, self.secrets, self._patterns)
 
+    def scrub_doc(self, doc: Any) -> Any:
+        """A document the router writes (a stored question, a binding, a message) scrubbed as :meth:`scrub` does,
+        but for its numbers under a :data:`STRUCTURAL_KEYS` key (a span, a step, a probability), its structure."""
+        if not self.secrets:
+            return doc
+        return _scrub(doc, self.secrets, self._patterns, _DOC)
+
     def hides(self, value: Any) -> bool:
         """Whether :meth:`scrub` changes ``value`` (it holds a profile secret)."""
         return bool(self.secrets) and self.scrub(value) != value
+
+    def requester(self, value: Any) -> Any:
+        """``value`` as the requester sees it: the profile secrets beyond guessing (:attr:`unguessable`) the marker,
+        every other value as it is. A guessable one shown as the marker would tell whoever wrote it that it is the
+        secret (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
+        return scrub(value, self.unguessable) if self.unguessable else value
+
+    def holds_unguessable(self, value: Any) -> bool:
+        """Whether ``value`` holds a profile secret beyond guessing (:attr:`unguessable`) as a whole token."""
+        return bool(self.unguessable) and self.requester(value) != value
+
+    def occurring(self, source: Any) -> frozenset[str]:
+        """The hidden profile secrets (:attr:`secrets`) that occur in ``source`` (a JSON value: messages, a
+        context's document) as a whole token or a number, so the outward view of it shows them as the marker."""
+        if not self.secrets:
+            return frozenset()
+        texts = list(_string_leaves(source))
+        return frozenset(t for t in self.secrets
+                         if any(secret_pattern(t).search(text) for text in texts))  # fmt: skip
+
+    def restore(self, value: Any, source: Any, *, marked: bool = False) -> tuple[Any, bool]:
+        """``value`` (an LLM's reply or draft that read the outward view of ``source``) with the marker back as the
+        one hidden secret ``source`` holds, and whether that was possible. With no hidden secret in ``source``, a
+        marker in ``value`` is literal (``source`` itself writes it, or the LLM made it up) and stays; with two or
+        more, nobody can tell which one a marker stands for and ``value`` is returned with ``False``, as it is when
+        ``marked`` says ``source`` shows the marker for another reason too (a secret slot of a call it carries)."""
+        if not holds_marker(value):
+            return value, True
+        hit = self.occurring(source)
+        if not hit:
+            return value, not marked
+        if len(hit) > 1 or marked:
+            return value, False
+        (secret,) = hit
+        return _unmark(value, secret), True
 
     def arguments(self, tool: ToolSpec | str | None, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """``arguments`` of a call of ``tool`` as records and outward texts show them: a catalog tool's secret paths
@@ -511,29 +647,49 @@ class Redactor:
             return self.value(tool, name, value)
         return SECRET_MARKER if value is not None and self.holds(tool, name) else self.scrub(value)
 
-    def prompt(self, prompt: Prompt | None) -> Prompt | None:
-        """A card or menu as the user and every record see it: its text and options' texts scrubbed."""
-        if prompt is None or not self.secrets:
+    def restore_in(self, value: Any, ctx: Context) -> tuple[Any, bool]:
+        """:meth:`restore` against the conversation of ``ctx`` (its messages and declared observations), ``marked``
+        when their outward view shows the marker for another reason than a profile secret (a secret slot of a call
+        the history carries, a marker the conversation writes as text)."""
+        if not holds_marker(value):
+            return value, True
+        source = [t.model_dump(mode="json") for t in ctx.messages] + [o.model_dump(mode="json")
+                                                                       for o in ctx.observations]  # fmt: skip
+        view = Redactor(self.tools, (), declared=self.declared).outward(ctx)
+        shown = [t.model_dump(mode="json") for t in view.messages] + [o.model_dump(mode="json")
+                                                                       for o in view.observations]  # fmt: skip
+        return self.restore(value, source, marked=holds_marker(shown))
+
+    def prompt(self, prompt: Prompt | None, *, requester: bool = True) -> Prompt | None:
+        """A card or menu with its text and options' texts scrubbed: as the requester sees it (:meth:`requester`:
+        the secrets beyond guessing the marker), or, with ``requester`` false, as a record keeps it (every hidden
+        secret the marker, :meth:`scrub`)."""
+        if prompt is None:
             return prompt
-        options = [o.model_copy(update={"text": self.scrub(o.text)}) for o in prompt.options]
-        return prompt.model_copy(update={"text": self.scrub(prompt.text), "options": options})
+        hide = self.requester if requester else self.scrub
+        options = [o.model_copy(update={"text": hide(o.text)}) for o in prompt.options]
+        shown = prompt.model_copy(update={"text": hide(prompt.text), "options": options})
+        return prompt if shown == prompt else shown
 
     # -- the outward view of a context -------------------------------------------------------------------------
 
     def outward_user(self, user: Mapping[str, Any]) -> dict[str, Any]:
         """The profile as outward texts may show it: every top-level field a secret slot reads or the host
-        declared, and every key with a secret name at any depth (:func:`jevtools.kinds.base.secret_key`) or
-        under a declared path, the marker; every profile secret elsewhere the marker (:meth:`scrub`)."""
+        declared, every top-level key with a secret value's name (:func:`jevtools.kinds.base.secret_key`), every
+        deeper key with any secret word in its name (:func:`jevtools.kinds.base.secret_nested`, as a top-level
+        field with one is left out of Jev's state) and everything under a declared path, the marker; every profile
+        secret elsewhere the marker (:meth:`scrub`)."""
         from jevtools.canonical import jsonable
 
         declared = {tuple(p for p in path.split(".") if p) for path in self.declared}
 
         def hide(value: Any, key: str, path: Path, parent: str | None) -> Any:
-            from jevtools.kinds.base import secret_key
+            from jevtools.kinds.base import secret_key, secret_nested
 
             if value is None:
                 return None
-            if path in declared or secret_key(key, parent) or (len(path) == 1 and key in self.fields):
+            nested = secret_nested(key, parent) if len(path) > 1 else secret_key(key)
+            if path in declared or nested or (len(path) == 1 and key in self.fields):
                 return SECRET_MARKER
             if isinstance(value, Mapping):
                 return {k: hide(v, str(k), (*path, str(k)), key) for k, v in value.items()}
@@ -557,7 +713,7 @@ class Redactor:
         changed = False
         for turn in ctx.messages:
             doc = turn.model_dump(mode="json")
-            shown = self.scrub(redacted_turn(doc, self.arguments))
+            shown = self.scrub_doc(redacted_turn(doc, self.arguments))
             if shown == doc:
                 messages.append(turn)
             else:
@@ -566,7 +722,7 @@ class Redactor:
         observations: list[Observation] = []
         for observation in ctx.observations:
             doc = observation.model_dump(mode="json")
-            shown = self.scrub(_redacted_observation(doc, self.arguments))
+            shown = self.scrub_doc(_redacted_observation(doc, self.arguments))
             if shown == doc:
                 observations.append(observation)
             else:
@@ -595,16 +751,23 @@ class Redactor:
 
 
 __all__ = [
+    "DOCUMENT",
     "ID_KEY",
     "ITEM",
     "MIN_SECRET_TEXT",
     "SECRET_MARKER",
+    "UNGUESSABLE_BITS",
+    "UNGUESSABLE_MIN",
+    "STRUCTURAL_KEYS",
+    "VALUE_KEYS",
     "Path",
     "Redactor",
     "hidden_secrets",
     "holds_marker",
     "is_secret_slot",
     "marker_paths",
+    "number_mode",
+    "scrubs_numbers",
     "profile_secrets",
     "redact_value",
     "scrub",
@@ -615,4 +778,5 @@ __all__ = [
     "secret_tag",
     "strong_secret",
     "under",
+    "unguessable",
 ]

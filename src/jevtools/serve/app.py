@@ -111,7 +111,7 @@ from jevtools.fallback import Escalator, Filler, TextLLM
 from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
-from jevtools.redact import Redactor
+from jevtools.redact import Redactor, holds_marker
 from jevtools.router import Router
 from jevtools.serve.config import (
     LOOPBACK_HOSTS,
@@ -494,7 +494,7 @@ class ServeState:
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
                                    max_tokens_param=cfg.max_tokens_param,
                                    redact=redact.arguments if redact is not None else None,
-                                   scrub=redact.scrub if redact is not None else None)  # fmt: skip
+                                   scrub=redact.scrub_doc if redact is not None else None)  # fmt: skip
         content = encode_payload(payload)
         headers = {"Content-Type": "application/json", "Accept": "application/json", **cfg.headers}
         key = cfg.key()
@@ -509,7 +509,36 @@ class ServeState:
             raise FallbackError(502, "fallback_upstream_error", f"fallback_llm answered HTTP {response.status_code}")
         doc = parse_answer(response.content)
         marks = {"outcome": FALLBACK, "reason": reason, "backend": FALLBACK_BACKEND, "test_double": False}
-        return fallback_answer(doc, names={t["function"]["name"] for t in tools}, x_jev=marks)
+        answer = fallback_answer(doc, names={t["function"]["name"] for t in tools}, x_jev=marks)
+        if redact is None or not redact.secrets:
+            return answer
+        # the model read the outward view; the requester gets the values a marker it copied stands for
+        shown = fallback_payload(body, model=cfg.model, tools=[], max_tokens=cfg.max_tokens, options={},
+                                 redact=redact.arguments)["messages"]  # fmt: skip
+        return _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown))
+
+
+def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool) -> dict[str, Any]:
+    """A relayed ``fallback_llm`` answer with each message's text and each tool call's arguments restored
+    (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
+    a marker it copied into its answer would tell the requester which value they wrote is the secret (DECISIONS
+    "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays."""
+
+    def back(value: Any) -> Any:
+        return redact.restore(value, source, marked=marked)[0] if isinstance(value, str) else value
+
+    choices = []
+    for choice in answer.get("choices") or []:
+        message = dict(choice.get("message") or {})
+        if "content" in message:
+            message["content"] = back(message["content"])
+        if isinstance(message.get("tool_calls"), list):
+            message["tool_calls"] = [{**call, "function": {**call["function"],
+                                                           "arguments": back(call["function"].get("arguments"))}}
+                                     if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                                     for call in message["tool_calls"]]  # fmt: skip
+        choices.append({**choice, "message": message})
+    return {**answer, "choices": choices}
 
 
 # --------------------------------------------------------------------------------------------------------------------

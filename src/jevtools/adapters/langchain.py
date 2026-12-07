@@ -247,6 +247,21 @@ class JevChatModel(BaseChatModel):
     def _needs_text(self, decision: Decision) -> bool:
         return self.text_llm is not None and decision.outcome is Outcome.ABSTAIN and not decision.content
 
+    def _text_view(self, messages: list[BaseMessage], args: Mapping[str, Any]) -> tuple[list[BaseMessage], Any]:
+        """The messages ``text_llm`` reads, in the outward view the router's own text LLM reads (DECISIONS "§3.5.1 /
+        §14 secrets in every outward text": every profile secret the marker, the history's calls redacted), and how
+        to give its reply back to the requester (:meth:`jevtools.redact.Redactor.restore_in`)."""
+        from jevtools.redact import Redactor
+
+        router: Router = args["router"]
+        ctx = router.context_for(args["messages"], args["context"])
+        redactor = Redactor.of(router.catalog, ctx)
+
+        def restore(text: str | None) -> str | None:
+            return redactor.restore_in(text, ctx)[0] if text else text
+
+        return [_outward_message(m, redactor) for m in messages], restore
+
     def _generate(
         self,
         messages: list[BaseMessage],
@@ -255,8 +270,11 @@ class JevChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         args = self._prepare(messages, kwargs)
-        decision = decide_turn(args.pop("router"), args.pop("messages"), **args)
-        content = _text(self.text_llm.invoke(messages).content) if self._needs_text(decision) else None
+        decision = decide_turn(args["router"], args["messages"], **_decide_args(args))
+        content = None
+        if self._needs_text(decision):
+            view, restore = self._text_view(messages, args)
+            content = restore(_text(self.text_llm.invoke(view).content))
         return _result(decision, content)
 
     async def _agenerate(
@@ -267,9 +285,32 @@ class JevChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         args = self._prepare(messages, kwargs)
-        decision = await adecide_turn(args.pop("router"), args.pop("messages"), **args)
-        content = _text((await self.text_llm.ainvoke(messages)).content) if self._needs_text(decision) else None
+        decision = await adecide_turn(args["router"], args["messages"], **_decide_args(args))
+        content = None
+        if self._needs_text(decision):
+            view, restore = self._text_view(messages, args)
+            content = restore(_text((await self.text_llm.ainvoke(view)).content))
         return _result(decision, content)
+
+
+def _decide_args(args: Mapping[str, Any]) -> dict[str, Any]:
+    """The keyword arguments of :func:`~jevtools.adapters.pending.decide_turn` among ``args`` (:meth:`JevChatModel.
+    _prepare`)."""
+    return {k: v for k, v in args.items() if k not in ("router", "messages")}
+
+
+def _outward_message(message: BaseMessage, redactor: Any) -> BaseMessage:
+    """``message`` as an outward text shows it (:class:`jevtools.redact.Redactor`): its content and extra fields with
+    every profile secret the marker, an AI message's tool calls redacted as the router's history shows them."""
+    update: dict[str, Any] = {"content": redactor.scrub_doc(message.content)}
+    if message.additional_kwargs:
+        update["additional_kwargs"] = redactor.scrub_doc(dict(message.additional_kwargs))
+    calls = getattr(message, "tool_calls", None)
+    if calls:
+        update["tool_calls"] = [{**call, "args": redactor.arguments(call.get("name"), dict(call.get("args") or {}))}
+                                for call in calls]  # fmt: skip
+    shown = message.model_copy(update=update)
+    return message if shown == message else shown
 
 
 def _configured_context(config: RunnableConfig | None) -> Any:

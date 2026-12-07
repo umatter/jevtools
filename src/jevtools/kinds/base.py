@@ -405,15 +405,19 @@ class DefaultInfo:
 
 _SECRET_WORDS = frozenset({"password", "passwords", "passwd", "passphrase", "pwd", "token", "tokens", "secret",
                            "secrets", "credential", "credentials", "apikey", "apikeys", "pin", "otp", "totp", "cvv",
-                           "cvc", "cvv2", "cvc2", "ssn", "pan", "mnemonic"})  # fmt: skip
+                           "cvc", "cvv2", "cvc2", "ssn", "pan", "mnemonic", "passcode", "passcodes", "pincode",
+                           "pincodes"})  # fmt: skip
 _SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key"), ("access", "key"),
                            ("secret", "key"), ("auth", "key"), ("client", "secret"), ("social", "security"),
                            ("card", "number"), ("card", "numbers"), ("cards", "number"), ("card", "no"),
                            ("card", "num"), ("security", "code"), ("seed", "phrase"), ("recovery", "code"),
-                           ("recovery", "codes"), ("backup", "codes")})  # fmt: skip
+                           ("recovery", "codes"), ("backup", "codes"), ("access", "code"), ("access", "codes"),
+                           ("door", "code"), ("gate", "code"), ("alarm", "code"), ("secret", "answer"),
+                           ("security", "answer")})  # fmt: skip
 """Secret words and word pairs (DECISIONS "§3.5.1 / §14 secrets in every outward text"): besides passwords, tokens
 and keys, a payment card's number (PAN), security code and PIN, a social security number, one-time and recovery
-codes and a wallet's seed phrase. An IBAN or an account number is not one: it is the identifier others pay into,
+codes, a wallet's seed phrase, a passcode or PIN code, an access, door, gate or alarm code, and the answer to a
+security question. An IBAN or an account number is not one: it is the identifier others pay into,
 printed on invoices, and the value a transfer's recipient slot takes; a host that keeps one secret declares it
 (``Context.secret_fields``)."""
 
@@ -462,6 +466,14 @@ def secret_key(key: str, parent: str | None = None) -> bool:
         return False
     above, below = _name_words(parent), _name_words(key)
     return bool(above and below) and (above[-1], below[0]) in _SECRET_PAIRS
+
+
+def secret_nested(key: str, parent: str | None = None) -> bool:
+    """Whether a key deeper in the profile is kept out of Jev's state (the marker in its place, by
+    :meth:`jevtools.redact.Redactor.outward_user`): a secret value's name (:func:`secret_key`), or any name with a
+    secret word, as :func:`secret_named` keeps a top-level field out (``account.otp_channel``). Only
+    :func:`secret_key` names a value every outward text hides wherever it occurs."""
+    return secret_key(key, parent) or secret_named(key)
 
 
 def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> frozenset[str]:

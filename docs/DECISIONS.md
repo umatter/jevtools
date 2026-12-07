@@ -1447,21 +1447,35 @@ user and assistant turns, tool results, history call arguments, observation prev
 Jev's state, the Filler, the Escalator, the text LLM, `fallback_llm` through `fallback_payload(scrub=...)`), the
 profile (`Redactor.outward_user`), candidate labels and option texts (`ballot.BallotQuestion.scrubbed`), the Ballot
 document and so the request and `ballot_sha256` (values, prov and meta through the private `Ballot.hide`, carried by
-`followup_ballot`, `merge_ballots` and the router's derived ballots), cards and menus (`Redactor.prompt`), trace
-bindings, call and notes, `Decision.slots`, `x_jev`, feedback rows, the context hash (`Redactor.outward_doc`) and
-the ids (`ToolCall.build(shown=...)`; `Router._ids` hashes the shown values plus the HMAC). The real values stay host
-side: the executable call, the pending handle, the candidates' values and the decoding.
+`followup_ballot`, `merge_ballots` and the router's derived ballots), trace bindings, call and notes,
+`Decision.slots`, the redacted native document and `repr` (`Decision.hide`), feedback rows, the context hash
+(`Redactor.outward_doc`) and the ids (`ToolCall.build(shown=...)`; `Router._ids` hashes the shown values plus the
+HMAC). The real values stay host side: the executable call, the pending handle, the candidates' values and the
+decoding. What the requester sees (cards, menus, `x_jev`, replies, outcomes) is not part of this view: see "§3.5.1 /
+§14 the requester sees no hidden value" below.
 - **Which texts are secrets** (`redact.profile_secrets`). The values a secret slot reads, every value under a key
   with a secret name at any depth (`kinds.base.secret_key`: its own name, or a pair split across it and its parent:
   `card.number`, `social.security_number`), and the paths the host declares (`Context.secret_fields`, dotted; a
   request may add paths through `request_overrides`, never remove the host's). Secret words gain `ssn`, `pan`,
-  `cvv2`, `cvc2`, `totp`, `mnemonic`; pairs gain social security, card number/no/num, security code, seed phrase,
-  recovery/backup code(s). IBAN, account and routing numbers stay out: they are shared so that others can pay, and
+  `cvv2`, `cvc2`, `totp`, `mnemonic`, `passcode`, `pincode`; pairs gain social security, card number/no/num, security
+  code, seed phrase, recovery/backup code(s), access/door/gate/alarm code and secret/security answer. IBAN, account and routing numbers stay out: they are shared so that others can pay, and
   hiding them would cap every payment at a card. A value is a secret by name only when the name's head says so
   (`kinds.base.secret_value_named`: the last word or pair, after an optional `code`/`value`/`number` word:
   `bank_pin`, `pin_code`, `stripe_api_key`); metadata about a secret (`otp_channel: email`,
   `password_changed: <date>`) is still withheld from Jev's state by `secret_named`, but its value is not hidden in
-  every text, where it would remove honest words and dates (fifth review (1)).
+  every text, where it would remove honest words and dates (fifth review (1)). Deeper in the profile the same holds
+  (`kinds.base.secret_nested`): `account.otp_channel` is the marker in `state.user`, as a top-level `otp_channel` is
+  left out of it, and `jt.verify` fails a stored Ballot that shows one.
+- **Numbers of a document's structure are not hidden** (`redact.STRUCTURAL_KEYS`, `Redactor.scrub_doc`). A
+  document the router writes (a stored question, a binding, a message, an observation) keeps the numbers under
+  `span`, `step`, `round`, `usage`, `latency_ms`, the probabilities and the like as they are (a value below one of
+  them, a runner-up's `value`, is still hidden; `redact.VALUE_KEYS`). Hiding them corrupted the document (an
+  observation's `step` failed validation and `decide` raised) and, for a span, put the marker beside the clear end of
+  the span, which gave the secret back. A mention's span still gives a hidden value's length (THREAT_MODEL §6).
+- **The marker may be longer than the secret.** A question text the scrub made longer than its limit is cut back
+  (`ballot.BallotQuestion.scrubbed(limits=...)`: an option's or sentinel's text to `desc_max`, an accept candidate
+  to `accept_max`, the instructions to `instr_max`), so preflight still passes and whether a value was hidden never
+  changes what is asked; a 4,000-character note ending with a PIN raised `BallotError` before.
 - **Minimum length 3** (`redact.MIN_SECRET_TEXT`). Three characters cover a CVV/CVC and short PINs; two- and
   one-character texts (`42`, `a`) occur in nearly every turn and number, so hiding them would replace honest text
   everywhere and, through the marker, still say little. A secret under three characters is not hidden (THREAT_MODEL
@@ -1470,29 +1484,67 @@ side: the executable call, the pending handle, the candidates' values and the de
   documents, of jevtools' templates and prompt constants, or of the marker itself is dropped from the hidden set:
   hiding it would rewrite the tool descriptions and question templates (and every enum member) the protocol pins,
   and the catalog is public anyway. Such a secret is not hidden anywhere, consistently.
-- **Fail closed on a hidden value** (`Router._secret_value`, cap `policy.SECRET_VALUE_CAP`). A value outside the
-  elected tool's secret paths that holds a profile secret was shown to Jev and to everyone else as the marker, so
-  nobody but the host has seen what would be sent. The router adds the policy-input flag `secret_value`; `_caps`
-  caps a write, external or critical call at CONFIRM, whose card says a hidden value is in the call
-  (`templates.SECRET_VALUE_NOTE`) and shows the marker; a click runs the real value. Reads are not capped. A
-  non-secret slot reading a declared field therefore always ends on a card for a write: declare the slot `secret`.
-- **`Router.check` refuses any copy** (`_secret_copies`): an argument outside the tool's secret paths holding any
-  hidden profile secret (weak ones such as a PIN in a note too) is refused with `C5.check.secret`, unless the user
-  typed that secret in the conversation.
-- **verify.** With the context, `_profile_secret_leaks` searches every string, key and number of the trace (but the
-  ids and digests in their own form and the clock at its two places) for the hidden set of
+- **A hidden value is flagged, not capped** (`Router._secret_flags`, flag `policy.HIDDEN_VALUE_FLAG`). A value
+  outside the elected tool's secret paths that holds a profile secret adds the policy-input flag `hidden_value`,
+  which changes no outcome; the cap `secret_value` is only for a secret beyond guessing (next entry).
+- **verify.** With the context, `_profile_secret_leaks` searches every string and key of the trace, and every
+  number but those of its structure (`redact.STRUCTURAL_KEYS`, which the router leaves alone; ids and digests in
+  their own form and the clock at its two places are skipped too) for the hidden set of
   `Redactor.of(catalog, context)`: any clear copy fails `secrets`, stored rounds and weak secrets included, with no
-  exception for a value the conversation holds (the router hides those too). Without it, the checks stay structural;
-  the marker at a non-secret path is allowed only with the `secret_value` flag, which `_policy_input_problems`
-  requires (`decision`) wherever a binding outside the secret paths holds the marker, so a forged execute without the
-  cap fails; `_ballot_secrets` also fails a nested secret-named value in `state.user` that is not the marker.
+  exception for a value the conversation holds (the router hides those too). A `usage.input_tokens` or `latency_ms`
+  equal to a CVV no longer fails an honest trace. Without the context the checks stay structural; the marker at a
+  non-secret path is allowed only with the `hidden_value` flag, which `_policy_input_problems` requires (`decision`)
+  wherever a binding outside the secret paths holds the marker; `_ballot_secrets` also fails a nested secret-named
+  value in `state.user` that is not the marker.
 - **Pending scope** hashes the outward profile and adds `secret_tag(id_key, …)` over the whole profile when the view
   hides more than the top-level secret fields (scopes of profiles without nested secrets are unchanged).
 Golden fixtures do not move: none of their profiles holds a secret that the conversation, the tools or the state
 repeat. Tests: `tests/unit/test_secret_outward.py`,
 `tests/property/test_secrets.py::test_a_profile_secret_anywhere_in_the_conversation_is_never_sent_or_recorded`,
-`tests/property/test_secrets.py::test_a_hidden_value_never_executes_a_write_unseen`,
+`tests/property/test_secrets.py::test_a_hidden_value_executes_with_its_real_value_and_an_unguessable_one_only_after_a_click`,
 `tests/property/test_secrets.py::test_a_hidden_value_reaches_a_card_and_its_click`.
+
+#### §3.5.1 / §14 the requester sees no hidden value (review of the outward view)
+
+Hiding every copy defeats the oracle for a reader who never saw the clear text: Jev, the LLMs the router calls, a
+trace's reader. It does not for the requester, who wrote the text: a proxy client (A5) or a proposer behind `Guard`
+(A2) who sees `Close ticket 7351` come back as a card naming a hidden value, `1180 or ‹secret› or 9024` in a menu, or
+a refusal of the one chunk of numbers that holds the PIN, learns the operator's PIN; the review found it by bisection
+in 24 calls. So nothing the requester sees may depend on whether a value it wrote equals a guessable secret →
+- **Two readers, two views.** Records and the texts sent out get the outward view (previous entry). The requester's
+  side (the decision's outcome and rule, cards, menus and their options, `x_jev`, `Guard`'s verdict, the handoff and
+  fallback texts) shows every value as it is, but a secret beyond guessing (`redact.unguessable`: at least
+  `UNGUESSABLE_MIN` = 12 characters and `UNGUESSABLE_BITS` = 64 bits of guess space from its character classes: an API
+  key, a long random token; not a PIN, a CVV, a card number or a password of a few words) as the marker
+  (`Redactor.requester`, `Redactor.prompt`). Only such a secret may move an outcome: an equality test on it tells
+  nothing a requester could use, since nobody finds it by trying values. The records hide the card text too
+  (`Decision.hide`: the redacted native document and `repr`).
+- **A card's labels come from the real values** (`router._shown_as_value`): the questions' labels are scrubbed, so a
+  binding, a menu choice or a card's runner-up whose label shows the marker is rendered from its real value.
+- **`Router.check` refuses only a copy beyond guessing** (`C5.check.secret`, `_secret_copies`), unless the user typed
+  it, catalog texts included (a secret the catalog writes is not hidden, but it still counts here and for the cap).
+  This narrows the 0.3.0 rule (`strong_secret`: four characters and not digits only), which was itself an oracle for
+  a short or dictionary password. A guessable copy gets the outcome of any other value; every record shows it as the
+  marker.
+- **The cap `secret_value`** (`policy.SECRET_VALUE_CAP`) applies only to a secret beyond guessing: a write, external
+  or critical call carrying one outside a secret slot is shown on a card that shows it as the marker and says so
+  (`templates.SECRET_VALUE_NOTE`); a click runs the real value. Any other hidden value only adds `hidden_value`.
+- **An LLM's reply gets the value back** (`Redactor.restore`, `restore_in`). The text LLM, the Escalator, the Filler
+  and `fallback_llm` read the outward view; a marker one copies into its reply or draft would show the requester
+  which value it wrote is the secret, and a drafted call executed with the literal marker. When the conversation
+  holds exactly one hidden secret and shows the marker for no other reason, the marker is replaced by it (the text
+  LLM's reply, the Escalator's text and drafted arguments, the Filler's proposals, a relayed `fallback_llm` answer in
+  `serve`, `JevChatModel.text_llm`'s reply, which now reads the outward view too). With two or more, or beside a
+  secret slot's marker or a marker the conversation writes, nobody can tell which value it stands for: a draft or a
+  proposal holding it is left out (never bound as the literal marker) and a reply keeps it.
+- **What remains** (THREAT_MODEL §6): Jev and the LLMs answer the outward view, so a live model may answer
+  `‹secret›` differently from the number it stands for, or remark on it, which a requester can read statistically;
+  a reply that keeps the marker (two hidden values, or beside another marker) shows it; a decision's ids and digests
+  derive from the outward view, which a requester who knew the whole context document, profile included, could
+  recompute.
+Golden fixtures do not move. Tests: `tests/unit/test_secret_outward.py` (the "requester sees no hidden value" and
+`Router.check` sections),
+`tests/property/test_secrets.py::test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret`.
 
 #### §6.2 one preview implementation (review #14)
 

@@ -395,13 +395,18 @@ TEST_DOUBLE_BAND = "test_double"
 router runs with ``test_double_cap`` (``jevtools serve`` without ``dev``). Applied by the Router, not by
 :func:`evaluate`: the policy input does not name the backend."""
 CLICK_REQUIRED_BAND = "click_required"
-SECRET_VALUE_CAP = "secret_value"
-"""Policy-input flag and cap: a value outside the elected tool's secret paths holds a profile secret, so every outward
-text (Jev's questions too) showed it as the marker. A write-side call (write, external, critical) is capped at
-CONFIRM, its card saying so without the value (``templates.SECRET_VALUE_NOTE``); a read is not capped (DECISIONS
-"§3.5.1 / §14 secrets in every outward text")."""
 """Band and cap of a call a free-text reply confirmed, shown again as its card because the tier's
 ``reply_confirms`` is off (:func:`require_click`): only a click confirms it."""
+HIDDEN_VALUE_FLAG = "hidden_value"
+"""Policy-input flag, no cap: a value outside the elected tool's secret paths holds a profile secret, so every record
+and every text sent out (Jev's questions too) shows it as the marker. It changes no outcome: a card or a refusal that
+depended on it would tell whoever wrote the value that it is the secret (DECISIONS "§3.5.1 / §14 the requester sees
+no hidden value"). ``jt.verify`` accepts the marker at a path that is not secret only beside it."""
+SECRET_VALUE_CAP = "secret_value"
+"""Policy-input flag and cap: a value outside the elected tool's secret paths holds a profile secret beyond guessing
+(``jevtools.redact.unguessable``: an API key, a long token). A write-side call (write, external, critical) is capped
+at CONFIRM, its card saying so (``templates.SECRET_VALUE_NOTE``); a read is not capped. Only such a secret may move
+an outcome: nobody finds it by trying values (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
 TIER_BANDS: tuple[str, ...] = (
     "execute", "confirm_band", "capped", "confirm_always", "confirmed", "ambiguous", "missing", "diffuse",
     "unverified", TEST_DOUBLE_BAND, CLICK_REQUIRED_BAND,
@@ -805,6 +810,7 @@ def _shape_routing(inp: PolicyInput, policy: Policy, tier: Tier, caps: list[str]
 
 __all__ = [
     "CLICK_REQUIRED_BAND",
+    "HIDDEN_VALUE_FLAG",
     "SECRET_VALUE_CAP",
     "CONSISTENCY_FLAGS",
     "CRITICAL_CERTIFICATION_CASES",

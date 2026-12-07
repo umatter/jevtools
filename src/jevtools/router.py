@@ -103,6 +103,7 @@ from jevtools.plan import (
 )
 from jevtools.policy import (
     CLICK_REQUIRED_BAND,
+    HIDDEN_VALUE_FLAG,
     RULE_NO_TOOL,
     RULE_NOT_SPECULATED,
     RULE_SLOT_SHAPE,
@@ -137,6 +138,7 @@ from jevtools.redact import (
     ID_KEY,
     SECRET_MARKER,
     Redactor,
+    holds_marker,
     redact_value,
     secret_pattern,
     secret_tag,
@@ -1099,20 +1101,49 @@ class Router:
         confirmed = td is not None and s.confirmed_call is not None and _decode_key(td) == s.confirmed_call
         inp = policy_input(decoded, comp, escalator=self._can_escalate(s), widen_ok=widen_ok, fill_ok=fill_ok,
                            confirmed=confirmed, loop=s.in_loop)  # fmt: skip
-        if td is not None and self._secret_value(s.ctx, td):
-            inp = inp.model_copy(update={"flags": [*inp.flags, SECRET_VALUE_CAP]})
+        if td is not None:
+            flags = self._secret_flags(s.ctx, td)
+            if flags:
+                inp = inp.model_copy(update={"flags": [*inp.flags, *flags]})
         return inp
 
-    def _secret_value(self, ctx: Context, td: ToolDecode) -> bool:
-        """Whether a value of ``td`` outside its secret paths holds a profile secret: every outward text, Jev's
-        questions included, showed it as the marker, so nobody but the host has seen what would be sent (policy cap
-        ``secret_value``: a write-side call is shown on a card first; DECISIONS "§3.5.1 / §14 secrets in every
-        outward text")."""
+    def _secret_flags(self, ctx: Context, td: ToolDecode) -> list[str]:
+        """The policy-input flags of the profile secrets the values of ``td`` hold outside its secret paths:
+        ``hidden_value`` when every record and outward text shows one as the marker (it changes no outcome: the
+        requester may have written the value, and a card that came only then would tell them it is the secret), and
+        the cap ``secret_value`` when one is beyond guessing (:func:`jevtools.redact.unguessable`: a write-side call
+        is shown on a card first, which tells nobody anything they could not already know; DECISIONS "§3.5.1 / §14
+        the requester sees no hidden value")."""
         redactor = self._redactor(ctx)
-        return bool(redactor.secrets) and any(
-            redactor.hides(redact_value(value, redactor.slot_paths(td.tool, name)))
-            for name, value in td.arguments.items()
-        )
+        if not redactor.secrets and not redactor.unguessable:
+            return []
+        shown = [redact_value(value, redactor.slot_paths(td.tool, name)) for name, value in td.arguments.items()]
+        flags = [HIDDEN_VALUE_FLAG] if any(redactor.hides(value) for value in shown) else []
+        if any(redactor.holds_unguessable(value) for value in shown):
+            flags.append(SECRET_VALUE_CAP)
+        return flags
+
+    def _restored(self, s: _Session, value: Any) -> tuple[Any, bool]:
+        """An LLM's reply or drafted value (it read the outward view) with the marker back as the hidden value it
+        stands for (:meth:`jevtools.redact.Redactor.restore_in`), and whether that was possible."""
+        if not holds_marker(value):
+            return value, True
+        return self._redactor(s.ctx).restore_in(value, s.ctx)
+
+    def _restored_call(self, s: _Session, proposed: ProposedCall | None) -> ProposedCall | None:
+        """The Escalator's proposed call with each argument restored (:meth:`_restored`); an argument whose marker
+        could stand for more than one value is left out, so it is never bound as the literal marker."""
+        if proposed is None or not holds_marker(proposed.arguments):
+            return proposed
+        arguments: dict[str, Any] = {}
+        for name, value in proposed.arguments.items():
+            restored, ok = self._restored(s, value)
+            if ok:
+                arguments[name] = restored
+            else:
+                s.notes.append(f"escalator drafted {name} with the secret marker, which stands for more than one "
+                               "value: left out")  # fmt: skip
+        return proposed.model_copy(update={"arguments": arguments})
 
     def _fillable(self, s: _Session, slot: SlotSpec) -> bool:
         if self.filler is None or s.fills >= 1 or Channel.GENERATED not in slot.channels:
@@ -1165,16 +1196,24 @@ class Router:
         proposals: list[FillCandidate] = yield _Fill(request)
         s.usage.llm_calls += 1
         s.fills += 1
-        extra = [Candidate(value=p.values[slot_name], text=str(p.values[slot_name]), channel=Channel.GENERATED,
-                           prov={"source": "filler", "index": i})
-                 for i, p in enumerate(proposals) if slot_name in p.values]  # fmt: skip
+        extra = []
+        for i, p in enumerate(proposals):
+            if slot_name not in p.values:
+                continue
+            value, ok = self._restored(s, p.values[slot_name])  # the Filler read the outward view
+            if not ok:
+                s.notes.append(f"filler proposal {i} holds the secret marker, which stands for more than one value: "
+                               "left out")  # fmt: skip
+                continue
+            extra.append(Candidate(value=value, text=str(value), channel=Channel.GENERATED,
+                                   prov={"source": "filler", "index": i}))  # fmt: skip
         resolver = get_resolver(slot.kind)
         rc = replace(state.plan.rc, questions={}, mode="fill",
                      injected={**state.plan.rc.injected, ResolveContext.slot_key(td.tool, slot): extra})  # fmt: skip
         pool = inject_candidates(resolver.pool(td.tool, slot, rc), extra, slot, self.limits.label_max)
         state.pools[(td.tool.name, slot.path)] = pool
-        scrub, label_max = state.plan.ballot.scrubber(), self.round_limits().label_max
-        questions = [q.scrubbed(scrub, label_max) for q in resolver.questions(td.tool, slot, pool, rc)]
+        scrub, limits = state.plan.ballot.scrubber(), self.round_limits()
+        questions = [q.scrubbed(scrub, limits) for q in resolver.questions(td.tool, slot, pool, rc)]
         asked = {q.qid: q for q in state.ballot.questions if q.tool == td.tool.name and q.path == slot.path}
         fresh = [q for q in questions if not _same_question(asked.get(q.qid), q)]
         for question in fresh:
@@ -1205,7 +1244,7 @@ class Router:
         preliminary = self._build(s, state, result, inp)
         answer = yield _Escalate(_messages(s.ctx, self.catalog), self.catalog.to_openai(), preliminary)
         s.usage.llm_calls += 1
-        proposed = ProposedCall.coerce(answer)
+        proposed = self._restored_call(s, ProposedCall.coerce(answer))  # the Escalator read the outward view
         coverage = result.reason == "uncovered" or result.rule == RULE_NOT_SPECULATED
         if coverage and (proposed is None or proposed.name != (inp.chosen if inp is not None else None)):
             # a coverage escalation drafts the chosen tool's values; no such draft → the question it would have asked
@@ -1213,7 +1252,7 @@ class Router:
             fallback = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})
             return (yield from self._finish(s, state, fallback, inp))
         if proposed is None or proposed.name not in self.catalog:
-            text = answer if isinstance(answer, str) else ""
+            text, _ = self._restored(s, answer if isinstance(answer, str) else "")
             if state.failure is not None:  # P0: the handoff itself is the outcome
                 return (yield from self._finish(s, state, result, inp, content=text))
             outcome = result.model_copy(update={"outcome": Outcome.ABSTAIN, "reason": "escalated_text"})
@@ -1484,6 +1523,8 @@ class Router:
         if result.outcome is Outcome.ABSTAIN and content is None and self.text_llm is not None:
             content = yield _Text(_messages(s.ctx, self.catalog))
             s.usage.llm_calls += 1
+            if isinstance(content, str):
+                content, _ = self._restored(s, content)  # it read the outward view; the requester sees the reply
         return self._build(s, state, result, inp, content=content, proposed=proposed)
 
     def _build(
@@ -1533,7 +1574,7 @@ class Router:
                                                "ask": "confirm"})  # as policy shadow mode does it  # fmt: skip
         comp = self._composition(td)
         prompt, actions = self._prompt(s, state, result, td, inp)
-        prompt = redactor.prompt(prompt)  # the card as the user and every record see it: no profile secret
+        prompt = redactor.prompt(prompt)  # as the requester sees it: a secret beyond guessing the marker
         pending = self._pending_handle(s, state, ids, result, call, prompt, actions, td)
         trace = self._trace(s, state, ids, result, inp, comp, call)
         decision = Decision(
@@ -1543,7 +1584,7 @@ class Router:
             slots=_slot_reports(td, redactor), gates=dict(td.gates) if td is not None else {},
             flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=_asked(s.rounds), usage=s.usage.to_model(),
             content=content, trace=trace,
-        )  # fmt: skip
+        ).hide(redactor.secrets)  # fmt: skip
         if pending is not None and state is not None:
             self._remember(pending, _Live(session=s, state=state, tool=td.tool.name if td else None))
             if self.feedback is not None and result.outcome is Outcome.CONFIRM and call is not None:
@@ -1771,6 +1812,8 @@ class Router:
             if runner is None or runner.p < threshold:
                 continue
             display = runner.label or runner.display
+            if holds_marker(display) and not redactor.holds(td.tool, name):
+                display = display_value(runner.value)  # a label Jev saw scrubbed: the requester sees the value
             if redactor.whole(td.tool, name):
                 pair = [Binding.of_value(result.value), Binding.of_value(runner.value)]
                 spec = td.tool.slot(name)
@@ -2584,18 +2627,21 @@ def _sampled(decision_id: str, share: float) -> bool:
 
 
 def _secret_copies(tool: ToolSpec, arguments: Mapping[str, Any], ctx: Context, catalog: Catalog) -> list[str]:
-    """The top-level arguments of a proposed call of ``tool`` that hold a profile secret of ``ctx`` (any text the
-    outward view hides, :attr:`jevtools.redact.Redactor.secrets`, weak ones such as a four-digit PIN too) as a whole
-    token in a string or a key, or as a number, outside the tool's secret paths. A secret the user typed in the
-    conversation is theirs to send and is not counted (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
+    """The top-level arguments of a proposed call of ``tool`` that hold a profile secret of ``ctx`` beyond guessing
+    (:attr:`jevtools.redact.Redactor.unguessable`: an API key, a long token; a catalog text too) as a whole token in
+    a string or a key, or as a number, outside the tool's secret paths. A secret the user typed in the conversation
+    is theirs to send and is not counted. A guessable secret (a PIN, a security code, a short password) is not
+    looked for: the refusal would tell the proposer that a value it tried is the secret, and one that tries hundreds
+    per call finds a PIN in a few dozen calls (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"); the
+    outward view still shows such a copy as the marker in every record and every text sent out."""
     redactor = Redactor.of(catalog, ctx)
     said = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
-    kept = [t for t in sorted(redactor.secrets) if not secret_pattern(t).search(said)]
+    kept = [t for t in sorted(redactor.unguessable) if not secret_pattern(t).search(said)]
     if not kept:
         return []
-    copies = Redactor(catalog, kept)
+    copies = Redactor(catalog, unguessable=kept)
     shown = redact_value(dict(arguments), redactor.paths(tool))  # its secret paths are the slots that may hold one
-    return [name for name, value in shown.items() if copies.hides({name: value})]
+    return [name for name, value in shown.items() if copies.holds_unguessable({name: value})]
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:
@@ -2620,8 +2666,19 @@ def _bindings(td: ToolDecode, catalog: Catalog | None = None) -> dict[str, Bindi
             shown = redactor.value(td.tool, name, jsonable(result.value))
             out[name] = Binding.of_value(shown, display="" if shown == SECRET_MARKER else display_value(shown))
         else:
-            out[name] = Binding.of_result(result)
+            out[name] = _shown_as_value(Binding.of_result(result))
     return out
+
+
+def _shown_as_value(binding: Binding) -> Binding:
+    """A binding of a slot that is not secret as the requester sees it: a label or display that Jev saw with a
+    profile secret as the marker (the questions' labels are scrubbed) is rendered from the real value instead, so the
+    requester never sees which value they wrote was hidden (DECISIONS "§3.5.1 / §14 the requester sees no hidden
+    value"). The pending actions and the call hold the real value either way."""
+    if not holds_marker([binding.display, binding.label, *binding.items]) or holds_marker(binding.value):
+        return binding
+    items = [display_value(v) for v in binding.value] if isinstance(binding.value, (list, tuple)) else []
+    return Binding.of_value(binding.value, attrs=binding.attrs, items=items)
 
 
 def _decided(state: _State, tool: str, slot: str | None) -> bool:
@@ -2655,8 +2712,9 @@ def _menu_choices(td: ToolDecode, slot_name: str, policy: Policy) -> list[Bindin
     for key in keys[: policy.shapes.ambiguous_k]:
         entry = result.entries.get(key)
         shown = (entry.label or entry.display) if entry is not None else None
-        choices.append(Binding.of_value(result.values[key], display=shown, label=entry.label if entry else None,
-                                        attrs=entry.attrs if entry else None))  # fmt: skip
+        choices.append(_shown_as_value(Binding.of_value(result.values[key], display=shown,
+                                                        label=entry.label if entry else None,
+                                                        attrs=entry.attrs if entry else None)))  # fmt: skip
     return choices
 
 

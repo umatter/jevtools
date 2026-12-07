@@ -13,17 +13,27 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   profile secret (three characters or more) is `‹secret›` in the user's and assistant's turns, tool results,
   history calls and observation previews that Jev, the Filler, the Escalator, the text LLM and `fallback_llm`
   receive, in candidate labels, cards and menus, stored rounds, traces, `x_jev`, feedback rows and the context
-  hash. A PIN the user typed, or a tool result that echoes an API key, no longer reaches a backend or a record, and
-  since every copy is hidden the marker no longer tells which honest value was the secret (DECISIONS "§3.5.1 / §14
-  secrets in every outward text").
-- A write, external or critical call whose value outside a secret slot holds a profile secret is never executed
-  unseen: it is capped at a confirm card (cap `secret_value`) that says a hidden value is in the call; a click runs
-  the real value. Reads still run.
-- `Router.check` refuses any copy of a profile secret the user did not type in an argument that is not secret
-  (`C5.check.secret`), weak ones such as a PIN in a note included.
-- Secret detection reads names at any depth (`bank.pin`, `card.number`, `billing.card.cvv`) and more secret words:
-  `ssn`, social security number, card number, `pan`, `cvv2`/`cvc2`, security code, `totp`, seed phrase,
-  `mnemonic`, recovery and backup codes. IBAN and account numbers are not secrets.
+  hash. A PIN the user typed, or a tool result that echoes an API key, no longer reaches a backend or a record
+  (DECISIONS "§3.5.1 / §14 secrets in every outward text").
+- What the requester sees no longer tells it which value it wrote is a profile secret it could guess: the outcome,
+  cards, menus and their options, `x_jev` and `Router.check`'s verdict show a PIN, a CVV or a short password as the
+  value it is, and only a secret beyond guessing (`jevtools.redact.unguessable`: an API key, a long random token) as
+  `‹secret›`. A proxy client or a `Guard` proposer could otherwise find an operator's PIN by bisection over its own
+  ticket numbers (DECISIONS "§3.5.1 / §14 the requester sees no hidden value").
+- A write, external or critical call whose value outside a secret slot holds a secret beyond guessing is capped at a
+  confirm card (cap `secret_value`) that says a hidden value is in the call; a click runs the real value. Any other
+  hidden value runs as if nothing were hidden, with the policy-input flag `hidden_value`.
+- `Router.check` refuses a copy of a secret beyond guessing that the user did not type, in an argument that is not
+  secret (`C5.check.secret`), counting secrets the catalog's own texts hold. A copy of a guessable secret is decided
+  like any other value (this narrows 0.3.0's refusal of any secret of four characters that is not all digits).
+- A marker an LLM copies into its reply or draft gets the value back: the text LLM's reply, the Escalator's text
+  and drafted arguments, the Filler's proposals, `JevChatModel.text_llm`'s reply and a relayed `fallback_llm`
+  answer, when the conversation holds exactly one hidden secret; otherwise a draft holding the marker is dropped,
+  never bound as the literal marker. `JevChatModel.text_llm` reads the outward view.
+- Secret detection reads names at any depth (`bank.pin`, `card.number`, `billing.card.cvv`, `account.otp_channel`)
+  and more secret words: `ssn`, social security number, card number, `pan`, `cvv2`/`cvc2`, security code, `totp`,
+  seed phrase, `mnemonic`, recovery and backup codes, `passcode`, `pincode`, access, door, gate and alarm codes,
+  secret and security answers. IBAN and account numbers are not secrets.
 
 ### Added
 
@@ -32,19 +42,30 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   through `request_overrides`, never remove the host's.
 - `jevtools.redact.Redactor.outward`, `outward_user`, `MIN_SECRET_TEXT`, `hidden_secrets`, `holds_marker`;
   `fallback_payload(scrub=...)`; `policy.SECRET_VALUE_CAP`; `templates.SECRET_VALUE_NOTE`.
+- `jevtools.redact.unguessable`, `UNGUESSABLE_MIN`, `UNGUESSABLE_BITS`, `STRUCTURAL_KEYS`, `VALUE_KEYS`;
+  `Redactor.requester`, `Redactor.scrub_doc`, `Redactor.restore`, `Redactor.restore_in`; `Decision.hide`;
+  `policy.HIDDEN_VALUE_FLAG`; `kinds.base.secret_nested`.
 
 ### Changed
 
 - `jt.verify` with the context fails any clear copy of a profile secret anywhere in the trace, stored rounds and weak
-  secrets included; without it, the marker outside a secret slot needs the policy input's `secret_value` flag, and a
-  nested secret-named profile value in a stored Ballot fails.
+  secrets included, but for the numbers of the trace's structure (spans, steps, usage, latency, probabilities);
+  without it, the marker outside a secret slot needs the policy input's `hidden_value` flag, and a nested
+  secret-named profile value in a stored Ballot fails.
 - `pending_scope` covers nested profile secrets through the HMAC under `id_key` instead of a plain hash.
+- A document the router writes keeps the numbers of its structure (a mention's span, an observation's step, usage,
+  latency, probabilities) when a profile secret equals one; a question text the marker made longer than its limit is
+  cut back to it, so preflight never fails because a value was hidden.
 
 ### Breaking
 
 - The fifth review's strong/weak split is gone: a value equal to any profile secret (a four-digit invoice number equal
-  to a PIN) is the marker in every outward text, and a write that sends it shows a card. A secret that equals a text
-  of the catalog or of jevtools' templates is not hidden at all.
+  to a PIN) is the marker in every outward text and record, while the requester sees it as it is and the call runs.
+  A secret that equals a text of the catalog or of jevtools' templates is not hidden at all.
+- `C5.check.secret` refuses only a copy of a secret beyond guessing: a `Router.check` proposal copying a short
+  password the user did not type, which 0.3.0 refused, is now decided like any other.
+- `Decision.to_doc(redacted=True)` and `repr` of a decision hide every profile secret in the card's text, which the
+  requester-facing `Decision.prompt` shows as it is (but a secret beyond guessing).
 
 ## [0.3.0] - 2026-12-06
 
