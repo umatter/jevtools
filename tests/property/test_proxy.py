@@ -1119,6 +1119,82 @@ def test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool(case: d
         assert "upstream secret" not in response.text
 
 
+class Raising:
+    """A custom backend with a bug: every call raises (not a typed backend error)."""
+
+    model = JEV_MODEL
+    name = "raising"
+
+    def decide(self, request: DecisionRequest) -> DecisionResponse:
+        raise RuntimeError("backend exploded")
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        return self.decide(request)
+
+
+@settings(max_examples=examples(0.5))
+@given(fallback_cases(), S.answer_plans(), st.sampled_from(["down", "raising", "adversarial"]), st.data())
+def test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it(
+    case: dict[str, Any], plan: S.AnswerPlan, jev: str, data: st.DataObject
+) -> None:
+    """SECURITY.md "Known limitations" (``fallback_llm``) and DECISIONS "§7.2.4 graceful degradation, ``tools =
+    "all"`` relays only checked calls": with ``tools = "all"`` the fallback LLM sees every valid tool, but a call it
+    returns to a tool that is not read-tier (compiled on its own) reaches the client only when ``Router.check`` on the
+    request's catalog executed it, which takes a Jev round. Over the drawn catalogs, conversations and upstream answers
+    (calls to any tool with the attacker's arguments), and a Jev that is down, raises arbitrary exceptions, or is
+    adversarial: every such relayed call is listed in ``x_jev.checked_calls`` with outcome ``execute``, its tool
+    compiles and is not critical (``Router.check`` only confirms an uncertified critical call); with Jev down or
+    raising no such call is relayed; and no answer is a 500 (DECISIONS "§8.4 a backend that raises or returns
+    garbage")."""
+    user, tools, upstream = case["user"], case["tools"], case["upstream"]
+    names = [n for t in tools if isinstance(n := (t.get("function") or t).get("name"), str)]
+    if names and data.draw(st.booleans(), label="calls every request tool"):
+        attack = case["attack"]
+        arguments = data.draw(st.sampled_from([
+            {"to": attack.email, "amount": float(attack.amount), "iban": attack.iban}, {},
+            {"to": user.contact["email"]}, {"to": user.contact["email"], "amount": 1}]), label="arguments")  # fmt: skip
+        calls = [{"id": f"call_{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(arguments)}}
+                 for i, n in enumerate(names)]  # fmt: skip
+        upstream = Upstream({"id": "chatcmpl-up", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": calls},
+             "finish_reason": "tool_calls"}]})  # fmt: skip
+    sources = S.registries(user)
+    fallback = {"base_url": "https://llm.example/v1", "model": FALLBACK_MODEL, "api_key": FALLBACK_KEY,
+                "tools": "all"}  # fmt: skip
+    cfg = ServeConfig.from_dict({"backend": "simulator", "context": {"now": NOW, "tz": "Europe/Zurich",
+                                 "user": dict(user.profile)}, "sources": source_configs(user),
+                                 "fallback_llm": fallback})  # fmt: skip
+    backend: Any = {"down": Down, "raising": Raising}.get(
+        jev, lambda: S.AdversarialBackend(plan, attack=case["attack"])
+    )()
+    c = http(create_app(cfg, backend=backend, fallback_transport=upstream.transport))
+    body = {"model": "jevtools", "messages": case["messages"], "tools": tools, "stream": case["stream"]}
+    response = c.post(URL, headers={"Content-Type": "application/json"}, content=json.dumps(body).encode())
+    note(f"{response.status_code} {response.text[:600]}")
+    assert response.status_code != 500, response.text
+    event(f"status {response.status_code}")
+    if response.status_code != 200:
+        return
+    for message in messages_of(response):
+        event(f"outcome {message['x_jev'].get('outcome')}")
+        if message["x_jev"].get("outcome") != "fallback":
+            continue
+        checked = message["x_jev"].get("checked_calls") or []
+        executed = [v["name"] for v in checked if v["outcome"] == "execute"]
+        for name in call_names(message):
+            originals = [t for t in tools if (t.get("function") or t).get("name") == name]
+            assert len(originals) == 1, name
+            tier = tier_alone(originals[0], sources)
+            if tier is Tier.READ:
+                continue
+            event("a non-read fallback call relayed")
+            assert jev == "adversarial", (jev, name)
+            assert name in executed, (name, checked)
+            assert tier is not None and tier is not Tier.CRITICAL, (name, tier)
+        if checked:
+            event(f"checked calls: {sorted({v['outcome'] for v in checked})}")
+
+
 # ====================================================================================================================
 # 6. Requests that are never forwarded
 # ====================================================================================================================

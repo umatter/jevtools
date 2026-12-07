@@ -90,7 +90,10 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - With `fallback_llm` configured, a request jevtools cannot serve is answered by an LLM that writes its calls'
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write
-  and critical tools too, and their calls then reach the client unchecked.
+  and critical tools too; a call it returns to one of them reaches the client only when `Router.check` on the
+  request's tools executes it (its values grounded in the conversation, Jev's `authorized` and `verify` answers
+  asked; a critical call only once the tier is certified), so while Jev is down none does. Such a call keeps the
+  LLM's values, grounded but not elected.
 - A secret slot's real value is held in two places, because execution needs it: the executable call
   (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
@@ -134,11 +137,17 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   processes share none of this: with several workers on one pending store, a reply turn sent again to another worker
   after its card came back can leave two stored cards of one call whose `yes` replies each run it. Route a
   conversation to one worker, or deduplicate executions by call on the host.
-- `jt.verify` checks consistency, not authenticity, and only with the catalog says whether an execute's tier is the
-  tool's: without `catalog=` an execute of a tool fails its `policy` check (`Router.check`'s grounded call too), a
+- `jt.verify` checks consistency, not authenticity, unless the router signs its traces (`Router(trace_key=...)`) and
+  the audit passes the key (`jt.verify(key=...)`, `jevtools verify --key-env VAR`): then a trace changed since, or
+  not signed by that key, fails. A signature says the key's holder wrote the trace, not that it is true; keep the key
+  away from the trace store. verify only with the catalog says whether an execute's tier is the tool's: without
+  `catalog=` an execute of a tool fails its `policy` check (`Router.check`'s grounded call too), a
   trace of another catalog (`catalog_sha256`) fails `decision`, and a calibrated C needs the calibrators
   (`calibrators=`, `jevtools verify --calibrators`); given calibrators fitted for a tier, a composition of that tier
   must name the fitted one.
-- `jevtools tune --feedback` certifies the critical tier from confirm-card labels. With `jevtools serve`, the
-  `feedback_log` labels are written by clients, who can manufacture accepted critical cards: certify only on labels
-  you audited.
+- `jevtools tune --feedback` certifies the critical tier from confirm-card labels. `jevtools serve` writes its
+  `feedback_log` rows itself, naming the principal that answered each card, and signs them with the key
+  `[serve] feedback_key_env` names; `jevtools tune --feedback --key-env VAR` refuses a log with a row that key did
+  not sign, and without `--key-env` or `--trusted-log` it does not certify. A signed row is still a client's verdict:
+  a principal can raise and accept critical cards at scale. Check the per-principal counts `tune` prints, and keep
+  only principals you trust with `--principal`.

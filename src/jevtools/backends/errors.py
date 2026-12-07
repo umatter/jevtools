@@ -10,6 +10,9 @@ The router maps all of them to rule P0 (fail closed, §5.6) after retries and 42
 - :class:`JevAuthError` (401, 403) and :class:`JevNotFound` (404): never retried.
 - :class:`JevProtocolError`: a malformed body or an answer that breaks the answer-shape guards (§8.2).
 - :class:`BackendConfigError`: the backend cannot be built (no key, unknown backend name).
+- :class:`BackendFault`: the backend object raised an exception that is no typed error (a custom backend's bug, a raw
+  transport or parser error). The router wraps it (:meth:`BackendFault.of`) and fails closed (P0) as for any other
+  backend error (DECISIONS "§8.4 a backend that raises or returns garbage").
 """
 
 from __future__ import annotations
@@ -79,6 +82,18 @@ class BackendConfigError(BackendError):
     """The backend cannot be configured (no API key, unknown backend name)."""
 
 
+class BackendFault(BackendError):
+    """The backend object raised an exception that is no :class:`BackendError` (``__cause__`` holds it)."""
+
+    @classmethod
+    def of(cls, exc: BaseException) -> BackendFault:
+        """The fault wrapping ``exc`` (its type and message; ``__cause__`` is ``exc``)."""
+        message = str(exc)[:300]
+        fault = cls(f"backend raised {type(exc).__name__}" + (f": {message}" if message else ""))
+        fault.__cause__ = exc
+        return fault
+
+
 def _detail_text(detail: Sequence[Mapping[str, Any]]) -> str:
     parts = []
     for entry in detail:
@@ -110,6 +125,7 @@ def error_for_status(
 __all__ = [
     "BackendConfigError",
     "BackendError",
+    "BackendFault",
     "JevAuthError",
     "JevNotFound",
     "JevProtocolError",

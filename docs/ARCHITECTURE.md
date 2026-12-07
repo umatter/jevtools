@@ -81,12 +81,12 @@ src/jevtools/
   policy.py              Tier, Outcome, Policy (Appendix B, from_toml), evaluate: rules P0–P10 (§3.8)
   prompts.py             confirm cards, clarify/grid/yes-no/tool menus, open questions, natural call rendering (§3.8.4)
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
-  trace.py               Trace, build_trace, verify → VerifyReport (§3.9)
+  trace.py               Trace, build_trace, sign_trace (optional HMAC), verify → VerifyReport (§3.9)
   redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what records hold; secret_tag: id HMAC
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)
-  feedback.py            FeedbackLog: users' verdicts on confirm cards as labelled rows; check_policy (§11.3)
+  feedback.py            FeedbackLog: users' verdicts on confirm cards as labelled rows, signed with a key; check_policy
   guard.py               Guard: ground an LLM agent's proposed calls (Router.check, no model call); screen()
   compat.py              cookbook_policy, from_jev_fn: migration from existing Jev usage (§7.4)
   probe.py               conformance probe: measure undocumented wire limits (§8.7, E1)
@@ -130,7 +130,7 @@ src/jevtools/
     base.py              Backend protocol (model, name, decide, adecide) (§8.1)
     http.py              HTTPBackend: TypeSafe(), OpenRouterSystemOne(), OpenRouterDecisions() (§8.2)
     auto.py              auto(allow_offline=False) (§8.3)
-    errors.py            typed backend errors (§8.4)
+    errors.py            typed backend errors (§8.4); BackendFault wraps any other exception a backend raises
     scripted.py          ScriptedBackend (+ from_fixture) (§8.5)
     simulator.py         LexicalSimulator: offline lexical test double, not a model (§8.6)
     cassette.py          Cassette record/replay (§8.7)
@@ -150,7 +150,7 @@ src/jevtools/
     config.py            ServeConfig from jevtools.toml; [serve] allowed_hosts, [serve.auth] tokens_env, [serve.limits];
                          request_overrides (context fields a request may set), request_user_fields (withheld profile
                          fields a request's tools may bind)
-    fallback.py          what fallback_llm receives (read-tier tools, allow-listed parameters) and what is relayed back
+    fallback.py          what fallback_llm gets (read-tier tools, allowed parameters); its other calls need Router.check
   eval/
     dataset.py           EvalCase JSONL (§11.1)
     harness.py report.py metrics.py stats.py   run cases, score decisions, ECE/Brier/risk-coverage, exact statistics

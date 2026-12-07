@@ -112,6 +112,8 @@ def derive_router(router: Router, catalog: Catalog) -> Router:
         store_bodies=router.store_bodies,
         test_double_cap=router.test_double_cap,
         id_key=router.id_key,
+        trace_key=router.trace_key,
+        feedback=router.feedback,
     )
 
 

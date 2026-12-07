@@ -39,6 +39,7 @@ from jevtools.backends.base import Backend
 from jevtools.backends.errors import (
     BackendConfigError,
     BackendError,
+    BackendFault,
     JevAuthError,
     JevNotFound,
     JevProtocolError,
@@ -447,6 +448,7 @@ def error_response(exc: BaseException) -> ErrorResponse:
     Jev 429 after retries                   429     ``jev_rate_limited`` + ``Retry-After``
     Jev 5xx/timeout after retries           503     ``jev_unavailable``
     malformed Jev response                  502     ``jev_protocol_error``
+    the backend object raised (a fault)     503     ``jev_unavailable`` (the exception's text is not echoed)
     anything else                           500     ``jevtools_internal``
     ======================================  ======  =============================================
     """
@@ -463,6 +465,9 @@ def error_response(exc: BaseException) -> ErrorResponse:
         return status_error(exc.status, str(exc))
     if isinstance(exc, JevProtocolError):
         return api_error(502, "upstream_error", "jev_protocol_error", str(exc))
+    if isinstance(exc, BackendFault):
+        cause = type(exc.__cause__).__name__ if exc.__cause__ is not None else "an exception"
+        return api_error(503, "upstream_error", "jev_unavailable", f"the Jev backend failed ({cause})")
     if isinstance(exc, BackendError):
         return status_error(exc.status, str(exc))
     return api_error(500, "server_error", "jevtools_internal", f"{type(exc).__name__}: {exc}")

@@ -62,7 +62,7 @@ from jevtools.policy import Outcome, Policy, Tier
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
 from jevtools.spec.infer import FAIL_SAFE_REASON
-from jevtools.trace import TOLERANCE, Trace, verify
+from jevtools.trace import SIGNATURE_PREFIX, TOLERANCE, Trace, sign_trace, signature_problem, verify
 from jevtools.validate import Limits
 from tests.property import strategies as S
 
@@ -1262,6 +1262,70 @@ def tamper(doc: dict[str, Any], how: str, data: st.DataObject) -> bool:
                         return True
         return False
     raise AssertionError(how)
+
+
+def _leaves(node: Any, path: tuple[Any, ...] = ()) -> Iterator[tuple[Any, ...]]:
+    """The paths of every scalar leaf of a JSON document."""
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            yield from _leaves(v, (*path, k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _leaves(v, (*path, i))
+    else:
+        yield path
+
+
+def _edited(value: Any) -> Any:
+    """``value`` changed: a string gains a character, a number grows by one, a boolean flips, ``null`` becomes text."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return value + "x"
+    if isinstance(value, (int, float)):
+        return value + 1
+    return "x"
+
+
+@given(st.one_of(S.worlds(stated=True), S.worlds()), S.answer_plans(), st.binary(min_size=1, max_size=40),
+       st.binary(min_size=1, max_size=40), st.data())  # fmt: skip
+def test_a_signed_trace_verifies_only_unchanged_and_under_its_key(
+    world: S.World, plan: S.AnswerPlan, key: bytes, other: bytes, data: st.DataObject
+) -> None:
+    """A9 and DECISIONS "§3.9 signed traces": every trace a router given ``trace_key`` writes — any outcome, after
+    backend errors, malformed answers and clicks — carries a signature that holds after a JSON round trip, under that
+    key only; changing any one leaf of the document (the signature included, any field the forger likes: a value, a
+    rule, a note, a stored body with or without its hash) makes the signature fail, and so ``verify(key=...)``.
+    Without the key the same trace is unsigned and its document has no ``signature`` key."""
+    assume(key != other)
+    backend = world.backend(plan)
+    for d in world.decide_and_click(backend, trace_key=key):
+        doc = json.loads(d.trace.to_json())
+        assert isinstance(doc.get("signature"), str) and doc["signature"].startswith(SIGNATURE_PREFIX)
+        loaded = Trace.from_doc(doc)
+        assert signature_problem(loaded, key) is None, d.rule
+        assert signature_problem(loaded, other) is not None
+        unsigned = loaded.model_copy(update={"signature": None})
+        assert "signature" not in unsigned.to_doc() and sign_trace(unsigned, key) == doc["signature"]
+        path = data.draw(st.sampled_from(list(_leaves(doc))), label="edited leaf")
+        forged = json.loads(json.dumps(doc))
+        node = forged
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = _edited(node[path[-1]])
+        try:
+            tampered = Trace.from_doc(forged)
+        except ValueError:  # the edit gave the field a type the trace model refuses: no trace to verify
+            event("edit refused by the trace model")
+            continue
+        if tampered.to_json() == loaded.to_json():  # normalized back (e.g. rounding): nothing was changed
+            event("edit normalized away")
+            continue
+        event("leaf edited")
+        assert signature_problem(tampered, key) is not None, path
+        with bounded("verify(key)"):
+            report = verify(tampered, key=key)
+        assert any(c.name == "signature" and c.ok is False for c in report.checks), path
 
 
 @settings(max_examples=HALF)

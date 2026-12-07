@@ -67,6 +67,7 @@ GET  /healthz
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -76,7 +77,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import anyio.to_thread
@@ -101,16 +102,17 @@ from jevtools.adapters.openai import (
 )
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn, pending_scope
 from jevtools.backends.base import Backend, is_test_double
-from jevtools.backends.errors import BackendError
+from jevtools.backends.errors import BackendError, BackendFault
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import Context, Redact, parse_messages
 from jevtools.decision import Decision
 from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
+from jevtools.feedback import FeedbackLog, FeedbackRecord, Label
 from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
-from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy
+from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy, Tier
 from jevtools.redact import Redactor
 from jevtools.router import Router
 from jevtools.serve.config import (
@@ -126,11 +128,13 @@ from jevtools.serve.config import (
 from jevtools.serve.fallback import (
     FallbackError,
     UnencodableRequest,
+    checked_answer,
     encode_payload,
     fallback_answer,
     fallback_payload,
-    forwarded_tools,
     parse_answer,
+    relayed_calls,
+    tiered_tools,
 )
 from jevtools.spec.catalog import XJEV, unregistered_note
 from jevtools.spec.models import source_spec_name
@@ -140,6 +144,19 @@ FALLBACK = "fallback"
 FALLBACK_BACKEND = "fallback_llm"
 """``x_jev.backend`` of an answer produced by ``fallback_llm`` (the config section's name, never a Jev backend's)."""
 _CAPTURED: ContextVar[list[BackendError] | None] = ContextVar("jevtools_serve_backend_errors", default=None)
+_PRINCIPAL: ContextVar[str | None] = ContextVar("jevtools_serve_principal", default=None)
+"""The principal of the request being served (the bearer token's name; ``None`` without tokens)."""
+
+
+class ServedFeedbackLog(FeedbackLog):
+    """The proxy's ``feedback_log``: the router logs the verdict on a confirm card it served when the card is resumed
+    (the proxy writes every row itself; no endpoint takes rows from clients), and each row records the principal of
+    the request that answered it, signed with the host's feedback key when ``[serve] feedback_key_env`` names one
+    (DECISIONS "§11.3 feedback rows are signed by the host")."""
+
+    def add(self, decision: Decision, label: Label, *, at: datetime | None = None,
+            principal: str | None = None) -> FeedbackRecord | None:  # fmt: skip
+        return super().add(decision, label, at=at, principal=principal if principal is not None else _PRINCIPAL.get())
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -169,15 +186,15 @@ class CapturingBackend:
     def decide(self, request: Any) -> Any:
         try:
             return self.inner.decide(request)
-        except BackendError as exc:
-            self._record(exc)
+        except Exception as exc:  # noqa: BLE001 - recorded, then re-raised for the router (which fails closed)
+            self._record(exc if isinstance(exc, BackendError) else BackendFault.of(exc))
             raise
 
     async def adecide(self, request: Any) -> Any:
         try:
             return await self.inner.adecide(request)
-        except BackendError as exc:
-            self._record(exc)
+        except Exception as exc:  # noqa: BLE001 - as in decide
+            self._record(exc if isinstance(exc, BackendError) else BackendFault.of(exc))
             raise
 
 
@@ -430,7 +447,8 @@ class ServeState:
         self.text_llm = text_llm if text_llm is not None else config.build_text_llm()
         self.filler = filler if filler is not None else config.build_filler()
         self.escalator = escalator if escalator is not None else config.build_escalator()
-        self.feedback = config.build_feedback()
+        self.feedback = ServedFeedbackLog(config.resolve(config.feedback_log), key=config.serve.load_feedback_key()) \
+            if config.feedback_log else None  # fmt: skip
         self.fallback_transport = fallback_transport
         self.sources = config.build_sources()
         self._routers: OrderedDict[str, Router] = OrderedDict()
@@ -476,20 +494,28 @@ class ServeState:
             or shape == "diffuse"  # fmt: skip
 
     async def forward(self, body: Mapping[str, Any], *, reason: str, base: Router | None = None,
-                      redact: Redact | None = None) -> dict[str, Any]:  # fmt: skip
+                      redact: Redact | None = None, router: Router | None = None,
+                      context: Context | None = None) -> dict[str, Any]:  # fmt: skip
         """Send the request to ``fallback_llm`` (:mod:`jevtools.serve.fallback`: the configured model, the
         forwarded tools, the allow-listed parameters) and return the relayed chat completion, marked
         ``x_jev.outcome = "fallback"`` with the backend fields every answer carries (``backend = "fallback_llm"``,
-        ``test_double = false``). ``base`` supplies the sources and sidecar the tools' tiers are inferred with;
-        ``redact`` redacts the history's tool calls (:func:`~jevtools.serve.fallback.fallback_payload`).
-        Raises :class:`~jevtools.serve.fallback.FallbackError` (upstream error 502, timeout 504),
+        ``test_double = false``). ``base`` supplies the sources and sidecar the tools' tiers are inferred with (the
+        tools are compiled in a worker thread, off the event loop); ``redact`` redacts the history's tool calls
+        (:func:`~jevtools.serve.fallback.fallback_payload`). With ``tools = "all"``, a returned call to a tool that
+        is not read-tier is relayed only when ``router.check`` (``router``: the request's compiled router, with the
+        request's ``context``) executes it (:meth:`_judged`); without ``router`` (the tools did not compile) it is
+        dropped. Raises :class:`~jevtools.serve.fallback.FallbackError` (upstream error 502, timeout 504),
         :class:`~jevtools.serve.fallback.UnencodableRequest` (nothing sent) or an :class:`httpx.HTTPError` when the
         endpoint cannot be reached."""
         cfg = self.config.fallback_llm
         assert cfg is not None and cfg.model
         sidecar = base.catalog.sidecar if base is not None else None
         sources = base.catalog.sources if base is not None else ()
-        tools = forwarded_tools(body.get("tools"), mode=cfg.tools, sidecar=sidecar, sources=sources)
+        tiered = await anyio.to_thread.run_sync(
+            functools.partial(tiered_tools, body.get("tools"), mode=cfg.tools, sidecar=sidecar, sources=sources)
+        )
+        tools = [ft for ft, _ in tiered]
+        reads = {ft["function"]["name"] for ft, tier in tiered if tier is Tier.READ}
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
                                    max_tokens_param=cfg.max_tokens_param, redact=redact)  # fmt: skip
         content = encode_payload(payload)
@@ -506,7 +532,40 @@ class ServeState:
             raise FallbackError(502, "fallback_upstream_error", f"fallback_llm answered HTTP {response.status_code}")
         doc = parse_answer(response.content)
         marks = {"outcome": FALLBACK, "reason": reason, "backend": FALLBACK_BACKEND, "test_double": False}
-        return fallback_answer(doc, names={t["function"]["name"] for t in tools}, x_jev=marks)
+        answer = fallback_answer(doc, names={t["function"]["name"] for t in tools}, x_jev=marks)
+        unread = [(i, j, call) for i, j, call in relayed_calls(answer) if call["function"]["name"] not in reads]
+        if not unread:
+            return answer
+        verdicts = {(i, j): await self._judged(call, body, router, context) for i, j, call in unread}
+        return checked_answer(answer, verdicts)
+
+    async def _judged(self, call: Mapping[str, Any], body: Mapping[str, Any], router: Router | None,
+                      context: Context | None) -> dict[str, Any]:  # fmt: skip
+        """The verdict on a call the fallback LLM made to a tool that is not read-tier (``tools = "all"``):
+        ``router.check`` with verification (grounding, then the ``authorized`` and ``verify`` Nouls; run in a worker
+        thread) on the request's conversation. ``{"name", "outcome", "rule"}``; only outcome ``execute`` relays the
+        call. A call ``router`` cannot check (no compiled router, a tool its catalog lacks, arguments that are no
+        JSON object) has outcome ``unchecked``; a check that raises, ``error``. Nothing here forwards or executes."""
+        name = call["function"]["name"]
+        if router is None or name not in router.catalog:
+            return {"name": name, "outcome": "unchecked", "rule": None}
+        try:
+            arguments = json.loads(call["function"]["arguments"])
+        except (ValueError, RecursionError):
+            arguments = None
+        if not isinstance(arguments, dict):
+            return {"name": name, "outcome": "unchecked", "rule": None}
+        proposed = {"name": name, "arguments": arguments}
+        try:
+            decision = await anyio.to_thread.run_sync(
+                functools.partial(router.check, body["messages"], proposed, context=context)
+            )
+        except Exception:  # noqa: BLE001 - a check that fails relays nothing
+            logging.getLogger("jevtools.serve").warning("jevtools serve: checking a fallback call to %r failed", name,
+                                                        exc_info=True)  # fmt: skip
+            return {"name": name, "outcome": "error", "rule": None}
+        executes = decision.outcome is Outcome.EXECUTE and bool(decision.tool_calls)
+        return {"name": name, "outcome": "execute" if executes else decision.outcome.value, "rule": decision.rule}
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -534,8 +593,11 @@ def _respond(doc: Mapping[str, Any], *, stream: bool, status: int = 200) -> Resp
 
 
 async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorResponse | None, *, reason: str,
-                   stream: bool, base: Router | None = None, redact: Redact | None = None) -> Response:  # fmt: skip
-    """Forward to ``fallback_llm`` when configured, else return ``err``. An upstream error is a 502
+                   stream: bool, base: Router | None = None, redact: Redact | None = None,
+                   router: Router | None = None, context: Context | None = None) -> Response:  # fmt: skip
+    """Forward to ``fallback_llm`` when configured, else return ``err`` (``router`` and ``context``: what a call to a
+    tool that is not read-tier is checked with under ``tools = "all"``, :meth:`ServeState.forward`). An upstream
+    error is a 502
     ``fallback_upstream_error`` (its status named, its body never relayed), a timeout a 504 ``fallback_timeout``; an
     endpoint that cannot be reached returns ``err``, or a 502 ``fallback_unavailable`` naming the exception type; a
     request JSON cannot encode (a ``NaN`` the parser let through), or that fails to forward in any other way (logged),
@@ -543,7 +605,7 @@ async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorRespons
     are forwarded through (the request's catalog and the requester's profile secrets, never sent in clear)."""
     if state.config.fallback_llm is not None:
         try:
-            doc = await state.forward(body, reason=reason, base=base, redact=redact)
+            doc = await state.forward(body, reason=reason, base=base, redact=redact, router=router, context=context)
         except FallbackError as exc:
             return _error_json(api_error(exc.status, "upstream_error", exc.code, exc.message))
         except UnencodableRequest as exc:
@@ -640,8 +702,10 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
     profile = (ctx or base.context).user
     redact = Redactor.of(base.catalog, profile).arguments  # what a forwarded history shows (fallback_llm)
+    tools = body.get("tools") or None
     try:
-        router = router_for(base, body.get("tools") or None)
+        # the request's tools compile in a worker thread (inside the gate): a slow catalog never stalls the loop
+        router = await anyio.to_thread.run_sync(router_for, base, tools) if tools else base
     except Exception as exc:  # noqa: BLE001 - any failure to compile the request's tools is a bad tool
         unregistered = _unregistered_raw_sources(body.get("tools"), base.context.sources)
         if unregistered is not None:
@@ -668,10 +732,12 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         return _error_json(error_response(exc))
     bad = _bad_input(router, body)
     if bad is not None:
-        return await _degrade(state, body, bad, reason="bad_request", stream=stream, base=base, redact=redact)
+        return await _degrade(state, body, bad, reason="bad_request", stream=stream, base=base, redact=redact,
+                              router=router, context=ctx)  # fmt: skip
     tool_choice = body.get("tool_choice") or "auto"
     captured: list[BackendError] = []
     token = _CAPTURED.set(captured)
+    who = _PRINCIPAL.set(principal)
     try:
         decision = await adecide_turn(
             router, body["messages"], context=ctx, tool_choice=tool_choice,
@@ -682,17 +748,24 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         # A source a tool reads is not registered (Router.check_sources). Never forwarded: the fallback LLM cannot
         # honour the declared source, and its tool call would come back unchecked where jevtools made none.
         return _error_json(error_response(exc))
-    except Exception as exc:  # noqa: BLE001 - mapped to an OpenAI error (or forwarded)
-        return await _degrade(state, body, error_response(exc), reason="error", stream=stream, base=base, redact=redact)
+    except Exception as exc:  # noqa: BLE001 - mapped to an OpenAI error, never forwarded
+        # A backend's own exceptions are failed rounds (P0 decisions, never raised). What is raised here is jevtools'
+        # own (a bug, a replay cassette's miss, a card resumed twice at once): answered, logged, and never forwarded,
+        # so a fallback LLM never writes a call for a turn jevtools failed on (DECISIONS "§8.4 a backend that raises
+        # or returns garbage").
+        logging.getLogger("jevtools.serve").warning("jevtools serve: the decision raised %s", type(exc).__name__,
+                                                    exc_info=True)  # fmt: skip
+        return _error_json(error_response(exc))
     finally:
         _CAPTURED.reset(token)
+        _PRINCIPAL.reset(who)
     if state.wants_escalation(decision):
         failure: ErrorResponse | None = None
         if decision.rule == RULE_FAIL_CLOSED:
             failure = error_response(captured[0]) if captured else decision_error(decision)
         if state.config.fallback_llm is not None:
             return await _degrade(state, body, failure, reason=_reason(decision), stream=stream, base=base,
-                                  redact=redact)  # fmt: skip
+                                  redact=redact, router=router, context=ctx)  # fmt: skip
         if failure is not None:
             return _error_json(failure)
     doc = chat_completion(decision, model=str(body.get("model") or state.config.model_name))
@@ -970,7 +1043,7 @@ def run(
     if state.config.fallback_llm is not None and state.config.fallback_llm.tools == "all":
         logging.getLogger("jevtools.serve").warning(
             "jevtools serve: [fallback_llm] tools = \"all\": write and critical tools are forwarded to the fallback "
-            "LLM and its calls to them are relayed unchecked by Jev")  # fmt: skip
+            "LLM; its calls to them are relayed only when Router.check executes them, never unchecked")  # fmt: skip
     if on_ready is not None:
         on_ready()
     uvicorn.run(app, host=host, port=port, **uvicorn_options)
