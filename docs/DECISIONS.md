@@ -1652,6 +1652,23 @@ Golden fixtures do not move. Tests: `tests/unit/test_secret_outward.py` (the "re
 `Router.check` sections),
 `tests/property/test_secrets.py::test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret`.
 
+#### §3.5.1 / §14 a secret slot bound from a tool result (weekly explore run, 2026-12-07)
+
+- §3.5.1 / §14 a secret slot's label and prov outside the user's channel: the third review's `secrets` check failed
+  every binding of a slot holding a secret whose channel is not `user` for any label or prov string but the marker,
+  meant for a value bound from a profile field or a schema default. The weekly Hypothesis explore run drew a span
+  slot that defaults to `user.password`, no password in the profile, electing `acc_90000` from a tool result: the
+  router records the value as the marker and, as for any extracted value, the span as label and its mention as
+  prov, which the stored Ballot's option holds in clear too (`redacted_binding` hides only the runner-ups); verify
+  failed the honest trace ("its label shows a secret; its prov shows a secret"). No leak: a tool result is
+  conversation text, and the outward view hides every profile secret in it before extraction → a `tool_output`
+  binding is exempt from the label and prov reads when a stored Ballot's question of that slot (its `qid`, the
+  call's tool, the slot's path) offers an option with the binding's label, channel and prov
+  (`trace._offered_from_tool_output`); its alternatives are still read. A label or prov no option has, or a binding
+  claiming `registry` or `author`, fails as before; with the context the profile scan reads everything as before.
+  The router's records do not change (golden fixtures do not move). Test:
+  `tests/unit/test_secret_redaction.py::test_a_secret_slot_bound_from_a_tool_result_verifies_and_a_forged_label_fails`.
+
 #### §6.2 one preview implementation (review #14)
 
 Replaces the 1,000-character head cut of `Observation.preview_text()`: previews live in `jevtools.preview`

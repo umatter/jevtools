@@ -1226,3 +1226,50 @@ def test_a_pending_scope_is_no_hash_a_pin_can_be_checked_against() -> None:
     assert pending_scope(one) != sha256_of(unkeyed)
     plain = Context(now=NOW, user={"name": "Sam"})
     assert pending_scope(_router(id_key=b"a" * 32)[0], plain) == pending_scope(_router()[0], plain)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A secret slot bound from a tool result (weekly Hypothesis explore run)
+# --------------------------------------------------------------------------------------------------------------------
+
+GET_INVOICE = {"type": "function", "function": {"name": "get_invoice", "description": "Get invoice.",
+               "parameters": {"type": "object", "required": [], "properties": {
+                   "login": {"type": "string", "description": "The login secret",
+                             "x-jev": {"kind": "span", "default_from": "user.password"}}}}}}  # fmt: skip
+INVOICE_HISTORY: list[dict[str, Any]] = [
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function",
+                                                         "function": {"name": "get_invoice", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "call_0", "content": '{"status": "ok", "customer_id": "acc_90000"}'},
+    {"role": "user", "content": "Get the invoice again."},
+]  # fmt: skip
+
+
+def _elect_the_tool_output_span(req: DecisionRequest) -> Any:
+    criteria = req.to_wire()["questions"].get("get_invoice.login", {}).get("criteria", {})
+    login = {"get_invoice.login": {"acc_90000": 1.0}} if "acc_90000" in criteria else {}
+    return {"tool": {"get_invoice": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "get_invoice.authorized": 0.97,
+            **login}  # fmt: skip
+
+
+def test_a_secret_slot_bound_from_a_tool_result_verifies_and_a_forged_label_fails() -> None:
+    """Explore run: a span slot that defaults to the password, with no password in the profile, elected a span of a
+    tool result. The router records the value as the marker, and the label and provenance of the option the stored
+    Ballot offered (that text, in clear there too); ``jt.verify`` exempted only the user's channel and failed the
+    honest trace ("its label shows a secret; its prov shows a secret"). A label or prov the Ballot never offered
+    still fails, and so does the binding claiming a profile source."""
+    router, _ = _router(GET_INVOICE, script=_elect_the_tool_output_span, user={"name": "Sam", "api_key": API_KEY})
+    d = router.decide(INVOICE_HISTORY)
+    assert d.outcome is Outcome.EXECUTE and d.tool_calls[0].arguments == {"login": "acc_90000"}
+    login = d.trace.bindings["login"]
+    assert (login["value"], login["label"], login["channel"]) == (SECRET_MARKER, "acc_90000", "tool_output")
+    for context in (router.context_for(INVOICE_HISTORY), None):
+        report = verify(d.trace, catalog=router.catalog, context=context, policy=router.policy)
+        assert report.ok, (context is not None, report.failures)
+    forgeries = {
+        "label": lambda doc: doc["bindings"]["login"].update(label=PASSWORD),
+        "prov": lambda doc: doc["bindings"]["login"]["prov"]["mention"].update(text=PASSWORD),
+        "channel": lambda doc: doc["bindings"]["login"].update(channel="registry"),
+    }
+    for name, edit in forgeries.items():
+        report = verify(_forged_doc(d.trace, edit), catalog=router.catalog, policy=router.policy)
+        assert "secrets" in {c.name for c in report.failures}, (name, report.checks)
