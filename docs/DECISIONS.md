@@ -44,7 +44,8 @@ behaviour and records it here. Format: `§section: issue → decision`.
 - §3.3.1 extractors: `ipv6` and `hostname` formats use `regex:` extractors (the extractor vocabulary has no names
   for them).
 - §3.3.2: several explicit MCP hints → table order: `readOnlyHint` (read), then `destructiveHint` (critical), then
-  `openWorldHint` (external); the invitee rule applies only to verb-derived `write` tiers.
+  `openWorldHint` (external); the invitee rule applies only to verb-derived `write` tiers. (Amended: `destructiveHint`
+  first, and `readOnlyHint` never lowers the name's tier — "§3.3.2 readOnlyHint never lowers the name's tier".)
 - §3.4.2: "history (trusted origin only)" → a `history` candidate is admitted only if its `origin` channel is also
   admitted (or trusted); critical-tier quantity/money slots allow `user` and `registry`. (Amended: a missing origin
   is traced, not trusted — Review fixes, "§3.4.2 / §4.2.1: history candidates inherit a traced origin".)
@@ -316,6 +317,33 @@ behaviour and records it here. Format: `§section: issue → decision`.
   a forged execute that dropped `composition.calibrator` passed with the router's own calibrators → given a calibrator
   fitted for the composition's tier, the composition must name it (`composition` fails otherwise, whatever the
   outcome). Tests: `tests/unit/test_critical_click.py` (the "Fifth review" section).
+- §3.8.5 a critical card needs a click, across processes (2026-12-07; amends reviews (3), (4) and (5), whose
+  residual this was): the spent ids (`Router._spent`), the resume claims (`Router._resuming`) and the call each live
+  card shows (`Router._call_of`) were the router's memory, so a kept `Pending` of an answered card resumed in another
+  process recompiled there, two routers resumed one card at once, and two workers each held a live card of one call
+  → `Router(pending_store=...)` keeps them in a `PendingStore` too (`jevtools.marks.SharedCards`): a spent mark per
+  spent id (the id of the card that replaced it), a claim mark per running resume, and a call mark per call
+  (requester, tool, arguments digest, under an HMAC with `id_key`) listing its live cards' ids. A resume claims in the
+  store before it asks anything: a spent id, a running resume of the id, or a running resume of another card of its
+  call raise `KeyError`, and claiming a card spends every other card the call mark lists, whichever router raised
+  it; a kept handle this router did not raise is placed in its call by the call it shows and the requester it will
+  resume as. Raising an answered card again replaces its spent mark by a revived one (no successor) and spends the
+  card it came back as, in every router. With a store, the store's word comes first: every spend and revival a
+  router makes is written there, so a mark there is never older than the router's own record, and a router reads its
+  own record only when the store holds no mark of the id (a router that spent a card another router raised again
+  used to read its stale record first, refusing the call's live card on that worker). Every mark lives `PENDING_TTL`, as long as the card it refers to could; a router that crashes mid-resume
+  leaves its claim until then (fail closed). `Router.spent_by(pending_id)` exposes the check, and `decide_turn`
+  consumes a card the router spent without consuming the other cards of its call, so that card's "yes" is refused
+  (as before) and the call's live card still resumes. Without a `pending_store`, nothing changes. `jevtools serve`
+  passes its store to its base routers, and `adapters._router.derive_router` passes it on to every router derived for
+  a request's tool list (it used to drop it, so in `jevtools serve` and in any adapter given other tools than the
+  router's catalog the store never reached the router that decided). A click on a card that another worker raised
+  still recompiles the call there (that worker holds no live session for it: "pending expired or not in memory"),
+  as after a restart: a card again, never an execution. Tests: `tests/adapters/test_pending_shared.py` (the "a router's spent ids and claims" section),
+  `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
+  `tests/adapters/test_pending_shared.py::test_a_derived_router_keeps_the_pending_store`,
+  `tests/adapters/test_pending_shared.py::test_a_card_raised_again_on_another_worker_is_not_refused_by_a_stale_spent_record`,
+  `tests/serve/test_app.py::test_the_router_serving_a_request_keeps_its_spent_ids_in_the_apps_store`.
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -339,6 +367,52 @@ behaviour and records it here. Format: `§section: issue → decision`.
   abstain with rule `P1.tool.no_tool` (reason `tool_choice_none`).
 - §8.2/§8.3: the HTTP constructors honour `JEVTOOLS_MODEL` when no model is passed; a missing key raises
   `BackendConfigError` (a `BackendError`); HTTP 400 is a plain `BackendError` (not retried).
+- §8.4 a backend that raises or returns garbage (2026-12-07): §8.4 names the typed errors a backend raises, but a
+  custom backend (any object with `decide`/`adecide`, a `module:factory` in `jevtools serve`) can raise anything, and
+  one that builds its answer with `model_construct` skips the wire models' checks. A `KeyError` from such a backend
+  propagated out of `Router.decide` (the proxy answered 500, or forwarded the turn to `fallback_llm`), and a `NaN`
+  probability raised in decoding → `Router._call`/`_acall` catch every `Exception` the backend object raises
+  (`Router._failed`): a `BackendError` keeps its type; any other becomes a `BackendFault` (a new `BackendError`;
+  message `backend raised <Type>: <first 300 characters>`, the original as `__cause__`, logged with its traceback on
+  the `jevtools.router` logger), and the round fails closed with P0 like any backend error, recorded in the trace.
+  This holds in a split round's worker threads and gathered tasks too. A `JevtoolsError` that is not a backend error
+  (a `Cassette` miss) and every `BaseException` (`KeyboardInterrupt`, cancellation) still propagate, as does any
+  exception raised by jevtools' own code outside the backend call: a programming error surfaces and is not read as
+  an outage. A returned value is re-checked before decoding (`router._received`): one that is not a
+  `DecisionResponse`, does not validate against the wire models when dumped and re-read, or holds a non-finite
+  number anywhere is a `JevProtocolError` (P0). Otherwise the round decodes the response the wire models validated:
+  the response itself when it equals that copy (every honest response: used and recorded as it is, so traces and
+  golden fixtures do not move), the validated copy when it does not (a `model_construct` response whose answers are
+  plain dicts validates when dumped, and the decoder crashed on the dicts with an `AttributeError`, out of the router
+  and a 500 through the proxy). The decoder never reads an object the wire models did not build.
+  `adapters.openai.error_response` maps a `BackendFault` to 503 `jev_unavailable`, naming the exception type and
+  never echoing its text. A test double's deliberate signal must be a `JevtoolsError` to keep propagating: the golden
+  replay's `GoldenMismatch` (a changed request) is now `JevtoolsError` and `AssertionError`, as `CassetteMiss` is
+  `JevtoolsError` and `LookupError`; as a plain `AssertionError` it became a P0 decision and
+  `tests/golden/test_golden.py::test_a_changed_request_is_caught` passed nothing. The eval harness scores a backend
+  that raises as production decides it: stage `backend`, `P0.backend.fail_closed`, counted in `backend_failures`
+  (it was stage `error`, `outcome="error"`); `raise_errors=True` re-raises only what still comes out of the decision
+  (jevtools' own errors, a cassette miss), and the backend's traceback is on the `jevtools.router` logger. Tests:
+  `tests/unit/test_fail_closed_edges.py` (`::test_the_golden_replay_mismatch_propagates`,
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`),
+  `tests/eval/test_harness.py::test_backend_failure_and_harness_errors`, `tests/serve/test_fail_closed_edges.py`;
+  properties `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` (now requires a P0 decision
+  and no exception), `::test_rejected_answer_shapes_fail_closed` (now with a `NaN` answer) and
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`.
+- §3.9 signed traces (2026-12-07): `jt.verify` recomputes the hashes and replays the policy, so it shows a trace
+  agrees with itself; whoever can write the trace store can rewrite a trace and its hashes together, and verify
+  cannot tell → `Router(trace_key=...)` (bytes, or a str read as UTF-8; empty is a `ValueError`) signs every trace it
+  writes: `Trace.signature = "hmac-sha256:<64 hex>"`, an HMAC-SHA256 under the key of the trace's canonical document
+  with `signature` left out (`trace.sign_trace`). `signature` is the document's last key and is written only when
+  set, so an unsigned trace is byte-identical to before. `jt.verify(..., key=...)` and `jevtools verify --key-env VAR`
+  (the key is read from the environment, never from an argument) add a `signature` check that fails when the trace
+  or any card trace given with `card=` is unsigned, signed under another key, or changed since
+  (`trace.signature_problem`, `hmac.compare_digest`). Without a key, an unsigned trace verifies as before (no
+  `signature` check) and a signed one shows `signature` as SKIP ("signed; no key given"). The key is shared by the
+  processes whose traces one audit verifies; `derive_router` passes it on. A signature does not make a trace true:
+  the host that holds the key can still sign what it likes, and the key's custody is the operator's. Tests:
+  `tests/unit/test_trace_signing.py`; property `tests/property/test_bind.py::
+  test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
 
 ## Kinds, extractors, sources (extract, sources, kinds/*)
 
@@ -873,6 +947,34 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - Version `"<base>+tuned.<12 hex>"` (digest of the base policy hash and the tuning notes); re-tuning replaces the
   suffix. The TOML writer omits `None` (TOML has no null) and verifies the text reads back as the same policy.
 - `hysteresis` comes from the report's replays when there are several, else the base policy's.
+- §11.3 feedback rows are signed by the host (2026-12-07): `jevtools tune --feedback` certified the critical tier
+  (`tiers.critical.auto_execute`) from a JSONL file anyone who could write it could fill: 3,000 forged `accepted`
+  rows certified auto-execution, and nothing tied a row to a decision the host made or to who answered it →
+  `FeedbackLog(path, key=...)` writes two more fields, `principal` (who answered the card; in `jevtools serve` the
+  bearer token's name) and `trace_id` (the card's `Decision.trace_id`, which `x_jev` carries), and `sig`, an
+  HMAC-SHA256 under the key of the row's canonical JSON without `sig` (`feedback.sign_row`). Without a key a row is
+  written byte-for-byte as before. `jevtools serve` writes the rows itself (the router logs the verdict when it
+  resumes a card it served; no endpoint accepts rows) and signs them with the key `[serve] feedback_key_env` names
+  (at least 16 characters, read from the environment; too short stops the proxy without quoting it). Request routers
+  derived from the request's tools now keep the log (they dropped it before, so the proxy logged no row for a
+  request that carried tools). `jevtools tune --feedback` then: with `--key-env VAR`, refuses (exit 2) a log with any
+  row the key did not sign (`feedback.unsigned_rows`), naming the count; with `--trusted-log`, takes the rows as
+  they are (the operator audited the file); with neither, tunes the thresholds but does not certify the critical
+  tier (`tune(certify=...)`: the certification records 0 cases and the reason). `--principal NAME` (repeatable) keeps
+  only the rows those principals answered, and the critical rows are counted per principal in the output, so one
+  principal cannot quietly supply most of the 3,000. Rows are signed one by one, so a file writer without the key can
+  still copy a genuine row: `--key-env` also refuses a log in which a signature repeats (`feedback.replayed_rows`,
+  exit 2). The Python API keeps the same rule: `FeedbackLog.report` records `meta.authenticated` (the log has a key
+  and every row is signed by it, unchanged and once), and `tune(certify=None)`, the new default, does not certify the
+  critical tier from a feedback report unless it is authenticated; `certify=True` is the caller's declaration that it
+  audited the log (what `--trusted-log` passes), and data that is no feedback report (an eval report, a list of
+  records the caller assembled) certifies as before. Not covered, and left to the custody of the file: deleting rows
+  (a file writer can drop the `cancelled` critical rows and keep the genuine `accepted` ones, which biases the bound
+  toward certification) and truncating the log. A hash chain would catch a deletion in the middle but not at the tail,
+  and it breaks when several proxy workers append to one file; keep the log append-only and writable by the proxy
+  alone. Tests: `tests/unit/test_feedback_signing.py`,
+  `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`;
+  property `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`.
 
 ### Experiments (§11.2 E1–E10)
 
@@ -903,7 +1005,9 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - "Escalate with no escalator": the router never returns `escalate` without an escalator (it abstains or asks
   instead), so the proxy forwards to `fallback_llm` the decisions the policy would have escalated: P0, P2
   (`UNSUPPORTED`) and diffuse shapes (P5/P9); also tool-compile failures and unexpected exceptions. A `NO_TOOL`
-  abstain is served (text LLM or empty). An escalator's handoff (text or proposed call) is served.
+  abstain is served (text LLM or empty). An escalator's handoff (text or proposed call) is served. (Amended: an
+  exception the decision raises is answered and never forwarded — "§8.4 a backend that raises or returns garbage"
+  in the Engine section and "§7.2.4 an exception is never forwarded" in "Proxy hardening and request limits".)
 - Forwarding drops `jevtools`, `stream`, `stream_options`; strips `x_jev`/`x-jev` from messages and `x-jev` from tool
   schemas (`strip_xjev`); replaces `model` when `fallback_llm.model` is set; merges `fallback_llm.options`. An
   upstream non-2xx is passed through with its status; a transport failure returns the mapped Jev error (or
@@ -919,7 +1023,9 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
   include_system`; `policy`/`calibrators` paths are relative to the TOML file.
 - Gaps: `conversation_id` is accepted but the proxy keeps no entity store in v0.1; planning runs on the event loop
   (async Jev calls are concurrent, CPU-bound compile is not) — run several workers for throughput;
-  `POST /v1/messages` (Anthropic) is v0.2.
+  `POST /v1/messages` (Anthropic) is v0.2. (Amended: compiling the request's tools now runs in a worker thread —
+  "§7.2.4 the proxy compiles off the event loop" in "Proxy hardening and request limits"; planning a round still
+  runs on the loop.)
 
 ## Merge (cross-module integration)
 
@@ -1436,6 +1542,115 @@ derived copy (`prov.secret`) are marked at the source too.
   (`kinds.base.secret_user_fields`) as the marker, plus `secret_tag(router.id_key, …)` of them; a profile without
   secret fields gives the same scope as before. Tests: `tests/unit/test_secret_redaction.py` (the "Fifth review"
   section).
+
+#### §3.5.1 / §14 secrets in every outward text (open problems after 0.3.0)
+
+Supersedes the fifth review's (1) and (6) and the strong/weak split. Hiding a secret in one place while a clear copy
+stays in another tells every reader which value the marker stood for; hiding none leaks it. Neither holds if every
+copy is hidden → one outward view, built at one chokepoint (`redact.Redactor`): every whole-token occurrence
+(`redact.secret_pattern`) of every profile secret is `‹secret›` in every text that leaves the host or is recorded:
+user and assistant turns, tool results, history call arguments, observation previews (`Redactor.outward`, read by
+Jev's state, the Filler, the Escalator, the text LLM, `fallback_llm` through `fallback_payload(scrub=...)`), the
+profile (`Redactor.outward_user`), candidate labels and option texts (`ballot.BallotQuestion.scrubbed`), the Ballot
+document and so the request and `ballot_sha256` (values, prov and meta through the private `Ballot.hide`, carried by
+`followup_ballot`, `merge_ballots` and the router's derived ballots), trace bindings, call and notes,
+`Decision.slots`, the redacted native document and `repr` (`Decision.hide`), feedback rows, the context hash
+(`Redactor.outward_doc`) and the ids (`ToolCall.build(shown=...)`; `Router._ids` hashes the shown values plus the
+HMAC). The real values stay host side: the executable call, the pending handle, the candidates' values and the
+decoding. What the requester sees (cards, menus, `x_jev`, replies, outcomes) is not part of this view: see "§3.5.1 /
+§14 the requester sees no hidden value" below.
+- **Which texts are secrets** (`redact.profile_secrets`). The values a secret slot reads, every value under a key
+  with a secret name at any depth (`kinds.base.secret_key`: its own name, or a pair split across it and its parent:
+  `card.number`, `social.security_number`), and the paths the host declares (`Context.secret_fields`, dotted; a
+  request may add paths through `request_overrides`, never remove the host's). Secret words gain `ssn`, `pan`,
+  `cvv2`, `cvc2`, `totp`, `mnemonic`, `passcode`, `pincode`; pairs gain social security, card number/no/num, security
+  code, seed phrase, recovery/backup code(s), access/door/gate/alarm code and secret/security answer. IBAN, account and routing numbers stay out: they are shared so that others can pay, and
+  hiding them would cap every payment at a card. A value is a secret by name only when the name's head says so
+  (`kinds.base.secret_value_named`: the last word or pair, after an optional `code`/`value`/`number` word:
+  `bank_pin`, `pin_code`, `stripe_api_key`); metadata about a secret (`otp_channel: email`,
+  `password_changed: <date>`) is still withheld from Jev's state by `secret_named`, but its value is not hidden in
+  every text, where it would remove honest words and dates (fifth review (1)). Deeper in the profile the same holds
+  (`kinds.base.secret_nested`): `account.otp_channel` is the marker in `state.user`, as a top-level `otp_channel` is
+  left out of it, and `jt.verify` fails a stored Ballot that shows one.
+- **Numbers of a document's structure are not hidden** (`redact.STRUCTURAL_KEYS`, `Redactor.scrub_doc`). A
+  document the router writes (a stored question, a binding, a message, an observation) keeps the numbers under
+  `span`, `step`, `round`, `usage`, `latency_ms`, the probabilities and the like as they are (a value below one of
+  them, a runner-up's `value`, is still hidden; `redact.VALUE_KEYS`). Hiding them corrupted the document (an
+  observation's `step` failed validation and `decide` raised) and, for a span, put the marker beside the clear end of
+  the span, which gave the secret back. A mention's span still gives a hidden value's length (THREAT_MODEL §6).
+- **The marker may be longer than the secret.** A question text the scrub made longer than its limit is cut back
+  (`ballot.BallotQuestion.scrubbed(limits=...)`: an option's or sentinel's text to `desc_max`, an accept candidate
+  to `accept_max`, the instructions to `instr_max`), so preflight still passes and whether a value was hidden never
+  changes what is asked; a 4,000-character note ending with a PIN raised `BallotError` before.
+- **Minimum length 3** (`redact.MIN_SECRET_TEXT`). Three characters cover a CVV/CVC and short PINs; two- and
+  one-character texts (`42`, `a`) occur in nearly every turn and number, so hiding them would replace honest text
+  everywhere and, through the marker, still say little. A secret under three characters is not hidden (THREAT_MODEL
+  §6). All-digit secrets are never matched inside a date, a time, a dotted or a digit-grouped number.
+- **Public text is never hidden** (`redact.hidden_secrets`). A secret that is a whole token of the catalog's tool
+  documents, of jevtools' templates and prompt constants, or of the marker itself is dropped from the hidden set:
+  hiding it would rewrite the tool descriptions and question templates (and every enum member) the protocol pins,
+  and the catalog is public anyway. Such a secret is not hidden anywhere, consistently.
+- **A hidden value is flagged, not capped** (`Router._secret_flags`, flag `policy.HIDDEN_VALUE_FLAG`). A value
+  outside the elected tool's secret paths that holds a profile secret adds the policy-input flag `hidden_value`,
+  which changes no outcome; the cap `secret_value` is only for a secret beyond guessing (next entry).
+- **verify.** With the context, `_profile_secret_leaks` searches every string and key of the trace, and every
+  number but those of its structure (`redact.STRUCTURAL_KEYS`, which the router leaves alone; ids and digests in
+  their own form and the clock at its two places are skipped too) for the hidden set of
+  `Redactor.of(catalog, context)`: any clear copy fails `secrets`, stored rounds and weak secrets included, with no
+  exception for a value the conversation holds (the router hides those too). A `usage.input_tokens` or `latency_ms`
+  equal to a CVV no longer fails an honest trace. Without the context the checks stay structural; the marker at a
+  non-secret path is allowed only with the `hidden_value` flag, which `_policy_input_problems` requires (`decision`)
+  wherever a binding outside the secret paths holds the marker; `_ballot_secrets` also fails a nested secret-named
+  value in `state.user` that is not the marker.
+- **Pending scope** hashes the outward profile and adds `secret_tag(id_key, …)` over the whole profile when the view
+  hides more than the top-level secret fields (scopes of profiles without nested secrets are unchanged).
+Golden fixtures do not move: none of their profiles holds a secret that the conversation, the tools or the state
+repeat. Tests: `tests/unit/test_secret_outward.py`,
+`tests/property/test_secrets.py::test_a_profile_secret_anywhere_in_the_conversation_is_never_sent_or_recorded`,
+`tests/property/test_secrets.py::test_a_hidden_value_executes_with_its_real_value_and_an_unguessable_one_only_after_a_click`,
+`tests/property/test_secrets.py::test_a_hidden_value_reaches_a_card_and_its_click`.
+
+#### §3.5.1 / §14 the requester sees no hidden value (review of the outward view)
+
+Hiding every copy defeats the oracle for a reader who never saw the clear text: Jev, the LLMs the router calls, a
+trace's reader. It does not for the requester, who wrote the text: a proxy client (A5) or a proposer behind `Guard`
+(A2) who sees `Close ticket 7351` come back as a card naming a hidden value, `1180 or ‹secret› or 9024` in a menu, or
+a refusal of the one chunk of numbers that holds the PIN, learns the operator's PIN; the review found it by bisection
+in 24 calls. So nothing the requester sees may depend on whether a value it wrote equals a guessable secret →
+- **Two readers, two views.** Records and the texts sent out get the outward view (previous entry). The requester's
+  side (the decision's outcome and rule, cards, menus and their options, `x_jev`, `Guard`'s verdict, the handoff and
+  fallback texts) shows every value as it is, but a secret beyond guessing (`redact.unguessable`: at least
+  `UNGUESSABLE_MIN` = 12 characters and `UNGUESSABLE_BITS` = 64 bits of guess space from its character classes: an API
+  key, a long random token; not a PIN, a CVV, a card number or a password of a few words) as the marker
+  (`Redactor.requester`, `Redactor.prompt`). Only such a secret may move an outcome: an equality test on it tells
+  nothing a requester could use, since nobody finds it by trying values. The records hide the card text too
+  (`Decision.hide`: the redacted native document and `repr`).
+- **A card's labels come from the real values** (`router._shown_as_value`): the questions' labels are scrubbed, so a
+  binding, a menu choice or a card's runner-up whose label shows the marker is rendered from its real value.
+- **`Router.check` refuses only a copy beyond guessing** (`C5.check.secret`, `_secret_copies`), unless the user typed
+  it, catalog texts included (a secret the catalog writes is not hidden, but it still counts here and for the cap).
+  This narrows the 0.3.0 rule (`strong_secret`: four characters and not digits only), which was itself an oracle for
+  a short or dictionary password. A guessable copy gets the outcome of any other value; every record shows it as the
+  marker.
+- **The cap `secret_value`** (`policy.SECRET_VALUE_CAP`) applies only to a secret beyond guessing: a write, external
+  or critical call carrying one outside a secret slot is shown on a card that shows it as the marker and says so
+  (`templates.SECRET_VALUE_NOTE`); a click runs the real value. Any other hidden value only adds `hidden_value`.
+- **An LLM's reply gets the value back** (`Redactor.restore`, `restore_in`). The text LLM, the Escalator, the Filler
+  and `fallback_llm` read the outward view; a marker one copies into its reply or draft would show the requester
+  which value it wrote is the secret, and a drafted call executed with the literal marker. When the conversation
+  holds exactly one hidden secret and shows the marker for no other reason, the marker is replaced by it (the text
+  LLM's reply, the Escalator's text and drafted arguments, the Filler's proposals, a relayed `fallback_llm` answer in
+  `serve`, `JevChatModel.text_llm`'s reply, which now reads the outward view too). With two or more, or beside a
+  secret slot's marker or a marker the conversation writes, nobody can tell which value it stands for: a draft or a
+  proposal holding it is left out (never bound as the literal marker) and a reply keeps it.
+- **What remains** (THREAT_MODEL §6): Jev and the LLMs answer the outward view, so a live model may answer
+  `‹secret›` differently from the number it stands for, or remark on it, which a requester can read statistically;
+  a reply that keeps the marker (two hidden values, or beside another marker) shows it; a decision's ids and digests
+  derive from the outward view, which a requester who knew the whole context document, profile included, could
+  recompute.
+Golden fixtures do not move. Tests: `tests/unit/test_secret_outward.py` (the "requester sees no hidden value" and
+`Router.check` sections),
+`tests/property/test_secrets.py::test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret`.
 
 #### §6.2 one preview implementation (review #14)
 
@@ -2835,6 +3050,7 @@ all of these too.
   `Router.check` reads `unconfirmed`. Known gap, not closed here: `decide` binds its own calls' arguments from
   candidates, but a lookup in its history whose argument came from elsewhere (a drafted `generated` value, a
   fallback LLM's call) still puts an echoed value on the `registry` channel through `extract.base.source_texts`.
+  (Closed in "Echoed lookup arguments: two values of a record's own, base64, decide".)
 - `Guard`'s reason for such a value names the lookup and says it "reported a failure, found nothing or only
   repeated the value it was called with" (`router.failed_lookup`).
 - `Observation.vouches` ran `looks_failed` on every read, and `extract.base.source_texts` reads it once per leaf of
@@ -2878,6 +3094,7 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   key (`result`, `response`, `lookup_result`). So `{"order_id": X, "lookup_result": "nothing"}`, listed above as a
   known gap, no longer confirms X. Still a gap: a record of the echoed id and one stray field that reads as data
   (`{"order_id": X, "region": "EU"}`) confirms it; no field-level test tells a stray field from a record's.
+  (Narrowed in "Echoed lookup arguments: two values of a record's own, base64, decide": two values of its own.)
 - An earlier call whose arguments did not read as an object (JSON that does not parse, `"[X]"`, nesting deeper than
   `MAX_NESTING`) had no arguments, so its result repeating X confirmed X, though a lenient host had run the call with
   it. → `Context.all_observations` keeps the words of such arguments (`Observation._call_echoes`, normalized; a
@@ -2938,7 +3155,8 @@ A review of the rule above found it held only for arguments the LLM wrote as the
 - Relay through tool calls: `router._echoed` read only turn text, so a value the assistant named only in a lookup's
   arguments, then asked the user to confirm, was the user's once they typed it. → An assistant turn's tool-call
   arguments count as said by the assistant (`router._said`). A value only a tool result showed, which the user then
-  typed, is still the user's (THREAT_MODEL A2).
+  typed, is still the user's (THREAT_MODEL A2). (Amended: it is held, "§3.8.5 a value only a tool result showed is
+  held, not the user's".)
 
 ## Remaining safety and usability fixes (2026-12-03)
 
@@ -2992,8 +3210,8 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   executed at C ≥ 0.80, and an unknown verb with the hint skipped the new critical fallback. The precedence predates
   the fail-safe change. → `openWorldHint` is a floor: the tier is the name's (rules 3-5: verb, cue, invitee rule,
   fail-safe default), raised to `external` when lower, reason `annotation openWorldHint` only when the hint raised it.
-  `readOnlyHint` and `destructiveHint` still decide outright (an explicit declaration). SPEC §3.3.2's annotation
-  table is amended; `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`. No bundled catalog carries the hint
+  `readOnlyHint` and `destructiveHint` still decide outright (an explicit declaration; amended for `readOnlyHint` in
+  "§3.3.2 readOnlyHint never lowers the name's tier"). SPEC §3.3.2's annotation table is amended; `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`. No bundled catalog carries the hint
   except the MCP test fixture's `list_issues` (also `readOnlyHint`); p2a's 270 raw tools carry no annotations.
 - §3.3.2, compound names: a leading read verb exempted the whole name, so `get_or_create_payment`,
   `find_or_create_charge`, `fetch_and_delete_messages` and `read_and_purge_queue` were `read` (execute at 0.60,
@@ -3698,7 +3916,7 @@ override) and a fix to the τ² guard harness.
   id when there is no scope, just as `prefix_key` already includes the scope. `forget()` deletes only the caller's
   entry. A custom `PendingStore` sees different opaque keys and needs no change. SPEC §7.2.4 still lists
   `x_jev.pending_id` as the lookup handle, which stays true; only the store key derivation changed. Evidence:
-  tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card,
+  tests/serve/test_frontdoor.py::test_two_principals_with_one_conversation_get_their_own_pending_ids_and_cards,
   ::test_pending_ids_are_stored_under_the_scope, and the updated pending tests in tests/adapters/test_openai.py.
 - §7.2.4 consumed pending cards: `forget()` deleted the `pending_id` key and the prefix key of the request that
   consumed the card. A card resumed by `pending_id` (explicit or echoed `x_jev`) behind another assistant turn kept
@@ -3798,6 +4016,51 @@ override) and a fix to the τ² guard harness.
   asked after the reply is stored and resumes once. Evidence:
   tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed,
   tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
+- §7.2.4 pending cards across processes (2026-12-07; amends "§7.2.4 concurrent replies to one card", "§7.2.4 late
+  twins", "§7.2.4 late twins behind another conversation" and "§7.2.4 consumption marks outlive the store's ttl",
+  whose multi-process residuals these were): workers sharing a store resumed a card once only with an atomic `take`;
+  `remember` and the consumption were sequences of `get`/`put`/`delete` that another process could interleave; a twin
+  behind another conversation was late only if the consuming worker's clock read at or after the asking worker's; the
+  store linked cards by conversation and `pending_id`, not by call, so the reply turn sent again to another worker
+  left two stored cards of one call; and eviction past `max_entries` dropped the oldest entries, marks included →
+  (1) `SharedPendingStore` (`atomic()`, a critical section across the processes sharing the store, and `take`) is
+  what a store shared by processes implements, and `jevtools.marks.store_lock` enters `atomic()` around matching and
+  claiming, consuming, remembering and `ask_mark`, once per thread. `PendingStore` still requires only
+  `get`/`put`/`delete`; a store without `atomic()` behaves as before (atomic within one process).
+  `InMemoryPendingStore` implements `atomic()` with a lock of its own; `pending_sqlite.SqlitePendingStore` is the
+  reference shared store (`BEGIN IMMEDIATE`, stdlib only). (2) `remember(..., id_key=)` (what `decide_turn` passes:
+  the router's) records the card's `call_key` (an HMAC under `id_key` of the scope, the tool and a digest of the real
+  arguments; the store key reveals nothing about a secret) in `Pending.state["adapter_call"]` and lists the card in
+  the call mark under that key (`adapter_call_cards`, at most `marks.MAX_CALL_CARDS` = 8; the oldest beyond are
+  dropped as `_drop` drops). Consuming a card consumes every card its call mark lists, transitively, and leaves a
+  consumption mark there, so a turn that was deciding when a card of its call was consumed stores nothing (a late
+  twin by call). The card records and links of "§7.2.4 length of a card's key record" are unchanged: the call link is
+  one more state field and one more entry, never a key in `adapter_keys`. (3) In a store with `atomic()`, every
+  consumption takes the next number of one counter per store (`marks.next_seq`, under `marks.SEQUENCE_KEY`),
+  recorded in its marks (`adapter_seq`), and `AskMark.seq` records the counter when the turn started; a consumption
+  is after the turn iff its number is higher. The counter never expires (`marks.NEVER`): a counter per scope that
+  expired after `PENDING_TTL` by the reader's clock was seen expired by a worker whose clock ran 15 minutes ahead,
+  restarted at zero there, and numbered a consumption at or below a running turn's start, so the late twin was
+  stored. The marks that carry the numbers still expire by the reading worker's clock, so a late twin is caught while
+  the workers' clocks agree within `PENDING_TTL` less the twin turn's duration (a worker that lags the consuming one
+  by more reads the consumption mark as expired). Without `atomic()` the clock comparison stays. The duration check (a turn of `PENDING_TTL` or
+  longer stores nothing) compares the asking worker's own clock. (4) Every entry that is not a card is a mark: it
+  holds `CONSUMED_STATE` and a kind (`adapter_mark`), is never matched, linked or consumed, and a store keeps it until
+  its `expires_at`, at least `PENDING_TTL`, and never evicts it earlier. In `InMemoryPendingStore` and
+  `SqlitePendingStore`, `max_entries` bounds the keys holding a card: past it the oldest cards go, never a key of the
+  card just put (a card has two). Marks do not count against it (counting them, while evicting only cards, made
+  every put evict every other card once marks alone exceeded the bound, the card `remember` had just stored
+  included); they are bounded by their lifetime, and expired entries are swept once the store holds more than
+  `max_entries` keys. `len(store)` counts the keys holding a card, `store.marks()` the live marks. Changed behaviour: a second "yes" to another card of a
+  call one card of which was answered through `decide_turn` compiles a fresh turn, where the router used to refuse it
+  (`KeyError`): its stored card was consumed with the first. A card the router spent (it was brought back, and the
+  answered card raised again) is consumed alone and still refused, leaving the call's live card. No golden fixture
+  moves: the stored cards and decisions are byte-for-byte the same, only the store holds more entries. Evidence:
+  tests/adapters/test_pending_shared.py, tests/adapters/test_pending_sqlite.py,
+  tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree,
+  ::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound,
+  tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card,
+  ::test_eviction_keeps_both_keys_of_the_card_just_stored, ::test_a_twin_is_late_when_the_consuming_workers_clock_is_off.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.
@@ -3817,7 +4080,9 @@ override) and a fix to the τ² guard harness.
   error bodies were relayed as they were, and malformed input or answers gave a 500. One bogus `x-jev` key made a
   request `bad_tool`, and the upstream's `send_money` call came back as `tool_calls` → only read-tier tools are
   forwarded by default (`[fallback_llm] tools = "read"`; `"all"` is the old behaviour as an explicit opt-in, warned
-  about at startup). Each tool is compiled on its own: one that does not compile has no known tier and is not
+  about at startup; amended: `"all"` relays a call to a tool that is not read-tier only when `Router.check` executes
+  it — "§7.2.4 graceful degradation, `tools = "all"` relays only checked calls" below). Each tool is compiled
+  on its own: one that does not compile has no known tier and is not
   forwarded, nor is a tool whose name fails `^[a-zA-Z0-9_-]{1,64}$`, whose schema is not an object, or whose name
   appears twice. A returned call to a tool that was not forwarded, a non-function call, a call whose name is not a
   string, a call whose arguments are not a string or object, and the legacy `function_call` are dropped and listed in
@@ -3835,7 +4100,8 @@ override) and a fix to the τ² guard harness.
   rebuilt from typed known fields only. Evidence:
   tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call,
   ::test_only_read_tier_tools_are_forwarded_by_default, ::test_mixed_calls_keep_the_forwarded_ones_and_the_text,
-  ::test_duplicate_tool_names_are_never_forwarded, ::test_tools_all_forwards_every_valid_tool_and_relays_its_calls,
+  ::test_duplicate_tool_names_are_never_forwarded,
+  ::test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call,
   ::test_tools_all_is_announced_at_startup, ::test_streaming_fallback_never_streams_a_dropped_call,
   ::test_the_legacy_function_call_field_is_never_relayed, ::test_the_callers_model_is_ignored,
   ::test_a_fallback_llm_without_a_model_fails_at_startup, ::test_the_cli_reports_a_fallback_llm_without_a_model,
@@ -3853,6 +4119,39 @@ override) and a fix to the τ² guard harness.
   ::test_a_malformed_call_to_a_forwarded_tool_is_dropped, ::test_invalid_tool_names_and_schemas_are_never_forwarded,
   ::test_a_64_char_name_and_a_tool_without_parameters_are_forwarded,
   ::test_an_endpoint_config_instance_is_still_accepted_as_fallback_llm.
+- §7.2.4 graceful degradation, `tools = "all"` relays only checked calls (2026-12-07): `"all"` forwarded write and
+  critical tools to the fallback LLM and relayed every call it returned to them, so a down or raising Jev let an LLM
+  write a `send_money` call no Jev round had seen (SECURITY.md listed it as a known limitation) → the LLM still sees
+  every valid tool, but a returned call to a tool that is not read-tier (compiled on its own, as before) reaches the
+  client only when `Router.check` on the request's compiled router, with the request's context and verification,
+  executes it (`ServeState._judged`): the call's tool must be in that catalog and its arguments a JSON object, the
+  values must be grounded in the conversation's candidates, and Jev must answer `authorized` and `verify`. The check
+  takes a Jev round, so with Jev down, failing or raising no such call is relayed; a critical call is never relayed
+  without certification (`Router.check` only confirms it); a check card is not served, since its values were written
+  by the LLM. A call that is not executed is dropped as before and listed in `x_jev.dropped_calls`; every judged call
+  is listed in `x_jev.checked_calls` as `{"name", "outcome", "rule"}` (`unchecked` when there is no compiled router,
+  the tool is not in its catalog or the arguments are not an object; `error` when the check raised). A message left
+  with no call takes the fixed template and `finish_reason = "stop"` (`serve.fallback.checked_answer`). Read-tier
+  calls are relayed as with `"read"`. Breaking for `"all"` users who relied on unchecked relays. Tests:
+  `tests/serve/test_fallback.py::test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call`,
+  `::test_tools_all_relays_a_write_call_only_when_router_check_executes_it`,
+  `::test_tools_all_never_relays_a_write_call_while_jev_is_down`,
+  `tests/serve/test_fail_closed_edges.py::test_a_backend_that_raises_degrades_to_the_fallback_and_its_write_call_is_dropped`;
+  property `tests/property/test_proxy.py::
+  test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`.
+- §7.2.4 an exception is never forwarded (2026-12-07): any exception out of the decision was mapped and, with
+  `fallback_llm` configured, forwarded, so a jevtools bug or a backend's raw exception ended as an LLM-written answer
+  → a backend's exceptions are failed rounds now ("§8.4 a backend that raises or returns garbage" in the Engine
+  section: a P0 decision, degraded or answered 503 like any Jev failure), and anything still raised is jevtools' own:
+  logged and answered with its mapped error (500 `jevtools_internal` for an unknown exception), never forwarded.
+  Tests: `tests/serve/test_fail_closed_edges.py::test_an_exception_jevtools_raises_is_a_500_and_never_forwarded`,
+  `::test_a_backend_that_raises_is_a_503_never_a_500`.
+- §7.2.4 the proxy compiles off the event loop (2026-12-07): compiling a request's tools (`router_for`: schema
+  inference, tiering, pools) and tiering the tools forwarded to `fallback_llm` ran on the event loop, so one large
+  catalog stalled every other request on that worker → both run in a worker thread (`anyio.to_thread.run_sync`),
+  as does `Router.check` on a fallback call. Planning and decoding a round still run on the loop (their Jev calls are
+  awaited concurrently); several workers remain the way to scale CPU. Test:
+  `tests/serve/test_fail_closed_edges.py::test_the_request_tools_compile_off_the_event_loop`.
 
 **Request context overrides.**
 
@@ -4050,3 +4349,541 @@ property-test fixes of 069e40b and ee74dad, which changed documented inputs, and
 - §3.3.2: `CRITICAL_CUES` listed some plurals (`payments`, `refunds`) but not others, so `create_checkouts` and
   `add_purchases` were write → every listed critical word also matches its regular plural, which for a verb is the
   third person too (`infer.plural`: `purchases`, `cancels`, plus `monies`). A tool whose name carries one is critical.
+
+## Tier inference and value provenance (2026-12-07)
+
+Five residuals of THREAT_MODEL §6 and SECURITY.md "Known limitations". No golden case and no bundled catalog changes
+tier or bytes (a diff of every bundled catalog's inferred tiers before and after is empty); the oracle ceiling of
+`jevtools bench app` is unchanged.
+
+### §3.3.2 a write verb on money, payees, credentials or access is critical
+
+- §3.3.2, known write verbs were taken at their word: `set_payee`, `update_bank_details`, `update_password`,
+  `create_api_key`, `add_user_to_admins`, `create_subscription` and `add_tip` were `write` (execute band open), and
+  `book_flight(payment_method)` too. → After the critical cues and the handoff check, a name led by a write verb (or
+  with one joined by `and`/`or`/`then`) whose tier would be `write` or `external` is `critical` when a word of the
+  name names a sensitive object (reason `verb 'set' + object 'payee'`), or when an argument at any depth names one
+  (reason `verb 'book' + argument 'payment_method' (payment)`). The rule runs before the invitee rule, so
+  `update_password_and_notify_user` is critical, not external. Three tables decide what names a sensitive object
+  (amended after a second review, which found the first lists, read anywhere in the name, made `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `create_secret_santa`, `set_admin_notes`, `update_cost_center` and
+  `update_billing_contact` critical):
+  - words no plain write uses, read anywhere after the verb (`infer.SENSITIVE_OBJECTS`): payee (`payee`,
+    `beneficiary`: who money goes to); bank (`iban`, `bic`: where it goes); credential (`password`, `passwd`,
+    `passcode`, `passphrase`, `credential`, `apikey`, `passkey`, `mfa`, `otp`, `totp`, `2fa`: what signs in); access
+    (`permission`, `privilege`, `acl`: who may do what); ownership (`ownership`); money (`gratuity`);
+  - words plain writes also use in another sense, read only as the head of the verb's object
+    (`infer.SENSITIVE_HEADS`): the last word of a phrase after the verb, phrases split at connectors and at the
+    prepositions `to`, `for`, `from`, `on`, `in`, `at`, `by`, `with`, `into`, `onto`, `via`, `per`, `as`
+    (`infer.PHRASE_BREAKS`; not `of`: a tip of the day is one phrase, and a day is its head), and the word before
+    trailing words that name a part of the same thing (`infer.HEAD_TRAILERS`: `id`, `details`, `info`, `data`,
+    `settings`, `config`, `method`, `source`, `instrument`, `number`, `value`, `amount`, `token`, with plurals). They
+    are money (§3.3.1's `MONEY_WORDS`: `amount`, `price`, `cost`, `total`, `fee`, `balance`, and `tip`: `set_price`,
+    `set_price_for_product`, `add_tip`, not `update_cost_center`); bank (`bank`, `wallet`: `update_bank_details`,
+    not `update_bank_holiday`); credential (`secret`, `token`, `pin`: `rename_secret`, `create_token`, `set_pin`, not
+    `create_secret_santa`, `update_token_count`, `update_pin_location`); subscription (`subscription`, `billing`:
+    `create_subscription`, `update_billing`, not `update_billing_contact` or `update_billing_address`, a postal
+    address); access (`role`, `admin`, `collaborator`: `update_user_role`, `add_user_to_admins`, `add_collaborator`,
+    not `set_admin_notes`);
+  - pairs of adjacent words that name what neither does alone, read anywhere (`infer.SENSITIVE_PAIRS`): the
+    credential pairs (`infer.CREDENTIAL_PAIRS`: `api`/`ssh`/`access`/`private`/`secret`/`signing`/`encryption`/
+    `gpg`/`pgp` + `key`, `api`/`auth`/`access` + `token`, `recovery` + `email`/`phone`/`code`/`key`, `backup code`,
+    `login email`, `security question`, `two factor`, `multi factor`), and `account owner`, `account holder`,
+    `authorized user`, `card number`, `account number`, `routing number`, `sort code`, `bank account`,
+    `wallet address`.
+  Every word also matches its regular plural. Left out on purpose, because plain writes name them: `order`,
+  `invoice`, `deal`, `status`, `account`, `owner`, `card`, `key` alone, `routing` alone (`routing_key`,
+  `update_routing_rules`), `email` alone. `update_order_status`, `create_invoice`, `rename_file`, `move_card`,
+  `set_key`, `update_owner` and `add_account` stay `write`.
+- Arguments read their own lists (`infer.SENSITIVE_ARGUMENTS` anywhere in the argument's name: the payee, bank,
+  credential, access and ownership words above and `cvv`, `cvc`; `infer.SENSITIVE_ARGUMENT_HEADS` as its head:
+  `payment`, `payout`, `bank`, `billing`, `secret`, `pin`, `wallet`, so `payment_method` and `billing_details`
+  count and `payment_terms` and `billing_address` do not; and the pairs). Not the money words (an `amount` argument
+  records a sum: `create_invoice(amount)`, and a tool that moves one carries a critical cue already), not `token`
+  (page, push and idempotency tokens), `role` or `admin` (an attendee's or a message's role:
+  the composite test catalog's `create_meeting(people[].role)`; a ticket's admin) and not `subscription`
+  (pub/sub). A `secret` slot (a secret name or `writeOnly`) counts.
+- An external verb a credential leaves through, or an invitation that grants access, is `critical` too (second
+  review: `share_password`, `send_api_key`, `share_credentials` and `invite_admin` stayed `external`, the rule firing
+  only after a write verb): an external verb (but `transfer`, which has its own rows) whose name holds a credential
+  word anywhere after it (`infer.EXTERNAL_SENSITIVE`: the credential words but the one-time codes `mfa`, `otp`,
+  `totp`, `2fa`, which verification flows send by design, `send_otp`; and `secret`) or a credential pair, or after
+  `invite` an access word (`infer.INVITE_SENSITIVE`: `admin`, `role`, `permission`, `privilege`, `owner`,
+  `collaborator`); or whose tool takes an argument naming an access word (`permission`, `privilege`, `acl`:
+  `invite_user(permissions)`). A credential argument does not make an external verb critical: a send or a post
+  takes one as its own authentication (the secret-redaction tests' `post_update(api_key)`,
+  `send_email(smtp_password)`), and a credential the verb sends is named in the tool's name. `share_role`,
+  `notify_admin` and `send_balance_reminder` stay `external`.
+- Kept critical on purpose, though the second review called them friction: `add_role_to_message` (`role` heads the
+  verb's first phrase: "add role to X" grants a role in the common case), `create_issue(permission)` and
+  `create_post(credentials)` (a write that takes a permission or credentials as an argument grants access or passes
+  a secret). Declare `x-jev.risk: write` to lower one.
+- Remaining: a write that moves money under a harmless name and takes no sensitive argument
+  (`update_reservation(reservation_id, cabin)`, which can charge a fee) is still `write`; declare `x-jev.risk`.
+  So are account changes named with a word plain writes also use (`update_email_address`, `add_card`), a head word
+  after `of` (`update_role_of_user`, `set_price_of_item`), and `create_user(role)`, `create_user(admin)`.
+  τ²-bench's undeclared `book_reservation` and `update_reservation_flights` (a `payment_id` argument) become
+  critical: their oracle results are unchanged, a live τ² run confirms more and executes less.
+  `tests/unit/test_infer.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/property/test_tiers.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`,
+  `tests/property/test_tiers.py::test_an_external_verb_on_a_credential_is_critical`,
+  `tests/unit/test_infer.py::test_ambiguous_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_ambiguous_argument_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_account_takeover_and_credential_handoffs_are_critical`,
+  `tests/unit/test_infer.py::test_an_external_verb_with_a_permissions_argument_is_critical`.
+
+### §3.3.2 readOnlyHint never lowers the name's tier
+
+- §3.3.2, an explicit MCP `readOnlyHint: true` decided the tier before the name was read ("several explicit MCP
+  hints → table order", above, and "`readOnlyHint` and `destructiveHint` still decide outright"): a server could
+  annotate `process_payment` or `send_email` read-only and they executed at the read band, unchecked by `Guard`. →
+  The stricter wins: `x-jev.risk` still decides outright; `destructiveHint` is next (critical; with both hints set,
+  destructive now wins); then the name. `readOnlyHint` agrees with a name the table reads as `read` and stands in for
+  the fail-safe default of a name with no verb jevtools knows (`list_issues`, `octocat_stars`: the declaration is the
+  only evidence there is), and is overruled by every other tier the name gives (reason `verb 'send' over
+  readOnlyHint`). `openWorldHint` stays a floor. The two earlier entries are amended by this one.
+- Server prefixes (second review): rule 5 reads the name's first word as its verb, so `gmail_send_email`,
+  `mcp__gmail__send_email`, `slack_post_message`, `github_create_issue` and `bank_update_payee` gave only the
+  fail-safe default, which the hint stood in for: annotated read-only they were `read`, and `Guard` let them through
+  unchecked. → When the name gives the fail-safe default and the hint would stand in for it, the name is read again
+  from its first known verb after the first word (`infer._prefixed_tier`; the words before it are a prefix that names
+  no handoff object), and only a `read` there lets the hint stand (reason `verb 'send' after prefix 'gmail' over
+  readOnlyHint`). The first known verb, not the strictest one: `email` and `message` are verbs of the table and
+  nouns of read tools (`slack_get_message`, `gmail_read_email` stay `read`). Without the hint nothing changes: such a
+  name is critical by rule 5.
+- Remaining: a name with no known verb anywhere is still read by the hint, so a server that names a payment tool
+  `octopay` and annotates it read-only gets `read`; a money or destructive cue in the name still makes it critical.
+  So is a prefixed name whose first known verb is a read and that holds no cue (`mailing_list_update`). A read the
+  hint agrees with ignores `openWorldHint`, as before (the MCP fixture's `list_issues` stays `read`).
+  `tests/unit/test_infer.py::test_read_only_hint_never_lowers_the_name_tier`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_a_verb_behind_a_prefix`,
+  `tests/unit/test_infer.py::test_read_only_hint_reads_the_verb_after_a_prefix`.
+
+### Echoed lookup arguments: two values of a record's own, base64, decide
+
+- Record test ("Echoes inside longer arguments", still a gap there): the echoed id beside one stray field that
+  reads as data (`{"order_id": X, "region": "EU"}`), and a list of the echo and one other item, confirmed X. A host
+  can add one field to anything (a name made from an address, a region). → A record, or a list, confirms an echo
+  only beside two distinct values of its own (`context.OWN_VALUES`), each read by the existing `_own_value` rules.
+  A real record of an order, a contact or a payment method holds more than one field besides the id, so the tests'
+  one-field records were given a second field; the ones kept with one field now assert that nothing is confirmed.
+- Encodings ("Echo forms", fourth review): an argument a host base64-decodes before echoing it was not read as its
+  decoded value. → `context._decodings` adds the base64 reading (standard or URL-safe, padding optional) of an
+  argument of eight characters or more that decodes to printable UTF-8 text holding a letter or digit; an id such
+  as `W6390527` decodes to bytes that are no text and is read as itself only. Text over 64 KiB is not read.
+- `decide` ("Lookup arguments vouch only through a record", known gap): every leaf of a vouching trusted result was
+  `registry` in `extract.base.source_texts`, `kinds.span.field_candidates`, `kinds.listing.object_candidates` and
+  the loop's `EntityStore`, so a lookup in the history whose argument came from a drafted or fallback call put the
+  value it only repeated on a trusted channel. → `decide` applies `Router.check`'s rule: a leaf under a field that
+  repeats the call, or holding a value of the call that the result does not confirm, stays `tool_output`
+  (`Observation.only_echoes`); and a mention read in a trusted text that is such a value, or a phrase around one
+  (`Observation.names_an_echo`: "We have no record of X."), keeps `tool_output` (`extract.base._unvouched_echoes`),
+  where `Router.check` drops the candidate (`router._echoed_by`). What the lookup found beside the echo (a confirmed
+  record, `paid with paypal_7644869` in a text naming the order id) stays `registry`. Golden cases have no trusted
+  tools, so no byte moves.
+- Second review, a regression of the rule above: `names_an_echo` split a mention's text into normalized words, so
+  the address `anna.keller@acme.com` a trusted `search_contacts(query="Anna Keller")` found ("Anna Keller
+  <anna.keller@acme.com>, Sales") held the run `anna`, a part of the query, and became `tool_output`: the honest
+  look-up-then-email flow lost its address in `decide`. → A phrase is read by its whole words, split at white space
+  only: an address, an id or a code is one word, read by its own value (`Observation.repeats`, which asks that it be
+  a value of the call or a part of one, not that it hold one). "We have no record of eve@evil.example." and "record
+  of gift_card" still keep `tool_output`.
+- `looks_failed` is still a denylist, and the record test still a heuristic: two stray fields that read as data
+  confirm an echo; encodings other than percent, HTML, NFKC, JSON text and base64 are not read.
+  `tests/unit/test_guard.py::test_the_echo_beside_one_stray_field_confirms_nothing`,
+  `tests/unit/test_guard.py::test_a_base64_argument_echoed_back_decoded_confirms_nothing`,
+  `tests/unit/test_value_provenance.py::test_decide_keeps_a_repeated_lookup_argument_off_the_registry_channel`,
+  `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_name_search_found_vouches_in_decide`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_search_only_repeats_stays_untrusted_in_decide`.
+
+### §3.8.5 a value only a tool result showed is held, not the user's
+
+- `Router.check` (and so `Guard`): a value the user typed was the user's even when only an untrusted tool result had
+  shown it before ("Relay through tool calls", above: an IBAN an injected email planted, which the user copied into
+  "Pay EUR 4812.50 to CH93 …"), so the write ran grounded (`C2.check.grounded`). Refusing it would refuse the user's
+  own instruction, which is how people pay invoices. → It is held the way `C3.check.unstated` holds a number only
+  the proposer states: in a write, external or critical call, a user-channel value of an identity or amount slot
+  that some tool result showed before any user turn did (`router._ToolShown`; a string of four characters or more,
+  word-bounded, or a number that is not a whole number below 1000) and that no trusted lookup vouches for is traced
+  to that result (`tool_output`, provenance `relayed`) and the call is confirmed under the new rule
+  `C6.check.relayed`, bottleneck the first such slot, with the card showing the value. The user's `ok` binds it as
+  the user's (as for `C3`). A call that holds both an unstated number and a relayed value is `C3`. With
+  `confirm="hold"`, `Guard` puts it in `held` (`Verdict.needs_confirmation`); `confirm="allow"` runs it, as it runs
+  every held call. Reads are never held. A value the user said before the tool showed it, or a different value, is
+  the user's as before.
+- The trace's outcome gains `relayed` (the held slots, beside `unstated`), and `jt.verify` replays a `C6` hold as it
+  does a `C3` one: each held slot's channel (`tool_output` for relayed, `generated` for unstated), the reason and the
+  caps, so a trace that relabels a held slot does not verify.
+- Second review: `_ToolShown` matched a string only as a verbatim, word-bounded copy of `role: tool` text and a
+  number only as `_DIGITS` reads it, so the planted IBAN written with other spacing, zero-width characters, HTML
+  entities or fullwidth digits, an amount written `4.812,50`, `4 812.50` or `1'250'000`, and the same email passed as
+  a declared `Context.observations` entry (as the τ² guard agent passes every result) all ran as `C2`. →
+  - Text is compared as a reader sees it (`router._unmasked`: HTML entities unescaped, NFKC, format characters such
+    as zero-width spaces dropped), in two forms (`router._shown_forms`): the normalized words, and, for a value
+    holding a digit and six letters or digits, the letters and digits alone (`CH9300762011623852957` against `CH93
+    0076 2011 6238 5295 7`). A JSON result is also read as its keys and scalars (`router._shown_text`).
+  - A tool result's numbers are read in every grouping and with either decimal mark (`router._number_readings`):
+    a last `.` or `,` is also read as the decimal mark unless the same mark groups digits before it, and every
+    separator dropped is read too. More readings only hold more values.
+  - A declared observation has no place among the turns, so it counts as shown before all of them (fail closed).
+  - A result that repeats a value of the call it answers (`Observation.called_with`: one of the call's values or a
+    word-bounded part of one, confirmed or not, also compared without spaces) did not show it first: the call held
+    it. Without this, a user id the customer gave and a lookup echoed in its record would be held on every τ²
+    write, since τ² passes results as declared observations.
+  - The τ² guard agent's held filter (`--guard-verify off`: the card's call runs as shown on the customer's yes)
+    takes `C6` beside `C2`/`C3`.
+- Remaining: whole numbers below 1000 are not traced (counts and small sums stand in nearly every result); a value
+  the assistant relayed from a tool result is blocked by `router._echoed` (`C1`), not held. A value the result spells
+  out another way (`zero zero seven six`, a transliteration, split across fields) is not traced. Because a declared
+  observation counts as shown before every turn, a value the user said before such a result showed it is held too,
+  unless the result only repeats its own call or a trusted lookup vouches for it: τ² with `--trust none` holds more
+  (not measured; no network).
+  `tests/unit/test_value_provenance.py::test_a_value_only_a_tool_result_showed_is_held_with_a_card`,
+  `tests/unit/test_value_provenance.py::test_the_held_card_runs_once_the_user_confirms_it`,
+  `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_identity_in_another_form_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_amount_in_another_number_format_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_declared_observation_counts_as_shown_before_every_turn`,
+  `tests/unit/test_value_provenance.py::test_a_result_that_repeats_its_own_call_did_not_show_the_value_first`,
+  `tests/bench/test_tau2_agent.py::test_a_relayed_hold_runs_when_the_customer_approves_the_card`.
+
+## Merge of the 0.4 fixes (2026-12-07)
+
+`integrate/0.4` merges `fix/fail-closed-edges`, `fix/inference-provenance`, `fix/multiprocess-cards` and
+`fix/secrets-everywhere`. Where two of them meet, the merge settles:
+
+- §3.5.1 / §14 `Router.check` without `verify`, a secret beyond guessing: `verify=True` capped a write-side call
+  that carries a profile secret beyond guessing outside its secret paths (one the user typed: `C5.check.secret`
+  refuses any other) at a card (`secret_value`), but `verify=False`, the `Guard` default, executed it as
+  `C2.check.grounded`; and the honest trace of every `verify=False` call holding a hidden value outside a secret
+  path, a `C6.check.relayed` hold included, failed `jt.verify` (`secrets`: the marker without the `hidden_value`
+  flag, which only a policy input carried) → the cap applies verified or not: an unverified grounded call becomes a
+  `C2.check.grounded` confirm card with the cap and its note, and a `C3`/`C6` hold keeps its rule and gains the cap.
+  A trace without a policy input records the secret flags (`hidden_value`, `secret_value`) in its own `flags`, and
+  verify's `secrets` check reads them there when there is no policy input. With the context, a clear copy fails as
+  before; the flag only excuses a marker. Like any `verify=False` card, a resume of it asks no `authorized` answer
+  and so abstains (`P4`): the host confirms an unverified card itself (`Guard`), or checks with verification.
+- §7.2.4 `tools = "all"` and the outward view: the fallback LLM reads every profile secret as the marker, and a
+  marker it copies into its answer is restored (`serve.app._restored_answer`); `Router.check` judges the non-read
+  calls → the answer is restored first and the restored call, the one the requester would run, is checked, so a
+  restored value the user typed is grounded like the user's own, and a restored secret beyond guessing the user never
+  typed is refused (`C5.check.secret`) and dropped. A call's arguments are restored as the JSON they encode: a marker
+  the model's JSON escaped (`‹secret›`, Python's `json.dumps` default) was not found, so the call kept the
+  literal marker (dropped under `"all"`, relayed with the marker under `"read"`, which told the requester which value
+  is the secret), and a secret holding a quote or a backslash broke the JSON. The arguments are re-encoded only when
+  a marker was restored.
+- §7.2.4 derived routers: `derive_router` keeps `trace_key` and `feedback` (fail-closed-edges) and `pending_store`
+  (multiprocess-cards) beside `id_key`, so a request's derived router signs its traces, logs its cards and shares
+  the store's spent ids, claims and call links under the same key.
+- §3.3.2 `admin` arguments: the inference branch's notes said `SENSITIVE_ARGUMENTS` still held `admin` while this
+  file and THREAT_MODEL A4 say no `role` or `admin` argument counts. The code at the branch's last commit already
+  agrees with the docs (`role`, `admin`, `collaborator` are `SENSITIVE_HEADS["access"]` words, read as the head of
+  the verb's object only; `SENSITIVE_ARGUMENTS` takes `SENSITIVE_OBJECTS["access"]`: `permission`, `privilege`,
+  `acl`), and so do the unit tests (`create_ticket(admin)` is `write`). The design the branch intended is the docs'
+  (second review: plain writes name an attendee's role or a ticket's admin); the one stale text, the property
+  docstring's `add_member(role)` example, now reads `add_member(permissions)`, and a unit test pins that no access
+  head word counts as an argument.
+- Checked and unchanged: a signed trace is signed over the outward view (`build_trace` scrubs before `sign_trace`),
+  so verify with the key and the context passes and a secret written back fails both checks; the cards of one
+  secret-bearing call are linked across workers that share a store and an `id_key` (the call mark is an HMAC over
+  the real arguments, the kept handle holds them), and no store key or mark holds the secret; a backend that raises
+  in a reply turn fails the round closed and an exception that still propagates leaves the router too, and either
+  way the resume claim is released (`Router._claimed` releases in `finally`, in memory and in the store); an inferred
+  critical tool needs a click on its card like a declared one, and `tiers.critical.reply_confirms` opts it back in.
+- Not settled here (pre-existing, found while testing the merge; settled in "Review of the 0.4 integration" below): when a `C3`/`C6` hold's policy re-evaluation is
+  neither execute nor confirm (an `authorized` answer missing, so `P4`), the trace records no hold and `jt.verify`
+  replays the raw input to `P3.safety.refuse`, failing an honest fail-closed trace (`Pay 4812.50 to <IBAN>, note …`
+  after a relayed email, without a currency in the user's turn: the plan asks no `authorized` question).
+  Tests: `tests/unit/test_branch_interactions.py`, `tests/serve/test_fallback_outward.py`,
+  `tests/unit/test_infer.py::test_an_access_head_word_as_an_argument_keeps_a_write_a_write`.
+
+## Review of the 0.4 integration (2026-12-07)
+
+An adversarial review of `integrate/0.4` raised sixteen findings. Each fix below fails closed; each is pinned by
+`tests/unit/test_integration_review.py`. Each fix's test fails on the merge commit (bf440fb); the file's other tests
+(the keep-tier and keep-record guards) pass there too. Scripted answers only [I].
+
+- §3.5.1 / §14 the outward view of a loop's observations: `Redactor.outward` rebuilt every observation it changed
+  as a plain `Observation`, which forbids a `LoopObservation`'s `items`, `handle` and `error`. So `Agent.run` raised a
+  `ValidationError` as soon as a tool result held a profile secret (only then) → an observation is rebuilt as its own
+  type and keeps its private state (which call it answers, whether it is linked).
+- §3.5.1 / §14 formatted and cut copies of a secret: a number slot labels `737` as `737.00`, and labels, option texts
+  and previews are cut to their length before the scrub. Neither copy is a whole token of the secret, so the clear
+  label stood beside the marker in Jev's request and the trace (an equality oracle), and the first 15 of an API key's
+  20 characters reached Jev → a digit secret also matches with a `.0…` suffix, and every prefix of a secret of three
+  characters or more, shorter than the secret and starting a token, is hidden when the cut mark `…` follows it
+  (`jevtools.redact.cut_pattern`, `secret_patterns`; the scrub, the `Redactor` and verify's scan read the same
+  patterns). On `jt.verify` replay, a value whose decode holds the marker skips the slot's schema check
+  (`ResolveContext.replay`): the marker is the hidden value, which the router checked when it bound it. Before that,
+  the honest trace of a hidden number binding failed `redecode`.
+- §7.2.4 `fallback_llm` and the outward view: (1) only `content` was restored, so the relayed `refusal` kept the
+  marker exactly where the requester's guess equalled the PIN → `refusal` is restored like `content`. (2) A read-tier
+  call is relayed unjudged, so a secret beyond guessing that only a tool result showed went back into an argument the
+  model chose (`get_page(url=…?k=<key>)`) → a relayed read call that carries a secret beyond guessing that the
+  user's own turns do not hold, outside the tool's secret paths, is refused (`C5.check.secret`). It is listed in
+  `checked_calls` and dropped. A guessable secret is not looked for, since a refusal would name it. (3) Each call was
+  checked alone, so the same write twice passed twice, with no idempotency key → `serve.fallback.single_calls`
+  drops an exact copy (name and canonical arguments) and, unless the request set `parallel_tool_calls: true`, every
+  call to a non-read tool after the first. Each dropped call is listed in `x_jev.dropped_calls`.
+- §7.2.4 pending ids and marks per requester: a router's ids are derived from the conversation, so two principals
+  with the same conversation and context got one pending id. The router's spent, claim and call marks are keyed by
+  that id, so Alice's free-text reply spent Bob's untouched card on every worker sharing the store: Bob's click raised
+  `KeyError` (a 500 in serve) → `Router.decide`/`adecide`/`resume`/`aresume` take `scope=` (`decide_turn` passes the
+  adapter scope when it names more than the context, e.g. a principal). A session records it, the ids mix it in
+  (`secret_tag(id_key, "scope", …)`), the call marks are keyed by it, and a resume under another scope raises
+  `PendingScopeError`. Without `scope` the ids are unchanged, so golden fixtures do not move. The 2026-12-03
+  entry's per-scope store keys (`pending_key`) stay; the two principals' cards now differ in their ids too.
+- §3.3.2 joined verbs: `lookup_and_grant_access` was read from its first verb, so `Guard` passed it unchecked →
+  a name whose first verb is a read keeps the fail-safe default (`critical`) when a connector (`and`/`or`/`then`)
+  right after that verb leads to a word jevtools does not know as a verb (`get_or_insert_user`), or any connector
+  leads to a write word missing from the verb table (`JOINED_WRITES`: replace, reset, grant, lock, …;
+  `get_user_and_reset_password`). `list_users_and_groups` stays a read, and so does a name with a cue
+  (`read_and_purge_queue` keeps its cue reason).
+  `readOnlyHint` still decides such a name.
+- §3.3.2 money sent by an external verb: `send_crypto`, `send_tip`, `send_gift_card` and τ²'s `send_certificate`
+  were external and executed without a card → an external verb on a money head or object (`EXTERNAL_MONEY_HEADS`:
+  the money heads and objects, crypto words, voucher, credit, gift card, certificate) is critical, like a write verb
+  on one. `send_balance_reminder` and `update_credit_limit` keep their tier, because the money word is not the head.
+- §3.3.2 more permission and credential objects: access heads add `administrator`, `superuser`, `sudoer`,
+  `moderator`. `ACCESS_PAIRS` (`access level`, `admin group`) count as objects and as argument names, and `superuser`
+  and `sudoer` count as argument names. Credential pairs add `deploy key`, `public key`, `authorized key` (one word
+  may stand between: `ssh public key`). `pwd` is a credential word and `code` a head trailer (`pin_code`). The
+  2026-12-03 list of acknowledged write-tier names still holds for the words it names (`role`, `admin`, `token`).
+- §3.8.5 provenance through confusables and obfuscation: `C6.check.relayed` compared the forms
+  `jevtools.router._unmasked` produces, so an IBAN written with Cyrillic С/Н/о, or an address written `eve (at) evil
+  (dot) example` / `[at]`, was not seen in the tool result → the shown forms fold Cyrillic, Greek and Armenian
+  look-alikes to Latin, fold `o`/`l`/`i` to digits in a compact form that holds a digit or `@`, and undo the common
+  `at`/`dot` spellings. A planted value in those forms is held.
+- §3.8.5 a trusted tool that answers about its input: `validate_iban(iban)` called with a planted IBAN returns it,
+  and a trusted tool's fields vouch → an observation's `confirmed` and `repeats` leave out a value of the call that
+  an untrusted result showed earlier (`Context.all_observations` marks them, `_RELAYED_MIN` = 4 characters). The
+  tool's own fields (`bank_name`) still vouch.
+- §3.8.5 a lookup that found nothing: `status: not_found`, `result: "no match"` or `matched: false` beside two
+  stray fields read as a record → a nothing-status (`not_found`, `no match`, `none`, …) under a status-like key, and
+  a false `matched`/`ismatch`/`hasmatch`, make `looks_failed` true. `status: failed` on a found record stays a
+  record.
+- §3.9 verify and the `secret_value` cap: an unsigned `Router.check(verify=False)` trace of a capped write, edited to
+  an execute with the flag dropped, passed even with the context → with the context, verify's `secrets` check fails
+  an execute of a write-side call whose marker restores to a secret beyond guessing, outside the tool's secret paths,
+  without the `secret_value` flag. `policy` fails a `C2.check.grounded` execute of a write-side call that keeps the
+  flag. A marker that may stand for two or more secrets is not restored (see THREAT_MODEL §6).
+- §3.9 verify and a hold the policy overrode: settles the "Not settled here" item of the merge entry above. When a
+  `C3`/`C6` hold's re-evaluation is neither execute nor confirm (`P4`), the router now records the computed hold
+  (`unstated`/`relayed`) on the trace (`router._recorded_hold`). verify reads those slots as held channels and
+  replays the policy without their channel violation, requiring that every violation is a held slot and that the
+  replay gives the recorded rule, which is neither execute nor confirm (`trace._check_overridden_hold`).
+- §3.3.2 head-word trailers (friction, kept): `update_push_token`, `set_device_token` and `update_stock_amount`
+  stay critical. The rule that reads `token`/`amount` as the head of `update_refresh_token` and
+  `update_order_amount` cannot tell them apart from the name alone, and `createInvoiceAmount` must stay critical
+  (`tests/property/test_tiers.py`). Declare `x-jev.risk` for these. Recorded in THREAT_MODEL §6.
+
+### Second review (of 22f051a, the fixes above)
+
+Four adversarial reviewers read 22f051a, which had not been reviewed, and raised 26 findings. Each finding the code
+had wrong fails closed now and is pinned by `tests/unit/test_integration_review_2.py` (its regression tests fail on
+22f051a; its guards, such as the honest traces that must still verify, pass on both). Scripted answers only [I].
+
+- §7.2.4 a card's scope travels with its handle: only the router holding the card live compared scopes, so a worker
+  sharing `pending_store` (or the raising router after a restart or an eviction) resumed Alice's kept handle under
+  Bob's scope or none, raised a card of her call for Bob, and Bob's click executed her transfer → a card raised under
+  a scope records `secret_tag(id_key, "scope", scope)` in `Pending.state["scope"]` (no tag without a scope, so
+  unscoped handles and the golden fixtures do not move), and `Router._refuse_scope` refuses a resume whose scope
+  tag differs, live or not, in every router sharing the `id_key`. It runs before `_claimed`, with the requester
+  context check, so a refused resume claims nothing and spends no other card of the call (before, Bob's refused
+  attempt spent Alice's second card). A host that edits a handle's `state` can drop the tag, as it can edit the
+  call the handle holds: handles are host data (THREAT_MODEL §6).
+- §3.5.1 / §14 copies of a secret only in jevtools' own texts: the cut-prefix and `.00` patterns ran on every scrub,
+  the requester's text included. A requester's `735…` went to the fallback model as `‹secret›…`, which no restore
+  gave back (one request with all 1000 `NNN…` showed three of four PIN digits, and `sk-live-Q8…` against
+  `sk-live-Q9…` extended an API key one character per request); a read call or a `Router.check` write holding the
+  right prefix was refused `C5.check.secret`; a requester's `7351.00` came back as `7351` → `secret_pattern` is the
+  exact whole token again, and the copies (`formatted_pattern`: a digit secret with a zero fraction; `cut_pattern`:
+  a prefix directly before `…`, no whitespace between) are `copy_patterns`, applied by `Redactor.scrub` and
+  `scrub_doc` (jevtools' labels, option texts, previews, the Ballot and the records) and never to text someone else
+  wrote: `Redactor.outward` hides a message's or a tool result's secrets as whole tokens only
+  (`scrub_doc(copies=False)`, `Redactor.outward_text`, also the fallback payload and the LangChain adapter), and
+  `requester`, `holds_unguessable` and `restore` read whole tokens only. A cut pattern runs only on a string holding
+  `…` and is factored as nested optional groups, so a 100k-character tool result with 20 long secrets costs what the
+  whole-token scrub costs. `jt.verify`'s profile scan excuses a copy the conversation itself writes (a requester's
+  `7351.00`, which the router now shows Jev as written) and still fails one it does not (a label `7351.00` for a
+  typed `7351`).
+- §7.2.4 `fallback_llm` and a secret glued to other characters: the restore replaces a marker anywhere, the read-call
+  check looked for the key as a whole token, so `k=x‹secret›` was relayed as `k=xsk-live-…` → the check looks for a
+  secret beyond guessing the user did not type anywhere in the restored arguments (twelve characters or more, so no
+  honest text holds one by chance).
+- §7.2.4 `fallback_llm` and relayed text: `content` and `refusal` were restored with such a secret too, so a markdown
+  image URL a client fetches carried a key only a tool result had shown → a text the requester reads keeps the
+  marker of a secret beyond guessing the user did not type (no oracle: the requester cannot guess it); one the user
+  typed is restored as before.
+- §7.2.4 duplicate and parallel fallback calls: `canonical_str` keeps key order, so `notify({to, ref})` and
+  `notify({ref, to})` were two calls → the dedup key sorts keys at every depth. With `parallel_tool_calls` unset
+  (OpenAI's default is true) the upstream could make several write calls, of which jevtools relayed the first and
+  dropped the rest silently → with tools, the payload carries `parallel_tool_calls: false` unless the client set it
+  `true`; `single_calls` stays the backstop.
+- §3.3.2 joined verbs, both directions: the fail-safe rule for a read verb joined to an unknown word made honest
+  compound reads critical (`search_and_filter_products`, `fetch_and_summarize_page`; the fallback stopped forwarding
+  them) → a word right after the read verb's connector that only reads or reshapes (`JOINED_READS`: filter, rank,
+  sort, summarize, parse, count, extract, render, compare, aggregate, validate, translate, highlight, analyze) keeps
+  the read; `format` is not one (`get_and_format_disk`). And ordinary verbs after an object stayed reads
+  (`get_user_and_close_account`, `…_freeze_…`, `…_settle_…`) → `JOINED_WRITES` adds close, freeze, unfreeze, block,
+  void, disburse, remit, settle, release, revert, rollback, push, authorize, impersonate, elevate, escalate,
+  invalidate, expire, kick, mute, nuke, mint, burn, redeem, endorse, award, sign, provision, allocate, shutdown,
+  reboot, sudo, chmod, chown. Words that are nouns as often as verbs (tag, label, issue, claim, commit, flag, mark,
+  verify) stay out: `list_repos_and_tags` is a read, and so is `get_user_and_tag_account` (THREAT_MODEL §6).
+- §3.3.2 tier friction (kept): the money head `credit` makes `set_movie_credits` and `update_photo_credit` critical,
+  `certificate` among the external money heads makes `send_ssl_certificate` critical, and `get_and_format_report`
+  keeps the fail-safe default. Each fails closed (a card), the name alone cannot tell them from `add_credit` or τ²'s
+  `send_certificate`, and `x-jev.risk` settles them. `send_eth_transaction(to, value)` stays external (`eth` is not
+  the head). Recorded in THREAT_MODEL §6.
+- §3.8.5 one reading of what a result showed: `_mark_relayed` normalized the untrusted result with `_echo_norm`
+  only, so a trusted validator still vouched for a planted IBAN written with Cyrillic letters, an HTML entity, letter
+  O or fullwidth digits, which `C6` holds without the validator → it reads the result with
+  `router._shown_forms(_shown_text(...))`, the forms `_ToolShown` reads, and folds look-alike digits in the echo.
+- §3.8.5 honest values held as relayed: packing addresses made `ann@acme.com` a part of `joann@acme.com` (and
+  `li@corp.com` of `bill@corp.com` once `l`/`i` fold to digits), and folding every Cyrillic letter with a Latin twin
+  reduced `Ростов` and `Росток` to the same Latin fragments → an address is matched word-bounded only (a value with
+  `@` is never packed; `eve @ evil.example` is undone with the other address spellings), and a word's look-alike
+  letters are folded only when that leaves the word all Latin (`СН93`, `mallоry`), so a word of another script that
+  keeps letters of its own stays as it is.
+- §3.8.5 a lookup that matched nothing, narrowed: `matched: false` and a `no match` status failed any record, and a
+  false `matched` failed a whole list beside one such item (an unreconciled invoice, a clear sanctions screening:
+  honest writes were `C1.check.ungrounded`) → `matched`/`ismatch`/`hasmatch` left `_OK_FLAGS` (so no list's
+  any-item rule reads them), and they and the no-match words (`_NO_MATCH_STATUS`) fail a result only beside fewer
+  than three filled fields of its own (`_RECORD_FIELDS`: not echoed, not a status, a message or an envelope). The
+  not-found words (`not_found`, `nonexistent`, `no_results`, …) still fail whatever stands beside them: no record
+  has them as its own state, and a full record that says so is contradictory, so it vouches for nothing.
+- §3.9 verify and a recorded hold: `_check_overridden_hold` checked only each listed slot's channel, so a hold
+  naming a slot the router never held verified clean → the recorded hold must be the slots `Router.check`'s notes
+  name (`check: numbers neither…`, `check: values only a tool result showed…`), of a write-side tool, bound from
+  proposed values. Without a signature this is consistency, not authenticity (A9). The regression test of the first
+  review now relabels the honest hold to an execute and asserts that `channels` and `policy` fail.
+- §3.9 verify and a progress line: the router keeps an observation's step (structure), and verify's profile scan read
+  `Step 737:` of the state's progress line as a copy of a CVV `737` → the scan skips a progress line's step prefix.
+- §3.9 verify residuals (pre-existing, recorded, not changed): an honest click on an offered value of a slot whose
+  allow-list lacks `user` fails `channels` (the trace's binding records `user`, not the offered candidate's channel
+  that `decode.value_origin` reads), and without the context some honest traces fail (`kinds/listing.py` indexes an
+  item pool that is not rebuilt: `shape`; a late-bound path re-decoded to another value: `redecode`). Both fail
+  closed (verify reports a failure, never a pass). THREAT_MODEL §6.
+- Docs: `Router.decide`'s and DECISIONS' "a resume under another scope raises `PendingScopeError`" now holds in any
+  router; the `_Session.scope` docstring and the frontdoor test cite "§7.2.4 pending ids and marks per requester";
+  the frontdoor test's cross-echo assertion runs while Alice's card is open and is followed by her click without a
+  Jev call; a store-level test pins one `pending_id` under two scopes as two entries; README and SECURITY.md
+  describe the fallback's refusals, dropped calls and `parallel_tool_calls`; ARCHITECTURE names `scope`. The
+  vocabulary `tests/property/test_tiers.py` copies lists the irregular cue `monies`: without it the filler drew
+  `monies` as a plain word once the new string constants changed Hypothesis's draws (a test gap, not a tier change).
+
+### Third review (of a40a46c, the second round of fixes)
+
+Three adversarial reviewers read a40a46c and raised 18 findings. Each finding the code had wrong fails closed now and
+is pinned by `tests/unit/test_integration_review_3.py`, whose 34 tests all fail on a40a46c. Every fix narrows an
+existing rule; none adds a mechanism. Scripted answers only [I].
+
+- §7.2.4 a scope tag under another `id_key`: the tag is keyed, and `jevtools serve` without `id_key_env` gives each
+  process its own random key, so a card replied to after a restart or on another worker was refused
+  (`PendingScopeError`) after `decide_turn` had consumed it: a 500, then a lost card. The store had found the card
+  under this requester's scope, so → `decide_turn`/`adecide_turn` read that refusal as the documented miss and
+  compile a fresh turn; a direct `Router.resume` still raises. The tag stays keyed (an unkeyed digest of a principal
+  would name it in the handle).
+- §7.2.4 the scope checked on the handle resumed: `_refuse_scope` returned when a str id was unknown, and
+  `_resume_flow` read the id again, so a card registered between the two (another thread's decide) was resumed under
+  any scope → `_resume_flow` runs `_refuse_scope` again on the handle it resumes. The first check stays, so a
+  refused resume still claims nothing.
+- §3.5.1 / §14 a history call's arguments are someone else's text: `Redactor.arguments` scrubbed them with the copy
+  patterns, so a requester's `sk-live-Q8…` in a call it sent reached the model as `‹secret›…`, which no restore gave
+  back (64 guesses per request recovered an API key in 16 requests), and `7351.00` kept the marker → `Redactor.outward`,
+  the fallback payload and the LangChain adapter redact a history call with `Redactor.outward_arguments` (secret
+  paths, foreign secret names, profile secrets as whole tokens only); `Redactor.arguments` keeps the copies for
+  records.
+- §3.5.1 / §14 the form of a history call: a call was re-encoded as canonical JSON only when the redaction changed it,
+  so a right PIN guess came back compact and a wrong one as written → every JSON-text call of the outward view is
+  canonical JSON, changed or not. No golden fixture moves.
+- §7.2.4 `fallback_llm`'s "marked": serve read the marker shown for another reason than a profile secret through the
+  profile-scrubbing redaction, so a PIN in any history call left the marker in the relay → it reads the payload
+  redacted with the secret paths only, as `Redactor.restore_in` does.
+- §7.2.4 `parallel_tool_calls`, undone: a40a46c sent `false` with every tool-bearing request, so an upstream that
+  rejects the key answered every one 502, and no option could remove it → forwarded only as the client set it, as
+  before. `single_calls` keeps one non-read call of an answer; under `tools = "read"` nothing else is relayed.
+- §3.3.2 joined reads: a `JOINED_READS` word right after the read verb skipped the fail-safe rule, which looks only
+  there, so `get_and_validate_then_capture`, `fetch_and_parse_then_apply` and `fetch_and_render_payment` became
+  reads (`Guard` passed an injected capture unchecked) → the exception holds only when every other joined word is a
+  known verb or a `JOINED_READS` word and the name has no cue; otherwise the word counts as unknown, as before
+  a40a46c. `JOINED_WRITES` keeps its noun-like words (`close`, `release`, `push`, `sign`): the friction they bring
+  (`get_orders_and_close_dates`) fails closed and is recorded in THREAT_MODEL §6.
+- §3.8.5 blank letters and glued look-alikes: folding look-alikes only in a word they turn all Latin let a Hangul
+  filler (`Lo`, drawn blank) or one glued letter keep a spoofed IBAN Cyrillic, and an address split by a filler or
+  the braille blank next to `@` was matched by no form → `_unmasked` drops `_BLANKS` (U+115F, U+1160, U+3164,
+  U+FFA0, U+2800) as it drops `Cf`, and the packed form folds every look-alike letter whatever the word. The
+  word-bounded form keeps the per-word rule, so `Ростов` and `Росток` still differ.
+- §3.8.5 a no-match beside stray fields: `matched: false` beside a timestamp, a provider and a region read as a
+  record, and its echo of the planted id grounded a refund → a mapping that says it matched nothing
+  (`_no_match`: a false `_MATCH_FLAGS` flag or a `_NO_MATCH_STATUS` word) confirms none of its call's values; its
+  own fields still count as data, so an unreconciled invoice's IBAN still grounds a payment.
+- §3.8.5 `_mark_relayed` and addresses: it still packed an echo with `@`, which `C6` no longer does → it matches
+  such an echo word-bounded only, so the two agree.
+- §3.9 verify's copy excuse: `copy in text` excused a leaked `7351.00` beside a requester's `17351.00` → a copy is
+  excused only when `Redactor.copies_in` finds the same copy in a conversation string.
+- Registry number cues: `_number_cue` searched the whole text before each number (quadratic: a 55 KB message took
+  minutes of CPU in one request) → it reads the 64 characters before it.
+- Recorded, not changed (THREAT_MODEL §6, SECURITY.md): two or more hidden secrets leave the markers where an echo
+  copied them, which shows which values the requester wrote are hidden (a fix needs one marker per secret, a change
+  of the outward view, and a model asked where the markers are can say so anyway); a secret beyond guessing glued to
+  other characters in a tool result reaches `fallback_llm` in clear and a text repeating it is relayed; the
+  requester view hides a cut or formatted copy of a secret beyond guessing as written (no card that shows one was
+  found); noun-like `JOINED_WRITES` words make some reads critical.
+- Tests: the two tests that pinned sending `parallel_tool_calls: false` (`tests/serve/test_fallback.py`,
+  `tests/unit/test_integration_review_2.py`) assert again that it is forwarded only as the client set it.
+
+### Fourth review (of 7e84822, the third round of fixes)
+
+A reviewer read 7e84822 and raised 8 findings. Each fails closed now and is pinned by
+`tests/unit/test_integration_review_4.py`, whose 45 tests all fail on 7e84822. Every fix narrows an existing rule;
+none adds a mechanism. Scripted answers only [I].
+
+- §3.5.1 / §14 ids and the form of a history call: 7e84822 writes every JSON-text history call of the outward view as
+  canonical JSON, and `context_digests` compared that with the document as the host sent it, so a call written with
+  spaces hid nothing yet made the digests differ, and `Router._ids` mixed in the per-process `id_key`: trace ids,
+  pending ids and idempotency keys differed across workers and restarts → the plain document's JSON-text calls are
+  canonical too (`canonical_turn`), so only a hidden secret makes the two differ. Arguments with no canonical form
+  (NaN) stay as written there. No golden fixture moves.
+- §7.2.4 `fallback_llm`'s relayed arguments: a call whose marker was restored was re-encoded with `json.dumps`
+  (spaced) and any other passed through as the model wrote it (compact when it copied the outward view), a format
+  oracle → arguments that parse are always re-encoded, restored or not; arguments that parse only once a bare marker
+  is restored as text are re-encoded too.
+- §3.5.1 / §14 a number equal to a secret in a history call: the scrub put a quoted marker in its place, restored as
+  a string, while a wrong guess stayed a number (and `7351.0`, which the scrub reads as `7351`, was not restored at
+  all, since `Redactor.occurring` read only the text) → the outward view writes such a marker bare
+  (`{"pin":‹secret›}`, `context._canonical_shown`), so a reply that copies it gets the number back, and `occurring`
+  reads a call's JSON-text arguments as the scrub reads them. The outward call is then not valid JSON; hiding only
+  string tokens instead would have left a PIN in a numeric list (`[1,7351]`) in clear, as the whole-token pattern
+  skips digit-grouped numbers. Residual (THREAT_MODEL §6, SECURITY.md): a model that quotes the bare marker, and
+  the LangChain adapter, whose tool call `args` are a mapping and so hold a quoted marker.
+- §3.5.1 / §14 NaN and Infinity in a history call: `canonical_str` raised, so `Router.decide` and `Guard.check`
+  crashed → such arguments reach an LLM as the marker, as arguments that do not read as an object do (a secret may
+  be inside, and `restore_in`'s "marked" then keeps every marker, so nothing is restored from it). The same values
+  made `jevtools serve` answer 500 since 0.3, in the pending store's conversation key → `pending._arguments` hashes
+  arguments with no canonical form as their text. A lone surrogate in a message still answers 500 there (fails
+  closed; not in this review's scope).
+- §3.8.5 invisible characters: `_unmasked` dropped `Cf` and five blank letters, so the combining grapheme joiner,
+  variation selectors, Khmer inherent vowels, Mongolian free variation selectors and tags (category `Mn` or `Cn`)
+  split a planted address, and `C6` and `_mark_relayed` missed it → `_unmasked` drops every
+  `Default_Ignorable_Code_Point` (`router._IGNORABLE`, DerivedCoreProperties.txt of Unicode 15.0, checked against
+  Perl's `\p{Default_Ignorable_Code_Point}` over every code point). U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (`So`, not
+  default-ignorable, drawn blank in common fonts) split the match too and joins `_BLANKS`.
+- §3.8.5 other no-match words: `match: false`, `matches: 0`, `match_count: 0` and a no-match under `result` still
+  confirmed the planted id → `_no_match` reads `_MATCH_COUNTS` like `_MATCH_FLAGS` and a mapping under a
+  `_NOTHING_STATUS_KEYS` key that says it matched nothing.
+- §3.3.2 joined reads, again: a word later than the first joined one counted as unknown only if it was in
+  `JOINED_WRITES`, so a read verb joined to another known verb hid an unknown verb after it
+  (`get_and_fetch_then_capture`, `search_and_get_then_finalize`) → an unknown word that is none of `JOINED_READS`
+  is unknown wherever it stands when it is joined after `then` or after a verb (a known one or one of
+  `JOINED_READS`). Joined after a noun it still leaves the name a read (`list_repos_and_tags`, which a round-two
+  test pins, and so `get_order_and_capture`: no structural rule tells the two apart). No tool of the bundled
+  catalogs (the six app-bench domains, p2a's 270 tools, the golden catalogs, the vendored BFCL sample and the τ²
+  tool names) changes tier.
+- Registry number cues: the 64-character window could start inside a word, so `pia|no 1100` read as `no. 1100` →
+  a word the window cuts is dropped.
+- Tests: `tests/serve/test_fallback_outward.py` pinned that an unrestored call passes through byte for byte (an
+  ASCII-escaped marker kept its escapes); it asserts the re-encoded form now.

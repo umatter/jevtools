@@ -357,6 +357,7 @@ def tune(
     calibrate: bool | EvalReport | Sequence[EvalRecord] = False,
     hysteresis: float | None = None,
     version: str | None = None,
+    certify: bool | str | None = None,
 ) -> TuningResult:
     """Tune every tier's composition and thresholds on labelled decisions (spec §11.3).
 
@@ -368,7 +369,16 @@ def tune(
       policy's).
     - ``confirm_alpha``: the confirm band starts where the proposed call is wrong at most this often (95% bound);
       ``None`` keeps the base confirm thresholds.
+    - ``certify``: ``False`` (or the reason, a string) when the labels are not trusted to certify critical
+      auto-execution (``jevtools tune --feedback`` on rows it cannot authenticate, DECISIONS "§11.3 feedback rows are
+      signed by the host"): the critical tier stays confirm-only and ``certified.critical_cases`` is 0, whatever the
+      rows show; the other tiers are tuned as usual. ``True``: the caller vouches for the labels. ``None`` (the
+      default): a report of feedback rows (:meth:`jevtools.feedback.FeedbackLog.report`) certifies only when its
+      ``meta`` says the log's key authenticated every row; any other data (an eval report, a list of records)
+      certifies as before.
     """
+    if certify is None:
+        certify = _feedback_certify(data)
     base = base_policy or Policy()
     budgets = {**DEFAULT_ALPHAS, **dict(alphas or {})}
     records = records_of(data)
@@ -390,7 +400,7 @@ def tune(
         tuning, cal, cert = _tune_tier(
             tier, items, base, budgets[tier.value], options, method=method, conf=conf, h=h,
             confirm_alpha=confirm_alpha, calibration=held_out if held_out is not None else items if fit_in_sample
-            else None,
+            else None, certify=certify,
         )  # fmt: skip
         tiers[tier.value] = tuning
         if cal is not None:
@@ -411,6 +421,14 @@ def tune_thresholds(
     return tune(data, alphas, **kw).policy
 
 
+def _feedback_certify(data: EvalReport | Sequence[EvalRecord]) -> bool | str:
+    """``certify`` by default: a feedback report whose rows its log's key did not all authenticate never certifies."""
+    feedback = isinstance(data, EvalReport) and data.meta.get("source") == "feedback"
+    if feedback and data.meta.get("authenticated") is not True:  # type: ignore[union-attr]
+        return "feedback rows not authenticated by the log's key (give the log its key, or certify=True if audited)"
+    return True
+
+
 def _tune_tier(
     tier: Tier,
     items: list[EvalRecord],
@@ -423,6 +441,7 @@ def _tune_tier(
     h: float,
     confirm_alpha: float | None,
     calibration: Sequence[EvalRecord] | None,
+    certify: bool | str = True,
 ) -> tuple[TierTuning, IsotonicCalibrator | None, Certification | None]:
     tp = base.tier(tier)
     critical = tier is Tier.CRITICAL
@@ -443,9 +462,14 @@ def _tune_tier(
     scores = [_score(r, rule, cal) for r in items]
     call_wrong = [not r.call_match for r in items]
     cert: Certification | None = None
-    if critical:
+    if critical and certify is not True:
+        reason = certify if isinstance(certify, str) and certify else "the labels are not trusted to certify"
+        cert = Certification(cases=0, alpha=alpha, certified=False, reason=reason)
+    elif critical:
         cases = len({r.case_id for r in items})
         cert = _certify(cases, alpha, choice)
+    if critical:
+        assert cert is not None
         execute: float | Literal["never"] | None = tp.execute
         status: TierStatus = "tuned" if cert.certified else "confirm_only"
     elif choice is None:

@@ -134,8 +134,9 @@ message.model_dump()["x_jev"]  # outcome, options, pending_id, confidence, idemp
   what it forwards:
   - only read-tier tools are sent to it (`tools = "read"`, the default). A tool that does not compile has no known
     tier and is not sent, and a returned call to any tool that was not sent is dropped and listed in
-    `x_jev.dropped_calls`. `tools = "all"` sends every tool and relays the LLM's calls to write and critical tools
-    unchecked, on your key; it is an explicit opt-in;
+    `x_jev.dropped_calls`. `tools = "all"` sends every tool, an explicit opt-in; the LLM's calls to write and
+    critical tools are relayed only when `Router.check` executes them (`x_jev.checked_calls`), so none while Jev is
+    down;
   - the model is always the configured one (`model` is required; the request's `model` is ignored). Of the request's
     parameters only `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`,
     `tool_choice` (auto, none, required, or a tool that was sent), `parallel_tool_calls` and

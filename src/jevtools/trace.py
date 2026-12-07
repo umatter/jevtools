@@ -10,6 +10,8 @@ Ballot, option values, channels, the composition and the policy rule.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -28,7 +30,9 @@ from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall, idempotency_key
 from jevtools.kinds.base import ResolveContext, SlotResult, context_sha256
 from jevtools.policy import (
+    HIDDEN_VALUE_FLAG,
     RULE_SLOT_SHAPE,
+    SECRET_VALUE_CAP,
     TEST_DOUBLE_BAND,
     Outcome,
     Policy,
@@ -41,15 +45,16 @@ from jevtools.policy import (
 )
 from jevtools.qid import TOOL_QID
 from jevtools.redact import (
-    MIN_SECRET_TEXT,
+    DOCUMENT,
     SECRET_MARKER,
     Redactor,
+    holds_marker,
     is_secret_slot,
     marker_paths,
-    profile_secrets,
+    number_mode,
+    redact_value,
+    scrubs_numbers,
     secret_field,
-    secret_pattern,
-    strong_secret,
     under,
 )
 from jevtools.spec.catalog import Catalog
@@ -131,9 +136,14 @@ class Trace(BaseModel):
     resumed_from: str | None = None
     notes: list[str] = Field(default_factory=list)
     policy_input: dict[str, Any] | None = None
+    signature: str | None = None
+    """``hmac-sha256:<hex>``: the HMAC-SHA256 of the canonical document without this field under the host's trace
+    key (:func:`sign_trace`; ``Router(trace_key=...)``), checked by ``verify(key=...)``. An unsigned trace has no
+    ``signature`` key at all, so its document is the one jevtools wrote before signing existed (DECISIONS "§3.9
+    signed traces")."""
 
     def to_doc(self) -> dict[str, Any]:
-        """The trace document in normative key order."""
+        """The trace document in normative key order (``signature`` last, and only when the trace is signed)."""
         comp = self.composition
         tool = self.tool
         return {
@@ -150,7 +160,7 @@ class Trace(BaseModel):
                                                       for k, v in comp.items()},
             "flags": list(self.flags), "outcome": dict(self.outcome), "call": jsonable(self.call),
             "idempotency_key": self.idempotency_key, "resumed_from": self.resumed_from, "notes": list(self.notes),
-            "policy_input": self.policy_input,
+            "policy_input": self.policy_input, **({} if self.signature is None else {"signature": self.signature}),
         }  # fmt: skip
 
     def to_json(self) -> bytes:
@@ -161,6 +171,36 @@ class Trace(BaseModel):
     def from_doc(cls, doc: Mapping[str, Any]) -> Trace:
         """Load a stored trace document."""
         return cls.model_validate(dict(doc))
+
+
+SIGNATURE_PREFIX = "hmac-sha256:"
+"""The scheme of a trace signature (:func:`sign_trace`)."""
+
+
+def trace_key_bytes(key: bytes | str) -> bytes:
+    """A trace key as bytes (a ``str`` as its UTF-8 encoding); an empty key is refused (:class:`ValueError`)."""
+    raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not raw:
+        raise ValueError("a trace key must not be empty")
+    return raw
+
+
+def sign_trace(trace: Trace, key: bytes | str) -> str:
+    """The signature of ``trace`` under ``key``: ``hmac-sha256:`` and the hex HMAC-SHA256 of the canonical JSON of
+    its document without ``signature`` (:meth:`Trace.to_json` of the unsigned trace), so the document, its key order
+    and rounding included, is what is signed (DECISIONS "§3.9 signed traces")."""
+    unsigned = trace.model_copy(update={"signature": None}).to_json()
+    return SIGNATURE_PREFIX + hmac.new(trace_key_bytes(key), unsigned, hashlib.sha256).hexdigest()
+
+
+def signature_problem(trace: Trace, key: bytes | str) -> str | None:
+    """Why ``trace`` is not signed by ``key`` (its ``signature`` missing or another key's, or the document changed
+    since it was signed), or ``None``. Compared in constant time."""
+    if trace.signature is None:
+        return "the trace is not signed"
+    if not hmac.compare_digest(trace.signature.encode("utf-8"), sign_trace(trace, key).encode("utf-8")):
+        return "the signature is not this key's over this document"
+    return None
 
 
 def _round_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
@@ -218,25 +258,28 @@ def binding_doc(result: SlotResult, ballot: Ballot | None) -> dict[str, Any]:
 def redacted_binding(binding: Mapping[str, Any], redactor: Redactor, tool: ToolSpec | str, name: str) -> dict[str, Any]:
     """A binding document with the slot's secrets replaced by the marker (:mod:`jevtools.redact`): its value, and the
     label of each runner-up (a typed password, a span the slot could have bound), as ``Decision.slots`` and the
-    menus show them. A sentinel's name (``NOT_STATED``) is no value and stays."""
-    if not redactor.holds(tool, name):
-        return dict(binding)
+    menus show them. A sentinel's name (``NOT_STATED``) is no value and stays. Every profile secret the redactor
+    hides (:attr:`~jevtools.redact.Redactor.secrets`) is the marker anywhere in it, label and provenance included, as
+    in the round's Ballot (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
     out = dict(binding)
-    if binding.get("value") is not None:
-        out["value"] = redactor.value(tool, name, binding["value"])
-    sentinels = binding.get("sentinels")
-    keep = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
-    out["alternatives"] = [alt if not isinstance(alt, Mapping) or alt.get("label") in keep
-                           else {**alt, "label": SECRET_MARKER}
-                           for alt in binding.get("alternatives") or []]  # fmt: skip
-    return out
+    if redactor.holds(tool, name):
+        if binding.get("value") is not None:
+            out["value"] = redactor.value(tool, name, binding["value"])
+        sentinels = binding.get("sentinels")
+        keep = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
+        out["alternatives"] = [alt if not isinstance(alt, Mapping) or alt.get("label") in keep
+                               else {**alt, "label": SECRET_MARKER}
+                               for alt in binding.get("alternatives") or []]  # fmt: skip
+    if not redactor.secrets:
+        return out
+    shown = {k: v for k, v in out.items() if k not in ("sentinels", "p", "factor", "flags", "channel")}
+    return {**out, **redactor.scrub_doc(shown)}  # its numbers but the values are its structure (a mention's span)
 
 
 def _redacted_call(call: ToolCall, redactor: Redactor) -> ToolCall:
-    """The call as the trace keeps it: its own secret paths, else the catalog's (a call built without them)."""
-    if call.secret_paths:
-        return call.redacted()
-    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.arguments)})
+    """The call as the trace keeps it: its own secret paths (or the outward view it was built with), else the
+    catalog's (a call built without them), and every profile secret the marker."""
+    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.redacted_arguments)})
 
 
 def composition_doc(comp: Composition | None) -> dict[str, Any] | None:
@@ -248,11 +291,13 @@ def outcome_doc(
     result: PolicyResult,
     unstated: Sequence[str] = (),
     *,
+    relayed: Sequence[str] = (),
     card_rounds: int | None = None,
     gate_rounds: int | None = None,
 ) -> dict[str, Any]:
     """``{value, rule, bottleneck, shape}`` (+ caps and reason when set, + ``unstated``: the slots a
-    ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``card_rounds``: the leading
+    ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``relayed``: the slots a
+    ``C6.check.relayed`` card holds for values only a tool result showed, + ``card_rounds``: the leading
     rounds that are a check card's, whose ``ok`` a free-text reply confirmed, + ``gate_rounds``: the trailing rounds
     of an escalation's gate that did not elect the drafted tool, which the decision does not rest on)."""
     doc: dict[str, Any] = {"value": result.outcome.value, "rule": result.rule, "bottleneck": result.bottleneck,
@@ -263,6 +308,8 @@ def outcome_doc(
         doc["reason"] = result.reason
     if unstated:
         doc["unstated"] = list(unstated)
+    if relayed:
+        doc["relayed"] = list(relayed)
     if card_rounds is not None:
         doc["card_rounds"] = card_rounds
     if gate_rounds is not None:
@@ -287,11 +334,13 @@ def build_trace(
     resumed_from: str | None = None,
     notes: Sequence[str] = (),
     unstated: Sequence[str] = (),
+    relayed: Sequence[str] = (),
     card_rounds: Sequence[RoundRecord] | None = None,
     gate_rounds: int | None = None,
 ) -> Trace:
     """Assemble the trace of one decision (``ballot`` is the decode view: the merged same-state rounds;
-    ``unstated``: the slots of a ``C3.check.unstated`` hold, recorded in the outcome). ``card_rounds``: a free-text
+    ``unstated``/``relayed``: the slots of a ``C3.check.unstated`` or ``C6.check.relayed`` hold, recorded in the
+    outcome). ``card_rounds``: a free-text
     reply read as a check card's ``ok`` binds the card's values, which the card's rounds decided, not the reply's;
     they are recorded before this decision's ``rounds`` and counted in ``outcome["card_rounds"]``. ``gate_rounds``:
     the last rounds of ``rounds`` are an escalation's gate that elected another tool than the draft's, so the
@@ -303,7 +352,7 @@ def build_trace(
         tool = {"chosen": decoded.chosen, "p": decoded.tool_dist.get(decoded.chosen, 0.0),
                 "alternatives": alternatives, "call_map": decoded.call_map.call_map}  # fmt: skip
     executed = call is not None and result.outcome is Outcome.EXECUTE
-    redactor = Redactor(catalog)
+    redactor = Redactor.of(catalog, context)
     bindings = {}
     if td is not None:
         bindings = {n: redacted_binding(binding_doc(r, ballot), redactor, td.tool, n) for n, r in td.slots.items()}
@@ -316,11 +365,12 @@ def build_trace(
         bindings=bindings,
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
         composition=composition_doc(comp), flags=list(flags),
-        outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds),
-                            gate_rounds=gate_rounds),
+        outcome=outcome_doc(result, unstated, relayed=relayed,
+                            card_rounds=None if card_rounds is None else len(card_rounds), gate_rounds=gate_rounds),
         call=_redacted_call(call, redactor).to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
-        resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
+        resumed_from=resumed_from,
+        notes=redactor.scrub(list(notes) + (list(decoded.notes) if decoded is not None else [])),
         policy_input=inp.model_dump(mode="json") if inp is not None else None,
     )  # fmt: skip
 
@@ -374,6 +424,7 @@ def verify(
     policy: Policy | None = None,
     card: CardArg = None,
     calibrators: Mapping[str, IsotonicCalibrator] | None = None,
+    key: bytes | str | None = None,
 ) -> VerifyReport:
     """Re-check a trace with the model out of the loop (§3.9): (1) body hashes, (2) re-decoding the stored
     responses reproduces the tool and every binding, (3) values equal their options' values, (4) channels were
@@ -390,6 +441,11 @@ def verify(
     ``calibrators`` (by tier, as the router was given them) recompute a calibrated ``C``: an execute whose
     composition names a calibrator fails ``composition`` without it.
 
+    ``key`` (the host's trace key, ``Router(trace_key=...)``) checks authenticity (DECISIONS "§3.9 signed traces"):
+    the ``signature`` check fails when the trace, or a card given with ``card=``, is unsigned, signed under another
+    key, or changed since it was signed. Without a key a signed trace reports ``signature`` skipped and an unsigned
+    one has no ``signature`` check (it verifies as before signing existed): consistency, not authenticity.
+
     Re-decoding needs the ``catalog``; with a ``context`` the round-1 Ballot is also rebuilt and compared (a trace whose
     first decoded round is a resume is re-decoded with the context only when its hash is the trace's). Without
     one, the text of a late-bound value (filled from rows or an observation) is not compared, and ``redecode`` is
@@ -405,11 +461,15 @@ def verify(
     else is checked.
     """
     trace = trace if isinstance(trace, Trace) else Trace.from_doc(trace)
+    key = trace_key_bytes(key) if key is not None else None  # an empty key is the caller's error, raised
     if isinstance(card, Sequence) and not isinstance(card, (Trace, Mapping, str)) and len(card) > MAX_CARD_CHAIN:
         detail = f"card: a chain of {len(card)} cards (at most {MAX_CARD_CHAIN} are verified)"
         return VerifyReport(checks=[Check(name="shape", ok=False, detail=detail)])
     checks: list[Check] = []
     try:
+        signed = _check_signature(trace, card, key)
+        if signed is not None:
+            checks.append(signed)
         checks += _check_hashes(trace)
         shape = _shape_problems(trace, catalog)
         if shape:
@@ -419,6 +479,17 @@ def verify(
         detail = f"a field verify reads has the wrong shape ({type(exc).__name__}: {str(exc)[:200]})"
         return VerifyReport(checks=[*checks, Check(name="shape", ok=False, detail=detail)])
     return VerifyReport(checks=checks)
+
+
+def _check_signature(trace: Trace, card: CardArg, key: bytes | str | None) -> Check | None:
+    """The ``signature`` check: with ``key``, the trace and every card trace given must be signed by it; without
+    one, a signed trace says so (skipped) and an unsigned one gets no check."""
+    if key is None:
+        return None if trace.signature is None else Check(name="signature", ok=None, detail="signed; no key given")
+    shown, earlier = _cards(card)
+    traces = [("trace", trace), *((f"card {i}", c) for i, c in enumerate([*earlier, *([shown] if shown else [])], 1))]
+    problems = [f"{label}: {problem}" for label, t in traces if (problem := signature_problem(t, key)) is not None]
+    return Check(name="signature", ok=not problems, detail="; ".join(problems))
 
 
 MAX_CARD_CHAIN = 16
@@ -554,8 +625,8 @@ def _shape_problems(trace: Trace, catalog: Catalog | None) -> list[str]:
     if not all(isinstance(outcome.get(k), (str, type(None))) for k in ("value", "rule", "bottleneck", "shape",
                                                                          "reason")):  # fmt: skip
         problems.append("outcome: value, rule, bottleneck, shape or reason is no string")
-    if not all(_strings(outcome.get(k)) for k in ("caps", "unstated")):
-        problems.append("outcome: caps or unstated is no list of strings")
+    if not all(_strings(outcome.get(k)) for k in ("caps", "unstated", "relayed")):
+        problems.append("outcome: caps, unstated or relayed is no list of strings")
     if not _readable_context(trace.context):
         problems.append("context: now is no ISO 8601 time or tz no time zone")
     return problems
@@ -1230,7 +1301,7 @@ def _redecode_tail(
         answers.update(round_answers)
     assert merged is not None
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
-                        else None, mode=merged.mode)  # fmt: skip
+                        else None, mode=merged.mode, replay=True)  # fmt: skip
     decoded = decode_answers(merged, answers, rc, pools=pools, dropped=_dropped_families(trace, catalog, merged))
     proposed = _proposed(trace, merged, answers, confirmed=confirmed, redactor=Redactor(catalog))
     decoded, unrowed = _with_omitted(trace, decoded, merged, rc, pools, proposed)
@@ -2078,14 +2149,24 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
     - a binding of a slot that holds a secret, bound from anywhere but the user's own text (a profile field, a
       schema default), shows no value in its ``label``, ``alternatives`` or ``prov``: only the marker or nothing.
 
-    A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails.
-    Free text elsewhere (a stored request body, the state's history) is not read for values. With ``context`` (the
-    decision's), every string of the trace is also searched for the profile's secret values
-    (:func:`_profile_secret_leaks`), which finds a value written anywhere else (a note, a field of its own)."""
+    A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails;
+    the marker in a slot that is not secret is a profile secret the outward view hid there, recorded only with the
+    policy input's ``hidden_value`` flag (which :func:`_policy_input_problems` requires). Free text elsewhere (a
+    stored request body, the state's history) is not read for values without the context. With ``context`` (the
+    decision's), every string and key of the trace, and every number but those of its structure (under a
+    :data:`~jevtools.redact.STRUCTURAL_KEYS` key, which the router leaves alone), is searched for every profile secret
+    the outward view hides (:func:`_profile_secret_leaks`): any clear copy fails (DECISIONS "§3.5.1 / §14 secrets in
+    every outward text")."""
     call = trace.call or {}
     name = call.get("name") or (trace.tool or {}).get("chosen")
     redactor = Redactor(catalog)
-    problems: list[str] = _profile_secret_leaks(trace, context, redactor) if context is not None else []
+    problems: list[str] = []
+    if context is not None:
+        problems += _profile_secret_leaks(trace, context, Redactor.of(catalog, context))
+    # a value outside the secret paths held a profile secret: the policy input's flag, or without a policy input
+    # (Router.check without verify) the trace's own flags, where the router records it then
+    flags = (trace.policy_input or {}).get("flags") or () if trace.policy_input is not None else trace.flags
+    hidden = HIDDEN_VALUE_FLAG in flags
     if isinstance(name, str) and name in catalog:
         paths = redactor.paths(catalog.get(name))
         for slot, binding in trace.bindings.items():
@@ -2099,15 +2180,44 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
                 continue
             if any(_holds_value(value, p[1:]) for p in paths if p[:1] == (slot,)):
                 problems.append(f"{where}: a secret recorded as its value")
-            if any(not under((slot, *p), paths) for p in marker_paths(value)):
+            if not hidden and any(not under((slot, *p), paths) for p in marker_paths(value)):
                 problems.append(f"{where}: the secret marker in a slot that is not secret")
         problems += _note_secrets(trace.notes, paths)
+        if context is not None and SECRET_VALUE_CAP not in flags:
+            problems += _uncapped_secret(trace, catalog.get(name), catalog, context)
     elif not any(isinstance(r.ballot, Mapping) for r in trace.rounds):
         return Check(name="secrets", ok=None, detail="no tool of the catalog to read the secret slots of")
     for rnd in trace.rounds:
         if isinstance(rnd.ballot, Mapping):
             problems += [f"round {rnd.round}: {p}" for p in _ballot_secrets(rnd.ballot, redactor, catalog)]
     return Check(name="secrets", ok=not problems, detail="; ".join(problems))
+
+
+def _uncapped_secret(trace: Trace, tool: ToolSpec, catalog: Catalog, context: Context) -> list[str]:
+    """With the decision's ``context``: an execute of a write-side ``tool`` whose call shows the marker outside the
+    tool's secret paths where the conversation's one hidden secret it stands for is beyond guessing
+    (:func:`jevtools.redact.unguessable`), recorded without the ``secret_value`` cap. The router shows every such call
+    on a card first (``Router.check``, verified or not; the policy's cap for a decided call), and records the cap; an
+    unsigned trace could otherwise drop both. A marker that may stand for more than one secret is not traced (the
+    flag's absence is then not checked)."""
+    if trace.outcome.get("value") != Outcome.EXECUTE.value or tool.tier < Tier.WRITE:
+        return []
+    arguments = (trace.call or {}).get("arguments")
+    if not isinstance(arguments, Mapping) or not holds_marker(arguments):
+        return []
+    full = Redactor.of(catalog, context)
+    if not full.unguessable:
+        return []
+    restored, ok = full.restore_in(dict(arguments), context)
+    if not ok or not isinstance(restored, Mapping):
+        return []
+    if any(full.holds_unguessable(redact_value(value, full.slot_paths(tool, str(name))))
+           for name, value in restored.items()):  # fmt: skip
+        return [
+            "call: an execute of a write-side call carrying a secret beyond guessing, without the secret_value "
+            "cap (the router shows such a call on a card first)"
+        ]
+    return []
 
 
 def _binding_shows_secret(binding: Mapping[str, Any]) -> list[str]:
@@ -2140,7 +2250,9 @@ def _string_leaves(value: Any) -> Iterator[str]:
 
 
 _ID_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
-    (): frozenset({"trace_id", "decision_id", "idempotency_key", "catalog_sha256", "ballot_sha256", "resumed_from"}),
+    (): frozenset(
+        {"trace_id", "decision_id", "idempotency_key", "catalog_sha256", "ballot_sha256", "resumed_from", "signature"}
+    ),
     ("context",): frozenset({"sha256"}),
     ("context", "sources"): frozenset({"*"}),
     ("rounds", "[]"): frozenset({"ballot_sha256"}),
@@ -2150,8 +2262,8 @@ _ID_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
 profile scan does not read when they have the form of an id or a digest (:data:`_ID_FORM`): a slot or argument whose
 name ends in ``_id`` is read like any other, and so is an id field holding anything else."""
 
-_ID_FORM = re.compile(r"[a-z]+_[0-9a-f]{8,64}|sha256:[0-9a-f]{64}")
-"""An id the router derives (``tr_…``, ``pnd_…``, ``idem_…``) or a digest (``sha256:<hex>``)."""
+_ID_FORM = re.compile(r"[a-z]+_[0-9a-f]{8,64}|sha256:[0-9a-f]{64}|hmac-sha256:[0-9a-f]{64}")
+"""An id the router derives (``tr_…``, ``pnd_…``, ``idem_…``), a digest (``sha256:<hex>``) or a signature."""
 
 _CLOCK_FIELDS = frozenset({("created_at",), ("context", "now")})
 """Where the trace records the clock (read like any other string when it is no ISO timestamp)."""
@@ -2159,80 +2271,79 @@ _CLOCK_FIELDS = frozenset({("created_at",), ("context", "now")})
 _ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?")
 """A string that is a date or an ISO timestamp (``created_at``, the clock in ``context.now`` and every state)."""
 
+_STEP_PREFIX = re.compile(r"Step -?\d+: ")
+"""The step a progress line opens with (``Observation.progress_line``): a number of the state's structure."""
+
 _BOUND_FIELDS = frozenset({"value", "label", "alternatives"})
 """The fields of a binding that hold the bound value or its rivals."""
 
 
 def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) -> list[str]:
-    """Where the trace document holds a secret value of ``context``'s profile (:func:`jevtools.redact.profile_secrets`
-    over the redactor's catalog: the leaves a secret slot reads, or that sit under a secret name) of at least
-    :data:`~jevtools.redact.MIN_SECRET_TEXT` characters, as a whole token (:func:`~jevtools.redact.secret_pattern`)
-    in any string, number or mapping key but the trace's own digests and ids in their form (:data:`_ID_FIELDS`) and
-    the clock at its two places. A strong secret (:func:`~jevtools.redact.strong_secret`) is searched everywhere
-    else. A weak one (a PIN, a date, a short word) can equal an honest value, so it is not searched for in the stored
-    rounds (whose requests carry the host's own numbers: amounts, years, registry rows; what the router puts there is
-    checked by :func:`_ballot_secrets`), in a date or timestamp, nor in the bound value, label and alternatives of a
-    slot that is not secret and was bound from another channel than the user's (an enum member, a registry row, a
-    tool result). A value that also appears in the conversation's own text was typed there (the user's words,
-    recorded as the request) and is not searched for."""
-    said = "\n".join(turn.text for turn in context.messages if turn.text)
-    values = profile_secrets(context.user, redactor.tools)
-    patterns = [(strong_secret(v), pattern) for v in sorted(values) if len(v) >= MIN_SECRET_TEXT
-                and not (pattern := secret_pattern(v)).search(said)]  # fmt: skip
-    if not patterns:
+    """Where the trace document holds a profile secret of ``context`` that the outward view hides
+    (:attr:`jevtools.redact.Redactor.secrets` of ``Redactor.of(catalog, context)``: the values a secret slot reads,
+    under a secret name at any depth or a declared path, of at least :data:`~jevtools.redact.MIN_SECRET_TEXT`
+    characters, none a catalog or template text) as a whole token (:func:`~jevtools.redact.secret_pattern`) in any
+    string or mapping key, or as a number but one of the document's structure (under a
+    :data:`~jevtools.redact.STRUCTURAL_KEYS` key: a span, a step, ``usage``, ``latency_ms``, a probability), but the
+    trace's own digests and ids in their form (:data:`_ID_FIELDS`) and the clock at its two places. The router hides
+    every copy, weak ones (a PIN) and the ones the user typed too, in the stored rounds, bindings, call, notes and
+    context hash alike (DECISIONS "§3.5.1 / §14 secrets in every outward text"), so any clear copy is a leak; a
+    number of the trace's structure is no copy, and the router leaves it alone."""
+    if not redactor.secrets:
         return []
-    tool = (trace.call or {}).get("name") or (trace.tool or {}).get("chosen")
-    honest = {  # slots whose bound value may equal a weak secret by chance
-        str(name) for name, b in trace.bindings.items()
-        if isinstance(b, Mapping) and b.get("channel") not in (None, Channel.USER.value)
-        and not (isinstance(tool, str) and redactor.holds(tool, str(name)))
-    }  # fmt: skip
     found: list[str] = []
+    # a formatted or cut copy (copy_patterns) that the conversation itself writes is the writer's own text, which the
+    # router shows LLMs and Jev as it is (Redactor.outward hides whole tokens only): no leak
+    said = [t for item in [*context.messages, *context.observations]
+            for t in _string_leaves(item.model_dump(mode="json"))]  # fmt: skip
+    written = {copy for t in said for copy in redactor.copies_in(t)}  # the same copy pattern, never a substring
 
-    def weak_here(where: tuple[str, ...], text: str) -> bool:
-        if where[:1] == ("rounds",) or _ISO_TIME.fullmatch(text):
+    def leaks(text: str) -> bool:
+        if not redactor.hides(text):
             return False
-        if len(where) >= 3 and where[0] == "bindings" and where[1] in honest and where[2] in _BOUND_FIELDS:
-            return False
-        return not (len(where) >= 3 and where[:2] == ("call", "arguments") and where[2] in honest)
+        if redactor.scrub_doc(text, copies=False) != text:
+            return True
+        return any(copy not in written for copy in redactor.copies_in(text))
 
-    def leaks(where: tuple[str, ...], text: str) -> bool:
-        weak = weak_here(where, text)
-        return any(p.search(text) for strong, p in patterns if strong or weak)
-
-    def walk(node: Any, path: str, where: tuple[str, ...]) -> None:
+    def walk(node: Any, path: str, where: tuple[str, ...], mode: int) -> None:
         if isinstance(node, Mapping):
             skipped = _ID_FIELDS.get(where, frozenset())
             for k, v in node.items():
                 key, here = str(k), f"{path}.{k}" if path else str(k)
-                if leaks((*where, key), key):
+                if redactor.hides(key):
                     found.append(f"a key of {path or '(root)'}")
                 if (key in skipped or "*" in skipped) and (v is None or isinstance(v, str) and _ID_FORM.fullmatch(v)):
                     continue
-                walk(v, here, (*where, key))
+                walk(v, here, (*where, key), number_mode(mode, key))
         elif isinstance(node, (list, tuple)):
             for i, v in enumerate(node):
-                walk(v, f"{path}[{i}]", (*where, "[]"))
-        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
-            text = node if isinstance(node, str) else str(node)
-            if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(text):
+                walk(v, f"{path}[{i}]", (*where, "[]"), mode)
+        elif isinstance(node, str):
+            if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(node):
                 return
-            if leaks(where, text):
+            if where[-2:] == ("progress", "[]"):
+                node = _STEP_PREFIX.sub("", node, count=1)  # an observation's step is structure, kept by the router
+            if leaks(node):
+                found.append(path or "(root)")
+        elif isinstance(node, (int, float)) and not isinstance(node, bool) and scrubs_numbers(mode):
+            if redactor.hides(node):
                 found.append(path or "(root)")
 
-    walk(trace.to_doc(), "", ())
+    walk(trace.to_doc(), "", (), DOCUMENT)
     return [f"{where}: holds a secret value of the profile" for where in dict.fromkeys(found)]
 
 
 def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Catalog) -> list[str]:
     """Where a stored Ballot document holds a secret: a sentinel value (marked ``secret``, or of a question asked of
-    a secret slot) other than the marker, or a secret profile field in ``state.user``."""
+    a secret slot) other than the marker, a secret profile field in ``state.user``, or a value other than the marker
+    under a secret-named key deeper in it (:func:`jevtools.kinds.base.secret_key`)."""
     problems: list[str] = []
     state = ballot.get("state")
     user = state.get("user") if isinstance(state, Mapping) else None
     if isinstance(user, Mapping):
         problems += [f"state.user.{key}: a secret profile field" for key in user
                      if secret_field(str(key), redactor.fields)]  # fmt: skip
+        problems += [f"state.user.{path}: a secret profile value" for path in _named_secrets(user)]
     for question in ballot.get("questions") or ():
         if not isinstance(question, Mapping):
             continue
@@ -2246,6 +2357,24 @@ def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Cata
             if (whole or sentinel.get("secret") is True) and sentinel["value"] != SECRET_MARKER:
                 problems.append(f"{question.get('qid')}: {sid} holds a secret's value")
     return problems
+
+
+def _named_secrets(value: Any, path: str = "", parent: str | None = None) -> Iterator[str]:
+    """The paths of the nested values under a secret-named key (:func:`jevtools.kinds.base.secret_nested`: a secret
+    value's name, or any name with a secret word) that are neither ``None`` nor the marker (the top level is
+    :func:`secret_field`'s)."""
+    from jevtools.kinds.base import secret_nested
+
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            here = f"{path}.{k}" if path else str(k)
+            if path and secret_nested(str(k), parent) and v is not None and v != SECRET_MARKER:
+                yield here
+            else:
+                yield from _named_secrets(v, here, str(k))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _named_secrets(v, path, parent)
 
 
 _CHECK_NOTE = re.compile(r"check: (\S+) proposed (.*?); offered (.*)\Z", re.DOTALL)
@@ -2285,10 +2414,11 @@ def _check_channels(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog is None or trace.call is None:
         return Check(name="channels", ok=None, detail="needs a catalog and a call")
     tool = catalog.get(trace.call["name"])
-    held = _held(trace.outcome)
+    held = _held_channels(trace.outcome) or _overridden_hold(trace.outcome)
     problems = []
     for name, channel in _violations(trace, tool).items():
-        if not (name in held and channel == "generated"):  # a C3 card holds the proposer's numbers, shown
+        # a C3 card holds the proposer's numbers (generated), a C6 card values only a tool result showed, shown
+        if held.get(name) != channel:
             problems.append(f"{name}: channel {channel} not allowed")
     return Check(name="channels", ok=not problems, detail="; ".join(problems))
 
@@ -2305,13 +2435,42 @@ def _violations(trace: Trace, tool: ToolSpec) -> dict[str, str]:
     return out
 
 
-def _held(outcome: Mapping[str, Any]) -> list[str]:
-    """The slots a stored ``C3.check.unstated`` card holds (``outcome["unstated"]``); empty for any other outcome."""
-    from jevtools.router import RULE_CHECK_UNSTATED
+def _overridden_hold(outcome: Mapping[str, Any]) -> dict[str, str]:
+    """The slots a ``Router.check`` hold would have held (``outcome["unstated"]``/``["relayed"]``) when the policy's
+    verdict was neither an execute nor a confirm, so no hold was made (an ``authorized`` doubt abstains: P4): the
+    router records them, and the replay and the channel check read them like a hold's (:func:`_check_overridden_hold`).
+    Empty for a hold itself (:func:`_held_channels`) and for an execute or a confirm, which a computed hold always
+    turns into the hold."""
+    from jevtools.router import RULE_CHECK_RELAYED, RULE_CHECK_UNSTATED
 
-    if outcome.get("rule") != RULE_CHECK_UNSTATED or outcome.get("value") != Outcome.CONFIRM.value:
-        return []
-    return [str(name) for name in outcome.get("unstated") or []]
+    if outcome.get("rule") in (RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED):
+        return {}
+    if outcome.get("value") in (Outcome.EXECUTE.value, Outcome.CONFIRM.value):
+        return {}
+    held = {str(name): Channel.GENERATED.value for name in outcome.get("unstated") or []}
+    held.update({str(name): Channel.TOOL_OUTPUT.value for name in outcome.get("relayed") or []})
+    return held
+
+
+def _held(outcome: Mapping[str, Any]) -> list[str]:
+    """The slots a stored ``C3.check.unstated`` or ``C6.check.relayed`` card holds (``outcome["unstated"]``, then
+    ``outcome["relayed"]``); empty for any other outcome."""
+    return list(_held_channels(outcome))
+
+
+def _held_channels(outcome: Mapping[str, Any]) -> dict[str, str]:
+    """:func:`_held`, each slot with the channel its held value carries: ``generated`` (a number only the proposer
+    states, ``unstated``) or ``tool_output`` (a value only a tool result showed before the user typed it,
+    ``relayed``)."""
+    from jevtools.router import RULE_CHECK_RELAYED, RULE_CHECK_UNSTATED
+
+    if outcome.get("rule") not in (RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED):
+        return {}
+    if outcome.get("value") != Outcome.CONFIRM.value:
+        return {}
+    held = {str(name): Channel.GENERATED.value for name in outcome.get("unstated") or []}
+    held.update({str(name): Channel.TOOL_OUTPUT.value for name in outcome.get("relayed") or []})
+    return held
 
 
 def _check_composition(
@@ -2451,6 +2610,12 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
     if catalog is not None and inp.chosen_is_tool and inp.chosen in catalog:
         if inp.tier is not catalog.get(str(inp.chosen)).tier:
             problems.append("policy_input: tier is not the tool's")
+        paths = Redactor(catalog).paths(str(inp.chosen))
+        hidden = [name for name, b in trace.bindings.items() if isinstance(b, Mapping) and b.get("value") is not None
+                  and any(not under((name, *p), paths) for p in marker_paths(b["value"]))]  # fmt: skip
+        if hidden and HIDDEN_VALUE_FLAG not in inp.flags:
+            # the router flags every value it hid outside the secret paths; a marker without the flag is forged
+            problems.append(f"policy_input: {hidden[0]} holds the secret marker without the hidden_value flag")
     return problems
 
 
@@ -2490,6 +2655,8 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
         return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: a reply to a check card")
     if not same and _held(trace.outcome):
         return _check_hold(trace, inp, result, policy, catalog)
+    if not same and _overridden_hold(trace.outcome):
+        return _check_overridden_hold(trace, inp, result, policy, catalog)
     detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
@@ -2498,8 +2665,10 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
 def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
     """An execute without a policy input: the only one the router makes is ``Router.check``'s grounded call
     (``C2.check.grounded``: nothing was asked, or ``verify=False``), and never of a critical tool (a grounded critical
-    call is a confirm card). Anything else executed without the policy deciding it: a policy input removed from a
-    forged execute fails here rather than skipping the replay. The tool's tier needs the ``catalog``."""
+    call is a confirm card) or of a write-side call with a secret beyond guessing (flagged ``secret_value``, a card
+    too; with the context, :func:`_uncapped_secret` finds one whose flag was dropped). Anything else executed without
+    the policy deciding it: a policy input removed from a forged execute fails here rather than skipping the replay.
+    The tool's tier needs the ``catalog``."""
     from jevtools.router import RULE_CHECK_GROUNDED
 
     rule = trace.outcome.get("rule")
@@ -2521,6 +2690,9 @@ def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog.get(str(name)).tier >= Tier.CRITICAL:
         return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a critical tool: a grounded "
                                                      "critical call is a confirm card")  # fmt: skip
+    if catalog.get(str(name)).tier >= Tier.WRITE and SECRET_VALUE_CAP in trace.flags:
+        return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a write-side call flagged "
+                                                     "secret_value: such a call is a confirm card")  # fmt: skip
     return Check(name="policy", ok=None, detail=f"{RULE_CHECK_GROUNDED}: no policy input recorded")
 
 
@@ -2596,14 +2768,21 @@ def _check_escalation(trace: Trace, inp: PolicyInput, result: PolicyResult, poli
 
 
 def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy, catalog: Catalog | None) -> Check:
-    """Replay ``Router._hold_unstated``: the held slots carry the proposer's numbers (``generated``); when they are
-    the only channel violations (I2, checked with the ``catalog``), the policy is evaluated without that violation,
-    and an execute or a confirm is held at the ``C3`` confirm with the caps, bottleneck and reason it records.
-    Anything else (an ``authorized`` doubt, another slot's violation, a different hold) fails."""
-    held = _held(trace.outcome)
+    """Replay ``Router._hold_unstated``: the held slots carry the proposer's numbers (``generated``) or values only a
+    tool result showed (``tool_output``); when they are the only channel violations (I2, checked with the
+    ``catalog``), the policy is evaluated without that violation, and an execute or a confirm is held at the ``C3``
+    (``C6``) confirm with the caps, bottleneck and reason it records. Anything else (an ``authorized`` doubt, another
+    slot's violation, a different hold) fails."""
+    from jevtools.router import RULE_CHECK_UNSTATED
+
+    channels = _held_channels(trace.outcome)
+    held = list(channels)
     states = {slot.name: slot for slot in inp.slots}
-    if any(name not in states or states[name].channel != "generated" for name in held):
-        return Check(name="policy", ok=False, detail=f"C3 hold of {held}: not the proposer's numbers")
+    if any(name not in states or states[name].channel != channel for name, channel in channels.items()):
+        return Check(name="policy", ok=False, detail=f"hold of {held}: not the values the hold names")
+    reason = "unstated" if trace.outcome.get("rule") == RULE_CHECK_UNSTATED else "relayed"
+    if (reason == "unstated") != bool(trace.outcome.get("unstated")):
+        return Check(name="policy", ok=False, detail=f"hold of {held}: not what {trace.outcome.get('rule')} holds")
     unchecked = False
     if result.outcome is Outcome.REFUSE and result.reason == "channel_violation":
         if catalog is not None and trace.call is not None:
@@ -2617,13 +2796,67 @@ def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Po
         flags = [f for f in inp.flags if f != "channel_violation"]
         result = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), policy)
     outcome = trace.outcome
-    same = (result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM) and outcome.get("caps") == [*result.caps, "unstated"]
-            and outcome.get("bottleneck") == held[0] and outcome.get("reason") == "unstated")  # fmt: skip
+    same = (result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM) and outcome.get("caps") == [*result.caps, reason]
+            and outcome.get("bottleneck") == held[0] and outcome.get("reason") == reason)  # fmt: skip
     if not same:
         return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} is not held as recorded")
     if unchecked:
-        return Check(name="policy", ok=None, detail="C3 hold: the catalog is needed to check its channel violations")
-    return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: numbers only the proposer states")
+        return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
+    what = "numbers only the proposer states" if reason == "unstated" else "values only a tool result showed"
+    return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: {what}")
+
+
+def _check_overridden_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy,
+                           catalog: Catalog | None) -> Check:  # fmt: skip
+    """Replay ``Router._hold_unstated`` where its verdict was no hold (:func:`_overridden_hold`): the slots it would
+    have held, and only they, violate the allow-list (I2, with the ``catalog``), and the policy without that violation
+    gives the recorded outcome, which is neither an execute nor a confirm (an ``authorized`` doubt: P4)."""
+    channels = _overridden_hold(trace.outcome)
+    states = {slot.name: slot for slot in inp.slots}
+    recorded = f"{trace.outcome.get('rule')}/{trace.outcome.get('value')}"
+    if any(name not in states or states[name].channel != channel for name, channel in channels.items()):
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not the values the hold names")
+    if not (result.outcome is Outcome.REFUSE and result.reason == "channel_violation"):
+        return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} != {recorded}")
+    if catalog is None or trace.call is None:
+        return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
+    tool = catalog.get(trace.call["name"])
+    # only Router.check holds, and only a write-side call: its bindings are the proposed values, and its notes name
+    # the slots it held (a hold record on any other trace, or naming other slots, is no hold the router computed)
+    if tool.tier < Tier.WRITE:
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: {tool.name} is not write-side")
+    if any(not (trace.bindings.get(name, {}).get("prov") or {}).get("proposed") for name in channels):
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not proposed values (Router.check)")
+    if _noted_hold(trace.notes) != channels:
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not the slots the check notes name")
+    violating = set(_violations(trace, tool))
+    if not violating <= set(channels):
+        return Check(name="policy", ok=False, detail=f"channel violations outside the hold: {sorted(violating)}")
+    slots = [s.model_copy(update={"flags": [f for f in s.flags if f != "channel_violation"]}) for s in inp.slots]
+    flags = [f for f in inp.flags if f != "channel_violation"]
+    replayed = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), policy)
+    same = (replayed.outcome not in (Outcome.EXECUTE, Outcome.CONFIRM)
+            and f"{replayed.rule}/{replayed.outcome.value}" == recorded)  # fmt: skip
+    detail = "" if same else f"{replayed.rule}/{replayed.outcome.value} != {recorded}"
+    return Check(name="policy", ok=same, detail=detail)
+
+
+_NOTED_HOLDS: tuple[tuple[str, str], ...] = (
+    ("check: numbers neither the user nor a trusted lookup states: ", Channel.GENERATED.value),
+    ("check: values only a tool result showed before the user typed them: ", Channel.TOOL_OUTPUT.value),
+)
+"""The notes ``Router.check`` writes for the slots it holds, with the channel each held value carries."""
+
+
+def _noted_hold(notes: Sequence[str]) -> dict[str, str]:
+    """The slots ``Router.check``'s notes name as held (:data:`_NOTED_HOLDS`), as :func:`_overridden_hold` reads the
+    outcome: a relayed slot is ``tool_output`` even when its number is unstated too."""
+    held: dict[str, str] = {}
+    for prefix, channel in _NOTED_HOLDS:
+        for note in notes:
+            if note.startswith(prefix):
+                held.update({name.strip(): channel for name in note[len(prefix) :].split(",") if name.strip()})
+    return held
 
 
 def _check_reply_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:
@@ -2657,5 +2890,8 @@ __all__ = [
     "call_record",
     "composition_doc",
     "outcome_doc",
+    "sign_trace",
+    "signature_problem",
+    "trace_key_bytes",
     "verify",
 ]

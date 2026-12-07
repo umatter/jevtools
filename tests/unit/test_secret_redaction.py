@@ -772,8 +772,9 @@ def test_verify_finds_a_profile_secret_written_anywhere(name: str, with_context:
 
 
 def test_verify_does_not_flag_a_secret_the_user_typed_or_digits_inside_a_digest() -> None:
-    """A user who types their own PIN: it is in the request and its Ballot, the user's words, so the scan skips a
-    value the conversation holds. A short secret's digits inside a hash or an id are never read."""
+    """A user who types their own PIN: the router hides it in the request and its Ballot too (DECISIONS "§3.5.1 / §14
+    secrets in every outward text"), so the honest trace verifies with the context. A short secret's digits inside a
+    hash or an id are never read."""
     router, _ = _router(user={**USER, "bank_pin": "0000"})
     d = router.decide(f"{REQUEST}, my pin is 0000 if it asks")
     report = verify(d.trace, catalog=router.catalog, context=router.context_for(f"{REQUEST}, my pin is 0000 if it "
@@ -786,11 +787,13 @@ def test_verify_does_not_flag_a_secret_the_user_typed_or_digits_inside_a_digest(
     for digest in hexes:
         tail = str(digest).rsplit("_", 1)[-1].removeprefix("sha256:")
         context = Context(now=NOW, user={"name": "Sam", "bank_pin": tail[:6]}, messages=REQUEST)
-        assert _profile_secret_leaks(d.trace, context, Redactor(Catalog.from_openai([POST]))) == []
-    leaky = Context(now=NOW, user={"name": "Sam", "bank_pin": "Status"}, messages=REQUEST)
+        catalog = Catalog.from_openai([POST])
+        assert _profile_secret_leaks(d.trace, context, Redactor.of(catalog, context)) == []
+    leaky = Context(now=NOW, user={"name": "Sam", "bank_pin": "Stratus"}, messages=REQUEST)
     doc = d.trace.to_doc()
-    doc["notes"].append("Status: done")
-    assert _profile_secret_leaks(Trace.from_doc(doc), leaky, Redactor(Catalog.from_openai([POST]))) == [
+    doc["notes"].append("Stratus: done")
+    catalog = Catalog.from_openai([POST])
+    assert _profile_secret_leaks(Trace.from_doc(doc), leaky, Redactor.of(catalog, leaky)) == [
         "notes[0]: holds a secret value of the profile"
     ]
 
@@ -994,12 +997,12 @@ def _history(calls: list[tuple[str, dict[str, Any]]], first: str, last: str) -> 
             {"role": "user", "content": last}]  # fmt: skip
 
 
-def test_an_honest_value_equal_to_a_pin_is_not_singled_out() -> None:
-    """Fifth review: every history call's arguments were scrubbed of any value equal to a profile secret, catalog
-    tools included, so of three invoices the user listed the one a progress line hid was the PIN, in the Jev request
-    and the stored trace alike. A catalog tool's call is redacted at its secret paths only; a tool the catalog lacks
-    has a weak secret (a PIN) left alone, a value under a secret name replaced whatever it is, and a strong secret
-    replaced wherever it stands; a number is never turned into the marker."""
+def test_an_honest_value_equal_to_a_pin_is_hidden_with_every_copy() -> None:
+    """Fifth review, superseded (DECISIONS "§3.5.1 / §14 secrets in every outward text"): hiding a value equal to a
+    PIN in one place while the user's text kept it clear told which honest value was the PIN, and hiding none sent
+    the PIN. Every copy is hidden now: the progress line, the user's own words and every record show the marker, so
+    nothing tells the PIN apart from an invoice number the user typed. A value under a key whose name says it is a
+    secret is the marker whatever it is; metadata about a secret (``otp_channel``) is not one."""
     pin = "7351"
     history = _history([("find_invoice", {"invoice": n}) for n in ("1180", pin, "9024")],
                        "Look up invoices 1180, 7351 and 9024", "Thanks. Now look up 4410")  # fmt: skip
@@ -1007,14 +1010,15 @@ def test_an_honest_value_equal_to_a_pin_is_not_singled_out() -> None:
         "4410": 0.97}}  # fmt: skip
     router, sent = _router(FIND, script=script, user={"name": "Sam", "card_pin": pin})
     d = router.decide(history)
-    progress = json.loads(sent[0])["state"]["progress"]
-    assert [line.split("→")[0].strip() for line in progress] == [
-        f'Step {i}: find_invoice(invoice="{n}")' for i, n in enumerate(("1180", pin, "9024"), start=1)
+    state = json.loads(sent[0])["state"]
+    assert [line.split("→")[0].strip() for line in state["progress"]] == [
+        f'Step {i}: find_invoice(invoice="{n}")' for i, n in enumerate(("1180", SECRET_MARKER, "9024"), start=1)
     ]
-    assert SECRET_MARKER not in _trace_text(d) and SECRET_MARKER not in " ".join(sent)
+    assert pin not in _trace_text(d) and pin not in " ".join(sent)
     redactor = Redactor.of(router.catalog, {"name": "Sam", "card_pin": "2024", "bank_pin": "2500", "api_key": API_KEY,
                                             "otp_channel": "email", "pin": "1"})  # fmt: skip
-    assert redactor.arguments("find_invoice", {"invoice": "2024"}) == {"invoice": "2024"}
+    assert redactor.secrets == frozenset({"2024", "2500", API_KEY})  # "1" is under the minimum length
+    assert redactor.arguments("find_invoice", {"invoice": "2024"}) == {"invoice": SECRET_MARKER}
     foreign = {
         "invoice": "INV-2024",
         "n": 2024,
@@ -1027,9 +1031,9 @@ def test_an_honest_value_equal_to_a_pin_is_not_singled_out() -> None:
         "creds": {"password": 1234},
     }
     assert redactor.arguments("legacy_lookup", foreign) == {
-        "invoice": "INV-2024",
-        "n": 2024,
-        "amount": 2500,
+        "invoice": f"INV-{SECRET_MARKER}",
+        "n": SECRET_MARKER,
+        "amount": SECRET_MARKER,
         "page": 1,
         "channel": "email",
         "pin": SECRET_MARKER,
@@ -1039,10 +1043,11 @@ def test_an_honest_value_equal_to_a_pin_is_not_singled_out() -> None:
     }
 
 
-def test_the_profile_scrub_leaves_honest_history_values_to_the_fallback_llm() -> None:
-    """Fifth review: secret-named metadata (``otp_channel``, ``password_changed``) and short or numeric secrets made
+def test_secret_metadata_and_short_secrets_leave_honest_history_values_to_the_fallback_llm() -> None:
+    """Fifth review: secret-named metadata (``otp_channel``, ``password_changed``) and short secrets made
     ``fallback_payload`` forward ``list_events`` with its date and page as the marker and a report text with its
-    year cut out. Calls to catalog tools keep their honest values."""
+    year cut out. Metadata about a secret is no secret value, a one-character PIN is under the minimum, so the
+    outward view keeps the date and the page; a real secret in the same history is the marker in every message."""
     from jevtools.serve.fallback import fallback_payload
 
     events = {"type": "function", "function": {"name": "list_events", "description": "List events.", "parameters": {
@@ -1050,11 +1055,14 @@ def test_the_profile_scrub_leaves_honest_history_values_to_the_fallback_llm() ->
                                          "page": {"type": "integer", "description": "Page"}}}}}  # fmt: skip
     profile = {"otp_channel": "email", "password_changed": "2026-01-15", "pin": "1", "card_pin": "2024"}
     catalog = Catalog.from_openai([events])
-    history = _history([("list_events", {"date": "2026-01-15", "page": 1})], "What is on 2026-01-15?", "next page")
+    history = _history([("list_events", {"date": "2026-01-15", "page": 1})], "What is on 2026-01-15? PIN 2024",
+                       "next page")  # fmt: skip
+    redactor = Redactor.of(list(catalog), profile)
     body = fallback_payload({"messages": history}, model="m", tools=[], max_tokens=10, options={},
-                            redact=Redactor.of(list(catalog), profile).arguments)  # fmt: skip
+                            redact=redactor.arguments, scrub=redactor.scrub)  # fmt: skip
     call = body["messages"][1]["tool_calls"][0]["function"]
     assert json.loads(call["arguments"]) == {"date": "2026-01-15", "page": 1}
+    assert body["messages"][0]["content"] == f"What is on 2026-01-15? PIN {SECRET_MARKER}"
 
 
 def test_verify_passes_an_honest_enum_value_equal_to_a_pin() -> None:

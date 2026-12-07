@@ -7,7 +7,10 @@ may call instead of checking the call.
   :data:`TOOL_NAME`, a parameters schema that is an object (``type`` absent or ``"object"``), ``x-jev`` stripped.
   A name the request carries twice is never forwarded. With ``tools = "read"`` (the default) a tool is forwarded
   only when its inferred tier (§3.3.2, the same catalog compiler and inference the router uses) is read; a tool
-  that does not compile has no known tier and is not forwarded. ``tools = "all"`` forwards every valid tool.
+  that does not compile has no known tier and is not forwarded. ``tools = "all"`` forwards every valid tool, but a
+  returned call to a tool that is not read-tier is relayed only when ``Router.check`` (grounding plus one Jev round:
+  the ``authorized`` and ``verify`` Nouls) on the request's compiled catalog returns ``execute``
+  (:func:`checked_answer`; DECISIONS "§7.2.4 graceful degradation, ``tools = "all"`` relays only checked calls").
 - **Parameters.** The model is the configuration's. Of the caller's parameters only :data:`FORWARDED_PARAMS` pass
   (each type-checked; a value of the wrong type, or a number that is not finite, is dropped), and
   ``tool_choice``/``parallel_tool_calls`` only when tools are forwarded (a named ``tool_choice`` only when it names a
@@ -173,16 +176,26 @@ def forwarded_tools(tools: Any, *, mode: str, sidecar: Any = None, sources: Sequ
     schema cannot be copied (nested deeper than the recursion limit) is never forwarded. The tools are compiled one
     by one under one :class:`~jevtools.spec.schema.InlineBudget`, as one catalog's would be: a tool compiled after it
     is spent, if a ``$ref`` of it copies anything, does not compile and is not forwarded."""
+    return [ft for ft, _ in tiered_tools(tools, mode=mode, sidecar=sidecar, sources=sources)]
+
+
+def tiered_tools(
+    tools: Any, *, mode: str, sidecar: Any = None, sources: Sequence[Any] = ()
+) -> list[tuple[dict[str, Any], Tier | None]]:
+    """:func:`forwarded_tools` with the tier each forwarded tool compiles to on its own (``None``: it does not
+    compile). In ``read`` mode every tier is :attr:`Tier.READ`; in ``all`` mode the tiers say which returned calls
+    :func:`checked_answer` must have judged."""
     budget = InlineBudget()
     pairs = [(tool, _forwardable(tool)) for tool in (tools if isinstance(tools, list) else [])]
     counts = Counter(ft["function"]["name"] for _, ft in pairs if ft is not None)
-    out: list[dict[str, Any]] = []
+    out: list[tuple[dict[str, Any], Tier | None]] = []
     for tool, ft in pairs:
         if ft is None or counts[ft["function"]["name"]] > 1:
             continue
-        if mode != "all" and tool_tier(tool, sidecar=sidecar, sources=sources, budget=budget) is not Tier.READ:
+        tier = tool_tier(tool, sidecar=sidecar, sources=sources, budget=budget)
+        if mode != "all" and tier is not Tier.READ:
             continue
-        out.append(ft)
+        out.append((ft, tier))
     return out
 
 
@@ -204,16 +217,21 @@ def _tool_choice(choice: Any, names: set[str]) -> Any:
 
 def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[str, Any]], max_tokens: int,
                      options: Mapping[str, Any], max_tokens_param: str = "max_tokens",
-                     redact: Redact | None = None) -> dict[str, Any]:  # fmt: skip
+                     redact: Redact | None = None,
+                     scrub: Callable[[Any], Any] | None = None) -> dict[str, Any]:  # fmt: skip
     """The ``chat/completions`` body sent to ``fallback_llm``: the configured ``model``, the messages with
     ``x_jev`` stripped (and, with ``redact(tool, arguments)``, the arguments of the tool calls the history carries
-    redacted, as the Escalator gets them: ``jevtools.redact.Redactor.of(catalog, profile).arguments``), the forwarded
-    ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
-    ``options``."""
+    redacted, as the Escalator gets them: ``jevtools.redact.Redactor.of(catalog, profile).arguments``; with ``scrub``,
+    every message then passed through it: ``Redactor.scrub``, every profile secret in the user's text, the tool
+    results and the assistant's turns the marker, DECISIONS "§3.5.1 / §14 secrets in every outward text"), the
+    forwarded ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
+    ``options``. With tools, ``parallel_tool_calls`` is forwarded when the client set it (:func:`single_calls`
+    keeps one non-read call of an answer unless it is ``true``)."""
     payload: dict[str, Any] = {"model": model}
     messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
                 for m in body.get("messages") or []]  # fmt: skip
-    payload["messages"] = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
+    messages = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
+    payload["messages"] = [scrub(m) for m in messages] if scrub is not None else messages
     for key, valid in FORWARDED_PARAMS.items():
         if key in body and valid(body[key]):
             payload[key] = body[key]
@@ -222,6 +240,8 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
         choice = _tool_choice(body.get("tool_choice"), {t["function"]["name"] for t in tools})
         if choice is not None:
             payload["tool_choice"] = choice
+        # forwarded only as the client set it: an upstream that rejects the key would fail every tool request, and
+        # single_calls keeps one non-read call of an answer whatever the upstream made
         if isinstance(body.get("parallel_tool_calls"), bool):
             payload["parallel_tool_calls"] = body["parallel_tool_calls"]
     if not any(key in options for key in TOKEN_LIMITS):
@@ -337,6 +357,90 @@ def fallback_answer(doc: Any, *, names: set[str], x_jev: Mapping[str, Any]) -> d
     return out
 
 
+def relayed_calls(answer: Mapping[str, Any]) -> list[tuple[int, int, dict[str, Any]]]:
+    """``(choice index, call index, call)`` of every tool call a :func:`fallback_answer` relays, in order."""
+    out: list[tuple[int, int, dict[str, Any]]] = []
+    for i, choice in enumerate(answer.get("choices") or []):
+        for j, call in enumerate(choice["message"].get("tool_calls") or []):
+            out.append((i, j, call))
+    return out
+
+
+def checked_answer(answer: dict[str, Any], verdicts: Mapping[tuple[int, int], Mapping[str, Any]]) -> dict[str, Any]:
+    """``answer`` (a :func:`fallback_answer`) after ``Router.check`` judged the calls ``verdicts`` names (by choice
+    and call index; ``{"name", "outcome", "rule"}``, outcome ``execute`` or anything else): a judged call whose
+    outcome is not ``execute`` is dropped and listed in ``x_jev.dropped_calls``, every judged call is listed in
+    ``x_jev.checked_calls``, and a message left with no call and no text gets :data:`DROPPED_TEXT`."""
+    for i, choice in enumerate(answer["choices"]):
+        message = choice["message"]
+        calls = message.get("tool_calls") or []
+        judged = [(j, verdicts[(i, j)]) for j in range(len(calls)) if (i, j) in verdicts]
+        if not judged:
+            continue
+        marks = message["x_jev"]
+        marks["checked_calls"] = [dict(v) for _, v in judged]
+        refused = {j for j, v in judged if v.get("outcome") != "execute"}
+        kept = [c for j, c in enumerate(calls) if j not in refused]
+        dropped = [calls[j]["function"]["name"] for j in sorted(refused)]
+        if dropped:
+            marks["dropped_calls"] = [*marks.get("dropped_calls", []), *dropped]
+        if kept:
+            message["tool_calls"] = kept
+            continue
+        message.pop("tool_calls", None)
+        if not message.get("content"):
+            message["content"] = DROPPED_TEXT
+        choice["finish_reason"] = "stop"
+    return answer
+
+
+def single_calls(answer: dict[str, Any], reads: set[str], *, parallel: bool) -> dict[str, Any]:
+    """``answer`` (a :func:`fallback_answer`, after :func:`checked_answer`) with each message's calls cut to what a
+    client may run once each: an exact copy of an earlier call (same name, same arguments as canonical JSON, keys in
+    any order) is dropped, and unless the request set ``parallel_tool_calls`` to ``true`` only the first call to a
+    tool that is not read-tier (``reads``) stays, as jevtools' own decide makes one call. Each judged call was
+    checked alone, so two copies of one write would both pass, and the relayed calls carry no idempotency key: a
+    client running both makes the write twice. A dropped call is listed in ``x_jev.dropped_calls``; a message left
+    with no call and no text gets :data:`DROPPED_TEXT`."""
+    from jevtools.canonical import canonical_str
+
+    def ordered(value: Any) -> Any:  # canonical_str keeps key order; a copy with its keys reordered is still a copy
+        if isinstance(value, Mapping):
+            return {k: ordered(value[k]) for k in sorted(value, key=str)}
+        if isinstance(value, list):
+            return [ordered(v) for v in value]
+        return value
+
+    for choice in answer["choices"]:
+        message = choice["message"]
+        calls = message.get("tool_calls") or []
+        if len(calls) < 2:
+            continue
+        seen: set[tuple[str, str]] = set()
+        kept: list[dict[str, Any]] = []
+        dropped: list[str] = []
+        writes = 0
+        for call in calls:
+            name, raw = call["function"]["name"], call["function"].get("arguments")
+            try:
+                key = canonical_str(ordered(json.loads(raw) if isinstance(raw, str) else raw))
+            except (ValueError, RecursionError, TypeError):
+                key = str(raw)
+            write = name not in reads
+            if (name, key) in seen or (write and writes and not parallel):
+                dropped.append(name)
+                continue
+            seen.add((name, key))
+            writes += write
+            kept.append(call)
+        if not dropped:
+            continue
+        marks = message["x_jev"]
+        marks["dropped_calls"] = [*marks.get("dropped_calls", []), *dropped]
+        message["tool_calls"] = kept
+    return answer
+
+
 __all__ = [
     "ANSWER_FIELDS",
     "DROPPED_TEXT",
@@ -347,11 +451,15 @@ __all__ = [
     "USAGE_FIELDS",
     "FallbackError",
     "UnencodableRequest",
+    "checked_answer",
     "encode_payload",
     "fallback_answer",
     "fallback_payload",
     "forwarded_tools",
     "openai_tool",
     "parse_answer",
+    "relayed_calls",
+    "single_calls",
+    "tiered_tools",
     "tool_tier",
 ]

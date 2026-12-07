@@ -7,7 +7,8 @@ calibrators = "policy.calibrators.json"   # optional, written by `jevtools tune`
 pending_ttl_s = 900              # CONFIRM/CLARIFY handles live 15 minutes
 dev = false                      # true: a test-double backend may execute non-read calls (never in production)
 request_overrides = ["now", "tz", "locale", "user", "shareable"]   # the default: context fields a request may set
-                                 # (also: include_system, observations); `shareable` only narrows [context]'s
+                                 # (also: secret_fields, include_system, observations); `shareable` only
+                                 # narrows [context]'s, `secret_fields` only adds to it
 request_user_fields = []         # the default: [context].user fields a request's tools may bind (default_from) beyond
                                  # those Jev sees (shareable, not secret); never shown to Jev
 
@@ -47,7 +48,7 @@ provides = ["ticket_id"]
 base_url = "https://openrouter.ai/api/v1"
 model = "openai/gpt-4o-mini"     # required; the caller's `model` is never forwarded
 api_key_env = "OPENROUTER_API_KEY"
-tools = "read"                   # read (default): only read-tier tools are forwarded | all: every tool (opt-in)
+tools = "read"                   # read (default): only read-tier tools | all: every tool, other calls Router.check-ed
 max_tokens = 1024                # cap on the caller's max_tokens / max_completion_tokens (sent when it names none)
 max_tokens_param = "max_tokens"  # the name the limit is sent as (max_completion_tokens for OpenAI reasoning models)
 
@@ -58,6 +59,7 @@ max_tokens_param = "max_tokens"  # the name the limit is sent as (max_completion
 allowed_hosts = ["proxy.internal"]   # Host headers accepted besides localhost, 127.0.0.1, [::1] and the bind host
 insecure_no_auth = false         # true: allow a non-loopback bind without tokens (never on a shared network)
 id_key_env = "JEVTOOLS_SERVE_ID_KEY"   # holds the id key of decisions with a secret (the same on every worker)
+feedback_key_env = "JEVTOOLS_FEEDBACK_KEY"   # signs feedback_log rows (jevtools tune --feedback --key-env)
 
 [serve.auth]                     # bearer tokens; never written here: the TOML names the variable that holds them
 tokens_env = "JEVTOOLS_SERVE_TOKENS"   # "alice:<token>,bob:<token>" or {"alice": "<token>", "bob": ["<t1>", "<t2>"]}
@@ -197,10 +199,12 @@ class FallbackConfig(EndpointConfig):
     The model is the configuration's only (the caller's ``model`` is ignored), so ``model`` is required. ``tools``
     limits what the fallback LLM may call: ``"read"`` (the default) forwards only tools whose inferred tier is read
     (a tool that does not compile has no known tier and is not forwarded), and a returned call to any tool that was
-    not forwarded is dropped; ``"all"`` forwards every tool and relays its calls, unchecked by Jev (an explicit
-    opt-in). ``max_tokens`` caps the caller's ``max_tokens``/``max_completion_tokens`` and is sent when the request
-    names neither; exactly one limit is sent, named ``max_tokens_param`` (``"max_completion_tokens"`` for endpoints
-    that reject ``max_tokens``, such as OpenAI's reasoning models). ``options`` are the operator's and apply last (a
+    not forwarded is dropped; ``"all"`` forwards every tool (an explicit opt-in) and relays a returned call to a tool
+    that is not read-tier only when ``Router.check`` on the request's tools executes it (DECISIONS "§7.2.4 graceful
+    degradation, ``tools = "all"`` relays only checked calls"). ``max_tokens`` caps the caller's
+    ``max_tokens``/``max_completion_tokens`` and is sent when the request names neither; exactly one limit is sent,
+    named ``max_tokens_param`` (``"max_completion_tokens"`` for endpoints that reject ``max_tokens``, such as OpenAI's
+    reasoning models). ``options`` are the operator's and apply last (a
     token limit among them replaces the cap)."""
 
     tools: Literal["read", "all"] = "read"
@@ -343,6 +347,12 @@ class FrontDoorConfig(_Model):
     committed. Unset: each process draws a random key, so the same call gets another idempotency key in another
     worker or after a restart. Set: the variable must hold at least :data:`MIN_TOKEN_LENGTH` characters, or the
     proxy refuses to start; give every worker that shares a pending store the same one."""
+    feedback_key_env: str | None = None
+    """The environment variable holding the key the proxy signs each ``feedback_log`` row with, the principal that
+    answered the card included (:class:`~jevtools.feedback.FeedbackLog` ``key``; DECISIONS "§11.3 feedback rows are
+    signed by the host"); never the key itself. ``jevtools tune --feedback LOG --key-env <the same variable>``
+    certifies only from rows it signed. Unset: rows are unsigned, and ``jevtools tune`` certifies nothing from them
+    without ``--trusted-log``. Set: at least :data:`MIN_TOKEN_LENGTH` characters, or the proxy refuses to start."""
     auth: AuthConfig = Field(default_factory=AuthConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
 
@@ -355,6 +365,17 @@ class FrontDoorConfig(_Model):
         if len(key) < MIN_TOKEN_LENGTH:
             raise ServeConfigError(f"[serve] id_key_env = {self.id_key_env!r}, but that variable does not hold a key "
                                    f"of at least {MIN_TOKEN_LENGTH} characters")  # fmt: skip
+        return key
+
+    def load_feedback_key(self, env: Mapping[str, str] | None = None) -> str | None:
+        """The feedback key from ``feedback_key_env`` (``env``, default ``os.environ``); ``None`` when it is unset.
+        Raises :class:`ServeConfigError`, which never quotes the key, when the variable is unset or too short."""
+        if not self.feedback_key_env:
+            return None
+        key = (os.environ if env is None else env).get(self.feedback_key_env, "").strip()
+        if len(key) < MIN_TOKEN_LENGTH:
+            raise ServeConfigError(f"[serve] feedback_key_env = {self.feedback_key_env!r}, but that variable does not "
+                                   f"hold a key of at least {MIN_TOKEN_LENGTH} characters")  # fmt: skip
         return key
 
 
@@ -402,7 +423,8 @@ class ServeConfig(_Model):
     fallback_llm: FallbackConfig | None = None
     feedback_log: str | None = None
     """A JSONL :class:`~jevtools.feedback.FeedbackLog` (relative to the config file): each confirm card the proxy
-    resumes is logged with the user's verdict, for ``jevtools tune --feedback`` (§11.3)."""
+    resumes is logged with the user's verdict, for ``jevtools tune --feedback`` (§11.3); signed, with the principal
+    that answered, when ``[serve] feedback_key_env`` names a key."""
     pending_ttl_s: float = 900.0
     """How long the pending store keeps a CONFIRM/CLARIFY card (its ``ttl``). The consumption marks that keep a late
     twin of a consumed card from being stored are kept at least 15 minutes whatever this value (DECISIONS "§7.2.4
@@ -415,9 +437,9 @@ class ServeConfig(_Model):
     back as a confirm card (rule ``P9.<tier>.test_double``). ``dev = true`` or ``jevtools serve --dev`` lifts that."""
     request_overrides: list[str] = Field(default_factory=lambda: list(DEFAULT_REQUEST_OVERRIDES))
     """Context fields a request's ``jevtools.context`` may set (:data:`DEFAULT_REQUEST_OVERRIDES`; any of
-    ``now, tz, locale, user, shareable, include_system, observations``). A request naming another field is a 400
-    ``jevtools_context_not_allowed``. ``shareable`` only narrows ``[context]``'s; ``trusted_tools``, ``sources`` and
-    the other host fields can never be listed."""
+    ``now, tz, locale, user, shareable, secret_fields, include_system, observations``). A request naming another
+    field is a 400 ``jevtools_context_not_allowed``. ``shareable`` only narrows ``[context]``'s and ``secret_fields``
+    only adds to it; ``trusted_tools``, ``sources`` and the other host fields can never be listed."""
     request_user_fields: list[str] = Field(default_factory=list)
     """``[context].user`` fields a tool from a request may bind through ``default_from: user.<field>`` (a derived or
     secret slot, or a default) besides those Jev sees (``shareable`` and not secret). The call comes back to the
@@ -525,9 +547,9 @@ class ServeConfig(_Model):
         """The FILL endpoint (``None`` when not configured)."""
         return self._endpoint(self.filler, OpenAICompatibleFiller)  # type: ignore[no-any-return]
 
-    def build_feedback(self) -> FeedbackLog | None:
-        """The configured feedback log, if any."""
-        return FeedbackLog(self.resolve(self.feedback_log)) if self.feedback_log else None
+    def build_feedback(self, key: bytes | str | None = None) -> FeedbackLog | None:
+        """The configured feedback log, if any (``key``: the rows' signing key, :class:`FeedbackLog`)."""
+        return FeedbackLog(self.resolve(self.feedback_log), key=key) if self.feedback_log else None
 
     def build_escalator(self) -> OpenAICompatibleEscalator | None:
         """The escalation endpoint (``None`` when not configured)."""

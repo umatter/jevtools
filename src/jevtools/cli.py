@@ -5,13 +5,14 @@
     jevtools lint <catalog.json> [--sidecar jevtools.json] [--sources sources.toml] [--filler] [--strict]
     jevtools explain <trace.json> [--policy policy.toml]
     jevtools verify <trace.json> [--catalog catalog.json] [--sidecar …] [--sources …] [--context ctx.json]
-                                 [--policy policy.toml] [--card card_trace.json] [--calibrators …]
+                                 [--policy policy.toml] [--card card_trace.json] [--calibrators …] [--key-env VAR]
     jevtools probe [--backend auto] [--allow-offline] [--path limits.json] [--no-write] [--no-smoke]
     jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev] [--insecure-no-auth]
     jevtools eval <dataset.jsonl> [--backend auto] [--allow-offline] [--policy …] [--calibrators …] [--replays N]
                                   [--out report.json] [--no-traces]
     jevtools tune <report.json> [--out DIR] [--policy base.toml] [--alpha write=0.01 …] [--method cp|crc]
                                 [--calibrate | --held-out report.json]
+    jevtools tune --feedback LOG [--key-env VAR | --trusted-log] [--principal NAME …] [--check 0.2] [--out DIR] …
     jevtools fixtures [--update] [--dir tests/golden] [--case NAME …]
     jevtools bench bfcl [--data DIR] [--download [--ref main]] [--categories c1,c2 | all] [--limit N]
                         [--backend oracle|sim|auto|typesafe|openrouter_decisions|…] [--risk read|infer] [--out F]
@@ -40,7 +41,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -355,13 +358,24 @@ def _cmd_verify(args: argparse.Namespace, out: TextIO) -> int:
         from jevtools.eval.tuning import load_calibrators
 
         calibrators = load_calibrators(args.calibrators)
-    report = verify(trace, catalog=catalog, context=context, policy=policy, card=card, calibrators=calibrators)
+    key = _env_key(args.key_env) if args.key_env else None
+    report = verify(trace, catalog=catalog, context=context, policy=policy, card=card, calibrators=calibrators,
+                    key=key)  # fmt: skip
     for check in report.checks:
         status = "SKIP" if check.ok is None else "OK" if check.ok else "FAIL"
         print(f"{status:<5} {check.name:<15} {check.detail}".rstrip(), file=out)
     failures = len(report.failures)
     print(f"VERIFIED {trace.trace_id}" if report.ok else f"FAILED {trace.trace_id}: {failures} check(s)", file=out)
     return 0 if report.ok else 1
+
+
+def _env_key(name: str) -> bytes:
+    """The key held by the environment variable ``name`` (UTF-8; never printed). A variable that is unset or empty is
+    a :class:`~jevtools.errors.JevtoolsError`: a check asked for with a key never runs without one."""
+    value = os.environ.get(name, "")
+    if not value:
+        raise JevtoolsError(f"--key-env {name}: the variable is unset or empty")
+    return value.encode("utf-8")
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -527,10 +541,31 @@ def _cmd_tune(args: argparse.Namespace, out: TextIO) -> int:
 def _cmd_tune_feedback(args: argparse.Namespace, out: TextIO) -> int:
     """Tune on the older labelled confirm cards, check the current and the tuned policy on the newest ones."""
     from jevtools.eval import tune
-    from jevtools.feedback import FeedbackLog, check_policy, split
+    from jevtools.feedback import FeedbackLog, check_policy, replayed_rows, split, unsigned_rows
 
     log = FeedbackLog(args.feedback)
     rows = log.records()
+    certify: bool | str = True
+    if args.key_env:
+        bad = unsigned_rows(rows, _env_key(args.key_env))
+        if bad:
+            print(f"jevtools tune: {len(bad)} of {len(rows)} row(s) in {args.feedback} are not signed by the key in "
+                  f"{args.key_env} (missing, another key's, or edited); refusing to tune on them. Pass --trusted-log "
+                  "instead of --key-env only for a log you audited.", file=out)  # fmt: skip
+            return 2
+        repeats = replayed_rows(rows)
+        if repeats:
+            print(f"jevtools tune: {len(repeats)} of {len(rows)} row(s) in {args.feedback} repeat an earlier signed "
+                  "row (a copy appended to the log); refusing to tune on them.", file=out)  # fmt: skip
+            return 2
+    elif not args.trusted_log:
+        certify = "unauthenticated feedback rows (give --key-env, or --trusted-log for a log you audited)"
+    if args.principal:
+        rows = [r for r in rows if r.principal in set(args.principal)]
+    by_principal = Counter(r.principal or "-" for r in rows if r.tier == Tier.CRITICAL.value)
+    if by_principal:
+        counts = ", ".join(f"{name}: {n}" for name, n in by_principal.most_common())
+        print(f"critical rows by principal: {counts}", file=out)
     if len(rows) < 2:
         print(f"jevtools tune: {args.feedback} holds {len(rows)} labelled row(s); nothing to tune", file=out)
         return 1
@@ -539,8 +574,11 @@ def _cmd_tune_feedback(args: argparse.Namespace, out: TextIO) -> int:
         print(f"warning: {len(fit)} row(s) to tune on (< {FEEDBACK_MIN_ROWS}); the bounds will be wide", file=out)
     base = Policy.from_toml(args.policy) if args.policy else Policy()
     alphas = _alphas(args.alpha or ())
-    result = tune(log.report(fit), alphas, base_policy=base, method=args.method, calibrate=False)
+    result = tune(log.report(fit), alphas, base_policy=base, method=args.method, calibrate=False, certify=certify)
     print(f"tuned on {len(fit)} row(s), checked on the newest {len(held)}:", file=out)
+    cert = result.certification
+    print(f"  critical auto-execution: {'certified' if cert.certified else 'not certified'} ({cert.reason})",
+          file=out)  # fmt: skip
     for name, tier in result.tiers.items():
         if tier.status != "no_data":
             print(f"  {name:<9} tuned on {tier.n} row(s): {tier.status}, execute={tier.execute} confirm={tier.confirm}",
@@ -662,6 +700,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--calibrators", help="the calibrators the router used (policy.calibrators.json): recomputes a calibrated C"
     )
+    p.add_argument("--key-env", metavar="VAR",
+                   help="environment variable holding the trace key (Router(trace_key=...)): the trace, and a --card "
+                        "trace, must be signed by it")  # fmt: skip
 
     p = sub.add_parser("probe", help="measure a backend's wire limits (§8.7)")
     p.add_argument(
@@ -746,6 +787,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "current and the tuned policy on the newest rows")  # fmt: skip
     p.add_argument("--check", type=float, default=0.2, help="with --feedback: share of the newest rows kept for the "
                                                             "check (default 0.2)")  # fmt: skip
+    trust = p.add_mutually_exclusive_group()
+    trust.add_argument("--key-env", metavar="VAR",
+                       help="with --feedback: environment variable holding the key the proxy signed the rows with "
+                            "([serve] feedback_key_env); a row it did not sign stops the run")  # fmt: skip
+    trust.add_argument("--trusted-log", action="store_true",
+                       help="with --feedback: certify from the rows as they are (a log you audited); without it or "
+                            "--key-env the critical tier is never certified")  # fmt: skip
+    p.add_argument("--principal", action="append", metavar="NAME",
+                   help="with --feedback: keep only the rows these principals answered (repeatable)")  # fmt: skip
     p.add_argument("--out", default=".", help="directory for policy.toml (and policy.calibrators.json)")
     p.add_argument("--policy", help="base policy.toml (default: Appendix B)")
     p.add_argument("--alpha", action="append", help="wrong-execution budget per tier, e.g. write=0.01 (repeatable)")

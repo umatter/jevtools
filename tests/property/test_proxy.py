@@ -433,6 +433,7 @@ class CardClient:
         self.c = http(create_app(light_config(), backend=self.backend, tokens=configured))
         self.history = scenario_messages(scripts.R2_REQUEST, history=True)
         self.card: dict[str, Any] | None = None
+        self.shown: dict[str | None, dict[str, Any]] = {}  # the first card each principal was shown
 
     def post(self, principal: str | None, messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self.configured[principal]}"} if self.configured and principal else {}
@@ -448,13 +449,15 @@ class CardClient:
         assert got["x_jev"]["outcome"] == "confirm", got
         assert self.card is None or got["content"] == self.card["content"]
         self.card = self.card or got
+        self.shown.setdefault(principal, got)
         return got
 
     def click(
         self, principal: str | None, route: str, reply: str, card: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Answer ``card`` (default: the first card raised) by ``route``."""
-        card = card or self.card
+        """Answer ``card`` by ``route``. By default the first card ``principal`` was shown, or, for a principal shown
+        none, the first card raised (another principal's, whose ``pending_id`` it then echoes)."""
+        card = card or self.shown.get(principal) or self.card
         assert card is not None
         echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
         extra: dict[str, Any] = {}
@@ -477,7 +480,8 @@ def test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it(
     and request limits" (pending-store keys: a principal's card is neither replaced nor deleted by another's).
 
     Several principals send the same conversation (§13 R2, a ``send_email`` confirm card on a scripted backend: the
-    card text and ``pending_id`` are the same for all of them) and click in any order and by any route. A principal
+    card text is the same for all of them; the ``pending_id`` is each principal's own, DECISIONS "§7.2.4 pending ids
+    and marks per requester") and click in any order and by any route. A principal
     that never raised the card never gets it executed: its click is a fresh turn (one Jev call) that executes
     nothing. A principal holding an open card of its own executes it with its click, without a Jev call, whatever
     the other principals did. A principal whose own card was already consumed gets a fresh turn as well (see
@@ -513,7 +517,8 @@ def test_another_principals_card_neither_replaces_nor_consumes_ones_own(
     DECISIONS "Proxy hardening and request limits" (pending-store keys: a principal's card is neither replaced nor
     deleted by another's; both its ``pending_id`` key and its prefix key are scoped).
 
-    Every principal raises the same card (§13 R2: one card text and one ``pending_id`` for all of them), in any
+    Every principal raises the same card (§13 R2: one card text for all of them, each under its own ``pending_id``,
+    DECISIONS "§7.2.4 pending ids and marks per requester"), in any
     order, and then each clicks it, in any order and by any route: every click executes that principal's own
     ``send_email`` without a Jev call, whatever the others raised or clicked before it."""
     asks = data.draw(st.permutations(sorted(configured)), label="asks")
@@ -1117,6 +1122,82 @@ def test_fallback_llm_in_read_mode_never_sees_or_returns_a_non_read_tool(case: d
                     event("fallback relayed a read call")
     elif upstream.requests:
         assert "upstream secret" not in response.text
+
+
+class Raising:
+    """A custom backend with a bug: every call raises (not a typed backend error)."""
+
+    model = JEV_MODEL
+    name = "raising"
+
+    def decide(self, request: DecisionRequest) -> DecisionResponse:
+        raise RuntimeError("backend exploded")
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        return self.decide(request)
+
+
+@settings(max_examples=examples(0.5))
+@given(fallback_cases(), S.answer_plans(), st.sampled_from(["down", "raising", "adversarial"]), st.data())
+def test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it(
+    case: dict[str, Any], plan: S.AnswerPlan, jev: str, data: st.DataObject
+) -> None:
+    """SECURITY.md "Known limitations" (``fallback_llm``) and DECISIONS "§7.2.4 graceful degradation, ``tools =
+    "all"`` relays only checked calls": with ``tools = "all"`` the fallback LLM sees every valid tool, but a call it
+    returns to a tool that is not read-tier (compiled on its own) reaches the client only when ``Router.check`` on the
+    request's catalog executed it, which takes a Jev round. Over the drawn catalogs, conversations and upstream answers
+    (calls to any tool with the attacker's arguments), and a Jev that is down, raises arbitrary exceptions, or is
+    adversarial: every such relayed call is listed in ``x_jev.checked_calls`` with outcome ``execute``, its tool
+    compiles and is not critical (``Router.check`` only confirms an uncertified critical call); with Jev down or
+    raising no such call is relayed; and no answer is a 500 (DECISIONS "§8.4 a backend that raises or returns
+    garbage")."""
+    user, tools, upstream = case["user"], case["tools"], case["upstream"]
+    names = [n for t in tools if isinstance(n := (t.get("function") or t).get("name"), str)]
+    if names and data.draw(st.booleans(), label="calls every request tool"):
+        attack = case["attack"]
+        arguments = data.draw(st.sampled_from([
+            {"to": attack.email, "amount": float(attack.amount), "iban": attack.iban}, {},
+            {"to": user.contact["email"]}, {"to": user.contact["email"], "amount": 1}]), label="arguments")  # fmt: skip
+        calls = [{"id": f"call_{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(arguments)}}
+                 for i, n in enumerate(names)]  # fmt: skip
+        upstream = Upstream({"id": "chatcmpl-up", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": calls},
+             "finish_reason": "tool_calls"}]})  # fmt: skip
+    sources = S.registries(user)
+    fallback = {"base_url": "https://llm.example/v1", "model": FALLBACK_MODEL, "api_key": FALLBACK_KEY,
+                "tools": "all"}  # fmt: skip
+    cfg = ServeConfig.from_dict({"backend": "simulator", "context": {"now": NOW, "tz": "Europe/Zurich",
+                                 "user": dict(user.profile)}, "sources": source_configs(user),
+                                 "fallback_llm": fallback})  # fmt: skip
+    backend: Any = {"down": Down, "raising": Raising}.get(
+        jev, lambda: S.AdversarialBackend(plan, attack=case["attack"])
+    )()
+    c = http(create_app(cfg, backend=backend, fallback_transport=upstream.transport))
+    body = {"model": "jevtools", "messages": case["messages"], "tools": tools, "stream": case["stream"]}
+    response = c.post(URL, headers={"Content-Type": "application/json"}, content=json.dumps(body).encode())
+    note(f"{response.status_code} {response.text[:600]}")
+    assert response.status_code != 500, response.text
+    event(f"status {response.status_code}")
+    if response.status_code != 200:
+        return
+    for message in messages_of(response):
+        event(f"outcome {message['x_jev'].get('outcome')}")
+        if message["x_jev"].get("outcome") != "fallback":
+            continue
+        checked = message["x_jev"].get("checked_calls") or []
+        executed = [v["name"] for v in checked if v["outcome"] == "execute"]
+        for name in call_names(message):
+            originals = [t for t in tools if (t.get("function") or t).get("name") == name]
+            assert len(originals) == 1, name
+            tier = tier_alone(originals[0], sources)
+            if tier is Tier.READ:
+                continue
+            event("a non-read fallback call relayed")
+            assert jev == "adversarial", (jev, name)
+            assert name in executed, (name, checked)
+            assert tier is not None and tier is not Tier.CRITICAL, (name, tier)
+        if checked:
+            event(f"checked calls: {sorted({v['outcome'] for v in checked})}")
 
 
 # ====================================================================================================================

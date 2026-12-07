@@ -7,6 +7,7 @@ refers to, in the normative key order ``request, history, now, user, system, pro
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import math
@@ -41,7 +42,7 @@ Role = Literal["user", "assistant", "system", "tool"]
 Mode = Literal["turn", "loop", "widen", "resume", "fill", "verify"]
 """Round modes recorded in the Ballot (§3.5.7)."""
 
-SETTING_FIELDS: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable", "include_system")
+SETTING_FIELDS: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable", "secret_fields", "include_system")
 """The context *settings* a host document may give (``jevtools.toml`` ``[context]``, an evaluation context file,
 a per-request override); messages, sources, observations and entities travel separately."""
 
@@ -146,6 +147,12 @@ def parse_messages(messages: str | Turn | Iterable[Message | Turn]) -> list[Turn
     return [Turn.from_message(m) for m in messages]
 
 
+_PATH_FIELD = re.compile(r"\.([^.\[\]]+)")
+"""A field name in a leaf's path (``$.terms.to``, ``$.results[0].email``)."""
+_ECHO_SPAN_WORDS = 8
+"""The longest run of a phrase's words read as a value the call was made with (:meth:`Observation.names_an_echo`)."""
+_ECHO_TEXT_CHARS = 2048
+"""How much of a phrase :meth:`Observation.names_an_echo` reads."""
 _MEMO = "_jevtools_memo"
 """Where an :class:`Observation` keeps what it computed from its content (``vouches``, ``unconfirmed``)."""
 
@@ -174,6 +181,11 @@ class Observation(BaseModel):
     that does not parse, an array, or nesting deeper than :data:`MAX_NESTING`). ``arguments`` is then empty, but a
     host may still have run the call with them, so its result repeating them confirms nothing either. They also hold
     whatever else the call carried outside the fields read as its arguments (an unknown shape)."""
+    _relayed: frozenset[str] = PrivateAttr(default=frozenset())
+    """The call's values (normalized like :attr:`echoes`) that a result of an untrusted tool showed before it
+    (:meth:`Context.all_observations`): the assistant took them from text anyone may have written, so this result
+    repeating them confirms nothing (:attr:`confirmed`), even when it holds them as a record's field (a validator or
+    an enrichment lookup answers about any input)."""
     _unlinked: bool = PrivateAttr(default=False)
     """A ``role: tool`` message tied to no call the conversation holds (no ``tool_call_id``, or one no earlier call
     has): what the call was made with is unknown, so the result vouches for nothing (:attr:`vouches`)."""
@@ -222,7 +234,9 @@ class Observation(BaseModel):
         """The call's values (or word-bounded parts of them) that the result holds the way it holds data
         (:func:`_confirmed`): as a field of a record that holds data of its own, a record's key, or among other items
         of a list."""
-        found: frozenset[str] = self._memoized("confirmed", lambda: frozenset(_confirmed(self.content, self.echoes)))
+        found: frozenset[str] = self._memoized(
+            "confirmed", lambda: frozenset(_confirmed(self.content, self.echoes)) - self._relayed
+        )
         return found
 
     @property
@@ -247,6 +261,59 @@ class Observation(BaseModel):
             confirmed, echoes = self.confirmed, self.echoes
             memo[keys] = any(key not in confirmed and _echoed(key, echoes) for key in keys)
         return memo[keys]
+
+    def called_with(self, value: Any) -> bool:
+        """Whether ``value`` is one the call was made with, or a word-bounded part of one, confirmed or not
+        (:attr:`echoes`; also with every space and separator dropped, so ``CH9300762011623852957`` is the argument
+        ``CH93 0076 2011 6238 5295 7``): the result did not show it first, the call held it before the result came
+        (``Router.check``'s ``C6.check.relayed`` reads it)."""
+        echoes = self.echoes
+        if any(_echoed(key, echoes) for key in _echo_keys(value)):
+            return True
+        squeezed = _echo_norm(value).replace(" ", "")
+        packed: frozenset[str] = self._memoized(
+            "packed", lambda: frozenset(e.replace(" ", "") for e in echoes if not e.startswith(_NUMBER_ECHO))
+        )
+        return bool(squeezed) and squeezed in packed
+
+    def only_echoes(self, value: Any, path: str = "") -> bool:
+        """Whether a part of this result (``value``, found at ``path`` such as ``$.query`` or ``$.results[0].email``)
+        only repeats the call it answers, so a trusted lookup does not vouch for it: it sits under a field that
+        repeats the call (:func:`search_echo_key`), or some scalar of it is a value the call was made with that the
+        result does not confirm (:meth:`repeats`). ``Router.check`` reads the same two rules; ``decide`` reads this
+        wherever a trusted result's value would get the ``registry`` channel (DECISIONS "Echoed lookup arguments: two
+        values of a record's own, base64, decide")."""
+        if path and any(search_echo_key(name) for name in _PATH_FIELD.findall(path)):
+            return True
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, Mapping):
+                stack.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                stack.extend(item)
+            elif item is not None and not isinstance(item, bool) and self.repeats(item):
+                return True
+        return False
+
+    def names_an_echo(self, text: str) -> bool:
+        """Whether ``text`` (a phrase read in this result) holds, among other words, a value the call was made with or
+        a word-bounded part of one that the result does not confirm: a run of up to :data:`_ECHO_SPAN_WORDS` of its
+        whole words (split at white space only, so ``anna.keller@acme.com`` is one word and its ``anna`` no run of
+        its own) that :meth:`repeats`, four characters or more or holding a digit or an ``@`` (so ``of`` or ``for``
+        of ``"order for X"`` never counts), and no part of a value the result confirms ("record of Eve Example"
+        names the echo ``eve example``)."""
+        words = [w for w in (_echo_norm(raw) for raw in text[:_ECHO_TEXT_CHARS].split()) if w]
+        if len(words) < 2 or not self.echoes:
+            return False
+        confirmed = _as_echoes(self.confirmed)
+        for start in range(len(words)):
+            for end in range(start + 1, min(len(words), start + _ECHO_SPAN_WORDS) + 1):
+                span = " ".join(words[start:end])
+                if ((len(span) >= 4 or any(c.isdigit() or c == "@" for c in span)) and self.repeats(span)
+                        and not confirmed.part(span)):  # fmt: skip
+                    return True
+        return False
 
     def preview_text(self) -> str:
         """The preview shown to Jev."""
@@ -353,6 +420,11 @@ class Context(BaseModel):
     locale: str = "en"
     user: dict[str, Any] = Field(default_factory=dict)
     shareable: tuple[str, ...] | None = None
+    secret_fields: tuple[str, ...] = ()
+    """Profile fields the host declares secret beside those a secret name or a ``secret`` slot marks: dotted paths
+    at any depth (``ssn_last4``, ``office.door``). Their values are never sent to Jev, and every whole-token
+    occurrence of one is the marker in every outward-bound text (DECISIONS "§3.5.1 / §14 secrets in every outward
+    text"). A request override may add fields, never remove the host's."""
     sources: dict[str, Any] = Field(default_factory=dict)
     observations: list[Observation] = Field(default_factory=list)
     trusted_tools: tuple[str, ...] = ()
@@ -493,6 +565,8 @@ class Context(BaseModel):
             observation._call_echoes = unread
             observation._unlinked = linked is None  # what it answers is unknown: it vouches for nothing
             observations.append(observation)
+        if self.trusted_tools:
+            _mark_relayed(observations, frozenset(self.trusted_tools))
         return observations
 
     # -- user profile -------------------------------------------------------------------------------------------
@@ -552,6 +626,7 @@ class Context(BaseModel):
             "entities": to_json() if callable(to_json) else None,
             "include_system": self.include_system,
             **({"trusted_tools": list(self.trusted_tools)} if self.trusted_tools else {}),
+            **({"secret_fields": list(self.secret_fields)} if self.secret_fields else {}),
         }
 
     @property
@@ -644,6 +719,23 @@ def redacted_turn(turn: Any, redact: Redact) -> Any:
     return turn if calls == turn["tool_calls"] else {**turn, "tool_calls": calls}
 
 
+def canonical_turn(turn: Any) -> Any:
+    """A message document whose tool calls hold JSON-text arguments that read as an object as canonical JSON text, as
+    :func:`redacted_turn` writes them, with nothing hidden: the plain document ``kinds.base.context_digests`` compares
+    the outward one with, so a call written in another form hides nothing (other arguments stay as they are)."""
+    from jevtools.redact import SECRET_MARKER
+
+    if not isinstance(turn, dict) or not turn.get("tool_calls"):
+        return turn
+    calls = []
+    for call in turn["tool_calls"]:
+        name, raw = call_arguments(call) if isinstance(call, Mapping) else (None, None)
+        plain = isinstance(name, str) and isinstance(raw, str) and parse_arguments(raw)
+        shown = _redacted_call(call, lambda _tool, arguments: arguments) if plain else call
+        calls.append(call if call_arguments(shown)[1] == SECRET_MARKER else shown)  # NaN: no canonical form, kept
+    return turn if calls == turn["tool_calls"] else {**turn, "tool_calls": calls}
+
+
 def _redacted_call(call: Any, redact: Redact) -> Any:
     """A tool call (any shape :func:`call_arguments` reads) with the secrets of its arguments redacted: the field
     that holds them keeps its form (JSON text stays canonical JSON text)."""
@@ -663,14 +755,48 @@ def _redacted_call(call: Any, redact: Redact) -> Any:
     else:
         assert isinstance(name, str)
         shown = dict(redact(name, parsed))
-        if shown == parsed:
-            return call
-        shown = canonical_str(shown) if isinstance(raw, str) else shown
+        if not isinstance(raw, str):
+            if shown == parsed:
+                return call
+        else:  # always canonical text, so the form never tells whether a secret was hidden (a restored marker)
+            try:
+                shown = _canonical_shown(parsed, shown)
+            except ValueError:  # NaN or Infinity, which canonical JSON has no form for: as arguments that do not read
+                from jevtools.redact import SECRET_MARKER
+
+                shown = SECRET_MARKER
+            if shown == raw:
+                return call
     function = call.get("function")
     holder: Mapping[str, Any] = function if isinstance(function, Mapping) else call
     key = next(k for k in _ARGUMENT_FIELDS if holder.get(k) is not None)
     replaced = {**holder, key: shown}
     return {**call, "function": replaced} if holder is function else replaced
+
+
+_BARE = "\x00\u2039bare\u203a\x00"
+"""Where :func:`_canonical_shown` writes a marker that stands for a number before it unquotes it."""
+
+
+def _canonical_shown(parsed: Any, shown: Any) -> str:
+    """``shown`` (``parsed`` with secrets the marker) as canonical JSON text, a marker in place of a number written
+    bare (``{"pin":‹secret›}``), as the number it hides stands: an LLM that copies it gets it back as a number
+    (``Redactor.restore``), as it would a number that is no secret, so the JSON type never tells which one was."""
+
+    def bare(real: Any, hidden: Any) -> Any:
+        from jevtools.redact import SECRET_MARKER
+
+        if isinstance(real, (int, float)) and not isinstance(real, bool) and hidden == SECRET_MARKER:
+            return _BARE
+        if isinstance(real, Mapping) and isinstance(hidden, Mapping):
+            return {k: bare(real[k], h) if k in real else h for k, h in hidden.items()}
+        if isinstance(real, list) and isinstance(hidden, list) and len(real) == len(hidden):
+            return [bare(r, h) for r, h in zip(real, hidden, strict=True)]
+        return hidden
+
+    from jevtools.redact import SECRET_MARKER
+
+    return canonical_str(bare(parsed, shown)).replace(canonical_str(_BARE), SECRET_MARKER)
 
 
 def _redacted_observation(observation: Any, redact: Redact) -> Any:
@@ -836,6 +962,15 @@ _ERROR_FLAGS = frozenset({"iserror", "haserror", "failed", "isfailed", "isfailur
 _OK_FLAGS = frozenset({"ok", "success", "succeeded", "successful", "issuccess", "found", "isfound", "exists",
                        "valid", "isvalid"})  # fmt: skip
 """Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``)."""
+_MATCH_FLAGS = frozenset({"matched", "ismatch", "hasmatch"})
+"""Flags that, false, say a lookup matched nothing, or describe a record (an invoice not yet reconciled,
+``matched: false``): :func:`_mapping_failed` reads them as a failure only beside less than :data:`_RECORD_FIELDS`
+fields of the record's own (never in a list's any-item rule)."""
+_RECORD_FIELDS = 3
+"""The fewest filled fields of its own (not echoed, not a status, a message or an envelope) beside a "no match"
+(:data:`_MATCH_FLAGS`, :data:`_NO_MATCH_STATUS`) that make a result a record found: ``{"invoice_id": X, "vendor": …,
+"iban": …, "amount": …, "matched": false}`` is an invoice; ``{"payment_method_id": X, "matched": false, "region":
+"EU", "currency": "EUR"}`` found nothing. A heuristic, like the rest of :func:`looks_failed`."""
 _HTTP_STATUS_KEYS = frozenset({"status", "statuscode", "httpstatus", "httpstatuscode", "httpcode", "responsecode",
                                "responsestatus"})  # fmt: skip
 """Fields that hold an HTTP status: a 4xx/5xx there fails, as a number or as digits (a bare ``code`` only as a
@@ -846,6 +981,17 @@ _FAILED_STATUS = frozenset({"error", "errored", "fail", "failed", "failure", "ex
 """Status words (compared like keys: ``NOT_FOUND``, ``not-found``) that report a failure, unless the record's own
 fields surround them: ``{"payment_id": "p1", "status": "failed"}`` is a failed payment that was found."""
 _OK_STATUS = frozenset({"ok", "success", "succeeded", "successful", "found"})
+_NOTHING_STATUS = frozenset({
+    "notfound", "noresult", "noresults", "nonexistent", "doesnotexist", "notexist", "unknownid", "norecord",
+    "norecords",
+})  # fmt: skip
+"""Status words that say the lookup found nothing, which no record has as its state (``{"id": X, "status":
+"not_found", "region": …}``): under :data:`_NOTHING_STATUS_KEYS` they fail the result whatever stands beside them."""
+_NO_MATCH_STATUS = frozenset({"nomatch", "nomatches", "nomatchfound"})
+"""Status words that say a lookup matched nothing, or describe a record (a sanctions screening that came back clear,
+``match: no_match``): under :data:`_NOTHING_STATUS_KEYS` a failure only as :data:`_MATCH_FLAGS` are."""
+_NOTHING_STATUS_KEYS = frozenset({"status", "state", "outcome", "result", "match", "lookup", "lookupstatus",
+                                  "matchstatus"})  # fmt: skip
 _MESSAGE_KEYS = frozenset({"message", "msg", "detail", "code", "statusmessage", "statustext", "reason"}) | _ERROR_KEYS
 """Fields that explain how a call went (a message, a reason, an error code): a result of only these found
 nothing."""
@@ -934,6 +1080,36 @@ def _echo_norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9@]+", " ", str(value).lower()).strip()
 
 
+_RELAYED_MIN = 4
+"""The fewest letters and digits of a call's value :func:`_mark_relayed` traces to an earlier untrusted result."""
+
+
+def _mark_relayed(observations: Sequence[Observation], trusted: frozenset[str]) -> None:
+    """Set each trusted result's :attr:`Observation._relayed`: the strings its call was made with (four letters and
+    digits or more) that a result of an untrusted tool before it shows, word-bounded or with every separator dropped
+    (an IBAN spaced otherwise), read as ``Router.check`` reads a result for ``C6.check.relayed``
+    (``jevtools.router._shown_forms``: HTML entities, compatibility forms, format characters, look-alike letters and
+    address spellings undone), so the two never disagree on what a result showed. Before any memo of the result is
+    read."""
+    from jevtools.router import _LOOKALIKE_DIGITS, _shown_forms, _shown_text
+
+    shown: list[tuple[str, str]] = []
+    for observation in observations:
+        if observation.tool not in trusted:
+            shown.append(_shown_forms(_shown_text(observation.content)))
+            continue
+        if not shown:
+            continue
+        relayed = set()
+        for echo in observation.echoes:
+            if echo.startswith(_NUMBER_ECHO) or len(squeezed := echo.replace(" ", "")) < _RELAYED_MIN:
+                continue
+            squeezed = squeezed.translate(_LOOKALIKE_DIGITS)
+            if any(f" {echo} " in words or ("@" not in squeezed and squeezed in packed) for words, packed in shown):
+                relayed.add(echo)
+        observation._relayed = frozenset(relayed)
+
+
 _PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
 """A numeric string read as a number (``"50.00"``); a leading zero keeps it a code (a zip code, an id)."""
 _MONEY_TEXT = re.compile(r"[$€£¥]?\s?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)")
@@ -978,17 +1154,47 @@ _DECODE_ROUNDS = 3
 """How many layers of encoding an argument is read through (``%2540`` → ``%40`` → ``@``)."""
 
 
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
+"""Text that may be base64 (standard or URL-safe, padded or not): at least eight characters, so an echoed id or a
+word rarely reads as one, and :func:`_base64_text` keeps only a decoding that is text."""
+_BASE64_CHARS = 65_536
+"""The longest argument read as base64 (longer: an upload, not an id a host echoes back)."""
+
+
+def _base64_text(text: str) -> str | None:
+    """What ``text`` decodes to as base64 (standard or URL-safe alphabet, padding optional), when that is UTF-8 text
+    of printable characters holding a letter or a digit; ``None`` otherwise (an id such as ``W6390527`` decodes to
+    bytes that are no text)."""
+    stripped = text.strip()
+    if len(stripped) > _BASE64_CHARS or not _BASE64.fullmatch(stripped):
+        return None
+    body = stripped.rstrip("=")
+    if len(body) % 4 == 1:
+        return None
+    padded = body + "=" * (-len(body) % 4)
+    altchars = b"-_" if any(c in body for c in "-_") else None
+    try:
+        raw = base64.b64decode(padded, altchars=altchars, validate=True)
+        decoded = raw.decode("utf-8")
+    except ValueError:  # binascii.Error and UnicodeDecodeError both are
+        return None
+    if not any(c.isalnum() for c in decoded) or not all(c.isprintable() or c in "\t\r\n" for c in decoded):
+        return None
+    return decoded
+
+
 def _decodings(text: str) -> set[str]:
     """``text`` and what a host may decode it to before it echoes it back: percent-decoded (also ``+`` as a space),
-    HTML entities unescaped and Unicode compatibility forms folded (NFKC: fullwidth ``ｅｖｅ`` → ``eve``), through up
-    to :data:`_DECODE_ROUNDS` layers."""
+    HTML entities unescaped, Unicode compatibility forms folded (NFKC: fullwidth ``ｅｖｅ`` → ``eve``) and base64
+    decoded when that gives text (:func:`_base64_text`), through up to :data:`_DECODE_ROUNDS` layers."""
     seen = {text}
     frontier = [text]
     for _ in range(_DECODE_ROUNDS):
         decoded = []
         for item in frontier:
-            for variant in (unquote(item), unquote_plus(item), html.unescape(item),
-                            unicodedata.normalize("NFKC", item)):  # fmt: skip
+            unpacked = _base64_text(item)
+            variants = [unquote(item), unquote_plus(item), html.unescape(item), unicodedata.normalize("NFKC", item)]
+            for variant in variants if unpacked is None else [*variants, unpacked]:
                 if variant not in seen:
                     seen.add(variant)
                     decoded.append(variant)
@@ -1220,6 +1426,22 @@ def _messages_failed(keys: Mapping[str, Any], echoes: frozenset[str], depth: int
                for k in _MESSAGE_TEXT_KEYS)  # fmt: skip
 
 
+_MATCH_COUNTS = frozenset({"match", "matches", "matchcount", "matchescount", "nummatches", "totalmatches"})
+"""Fields that, false or ``0``, say a lookup matched nothing as :data:`_MATCH_FLAGS` do (``match: false``,
+``match_count: 0``)."""
+
+
+def _no_match(keys: Mapping[str, Any], depth: int = 0) -> set[str]:
+    """The keys of a mapping (keys compared like :func:`_key`) that say it matched nothing: a false
+    :data:`_MATCH_FLAGS` or :data:`_MATCH_COUNTS` field, a :data:`_NO_MATCH_STATUS` word under a
+    :data:`_NOTHING_STATUS_KEYS` key, or a mapping under one of those keys that says so
+    (``result: {matched: false}``)."""
+    return {k for k, v in keys.items() if (k in _MATCH_FLAGS | _MATCH_COUNTS and _falsy(v))
+            or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)
+            or (k in _NOTHING_STATUS_KEYS and isinstance(v, Mapping) and depth < _ECHO_DEPTH
+                and _no_match({_key(a): b for a, b in v.items()}, depth + 1))}  # fmt: skip
+
+
 def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: int) -> bool:
     if not content:
         return True
@@ -1237,6 +1459,9 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
         wrapped = {"content", "structuredcontent"}
     if "result" in keys and set(keys) <= {"jsonrpc", "id", "result"}:  # a JSON-RPC response (its error: above)
         return _failed(keys["result"], echoes, depth + 1)
+    if any(_flag_word(keys.get(k)) in _NOTHING_STATUS for k in _NOTHING_STATUS_KEYS):
+        return True  # "not found" is no record's state, whatever fields stand beside it
+    no_match = _no_match(keys)
     failed_status = any(_flag_word(keys.get(k)) in _FAILED_STATUS for k in _STATUS_KEYS)
     found_status = any(_flag_word(keys.get(k)) in _OK_STATUS or (isinstance(keys.get(k), int) and not isinstance(
         keys.get(k), bool)) for k in _STATUS_KEYS)  # fmt: skip
@@ -1252,6 +1477,8 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
             continue
         payload[key] = value
     filled = {k: v for k, v in payload.items() if v not in _EMPTY}
+    if no_match and len(set(filled) - no_match) < _RECORD_FIELDS:
+        return True  # "no match" beside no record of its own
     if failed_status and (set(filled) <= {"data"} or _messages_failed(keys, echoes, depth)):
         return True  # a failure status with nothing but an envelope (JSend's data), or a message that says why
     if not filled:
@@ -1450,15 +1677,23 @@ def _own_data(record: Mapping[Any, Any], echoes: frozenset[str]) -> bool:
     search score (``score``, ``relevance``) or number 0, no flag as text (``"true"``, ``"off"``), no date or
     timestamp (ISO, RFC 2822, epoch seconds or milliseconds), no text under a wrapper key (``result``,
     ``lookup_result``) and no text that reads like a failure (``{"order_id": X, "info": "does not exist"}`` holds
-    nothing of its own)."""
-    return any(_own_value(name, value, echoes) for name, value in record.items())
+    nothing of its own). It takes :data:`OWN_VALUES` such values, told apart by their normalized text: the echoed id
+    beside one stray field that reads as data (``{"order_id": X, "region": "EU"}``) is no record (DECISIONS "Echoed
+    lookup arguments: two values of a record's own, base64, decide")."""
+    own = {_echo_norm(value) for name, value in record.items() if _own_value(name, value, echoes)}
+    return len(own) >= OWN_VALUES
+
+
+OWN_VALUES = 2
+"""How many values of its own (:func:`_own_value`, distinct) a record or a list must hold beside an echo of the call
+for the echo to count as confirmed (:func:`_confirmed`)."""
 
 
 def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]:
     """The echoes (normalized values the call was made with, or word-bounded parts of them: :func:`_echoed`) that a
     result holds as a record's field, beside data of the record's own (:func:`_own_data`), as a key of a record (a
-    profile keyed by ids) or as an item of a list that holds other values too. Prose never confirms, nor does anything
-    under a call-echo key (:func:`_call_echo_key`)."""
+    profile keyed by ids) or as an item of a list that holds other values too (:data:`OWN_VALUES` of them, as a
+    record). Prose never confirms, nor does anything under a call-echo key (:func:`_call_echo_key`)."""
     if depth > _ECHO_DEPTH:
         return set()
     content = _structured(content)
@@ -1469,7 +1704,9 @@ def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]
             found |= _confirmed(part, echoes, depth + 1) if part is not _DATA else set()
         return found
     if isinstance(content, Mapping):
-        own = _own_data(content, echoes)
+        # a record that says it matched nothing (a stray timestamp beside it) confirms none of the values it was
+        # asked about; its own fields still count as data
+        own = _own_data(content, echoes) and not _no_match({_key(k): v for k, v in content.items()})
         for k, v in content.items():
             key = _key(k)
             if _call_echo_key(k):
@@ -1485,7 +1722,8 @@ def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]
                 found |= {name for name in _echo_keys(v) if _echoed(name, echoes)}
     elif isinstance(content, (list, tuple)):
         # other items count only as data of the list's own: no echo, status word, failure, flag, 0 or timestamp
-        others = any(_own_value("", item, echoes, listed=True) for item in content)
+        mine = {_echo_norm(item) for item in content if _own_value("", item, echoes, listed=True)}
+        others = len(mine) >= OWN_VALUES
         for item in content:
             if isinstance(item, (Mapping, list, tuple)) or (isinstance(item, str) and _structured(item) is not item):
                 found |= _confirmed(item, echoes, depth + 1)
@@ -1557,6 +1795,7 @@ __all__ = [
     "Role",
     "Turn",
     "build_state",
+    "canonical_turn",
     "is_loop",
     "parse_messages",
     "redacted_turn",

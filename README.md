@@ -491,7 +491,11 @@ build, a tool naming an unregistered `x-jev.source` or binding a withheld profil
 a context the operator does not allow (400 `jevtools_context_not_allowed`) or that is invalid (400
 `jevtools_bad_context`); SPEC §7.2.4 lists every code.
 By default only read-tier tools are forwarded to the fallback LLM, and a call it returns to any other tool is dropped
-(`tools = "all"` opts in to forwarding write and critical tools). Its model comes from the configuration, and only an
+(`tools = "all"` opts in to forwarding write and critical tools, and relays a call to one only when `Router.check`
+executes it). A returned read call that carries a profile secret beyond guessing the user did not type is refused
+(`C5.check.secret`); an exact copy of a call, and every non-read call after the first unless the request set
+`parallel_tool_calls: true` (the upstream is sent `false` otherwise), are dropped and listed in `x_jev.dropped_calls`.
+Its model comes from the configuration, and only an
 allow-list of request parameters is forwarded. See [examples/proxy/](examples/proxy/README.md). A request's
 `jevtools.context` may set only the fields in `request_overrides` (default `now`, `tz`, `locale`, `user`, `shareable`;
 any other is a 400 naming it), and its `shareable` only narrows the configured list, so a client never sends a profile
@@ -619,13 +623,15 @@ log.add(decision, "undone")   # an app can also log a verdict itself, e.g. when 
 ```
 
 ```bash
-jevtools tune --feedback feedback.jsonl --out tuned/   # tunes on the older 80%, checks on the newest 20%
+jevtools tune --feedback feedback.jsonl --key-env JEVTOOLS_FEEDBACK_KEY --out tuned/   # older 80%, check newest 20%
 ```
 
 The command prints, per tier, what the current and the tuned policy would execute on the newest rows and how much of
 it the users rejected, then a verdict: switch (exit 0), keep the current policy because a budget is exceeded
 (exit 2), or collect more labels because too few executions prove the budget (exit 3). The proxy takes
-`feedback_log = "feedback.jsonl"` in `jevtools.toml`. [docs/PILOT.md](docs/PILOT.md) walks through a pilot: wiring,
+`feedback_log = "feedback.jsonl"` in `jevtools.toml` and writes and signs the rows itself with the key
+`[serve] feedback_key_env` names; `tune` certifies the critical tier only from rows that key signed (`--key-env`), or
+from a log you declare audited (`--trusted-log`). [docs/PILOT.md](docs/PILOT.md) walks through a pilot: wiring,
 what is logged, how many labels, and `shadow_share` to keep labels coming after the switch.
 
 How many labels it takes: a budget is shown by the bound, so with no wrong calls a tier needs about 60 executions in
@@ -646,18 +652,22 @@ print(report.ok)   # True: hashes, ballot_rebuild, redecode, values, channels, c
 open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain trace.json
 ```
 
+The hashes show that a trace agrees with itself, not who wrote it. To make traces evidence, sign them:
+`jt.Router(tools, trace_key=key)` adds an HMAC `signature` to every trace, and `jt.verify(trace, key=key)` (or
+`jevtools verify trace.json --key-env VAR`) fails one that is unsigned, signed under another key, or changed since.
+
 ## CLI
 
 | Command | What it does |
 |---|---|
 | `jevtools lint CATALOG [--sidecar F] [--sources F] [--filler] [--strict]` | one line per tool and slot: tier, kind, candidate source, `OK`/`WEAK`/`WARN`/`ERROR`; exit 1 on an `ERROR` (`--strict`: any finding); `jt.lint` in code |
 | `jevtools explain TRACE [--policy F]` | a readable account of a decision: bindings, alternatives, sentinels, factors, thresholds, rounds |
-| `jevtools verify TRACE [--catalog F --sources F --context F --policy F --card F --calibrators F]` | replay a trace without the model; exit 1 on any failed check (an execute needs `--catalog`) |
+| `jevtools verify TRACE [--catalog F --sources F --context F --policy F --card F --calibrators F --key-env VAR]` | replay a trace without the model; exit 1 on any failed check (an execute needs `--catalog`) |
 | `jevtools probe [--backend auto] [--no-smoke]` | 19 live requests (16 with `--no-smoke`; more when a rejected size is halved; plus `GET /v1/models` on TypeSafe), of up to 400 questions and 8,000-character fields, that measure undocumented wire limits and cache them for the validator |
 | `jevtools serve --config jevtools.toml [--host H --port P] [--insecure-no-auth]` | the OpenAI-compatible proxy (extra `serve`) |
 | `jevtools eval DATASET [--backend B] [--replays N] [--out report.json]` | run a labelled dataset and report the SPEC §11.2 metrics |
 | `jevtools tune REPORT [--out DIR] [--alpha tier=x] [--method cp\|crc] [--calibrate]` | tune thresholds, fit isotonic calibrators, certify the critical tier |
-| `jevtools tune --feedback LOG [--check 0.2] [--out DIR] [--alpha tier=x]` | tune on labelled confirm cards and check the result on the newest ones before switching |
+| `jevtools tune --feedback LOG [--key-env VAR \| --trusted-log] [--principal NAME] [--check 0.2] [--out DIR] [--alpha tier=x]` | tune on labelled confirm cards and check the result on the newest ones before switching |
 | `jevtools fixtures [--update] [--case NAME]` | check or regenerate the golden conformance fixtures (from a checkout) |
 | `jevtools bench app [--domains …] [--dir DIR \| --heldout] [--merged-catalog] [--backend oracle\|sim\|auto…] [--policy F] [--tags] [--replays N] [--controls] [--record DIR \| --replay DIR] [--out F]` | run the app-domain benchmark (or your own domains, or the generated held-out cases): the ceiling (oracle), or live Jev next to it; `--replays` decides each case N times, `--controls` adds the negative controls ([docs/BENCH.md](docs/BENCH.md)) |
 | `jevtools bench bfcl [--download] [--backend oracle\|sim\|auto…] [--categories …] [--limit N] [--record DIR] [--out F]` | run the BFCL benchmark: the coverage ceiling (oracle), or live Jev next to its ceiling ([docs/BENCH.md](docs/BENCH.md)) |
@@ -756,15 +766,18 @@ These are condensed from SPEC §14.
   (so they clarify), and all templates are English.
 - **Arithmetic and world knowledge** exist only as declared `derive` operators, sources and catalogs. The bundled
   gazetteer is compact: a few hundred cities.
-- **Single intent.** `parallel_tool_calls` is accepted but ignored: one call is decided per turn (`ext.parallel`
-  is not implemented). Planning is next-step only.
+- **Single intent.** `parallel_tool_calls` is accepted but ignored by the decision: one call is decided per turn
+  (`ext.parallel` is not implemented). Only `fallback_llm` reads it: it relays more than one write call of an answer
+  only when it is `true`. Planning is next-step only.
 - **Latency compounds.** A round costs about 0.4–2 s. Widen, fill, resume turns and loop steps each add one.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
   sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secret slots and secret profile fields,
   are not; a secret the user typed or a tool result quoted travels with that text (SECURITY.md).
 - **Proxy state** is in memory by default. Multi-instance deployments need a shared `PendingStore`, or they pay one
-  extra round when a card is not found. Give it an atomic `take(key)` (Redis `GETDEL`), or two instances answering
-  one card at once can both resume it.
+  extra round when a card is not found. It must implement `SharedPendingStore` (`atomic()`, a critical section
+  across the instances, and an atomic `take(key)`), or two instances answering one card at once can both resume it;
+  `jevtools.adapters.pending_sqlite.SqlitePendingStore` does, for instances on one host. Give every instance one
+  `[serve] id_key_env`.
 - **Undocumented API limits** (label length, id charset, question cap) are guessed conservatively. Run
   `jevtools probe` once per backend.
 

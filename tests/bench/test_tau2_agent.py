@@ -227,3 +227,23 @@ def test_a_declined_card_goes_back_to_the_llm(guard_agent: Any) -> None:
     agent.generate_next_message(ToolMessage("x", content="ok"), state)
     reply, _ = agent.generate_next_message(UserMessage(content="No, use my other card."), state)
     assert not reply.tool_calls and reply.content == "What should I change?" and agent.pending is None
+
+
+def test_a_relayed_hold_runs_when_the_customer_approves_the_card(guard_agent: Any) -> None:
+    """Second review: the agent passes every result as a declared observation, which ``C6.check.relayed`` now reads
+    (as shown before every turn), and its held filter knew only ``C2``/``C3``, so a ``C6`` card with ``--guard-verify
+    off`` could not run on the customer's yes. The payment id only an untrusted lookup showed, typed by the customer
+    afterwards, is held; the user id the customer gave first, which the lookup only repeats from its call, is not."""
+    agent = type(_agent(guard_agent, verify=False))([Tool(t) for t in TOOLS], "policy", backend=ScriptedBackend({}),
+                                                    llm="stand-in", trust="none", verify=False)  # fmt: skip
+    booking = ToolCall("b1", "book_reservation", {
+        "user_id": "mia_li_3668", "flight_number": "HAT136", "total_baggages": 0, "nonfree_baggages": 0,
+        "payment_methods": [{"payment_id": "credit_card_4421486", "amount": 348}]})  # fmt: skip
+    PROPOSALS.append(AssistantMessage(tool_calls=[booking]))
+    state = _state()
+    card, _ = agent.generate_next_message(UserMessage(content="Book HAT136 and pay 348 with credit_card_4421486."),
+                                          state)  # fmt: skip
+    assert card.content and not card.tool_calls and agent.checks[-1]["rule"] == "C6.check.relayed"
+    assert "user_id" not in agent.checks[-1]["notes"][0]
+    run, _ = agent.generate_next_message(UserMessage(content="Yes, please go ahead."), state)
+    assert run.tool_calls and run.tool_calls[0].arguments == booking.arguments

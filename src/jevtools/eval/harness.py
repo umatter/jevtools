@@ -71,7 +71,10 @@ def run(
 
     ``router_factory`` builds each case's router (a plain :class:`Router` serves every case). One router is built
     per case and reused across its replays (decisions do not share state). An exception while
-    deciding is recorded as stage ``error`` unless ``raise_errors``. ``keep_traces=False`` drops traces and decision
+    deciding is recorded as stage ``error`` unless ``raise_errors``. A backend that raises is no such exception: the
+    router fails that round closed (P0), so it is scored as stage ``backend``, as production decides it (DECISIONS
+    "§8.4 a backend that raises or returns garbage"); what still leaves the decision is jevtools' own (a bug, a
+    cassette miss). ``keep_traces=False`` drops traces and decision
     documents from the records (the per-question calibration records are extracted either way).
     """
     if replays < 1:

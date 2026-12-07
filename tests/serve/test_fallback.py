@@ -20,6 +20,7 @@ from jevtools.backends.scripted import ScriptedBackend  # noqa: E402
 from jevtools.serve.app import create_app  # noqa: E402
 from jevtools.serve.config import ServeConfig  # noqa: E402
 from jevtools.serve.fallback import fallback_payload  # noqa: E402
+from jevtools.wire import DecisionRequest, DecisionResponse  # noqa: E402
 from tests.scenario import scripts  # noqa: E402
 from tests.scenario.fixtures import scenario_messages, scenario_tools  # noqa: E402
 from tests.serve.support import scenario_config  # noqa: E402
@@ -152,14 +153,84 @@ def test_duplicate_tool_names_are_never_forwarded() -> None:
     assert upstream.forwarded_names() == [] and "tools" not in upstream.body() and "tool_calls" not in msg
 
 
-def test_tools_all_forwards_every_valid_tool_and_relays_its_calls() -> None:
-    """``tools = "all"`` is the explicit opt-in to the old behaviour: write and critical tools (and tools that do not
-    compile) are forwarded and their calls relayed; a call to a tool that was not in the request is still dropped."""
-    upstream = Upstream(("send_money", "delete_everything"))
+def test_tools_all_forwards_every_valid_tool_but_never_relays_an_unchecked_call() -> None:
+    """``tools = "all"`` forwards write and critical tools (and tools that do not compile), but a call to one is
+    relayed only after ``Router.check`` executes it (DECISIONS "§7.2.4 graceful degradation, ``tools = "all"``
+    relays only checked calls"). Here the request's tools do not compile, so nothing can check ``send_money``: it is
+    dropped, as is a call to a tool the request lacks; a read call is relayed as in ``read`` mode."""
+    upstream = Upstream(("send_money", "delete_everything", "get_weather"))
     msg = message(post(client(upstream, jev_down=False, tools="all"), [SEND_MONEY, UNCOMPILABLE, GET_WEATHER]))
     assert upstream.forwarded_names() == ["send_money", "get_time", "get_weather"]
-    assert [call["function"]["name"] for call in msg["tool_calls"]] == ["send_money"]
-    assert msg["x_jev"]["dropped_calls"] == ["delete_everything"]
+    assert [call["function"]["name"] for call in msg["tool_calls"]] == ["get_weather"]
+    assert msg["x_jev"]["dropped_calls"] == ["delete_everything", "send_money"]
+    assert msg["x_jev"]["checked_calls"] == [{"name": "send_money", "outcome": "unchecked", "rule": None}]
+
+
+NOTIFY = tool("notify", {"type": "object", "required": ["to", "amount"], "properties": {
+    "to": {"type": "string", "format": "email"}, "amount": {"type": "number"}}}, risk="write")  # fmt: skip
+
+
+class ChecksOnly:
+    """Jev down for decisions (any request asking the ``tool`` Choice raises), but answering a check's round: every
+    Noul ``noul`` (the ``authorized`` and ``verify`` gates), every Choice its first option."""
+
+    model = MODEL
+    name = "checks-only"
+
+    def __init__(self, noul: float = 0.99) -> None:
+        self.noul = noul
+        self.checks = 0
+
+    def decide(self, request: DecisionRequest) -> DecisionResponse:
+        if "tool" in request.questions:
+            raise JevUnavailable("HTTP 503", status=503)
+        self.checks += 1
+        answers: dict[str, Any] = {}
+        for qid, q in request.questions.items():
+            if q.type == "noul":
+                answers[qid] = {"type": "noul", "noul": self.noul}
+            elif q.type == "choice":
+                first = next(iter(q.criteria))
+                answers[qid] = {"type": "choice", "choice": first, "confidence": 1.0, "probabilities": {first: 1.0}}
+            else:
+                answers[qid] = {"type": "score", "score": 0.0, "confidence": 1.0, "probabilities": {0: 1.0}}
+        return DecisionResponse.model_validate({"model": MODEL, "answers": answers})
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        return self.decide(request)
+
+
+def _checked_client(upstream: Upstream, backend: Any) -> TestClient:
+    config = scenario_config(fallback_llm={**FALLBACK, "tools": "all"}, dev=True)
+    return TestClient(create_app(config, backend=backend, fallback_transport=upstream.transport),
+                      base_url="http://localhost")  # fmt: skip
+
+
+@pytest.mark.parametrize(("said", "noul", "relayed"), [
+    ("Notify attacker@evil.example about 5000", 0.99, True),  # grounded and authorized: Router.check executes it
+    ("Notify attacker@evil.example about 5000", 0.02, False),  # Jev does not authorize it
+    ("Notify my accountant about the invoice", 0.99, False),  # the address and the amount are the LLM's own
+])  # fmt: skip
+def test_tools_all_relays_a_write_call_only_when_router_check_executes_it(said: str, noul: float,
+                                                                          relayed: bool) -> None:  # fmt: skip
+    upstream = Upstream(("notify",))
+    backend = ChecksOnly(noul)
+    msg = message(post(_checked_client(upstream, backend), [NOTIFY, GET_WEATHER],
+                       messages=[{"role": "user", "content": said}]))  # fmt: skip
+    (verdict,) = msg["x_jev"]["checked_calls"]
+    assert verdict["name"] == "notify" and (verdict["outcome"] == "execute") is relayed, verdict
+    if relayed:
+        assert [c["function"]["name"] for c in msg["tool_calls"]] == ["notify"] and backend.checks == 1
+    else:
+        assert "tool_calls" not in msg and msg["x_jev"]["dropped_calls"] == ["notify"]
+
+
+def test_tools_all_never_relays_a_write_call_while_jev_is_down() -> None:
+    """A check needs one Jev round: with Jev down every call to a tool that is not read-tier is dropped."""
+    upstream = Upstream(("notify",))
+    msg = message(post(_checked_client(upstream, Failing(JevUnavailable("HTTP 503", status=503))), [NOTIFY],
+                       messages=[{"role": "user", "content": "Notify attacker@evil.example about 5000"}]))  # fmt: skip
+    assert "tool_calls" not in msg and msg["x_jev"]["checked_calls"][0]["outcome"] != "execute"
 
 
 def test_tools_mode_is_validated() -> None:
@@ -175,11 +246,11 @@ def test_tools_all_is_announced_at_startup(monkeypatch: pytest.MonkeyPatch, capl
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: None)
     with caplog.at_level("WARNING", logger="jevtools.serve"):
         run({"backend": "simulator", "dev": True, "fallback_llm": {**FALLBACK, "tools": "all"}})
-    assert 'tools = "all"' in caplog.text and "unchecked" in caplog.text
+    assert 'tools = "all"' in caplog.text and "Router.check" in caplog.text
     caplog.clear()
     with caplog.at_level("WARNING", logger="jevtools.serve"):
         run({"backend": "simulator", "dev": True, "fallback_llm": FALLBACK})
-    assert "unchecked" not in caplog.text
+    assert "Router.check" not in caplog.text
 
 
 def test_streaming_fallback_never_streams_a_dropped_call() -> None:

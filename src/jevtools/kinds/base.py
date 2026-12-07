@@ -53,7 +53,7 @@ from jevtools.candidates import (
     value_key,
 )
 from jevtools.canonical import sha256_of
-from jevtools.context import Context, build_state
+from jevtools.context import Context, build_state, canonical_turn
 from jevtools.policy import Policy
 from jevtools.redact import Redactor, secret_slot_fields
 from jevtools.spec.infer import SECRET_NAMES
@@ -101,6 +101,10 @@ class ResolveContext:
     - ``widen``: per slot key, the widen request of a coverage round (offsets, groups), filled by the planner.
     - ``cache``: per-round scratch space shared between resolvers (retrieval results, parsed readings).
     - ``injected``: extra candidates per slot key (FILL, Escalator, passthrough replies); subject to the allow-list.
+    - ``replay``: ``jt.verify`` re-decodes a stored Ballot, whose values that hold a profile secret are the marker
+      (:meth:`jevtools.ballot.Ballot.hide`): a value holding the marker stands for one the router checked against
+      the slot's schema, so the schema check leaves it alone (a hidden ``737`` of a number slot). Never set when
+      deciding.
     """
 
     ctx: Context
@@ -117,6 +121,7 @@ class ResolveContext:
     widen: Mapping[str, Any] = field(default_factory=dict)
     cache: dict[str, Any] = field(default_factory=dict)
     injected: Mapping[str, Sequence[Candidate]] = field(default_factory=dict)
+    replay: bool = False
 
     @property
     def now(self) -> datetime:
@@ -150,8 +155,8 @@ class ResolveContext:
         """The round state (built once from ``ctx`` and ``mode`` when not supplied). An extension convenience for
         resolvers registered with :func:`register_resolver` (public API); the built-in resolvers do not read it."""
         if self.state is None:
-            self.state = build_state(self.ctx, self.mode, secret_fields=secret_user_fields(self.catalog, self.ctx),
-                                     redact=Redactor.of(self.catalog, self.ctx.user).arguments)  # fmt: skip
+            outward = Redactor.of(self.catalog, self.ctx).outward(self.ctx)
+            self.state = build_state(outward, self.mode, secret_fields=secret_user_fields(self.catalog, self.ctx))
         return self.state
 
     @staticmethod
@@ -404,47 +409,108 @@ class DefaultInfo:
 
 
 _SECRET_WORDS = frozenset({"password", "passwords", "passwd", "passphrase", "pwd", "token", "tokens", "secret",
-                           "secrets", "credential", "credentials", "apikey", "apikeys", "pin", "otp", "cvv",
-                           "cvc"})  # fmt: skip
+                           "secrets", "credential", "credentials", "apikey", "apikeys", "pin", "otp", "totp", "cvv",
+                           "cvc", "cvv2", "cvc2", "ssn", "pan", "mnemonic", "passcode", "passcodes", "pincode",
+                           "pincodes"})  # fmt: skip
 _SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key"), ("access", "key"),
-                           ("secret", "key"), ("auth", "key"), ("client", "secret")})  # fmt: skip
+                           ("secret", "key"), ("auth", "key"), ("client", "secret"), ("social", "security"),
+                           ("card", "number"), ("card", "numbers"), ("cards", "number"), ("card", "no"),
+                           ("card", "num"), ("security", "code"), ("seed", "phrase"), ("recovery", "code"),
+                           ("recovery", "codes"), ("backup", "codes"), ("access", "code"), ("access", "codes"),
+                           ("door", "code"), ("gate", "code"), ("alarm", "code"), ("secret", "answer"),
+                           ("security", "answer")})  # fmt: skip
+"""Secret words and word pairs (DECISIONS "§3.5.1 / §14 secrets in every outward text"): besides passwords, tokens
+and keys, a payment card's number (PAN), security code and PIN, a social security number, one-time and recovery
+codes, a wallet's seed phrase, a passcode or PIN code, an access, door, gate or alarm code, and the answer to a
+security question. An IBAN or an account number is not one: it is the identifier others pay into,
+printed on invoices, and the value a transfer's recipient slot takes; a host that keeps one secret declares it
+(``Context.secret_fields``)."""
+
+
+def _name_words(name: str) -> list[str]:
+    """The lower-case words of a name in snake, kebab or camel case."""
+    return re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).lower())
 
 
 def secret_named(name: str) -> bool:
     """Whether a profile field's name is a secret name (``SECRET_NAMES``) or holds one as a word (``stripe_api_key``,
-    ``openai-api-key``, ``accessToken``, ``credentials``, ``bank_pin``)."""
+    ``openai-api-key``, ``accessToken``, ``credentials``, ``bank_pin``, ``ssn``, ``card_number``)."""
     if name.lower() in SECRET_NAMES:
         return True
-    words = re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).lower())
+    words = _name_words(name)
     return bool(_SECRET_WORDS & set(words)) or any(pair in _SECRET_PAIRS for pair in itertools.pairwise(words))
+
+
+_VALUE_NOUNS = frozenset({"code", "codes", "value", "values", "number", "numbers", "num", "no", "string", "digits"})
+"""Words that may follow a secret word in the name of the secret itself (``pin_code``, ``token_value``)."""
+
+
+def secret_value_named(name: str) -> bool:
+    """Whether a profile key's name says its value *is* a secret: a secret name, or a name whose head (its last word,
+    or last two words, after an optional :data:`_VALUE_NOUNS` word) is a secret word or pair (``bank_pin``,
+    ``stripe_api_key``, ``accessToken``, ``card_number``, ``pin_code``). Metadata about a secret is not one
+    (``otp_channel``, ``password_changed``, ``token_expiry``), though :func:`secret_named` still keeps such a
+    top-level field out of Jev's state: hiding its value (``email``, a date) in every text would hide honest words
+    (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
+    if name.lower() in SECRET_NAMES:
+        return True
+    words = _name_words(name)
+    for head in (words, words[:-1] if len(words) > 1 and words[-1] in _VALUE_NOUNS else []):
+        if head and (head[-1] in _SECRET_WORDS or tuple(head[-2:]) in _SECRET_PAIRS):
+            return True
+    return False
+
+
+def secret_key(key: str, parent: str | None = None) -> bool:
+    """Whether a key of the profile, at any depth, names a secret value: its own name does
+    (:func:`secret_value_named`: ``bank.pin``, ``vault.token``), or a secret word pair is split between it and the
+    key it sits under (``card.number``, ``social.security_number``)."""
+    if secret_value_named(key):
+        return True
+    if parent is None:
+        return False
+    above, below = _name_words(parent), _name_words(key)
+    return bool(above and below) and (above[-1], below[0]) in _SECRET_PAIRS
+
+
+def secret_nested(key: str, parent: str | None = None) -> bool:
+    """Whether a key deeper in the profile is kept out of Jev's state (the marker in its place, by
+    :meth:`jevtools.redact.Redactor.outward_user`): a secret value's name (:func:`secret_key`), or any name with a
+    secret word, as :func:`secret_named` keeps a top-level field out (``account.otp_channel``). Only
+    :func:`secret_key` names a value every outward text hides wherever it occurs."""
+    return secret_key(key, parent) or secret_named(key)
 
 
 def secret_user_fields(catalog: Iterable[ToolSpec] | None, ctx: Context) -> frozenset[str]:
     """Profile fields never sent to Jev (§3.5.1, §14 "secrets are never sent"), shareable or not: every top-level
-    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, and every field whose name is or
-    holds a secret name (:func:`secret_named`: ``password``, ``stripe_api_key``, ``access_token``, ``credentials``…).
-    Only top-level names are read: a secret nested in a shared object (``bank.pin``) is sent unless ``shareable``
-    leaves the object out."""
-    return frozenset({key for key in ctx.user if secret_named(key)} | secret_slot_fields(catalog))
+    ``user`` field a ``secret`` slot reads through ``default_from: user.<field>…``, every field whose name is or
+    holds a secret name (:func:`secret_named`: ``password``, ``stripe_api_key``, ``access_token``, ``ssn``…), and
+    every top-level field the host declares secret (``Context.secret_fields``). A secret nested in a shared object
+    (``bank.pin``, a declared ``office.door``) is sent as the marker in its place
+    (:meth:`jevtools.redact.Redactor.outward_user`)."""
+    declared = {path for path in ctx.secret_fields if "." not in path}
+    return frozenset({key for key in ctx.user if secret_named(key) or key in declared} | secret_slot_fields(catalog))
 
 
 def context_sha256(ctx: Context, catalog: Iterable[ToolSpec] | None) -> str:
-    """The ``context_sha256`` a Ballot, a trace and the decision ids record: the context document's digest with every
-    secret profile field (:func:`secret_user_fields`) and every secret in the arguments of the tool calls the history
-    carries and of the declared observations (:class:`~jevtools.redact.Redactor` of ``catalog``, and any secret value
-    of the profile there, whatever the tool: :func:`~jevtools.redact.profile_secrets`) replaced by the marker
-    (:meth:`Context.digest`), so no record holds a hash a low-entropy secret could be recovered from."""
-    return ctx.digest(secret_user_fields(catalog, ctx), Redactor.of(catalog, ctx.user).arguments)
+    """The ``context_sha256`` a Ballot, a trace and the decision ids record: the digest of the context's outward view
+    (:meth:`jevtools.redact.Redactor.outward_doc`): every secret profile field (:func:`secret_user_fields`) and nested
+    secret the marker, the secrets of the history's tool calls and the declared observations redacted, and every
+    whole-token occurrence of a profile secret in any text the marker, so no record holds a hash a low-entropy secret
+    could be recovered from. A context without a secret hashes its plain document."""
+    return context_digests(ctx, catalog)[0]
 
 
 def context_digests(ctx: Context, catalog: Iterable[ToolSpec] | None) -> tuple[str, str | None]:
-    """``(context_sha256, real)``: the redacted digest records hold (:func:`context_sha256`) and, when it hides a
-    secret, the digest of the plain document (``None`` otherwise), which only an HMAC the ids mix in may cover
-    (``Router._ids``, :func:`jevtools.redact.secret_tag`)."""
+    """``(context_sha256, real)``: the redacted digest records hold (:func:`context_sha256`: the digest of the
+    outward view of the context, :meth:`jevtools.redact.Redactor.outward_doc`) and, when it hides a secret, the
+    digest of the plain document (``None`` otherwise), which only an HMAC the ids mix in may cover (``Router._ids``,
+    :func:`jevtools.redact.secret_tag`)."""
     doc = ctx.to_doc()
-    real = sha256_of(doc)
-    redact = Redactor.of(catalog, ctx.user).arguments
-    shown = sha256_of(ctx.redacted_doc(secret_user_fields(catalog, ctx), redact, doc=doc))
+    # the history's JSON-text call arguments canonical, as the outward view writes them: only a hidden secret makes
+    # the two documents differ, so the ids of a decision without one never mix in id_key (Router._ids)
+    real = sha256_of({**doc, "messages": [canonical_turn(m) for m in doc["messages"]]})
+    shown = sha256_of(Redactor.of(catalog, ctx).outward_doc(ctx, secret_user_fields(catalog, ctx), doc=doc))
     return shown, (real if real != shown else None)
 
 

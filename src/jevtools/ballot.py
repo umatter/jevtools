@@ -7,18 +7,23 @@ implementations: :meth:`Ballot.to_requests` is the normative Ballot → JevReque
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from jevtools._version import SPEC_VERSION
-from jevtools.candidates import SENTINELS, Candidate, Channel, DecodesTo
+from jevtools.candidates import LABEL_MAX, SENTINELS, Candidate, Channel, DecodesTo, make_label
 from jevtools.canonical import canonical_json, canonical_str, jsonable, sha256_of
 from jevtools.context import Mode
 from jevtools.policy import Tier
 from jevtools.qid import is_valid_qid, make_qid, opaque_ids
 from jevtools.redact import SECRET_MARKER
+from jevtools.redact import scrub as scrub_texts
+
+if TYPE_CHECKING:
+    from jevtools.validate import Limits
+
 from jevtools.wire import (
     ChoiceQuestion,
     DecisionRequest,
@@ -221,6 +226,76 @@ class BallotQuestion(BaseModel):
         """Inverse of :meth:`to_doc`."""
         return cls.model_validate({k: v for k, v in doc.items() if k != "criteria_null"})
 
+    def scrubbed(self, scrub: Callable[[Any], Any] | None, limits: Limits | None = None) -> BallotQuestion:
+        """This question as it goes on the wire with the profile secrets hidden (``scrub``:
+        :meth:`jevtools.redact.Redactor.scrub`; DECISIONS "§3.5.1 / §14 secrets in every outward text"): its
+        instructions, criteria, levels, option labels and texts and sentinel texts. A label the scrub changed is
+        made unique again (``‹secret› (2)``), so every answer still names one option. The decode entries (values,
+        provenance, ``meta``) keep the real values: the Ballot document scrubs them (:meth:`Ballot.hide`).
+
+        The marker may be longer than the secret it replaces, so a text the scrub changed is cut back to ``limits``
+        (an option's or a sentinel's text to ``desc_max``, an accept question's candidate to ``accept_max``, the
+        rest of the instructions to ``instr_max``): the question still passes preflight, and whether a value was
+        hidden never changes what is asked, only how its text reads."""
+        if scrub is None:
+            return self
+        label_max = limits.label_max if limits is not None else LABEL_MAX
+        labels = [o.label for o in self.options]
+        shown = [scrub(label) for label in labels]
+        options: list[BallotOption] = []
+        taken = [label for label, new in zip(labels, shown, strict=True) if label == new]
+        for n, (option, new) in enumerate(zip(self.options, shown, strict=True), start=1):
+            if new != option.label:
+                slot = self.path[-1] if self.path else "option"
+                new = make_label(new, slot=slot, n=n, label_max=label_max, taken=taken)
+                taken.append(new)
+            text = _fit(scrub(option.text), option.text, limits.desc_max if limits is not None else None)
+            options.append(option.model_copy(update={"label": new, "text": text}))
+        sentinels = {k: s.model_copy(update={"text": _fit(scrub(s.text), s.text, limits.desc_max if limits else None)})
+                     for k, s in self.sentinels.items()}  # fmt: skip
+        update = {"instructions": _fit_instructions(scrub(self.instructions), self.instructions, limits),
+                  "options": options, "sentinels": sentinels, "criteria": scrub(self.criteria),
+                  "levels": scrub(self.levels)}  # fmt: skip
+        new_question = self.model_copy(update=update)
+        return self if new_question == self else new_question
+
+
+def _length(value: Any) -> int:
+    """A text's length as preflight measures it (``validate._text_length``)."""
+    return len(value) if isinstance(value, str) else len(canonical_str(value))
+
+
+def _fit(shown: Any, real: Any, limit: int | None) -> Any:
+    """``shown`` (``real`` scrubbed) cut back to ``limit`` when the scrub made it longer than that: a string from its
+    end, a JSON text by its longest string. A text the scrub left alone is returned as it is."""
+    if limit is None or shown == real or _length(shown) <= limit:
+        return shown
+    if isinstance(shown, str):
+        return shown[:limit]
+    if isinstance(shown, dict):
+        out = dict(shown)
+        for _ in range(len(out)):
+            excess = _length(out) - limit
+            longest = max((k for k, v in out.items() if isinstance(v, str)), key=lambda k: len(out[k]), default=None)
+            if excess <= 0 or longest is None:
+                break
+            out[longest] = out[longest][: max(0, len(out[longest]) - excess)]
+        return out
+    return shown
+
+
+def _fit_instructions(shown: Any, real: Any, limits: Limits | None) -> Any:
+    """Instructions ``shown`` (``real`` scrubbed) within ``limits``: an accept question's ``candidate`` within
+    ``accept_max``, the rest within ``instr_max`` (:func:`jevtools.validate.check_question`)."""
+    if limits is None or shown == real:
+        return shown
+    if isinstance(shown, dict) and isinstance(real, dict) and "candidate" in shown:
+        candidate = _fit(shown["candidate"], real.get("candidate"), limits.accept_max)
+        rest = _fit({k: v for k, v in shown.items() if k != "candidate"},
+                    {k: v for k, v in real.items() if k != "candidate"}, limits.instr_max)  # fmt: skip
+        return {k: (candidate if k == "candidate" else rest[k]) for k in shown}
+    return _fit(shown, real, limits.instr_max)
+
 
 class ToolViability(BaseModel):
     """Per-tool planning record (spec §3.5.7 ``tools``)."""
@@ -250,6 +325,26 @@ class Ballot(BaseModel):
     calls: list[list[str]] = Field(default_factory=list)
     """Split plan: qids per Jev call (all calls share the state). Left empty at construction → one call with every
     question."""
+
+    _hidden: frozenset[str] = PrivateAttr(default=frozenset())
+    """The profile secrets the planner hid (:meth:`hide`): never dumped, so a document holds none of them."""
+
+    def hide(self, secrets: Iterable[str]) -> Ballot:
+        """Hide ``secrets`` (the profile secrets :meth:`jevtools.redact.Redactor.scrub` hides) in this Ballot's
+        document, and so in its hash and every stored copy: the decode entries' values, provenance and ``meta`` that
+        the questions keep real for decoding (DECISIONS "§3.5.1 / §14 secrets in every outward text"). The wire
+        texts are scrubbed when the questions are built (:meth:`BallotQuestion.scrubbed`). Returns ``self``."""
+        self._hidden = frozenset(secrets)
+        return self
+
+    def hiding(self, base: Ballot) -> Ballot:
+        """This Ballot hiding what ``base`` hides (a Ballot derived from it). Returns ``self``."""
+        return self.hide(base._hidden)
+
+    def scrubber(self) -> Callable[[Any], Any] | None:
+        """The scrub of the profile secrets this Ballot hides (``None`` without any), for questions added to it."""
+        hidden = self._hidden
+        return (lambda value: scrub_texts(value, hidden)) if hidden else None
 
     @model_validator(mode="before")
     @classmethod
@@ -330,7 +425,7 @@ class Ballot(BaseModel):
             "mode": self.mode,
             "state": jsonable(self.state),
             "tools": [jsonable(t) for t in self.tools],
-            "questions": [q.to_doc() for q in self.questions],
+            "questions": [scrub_texts(q.to_doc(), self._hidden, doc=True) for q in self.questions],
             "calls": self.call_plan(),
         }
 

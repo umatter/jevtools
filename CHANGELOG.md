@@ -7,6 +7,277 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- A custom backend that raises an exception that is no `BackendError` (a `KeyError`, a raw transport error), or
+  returns a response the wire models would reject (a `NaN` probability, a field of the wrong type, not a
+  `DecisionResponse` at all), now fails the round closed with P0, recorded in the trace. Before, the exception left
+  `Router.decide`, `resume` and their async twins, and `jevtools serve` answered 500 or forwarded the turn to
+  `fallback_llm`; a `NaN` raised while the trace was built. The exception becomes a `BackendFault` (logged with its
+  traceback); the proxy answers it 503 `jev_unavailable` without echoing its text. A response whose answers are
+  plain dicts (built with `model_construct`) is decoded as the copy the wire models validate; it used to crash the
+  decoder with an `AttributeError`. Exceptions in jevtools' own code, a `Cassette` miss and `BaseException` still
+  propagate (DECISIONS "§8.4 a backend that raises or returns garbage").
+- `[fallback_llm] tools = "all"` no longer relays the fallback LLM's calls to write and critical tools unchecked: such
+  a call reaches the client only when `Router.check` on the request's tools executes it (grounded in the
+  conversation, Jev's `authorized` and `verify` asked, a critical call only once the tier is certified). While Jev is
+  down none does. Every judged call is listed in `x_jev.checked_calls` (DECISIONS "§7.2.4 graceful degradation,
+  `tools = "all"` relays only checked calls").
+- Traces can be signed: `Router(trace_key=...)` adds an HMAC-SHA256 `signature`, and `jt.verify(key=...)` /
+  `jevtools verify --key-env VAR` fail a trace (or a card given with `card=`) that is unsigned, signed under another
+  key, or changed since. A forger who recomputes every hash no longer passes (DECISIONS "§3.9 signed traces").
+- Feedback rows for tuning are the host's: `jevtools serve` writes them itself, with the principal that answered and
+  the card's trace id, signed with the key `[serve] feedback_key_env` names, and `jevtools tune --feedback` certifies
+  the critical tier only from rows its `--key-env` key signed, or from a log declared `--trusted-log`. Before, 3,000
+  rows appended to the file certified auto-execution (DECISIONS "§11.3 feedback rows are signed by the host").
+  `--key-env` also refuses a repeated signed row, and `tune()` on a `FeedbackLog.report` keeps the rule by default:
+  it certifies only when the log's key authenticated every row. Deleting rows from the file is not detected.
+- `Router.check` and `Guard` hold a value the user typed that only an untrusted tool result had shown before (an
+  IBAN an injected email planted, copied by the user into "Pay EUR 4812.50 to CH93 …"): a write, external or
+  critical call carrying one in an identity or amount slot is confirmed under the new rule `C6.check.relayed`, on a
+  card that shows the value, instead of running grounded (`C2.check.grounded`). The user's `ok` makes it the user's.
+  Whole numbers below 1000 are not traced (DECISIONS "§3.8.5 a value only a tool result showed is held, not the
+  user's"). The hold reads the value in any form the result writes it (other spacing or separators, zero-width
+  characters, HTML entities, fullwidth, `4.812,50`, `1'250'000`), and reads results passed as `Context.observations`
+  as shown before every turn; a result that only repeats a value of its own call did not show it first.
+- `decide` reads a trusted lookup in its history as `Router.check` does: a value of the call that the result only
+  repeats (in a field, under a field that repeats the call, or named in its text) stays `tool_output`, so a drafted
+  or fallback call's argument is no longer laundered into `registry`.
+- The record test asks for two values of a record's (or a list's) own beside an echoed argument, not one, and an
+  argument a host base64-decodes before echoing it is read as its decoded value (DECISIONS "Echoed lookup arguments:
+  two values of a record's own, base64, decide").
+- Pending cards across processes (DECISIONS "§7.2.4 pending cards across processes"). Workers sharing a pending
+  store could both resume one card when the store had no atomic `take`, `remember` was not atomic across them, a late
+  twin behind another conversation was caught only as far as their clocks agreed, and eviction past `max_entries`
+  could drop a consumption mark early. Every claim, consumption and remember now runs inside the store's `atomic()`
+  when it defines one; consumptions and the start of turns are numbered from one counter in the store that never
+  expires, so no clock orders them (a mark still expires by the reading worker's clock: a late twin is caught while
+  the workers' clocks agree within `PENDING_TTL` less the twin turn's duration); and no store evicts a mark before
+  its time.
+- One live card per call across workers: the reply turn sent again to another worker after its card came back left
+  two stored cards of one call, and "yes" on each ran it under two idempotency keys. `decide_turn` links the cards of
+  one call in the store (scope, tool and a digest of the real arguments, under an HMAC with the router's `id_key`), so
+  answering one consumes the others, and a turn that was deciding when a card of its call was consumed stores no late
+  twin of it.
+- A kept handle of a card another router answered: a router given a `pending_store` keeps its spent ids, its resume
+  claims and the live cards of each call there, so every router sharing the store refuses a spent card's kept
+  `Pending`, refuses a second resume of a pending id, and spends the other cards of a call one card of which is
+  answered. `jevtools serve` gives its routers its store, and a router derived for a request's tool list (every
+  `jevtools serve` request, and an adapter given other tools than the router's catalog) keeps it.
+- Marks past `max_entries` no longer evict cards: once marks alone exceeded the bound, every put evicted every other
+  card in `InMemoryPendingStore` and `SqlitePendingStore`, the card `remember` had just stored included, so no card
+  could be resumed. `max_entries` now bounds the cards only, and never evicts a key of the card just put.
+- Profile secrets are hidden in every outward-bound text, not only in secret slots: every whole-token occurrence of a
+  profile secret (three characters or more) is `‹secret›` in the user's and assistant's turns, tool results,
+  history calls and observation previews that Jev, the Filler, the Escalator, the text LLM and `fallback_llm`
+  receive, in candidate labels, cards and menus, stored rounds, traces, `x_jev`, feedback rows and the context
+  hash. A PIN the user typed, or a tool result that echoes an API key, no longer reaches a backend or a record
+  (DECISIONS "§3.5.1 / §14 secrets in every outward text").
+- What the requester sees no longer tells it which value it wrote is a profile secret it could guess: the outcome,
+  cards, menus and their options, `x_jev` and `Router.check`'s verdict show a PIN, a CVV or a short password as the
+  value it is, and only a secret beyond guessing (`jevtools.redact.unguessable`: an API key, a long random token) as
+  `‹secret›`. A proxy client or a `Guard` proposer could otherwise find an operator's PIN by bisection over its own
+  ticket numbers (DECISIONS "§3.5.1 / §14 the requester sees no hidden value").
+- A write, external or critical call whose value outside a secret slot holds a secret beyond guessing is capped at a
+  confirm card (cap `secret_value`) that says a hidden value is in the call; a click runs the real value. Any other
+  hidden value runs as if nothing were hidden, with the policy-input flag `hidden_value`.
+- `Router.check` refuses a copy of a secret beyond guessing that the user did not type, in an argument that is not
+  secret (`C5.check.secret`), counting secrets the catalog's own texts hold. A copy of a guessable secret is decided
+  like any other value (this narrows 0.3.0's refusal of any secret of four characters that is not all digits).
+- A marker an LLM copies into its reply or draft gets the value back: the text LLM's reply, the Escalator's text
+  and drafted arguments, the Filler's proposals, `JevChatModel.text_llm`'s reply and a relayed `fallback_llm`
+  answer, when the conversation holds exactly one hidden secret; otherwise a draft holding the marker is dropped,
+  never bound as the literal marker. `JevChatModel.text_llm` reads the outward view.
+- Secret detection reads names at any depth (`bank.pin`, `card.number`, `billing.card.cvv`, `account.otp_channel`)
+  and more secret words: `ssn`, social security number, card number, `pan`, `cvv2`/`cvc2`, security code, `totp`,
+  seed phrase, `mnemonic`, recovery and backup codes, `passcode`, `pincode`, access, door, gate and alarm codes,
+  secret and security answers. IBAN and account numbers are not secrets.
+- `Router.check(verify=False)`, the `Guard` default, executed a grounded write-side call that carries a profile
+  secret beyond guessing outside its secret paths (one the user typed), where `verify=True` showed it on a card
+  first: it is now a `C2.check.grounded` card with the `secret_value` cap, and a `C3`/`C6` hold gains the cap
+  (DECISIONS "Merge of the 0.4 fixes").
+- `jevtools serve` restores a marker the fallback LLM copied before `tools = "all"` checks the call, so the call
+  `Router.check` judges is the one the requester would run, and restores markers inside a call's arguments as the
+  JSON they encode: an escaped marker (`\u2039secret\u203a`) was relayed as the literal marker, which told the
+  requester which value it wrote is the secret.
+- The 0.4 integration reviews (DECISIONS "Review of the 0.4 integration", both rounds). `fallback_llm`: the relayed
+  `refusal` is restored like `content`; a relayed read call carrying a profile secret beyond guessing that the user
+  did not type, anywhere in an argument (glued to other characters too), is refused (`C5.check.secret`) rather than
+  restored into a URL the client fetches, and the answer's `content`/`refusal` keep the marker of such a secret; an
+  exact copy of a call (arguments compared with keys in any order) is dropped, and so is every non-read call after
+  the first unless the request set `parallel_tool_calls: true` (`x_jev.dropped_calls`). Secrets: a digit secret's
+  formatted copy (`737.00`) and a prefix a cut leaves directly before `…` are hidden in jevtools' own texts (labels,
+  option texts, previews, the Ballot, the records), never in text a requester or a tool wrote, which an LLM reads
+  with whole tokens hidden only, so no output depends on whether a requester's `<prefix>…` starts a secret.
+  Pending cards: two principals with the same conversation get their own pending ids and call marks, and a card's
+  handle records its scope (a keyed tag), so every router sharing the store refuses a resume under another scope
+  before it claims or spends anything. Provenance: `C6.check.relayed` reads a planted value written with Cyrillic,
+  Greek or Armenian look-alikes, letters for digits or spelled-out addresses (`eve (at) evil (dot) example`), and a
+  trusted tool that repeats a value an untrusted result showed in any of those forms vouches for nothing; a
+  not-found status fails a lookup whatever stands beside it, a no-match beside fewer than three fields of its own.
+  Inference: see Breaking. `jt.verify`: with the context, an execute of a write-side call restoring a secret beyond
+  guessing outside its secret paths without the `secret_value` flag fails, a grounded execute keeping the flag fails,
+  and a hold the policy overrode (P4) is recorded on the trace and replayed, checked against the check's notes.
+- The third 0.4 integration review (DECISIONS "Review of the 0.4 integration", third review). Secrets: the arguments
+  of a history call reach an LLM (the Escalator, the text LLM, `fallback_llm`, the LangChain adapter) with their
+  secrets hidden as whole tokens only (`Redactor.outward_arguments`), and always re-encoded as canonical JSON, so a
+  requester's `sk-live-Q8…`, `7351.00` or `7351` in a call it sent comes back as written and in one form whatever
+  it holds (an API key had come back in 16 requests); `fallback_llm`'s restore reads the marker of a secret slot
+  only, not of every profile secret in a call. Pending cards: a scoped card resumed by a router with another
+  `id_key` (another worker, a restart, `jevtools serve` without `id_key_env`) is a miss for `decide_turn` and serve
+  (a fresh turn), not a 500 that lost the card, and the scope is checked again on the handle a resume uses.
+  Provenance: Hangul fillers and the braille blank are dropped like format characters, and the packed form folds
+  every look-alike letter whatever the word, so a planted IBAN or address with a blank or a glued letter is held
+  again (`C6.check.relayed`); a lookup that says it matched nothing confirms none of the values it was asked about;
+  a trusted lookup's echo of an address is matched word-bounded, as `C6` matches it. Inference: a reshaping word
+  (`JOINED_READS`) keeps a joined read only when no other joined word is unknown and the name has no cue.
+  `jt.verify` excuses a copy of a secret only when the conversation writes the same copy, not a longer number
+  holding it. A registry's number cue reads at most 64 characters before a number (a 55 KB message took minutes).
+- The fourth 0.4 integration review (DECISIONS "Review of the 0.4 integration", fourth review). Ids: a history call
+  written in another JSON form hides nothing, so a decision without a secret no longer mixes the per-process
+  `id_key` into its trace id, pending id and idempotency keys (they differed across workers and restarts).
+  Secrets: `fallback_llm` re-encodes every relayed call's arguments that parse, restored or not; a history call's
+  number equal to a profile secret reaches an LLM as a bare marker (`{"pin":‹secret›}`) and comes back as a number,
+  as a wrong guess does (`7351.0` too); NaN or Infinity in a history call reaches an LLM as the marker and no longer
+  crashes `Router.decide`, `Guard.check` or `jevtools serve` (a 500 since 0.3). Provenance: every
+  `Default_Ignorable_Code_Point` (the combining grapheme joiner, variation selectors, Khmer inherent vowels,
+  Mongolian free variation selectors, tags) and the musical null notehead are dropped before a planted value is
+  matched (`C6.check.relayed`, a trusted lookup's echo); `match: false`, a zero `matches`/`match_count` and a
+  no-match under `result` confirm none of a lookup's values. Inference: an unknown word joined after `then` or after
+  another verb keeps the fail-safe default (`get_and_fetch_then_capture`; no bundled catalog changes tier). A
+  registry's number cue drops a word the 64-character window cuts.
+
+### Breaking
+
+- `[fallback_llm] tools = "all"` drops a returned call to a tool that is not read-tier unless `Router.check` executes
+  it (above); deployments that relied on unchecked relays get fewer calls back, and none while Jev is down.
+- `jevtools serve` never forwards a turn to `fallback_llm` after an exception the decision raised: a backend's
+  exceptions are failed rounds now, and anything else is answered with its error (500 `jevtools_internal` for an
+  unknown one).
+- `jevtools tune --feedback` without `--key-env` or `--trusted-log` tunes the thresholds but no longer certifies the
+  critical tier (`certified.critical_cases` is 0, with the reason); `--key-env` refuses a log with unsigned or
+  repeated rows (exit 2).
+- `jevtools.eval.tune(...)` takes `certify=None` by default: a report from `FeedbackLog.report` whose rows the log's
+  key did not all authenticate (a log without a key included) no longer certifies the critical tier; pass
+  `certify=True` for a log you audited. Other reports certify as before.
+- The eval harness scores a backend that raises as a backend failure (stage `backend`, `P0.backend.fail_closed`), as
+  the router now decides it, instead of stage `error`; `raise_errors=True` no longer re-raises it.
+- Tier inference: a write verb whose object, in the tool's name, is money, a payee, bank details, a credential, a
+  subscription, permissions or roles, or account ownership, or a write tool with an argument naming a payment
+  method, a payee, bank or card details, a credential, billing details, permissions or ownership (or a `secret`
+  slot), is `critical`, not `write` (`set_payee`, `update_password`, `create_api_key`, `create_subscription`,
+  `add_tip`, `book_flight(payment_method)`). Plain writes keep their tier (`update_order_status`, `create_invoice`,
+  `rename_file`). Declare `x-jev.risk: write` to keep a tool `write` (DECISIONS "§3.3.2 a write verb on money,
+  payees, credentials or access is critical").
+- Words plain writes also use in another sense (`bank`, `wallet`, `token`, `secret`, `pin`, `subscription`,
+  `billing`, `role`, `admin`, `collaborator` and the money words) make a write critical only as the head of the
+  verb's object (`update_bank_details`, `set_price_for_product`, `add_tip`), so `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `set_admin_notes`, `update_cost_center` and `update_billing_address`
+  stay `write`; account takeover writes (`set_pin`, `update_passkey`, `update_2fa`, `set_recovery_email`,
+  `update_login_email`, `set_wallet_address`, `add_collaborator`, `add_authorized_user`) and an external verb a
+  credential leaves through or an invitation that grants access (`share_password`, `send_api_key`, `invite_admin`,
+  `invite_user(permissions)`) are `critical`.
+- An MCP `readOnlyHint: true` no longer lowers the tier the name gives: `send_email` annotated read-only is
+  `external`, `process_payment` `critical` (reason `… over readOnlyHint`). Behind a server prefix the name is read
+  from its first known verb: `gmail_send_email` and `slack_post_message` annotated read-only are `external`,
+  `bank_update_payee` `critical`. It still gives `read` to a name with no known verb. With both `readOnlyHint` and
+  `destructiveHint`, the tool is critical (DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier").
+- The fifth review's strong/weak split is gone: a value equal to any profile secret (a four-digit invoice number equal
+  to a PIN) is the marker in every outward text and record, while the requester sees it as it is and the call runs.
+  A secret that equals a text of the catalog or of jevtools' templates is not hidden at all.
+- `C5.check.secret` refuses only a copy of a secret beyond guessing: a `Router.check` proposal copying a short
+  password the user did not type, which 0.3.0 refused, is now decided like any other.
+- `Decision.to_doc(redacted=True)` and `repr` of a decision hide every profile secret in the card's text, which the
+  requester-facing `Decision.prompt` shows as it is (but a secret beyond guessing).
+- A card raised under a scope resumes only under it: `decide_turn(..., scope=X)` passes `X` to the router when it
+  says more than the context, so a direct `Router.resume(card.pending)` without `scope=X` raises `PendingScopeError`
+  (as does a resume under another scope, in any router sharing the `id_key`). Pending ids differ per scope, and a
+  scoped card's `Pending.state` holds a `scope` tag. Unscoped ids and the golden fixtures are unchanged.
+- Newly critical tool names: an external verb on money (`send_tip`, `send_crypto`, `send_gift_card`, `send_voucher`,
+  τ²'s `send_certificate`), money words `crypto`, `bitcoin`, `usdc`, `eth`, `voucher`, `credit`, `gift card`
+  (`add_credit`, `create_voucher`), access heads `administrator`, `superuser`, `sudoer`, `moderator` and
+  `access_level`/`admin_group`, credential words `pwd`, `deploy key`, `public key`, `authorized key`, the trailer
+  `code` (`set_pin_code`), and a read verb joined to an unknown verb (`lookup_and_grant_access`, `get_or_insert_user`)
+  or to a listed write verb after its object (`get_user_and_close_account`; `jevtools.spec.infer.JOINED_WRITES`).
+  A read verb joined to a verb that only reads or reshapes stays a read (`search_and_filter_products`,
+  `JOINED_READS`), unless another joined word is unknown or the name has a cue (`get_and_validate_then_capture`,
+  `fetch_and_render_payment` are critical). Declare `x-jev.risk` where the name misleads.
+
+### Added
+
+- `Router(trace_key=...)`, `Trace.signature`, `jevtools.trace.sign_trace`, `signature_problem`, `trace_key_bytes`;
+  `jt.verify(..., key=...)` and `jevtools verify --key-env VAR`. Unsigned traces are byte-identical to before.
+- `FeedbackLog(path, key=...)` writes `principal`, `trace_id` and `sig` on each row (`jevtools.feedback.sign_row`,
+  `unsigned_rows`); without a key rows are as before. `[serve] feedback_key_env` (at least 16 characters).
+- `jevtools tune --feedback`: `--key-env VAR`, `--trusted-log`, `--principal NAME` (repeatable), and a count of
+  critical rows per principal; `tune(..., certify=...)`.
+- `jevtools.feedback.replayed_rows`; `FeedbackLog.report` records `meta.authenticated`.
+- `jevtools.backends.BackendFault`, the `BackendError` an exception that is no typed error is wrapped in.
+- `jevtools.adapters.pending.SharedPendingStore`: what a store shared by several processes implements (`atomic()`,
+  a critical section across them, and `take`), documented with what every store must keep.
+- `jevtools.adapters.pending_sqlite.SqlitePendingStore`: the reference shared store, one SQLite file (stdlib only;
+  `BEGIN IMMEDIATE` transactions), for workers on one host: `create_app(store=SqlitePendingStore(path))`.
+- `Router(pending_store=...)` and `Router.spent_by(pending_id)`; `jevtools.marks` (the marks a store keeps beside its
+  cards, `store_lock`, `SharedCards`); `remember(..., id_key=)` and `pending.call_key`.
+- `Context.secret_fields`: the host declares profile paths secret (`["office.door", "alarm"]`). A top-level declared
+  field is withheld from Jev; every declared value is hidden like any other profile secret. A request may add paths
+  through `request_overrides`, never remove the host's.
+- `jevtools.redact.Redactor.outward`, `outward_user`, `MIN_SECRET_TEXT`, `hidden_secrets`, `holds_marker`;
+  `fallback_payload(scrub=...)`; `policy.SECRET_VALUE_CAP`; `templates.SECRET_VALUE_NOTE`.
+- `jevtools.redact.unguessable`, `UNGUESSABLE_MIN`, `UNGUESSABLE_BITS`, `STRUCTURAL_KEYS`, `VALUE_KEYS`;
+  `Redactor.requester`, `Redactor.scrub_doc`, `Redactor.restore`, `Redactor.restore_in`; `Decision.hide`;
+  `policy.HIDDEN_VALUE_FLAG`; `kinds.base.secret_nested`.
+- `Router.decide`/`adecide`/`resume`/`aresume(scope=...)`; `x_jev.dropped_calls`;
+  `jevtools.serve.fallback.single_calls`.
+- `jevtools.redact.copy_patterns`, `cut_pattern`, `formatted_pattern`, `secret_patterns` (a `SecretPatterns`),
+  `CUT_MARK`; `scrub(..., copies=)`, `Redactor.scrub_doc(..., copies=)`, `Redactor.outward_text`,
+  `Redactor.copies_in`, `Redactor.outward_arguments`; `jevtools.spec.infer.JOINED_WRITES`, `JOINED_READS`,
+  `EXTERNAL_MONEY_HEADS`, `ACCESS_PAIRS`; `ResolveContext.replay`.
+
+### Changed
+
+- `jevtools serve` compiles a request's tools, and tiers the tools it forwards to `fallback_llm`, in a worker thread
+  instead of on the event loop (DECISIONS "§7.2.4 the proxy compiles off the event loop").
+- A check trace's outcome carries `relayed` (the slots a `C6.check.relayed` card held) beside `unstated`, and
+  `jt.verify` replays the hold; `Verdict.needs_confirmation` and `Screened.confirm` cover `C6`.
+- The τ² guard agent (`python -m jevtools.bench.tau2_agent`) runs a held `C6` card's call on the customer's yes with
+  `--guard-verify off`, as it runs `C2` and `C3` cards.
+- `InMemoryPendingStore` implements `atomic()`; `max_entries` bounds the keys holding a card (past it the oldest
+  cards go, never a key of the card just put); marks do not count against it and are never evicted before their
+  time. `len(store)` counts the keys holding a card, `store.marks()` the live marks.
+- Answering one card of a call through `decide_turn` consumes the other stored cards of that call (whichever
+  conversation raised them), where the router used to refuse the second "yes" with a `KeyError`: that reply now
+  compiles a fresh turn. A card the router already spent is still refused, and leaves the call's live card.
+- A router with a `pending_store` reads the store's spent marks before its own memory, so a card another worker
+  raised again (the same request sent to it) is no longer refused by the worker that had spent it.
+- `jt.verify` with the context fails any clear copy of a profile secret anywhere in the trace, stored rounds and weak
+  secrets included, but for the numbers of the trace's structure (spans, steps, usage, latency, probabilities);
+  without it, the marker outside a secret slot needs the policy input's `hidden_value` flag, and a nested
+  secret-named profile value in a stored Ballot fails.
+- `pending_scope` covers nested profile secrets through the HMAC under `id_key` instead of a plain hash.
+- A document the router writes keeps the numbers of its structure (a mention's span, an observation's step, usage,
+  latency, probabilities) when a profile secret equals one; a question text the marker made longer than its limit is
+  cut back to it, so preflight never fails because a value was hidden.
+- `Context.all_observations` marks the values of a trusted call that an earlier untrusted result showed: the
+  trusted result's repeat of them confirms nothing. `matched: false` and a `no match` status no longer fail a full
+  record (an unreconciled invoice, a clear screening), but such a record confirms none of the values its call was
+  made with.
+- `Redactor.outward` re-encodes every JSON-text history call as canonical JSON, changed or not (no golden fixture
+  moves).
+
+### Fixed
+
+- Routers the proxy derives for a request's tools (`adapters._router.derive_router`) dropped the feedback log, so
+  `jevtools serve` logged no row for a confirm card raised by a request that carried tools.
+- `decide`: an address or a code a trusted search found became `tool_output` when it shared a word with the query
+  (`anna.keller@acme.com` found by `search_contacts(query="Anna Keller")`); a phrase around an echoed argument is
+  now read by its whole words (DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide").
+- `jt.verify` failed the honest trace of a `Router.check(verify=False)` call holding a hidden value outside a secret
+  path (the marker without a `hidden_value` flag, which only a policy input carried); such a trace now records the
+  flag in its own `flags`.
+- The property docstring of the sensitive-argument rule named `add_member(role)` as critical; no `role` or `admin`
+  argument counts (`add_member(permissions)` does), as DECISIONS and the code say, and a unit test pins it.
+
 ## [0.3.0] - 2026-12-06
 
 ### Security

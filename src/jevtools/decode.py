@@ -46,6 +46,7 @@ from jevtools.kinds.base import (
 from jevtools.kinds.text import accept_result
 from jevtools.plan import PoolKey, sibling_source
 from jevtools.policy import PolicyInput, SlotState, Tier
+from jevtools.redact import holds_marker
 from jevtools.spec.constraints import Constraint, ConstraintContext
 from jevtools.spec.infer import qualified_base
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -728,7 +729,7 @@ def late_bind(
                                                            note=f"late binding failed: {exc}"))  # fmt: skip
                 flags.append("late_binding_failed")
                 continue
-            if validate(composed, slot.json_schema):
+            if validate(composed, slot.json_schema) and not (rc.replay and holds_marker(composed)):
                 result = _discarded(result, discard_values(slot, result, [key], rc,
                                                            note="schema-invalid value discarded"))  # fmt: skip
                 continue

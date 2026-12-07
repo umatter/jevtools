@@ -13,10 +13,18 @@ policy would execute is shown as a card too, so the labels cover the execute ban
 - :func:`check_policy` measures a policy on rows it was not tuned on (the newest ones): how many calls it would
   execute, how many of those were wrong, and whether the wrong-execution bound meets each tier's budget.
   ``jevtools tune --feedback LOG`` tunes on the older rows and checks on the newer ones before a policy is switched.
+- **Signed rows** (DECISIONS "§11.3 feedback rows are signed by the host"). A log given a ``key`` writes each row with
+  the ``principal`` that answered the card (``jevtools serve``: the bearer token's name), the ``trace_id`` of the
+  card it served (the id its answer carried in ``x_jev``) and ``sig``, an HMAC-SHA256
+  of the row's canonical document under the key (:func:`sign_row`). ``jevtools tune --feedback LOG --key-env VAR``
+  certifies only from rows signed by that key (:func:`unsigned_rows`); a row a client or anyone without the key wrote
+  or edited fails. Without a key a row is written as before (no ``principal``, ``trace_id`` or ``sig``).
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import threading
@@ -28,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from jevtools.canonical import canonical_json
 from jevtools.confidence import Composition, prior_of
 from jevtools.policy import Policy, Tier
 from jevtools.policy import _clears as clears
@@ -41,7 +50,24 @@ Label = Literal["accepted", "edited", "cancelled", "undone"]
 ran. ``undone``: the user reverted a call that had run. Only ``accepted`` counts as right."""
 LABELS: tuple[str, ...] = ("accepted", "edited", "cancelled", "undone")
 
-__all__ = ["LABELS", "FeedbackLog", "FeedbackRecord", "Label", "TierCheck", "check_policy", "label_of", "split"]
+__all__ = [
+    "LABELS",
+    "SIGNATURE_PREFIX",
+    "FeedbackLog",
+    "FeedbackRecord",
+    "Label",
+    "TierCheck",
+    "check_policy",
+    "label_of",
+    "replayed_rows",
+    "sign_row",
+    "split",
+    "unsigned_rows",
+]
+SIGNATURE_PREFIX = "hmac-sha256:"
+"""The scheme of a row signature (:func:`sign_row`)."""
+UNSIGNED_EXCLUDED = frozenset({"principal", "trace_id", "sig"})
+"""The fields only a log with a key writes."""
 
 
 class FeedbackRecord(BaseModel):
@@ -65,6 +91,15 @@ class FeedbackRecord(BaseModel):
     J: float | None = None
     shadow: bool = False
     """The card was shown only because the policy runs in shadow mode (the call would have executed)."""
+    principal: str | None = None
+    """Who answered the card (``jevtools serve``: the bearer token's name; ``None`` without tokens). Written, and
+    covered by ``sig``, only by a log with a key."""
+    trace_id: str | None = None
+    """The trace id of the card (``Decision.trace_id``, which ``x_jev`` carries): binds the row to the decision the
+    host served and recorded. Written, and covered by ``sig``, only by a log with a key."""
+    sig: str | None = None
+    """``hmac-sha256:<hex>`` over the row without ``sig`` (:func:`sign_row`); ``None`` for a row of a log without a
+    key."""
 
     @property
     def right(self) -> bool:
@@ -110,24 +145,71 @@ def label_of(action: str | None) -> Label:
     return "edited"
 
 
-class FeedbackLog:
-    """An append-only JSONL file of :class:`FeedbackRecord` rows (thread-safe within a process)."""
+def _key_bytes(key: bytes | str) -> bytes:
+    raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not raw:
+        raise ValueError("a feedback key must not be empty")
+    return raw
 
-    def __init__(self, path: str | os.PathLike[str], *, keep_arguments: bool = False) -> None:
+
+def sign_row(record: FeedbackRecord, key: bytes | str) -> str:
+    """The signature of ``record`` under ``key``: ``hmac-sha256:`` and the hex HMAC-SHA256 of the canonical JSON of
+    the row without ``sig`` (every other field, ``principal`` and ``trace_id`` included, even when ``None``)."""
+    doc = record.model_dump(mode="json", exclude={"sig"})
+    return SIGNATURE_PREFIX + hmac.new(_key_bytes(key), canonical_json(doc), hashlib.sha256).hexdigest()
+
+
+def unsigned_rows(records: Iterable[FeedbackRecord], key: bytes | str) -> list[FeedbackRecord]:
+    """The rows not signed by ``key``: no ``sig``, another key's, or a row changed since it was signed (compared in
+    constant time)."""
+    raw = _key_bytes(key)
+    return [r for r in records if r.sig is None or not hmac.compare_digest(r.sig.encode(), sign_row(r, raw).encode())]
+
+
+def replayed_rows(records: Iterable[FeedbackRecord]) -> list[FeedbackRecord]:
+    """The signed rows that repeat an earlier row's signature: copies of a genuine row, which whoever can write the
+    log can append without the key (each row is signed on its own). Unsigned rows are :func:`unsigned_rows`'
+    business."""
+    seen: set[str] = set()
+    repeats: list[FeedbackRecord] = []
+    for record in records:
+        if record.sig is None:
+            continue
+        if record.sig in seen:
+            repeats.append(record)
+        seen.add(record.sig)
+    return repeats
+
+
+class FeedbackLog:
+    """An append-only JSONL file of :class:`FeedbackRecord` rows (thread-safe within a process). With ``key`` (the
+    host's feedback key: 32 random bytes kept as a secret, its own, never a trace or id key) every row carries its
+    ``principal``, the card's ``trace_id`` and a signature (:func:`sign_row`)."""
+
+    def __init__(self, path: str | os.PathLike[str], *, keep_arguments: bool = False,
+                 key: bytes | str | None = None) -> None:  # fmt: skip
         self.path = Path(path)
         self.keep_arguments = keep_arguments
         """Store each call's arguments (personal data in most apps; tuning does not need them), its secrets replaced by
         the marker (:attr:`~jevtools.decision.ToolCall.redacted_arguments`)."""
+        self.key = _key_bytes(key) if key is not None else None
         self._lock = threading.Lock()
 
-    def add(self, decision: Decision, label: Label, *, at: datetime | None = None) -> FeedbackRecord | None:
-        """Append the label of ``decision`` (ignored, returning ``None``, when it has no call to label)."""
+    def add(self, decision: Decision, label: Label, *, at: datetime | None = None,
+            principal: str | None = None) -> FeedbackRecord | None:  # fmt: skip
+        """Append the label of ``decision`` (ignored, returning ``None``, when it has no call to label). With a key
+        the row records ``principal`` and the card's ``trace_id`` and is signed; without one neither is written."""
         record = FeedbackRecord.of(decision, label, at=at)
         if record is None:
             return None
         if not self.keep_arguments:
             record = record.model_copy(update={"arguments": {}})
-        line = record.model_dump_json() + "\n"
+        if self.key is not None:
+            record = record.model_copy(update={"principal": principal, "trace_id": decision.trace_id})
+            record = record.model_copy(update={"sig": sign_row(record, self.key)})
+            line = record.model_dump_json() + "\n"
+        else:
+            line = record.model_dump_json(exclude=set(UNSIGNED_EXCLUDED)) + "\n"  # the row as before signing existed
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:
@@ -143,12 +225,17 @@ class FeedbackLog:
         return sorted(rows, key=lambda r: r.at)
 
     def report(self, records: Iterable[FeedbackRecord] | None = None) -> EvalReport:
-        """The rows (default: all) as an :class:`EvalReport` for :func:`jevtools.eval.tune`."""
+        """The rows (default: all) as an :class:`EvalReport` for :func:`jevtools.eval.tune`. Its ``meta`` says whether
+        the log's key signed every row, unchanged and once (``authenticated``; always ``False`` for a log without a
+        key): :func:`~jevtools.eval.tune` certifies the critical tier from a feedback report only then, unless the
+        caller passes ``certify=True`` for a log it audited (DECISIONS "§11.3 feedback rows are signed by the
+        host")."""
         from jevtools.eval.report import EvalReport
 
         rows = list(self.records() if records is None else records)
-        return EvalReport(meta={"source": "feedback", "log": str(self.path), "rows": len(rows)},
-                          records=[r.to_eval_record() for r in rows])  # fmt: skip
+        authenticated = self.key is not None and not unsigned_rows(rows, self.key) and not replayed_rows(rows)
+        meta = {"source": "feedback", "log": str(self.path), "rows": len(rows), "authenticated": authenticated}
+        return EvalReport(meta=meta, records=[r.to_eval_record() for r in rows])
 
 
 def split(records: Sequence[FeedbackRecord], check: float = 0.2) -> tuple[list[FeedbackRecord], list[FeedbackRecord]]:

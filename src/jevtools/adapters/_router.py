@@ -93,9 +93,12 @@ def router_for(router: Router, tools: Sequence[Any] | None) -> Router:
 
 def derive_router(router: Router, catalog: Catalog) -> Router:
     """A router like ``router`` over another catalog (a custom ``revalidate`` hook is kept; the default one is
-    rebound to the new router)."""
+    rebound to the new router). It shares ``router``'s ``pending_store`` (and ``id_key``), so its spent ids, resume
+    claims and call cards are the store's, as the base router's are (DECISIONS "§7.2.4 pending cards across
+    processes")."""
     revalidate = router.revalidate
     custom = getattr(revalidate, "__self__", None) is not router
+    store = getattr(router, "pending_store", None)
     return type(router)(
         catalog,
         backend=router.backend,
@@ -112,6 +115,9 @@ def derive_router(router: Router, catalog: Catalog) -> Router:
         store_bodies=router.store_bodies,
         test_double_cap=router.test_double_cap,
         id_key=router.id_key,
+        trace_key=router.trace_key,
+        feedback=router.feedback,
+        **({"pending_store": store} if store is not None else {}),
     )
 
 
@@ -129,7 +135,8 @@ def merge_context(
 
     A mapping only *narrows* ``shareable`` (:func:`narrow_shareable`): ``None`` keeps the base's, a list keeps the
     fields the base already shares, so no request can send a profile field the host withheld. Secret fields stay out
-    of the Jev state whatever ``shareable`` says (:func:`~jevtools.plan.secret_user_fields`).
+    of the Jev state whatever ``shareable`` says (:func:`~jevtools.plan.secret_user_fields`), and ``secret_fields``
+    only grows: a request's are added to the base's.
     """
     if override is None:
         return base
@@ -152,6 +159,8 @@ def merge_context(
     base = base or Context()
     if "shareable" in update:
         update["shareable"] = narrow_shareable(base.shareable, update["shareable"])
+    if "secret_fields" in update:  # a request may declare more secrets, never take the host's back
+        update["secret_fields"] = tuple(dict.fromkeys([*base.secret_fields, *update["secret_fields"]]))
     merged = base.model_copy(update=update)
     if "now" in update or "tz" in update:
         try:  # a ``now`` that does not convert to the zone (year 9999 at -23:59 into Europe/Zurich) fails here
