@@ -2147,7 +2147,9 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
     - the router's own notes about a secret slot (``check: <slot> proposed …``, ``TOCTOU: <path>: …``) quote no value.
 
     - a binding of a slot that holds a secret, bound from anywhere but the user's own text (a profile field, a
-      schema default), shows no value in its ``label``, ``alternatives`` or ``prov``: only the marker or nothing.
+      schema default), shows no value in its ``label``, ``alternatives`` or ``prov``: only the marker or nothing;
+      the label and prov of a tool result's option that a stored Ballot offered are that option's
+      (:func:`_offered_from_tool_output`).
 
     A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails;
     the marker in a slot that is not secret is a profile secret the outward view hid there, recorded only with the
@@ -2171,7 +2173,8 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
         paths = redactor.paths(catalog.get(name))
         for slot, binding in trace.bindings.items():
             if redactor.holds(name, slot) and binding.get("channel") != Channel.USER.value:
-                problems += [f"{slot}: {p}" for p in _binding_shows_secret(binding)]
+                offered = _offered_from_tool_output(trace, name, slot, binding)
+                problems += [f"{slot}: {p}" for p in _binding_shows_secret(binding, offered=offered)]
         values = [(slot, b.get("value")) for slot, b in trace.bindings.items()]
         values += [(f"call: {slot}", v) for slot, v in (call.get("arguments") or {}).items()]
         for where, value in values:
@@ -2220,21 +2223,48 @@ def _uncapped_secret(trace: Trace, tool: ToolSpec, catalog: Catalog, context: Co
     return []
 
 
-def _binding_shows_secret(binding: Mapping[str, Any]) -> list[str]:
+def _binding_shows_secret(binding: Mapping[str, Any], *, offered: bool = False) -> list[str]:
     """Where a binding of a secret slot that the user did not type shows a value: its ``label`` or an alternative's
-    ``label`` or ``value`` other than the marker or a sentinel's name, or a string in its ``prov`` but the marker."""
+    ``label`` or ``value`` other than the marker or a sentinel's name, or a string in its ``prov`` but the marker.
+    With ``offered`` (:func:`_offered_from_tool_output`) its label and prov are a stored Ballot's option of a tool
+    result, and only its alternatives are read."""
     problems: list[str] = []
     sentinels = binding.get("sentinels")
     allowed = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
-    if binding.get("label") not in allowed:
+    if not offered and binding.get("label") not in allowed:
         problems.append("its label shows a secret")
     for alt in binding.get("alternatives") or ():
         if isinstance(alt, Mapping) and any(alt.get(k) not in allowed for k in ("label", "value")):
             problems.append("an alternative shows a secret")
             break
-    if any(s != SECRET_MARKER for s in _string_leaves(binding.get("prov"))):
+    if not offered and any(s != SECRET_MARKER for s in _string_leaves(binding.get("prov"))):
         problems.append("its prov shows a secret")
     return problems
+
+
+def _offered_from_tool_output(trace: Trace, tool: str, slot: str, binding: Mapping[str, Any]) -> bool:
+    """Whether ``binding`` of ``tool``'s secret ``slot`` is a span of a tool result that a stored Ballot offered: its
+    channel is ``tool_output`` and the question its ``qid`` names, asked of that slot, holds an option with the
+    binding's label, channel and prov. A tool result is conversation text, as the user's own is: the outward view
+    hides every profile secret in it before extraction (DECISIONS "§3.5.1 / §14 secrets in every outward text"), and
+    the stored Ballot records the option in clear (its own secrets are :func:`_ballot_secrets`'), so the binding's
+    label and prov show nothing the trace does not hold already. A profile field or a schema default (``registry``,
+    ``author``) is never a tool result's option, and a label or prov no option has is read as before."""
+    qid, label = binding.get("qid"), binding.get("label")
+    if binding.get("channel") != Channel.TOOL_OUTPUT.value or not isinstance(qid, str) or not isinstance(label, str):
+        return False
+    for rnd in trace.rounds:
+        questions = rnd.ballot.get("questions") if isinstance(rnd.ballot, Mapping) else None
+        for question in questions or ():
+            if not isinstance(question, Mapping) or question.get("qid") != qid or question.get("tool") != tool \
+                    or question.get("path") != [slot]:  # fmt: skip
+                continue
+            for option in question.get("options") or ():
+                if isinstance(option, Mapping) and option.get("label") == label \
+                        and option.get("channel") == Channel.TOOL_OUTPUT.value \
+                        and option.get("prov") == binding.get("prov"):  # fmt: skip
+                    return True
+    return False
 
 
 def _string_leaves(value: Any) -> Iterator[str]:

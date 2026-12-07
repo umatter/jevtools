@@ -275,6 +275,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jt.verify` failed the honest trace of a `Router.check(verify=False)` call holding a hidden value outside a secret
   path (the marker without a `hidden_value` flag, which only a policy input carried); such a trace now records the
   flag in its own `flags`.
+- `jt.verify` failed the honest trace of a secret slot bound from a tool result (a span slot that defaults to
+  `user.password`, with no password in the profile, electing an id a tool returned): its `secrets` check read every
+  binding of a secret slot outside the `user` channel for a label or prov, though the router records an extracted
+  value's label and prov, which the stored Ballot holds in clear too. A `tool_output` binding whose label, channel and
+  prov are an option the stored Ballot offered for that slot now passes; any other label or prov still fails
+  (DECISIONS "§3.5.1 / §14 a secret slot bound from a tool result"). Found by the weekly Hypothesis explore run.
 - The property docstring of the sensitive-argument rule named `add_member(role)` as critical; no `role` or `admin`
   argument counts (`add_member(permissions)` does), as DECISIONS and the code say, and a unit test pins it.
 
