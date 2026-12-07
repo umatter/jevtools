@@ -253,7 +253,10 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `tests/unit/test_guard.py::test_critical_calls_are_held_for_confirmation_by_default`,
   `tests/unit/test_secret_outward.py::test_check_refuses_an_unguessable_copy_of_a_profile_secret_unless_the_user_typed_it`,
   `tests/unit/test_secret_outward.py::test_check_gives_a_guessable_copy_the_outcome_of_any_other_value`,
-  `tests/unit/test_secret_outward.py::test_a_secret_in_the_catalog_text_still_counts_for_the_refusal`.
+  `tests/unit/test_secret_outward.py::test_a_secret_in_the_catalog_text_still_counts_for_the_refusal`,
+  `tests/unit/test_branch_interactions.py::test_a_secret_only_a_tool_result_showed_is_refused_before_any_hold`,
+  `tests/unit/test_branch_interactions.py::test_a_relayed_hold_of_a_call_carrying_a_typed_secret_keeps_the_secret_value_cap`,
+  `tests/unit/test_branch_interactions.py::test_check_shows_a_write_carrying_a_typed_secret_beyond_guessing_on_a_card_verified_or_not`.
 - **Residual risk.**
   - Read tools pass `Guard` unchecked, arguments included (undeclared ones too). Their arguments are an exfiltration
     channel, and a tool with side effects whose name reads as a read and that declares no risk passes too.
@@ -750,7 +753,10 @@ In scope: `scope:fallback`.
   `tests/serve/test_fallback.py::test_one_bogus_xjev_key_no_longer_relays_the_fallback_llms_send_money_call`,
   `tests/serve/test_fallback.py::test_an_upstream_error_is_a_generic_502_without_its_body`,
   `tests/serve/test_frontdoor.py::test_the_bearer_token_is_never_forwarded_to_the_fallback_llm`,
-  `tests/unit/test_secret_outward.py::test_the_fallback_llm_answer_gets_the_value_back`.
+  `tests/unit/test_secret_outward.py::test_the_fallback_llm_answer_gets_the_value_back`,
+  `tests/serve/test_fallback_outward.py::test_a_copied_marker_is_restored_and_the_restored_call_is_checked_and_relayed`,
+  `tests/serve/test_fallback_outward.py::test_a_secret_beyond_guessing_only_a_tool_result_showed_is_refused_when_the_fallback_copies_it_back`,
+  `tests/serve/test_fallback_outward.py::test_restored_arguments_stay_json_whatever_the_secret_holds`.
 - **Residual risk.**
   - The fallback's read calls are written by an LLM and elected by nobody: "bind, don't write" does not hold for
     them. Read tier is inferred from names unless declared.

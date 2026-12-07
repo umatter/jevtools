@@ -2160,8 +2160,10 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
     problems: list[str] = []
     if context is not None:
         problems += _profile_secret_leaks(trace, context, Redactor.of(catalog, context))
-    flags = (trace.policy_input or {}).get("flags") or ()
-    hidden = HIDDEN_VALUE_FLAG in flags  # a value outside the secret paths held a profile secret
+    # a value outside the secret paths held a profile secret: the policy input's flag, or without a policy input
+    # (Router.check without verify) the trace's own flags, where the router records it then
+    flags = (trace.policy_input or {}).get("flags") or () if trace.policy_input is not None else trace.flags
+    hidden = HIDDEN_VALUE_FLAG in flags
     if isinstance(name, str) and name in catalog:
         paths = redactor.paths(catalog.get(name))
         for slot, binding in trace.bindings.items():

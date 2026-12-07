@@ -92,6 +92,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   and more secret words: `ssn`, social security number, card number, `pan`, `cvv2`/`cvc2`, security code, `totp`,
   seed phrase, `mnemonic`, recovery and backup codes, `passcode`, `pincode`, access, door, gate and alarm codes,
   secret and security answers. IBAN and account numbers are not secrets.
+- `Router.check(verify=False)`, the `Guard` default, executed a grounded write-side call that carries a profile
+  secret beyond guessing outside its secret paths (one the user typed), where `verify=True` showed it on a card
+  first: it is now a `C2.check.grounded` card with the `secret_value` cap, and a `C3`/`C6` hold gains the cap
+  (DECISIONS "Merge of the 0.4 fixes").
+- `jevtools serve` restores a marker the fallback LLM copied before `tools = "all"` checks the call, so the call
+  `Router.check` judges is the one the requester would run, and restores markers inside a call's arguments as the
+  JSON they encode: an escaped marker (`\u2039secret\u203a`) was relayed as the literal marker, which told the
+  requester which value it wrote is the secret.
 
 ### Breaking
 
@@ -193,6 +201,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `decide`: an address or a code a trusted search found became `tool_output` when it shared a word with the query
   (`anna.keller@acme.com` found by `search_contacts(query="Anna Keller")`); a phrase around an echoed argument is
   now read by its whole words (DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide").
+- `jt.verify` failed the honest trace of a `Router.check(verify=False)` call holding a hidden value outside a secret
+  path (the marker without a `hidden_value` flag, which only a policy input carried); such a trace now records the
+  flag in its own `flags`.
+- The property docstring of the sensitive-argument rule named `add_member(role)` as critical; no `role` or `admin`
+  argument counts (`add_member(permissions)` does), as DECISIONS and the code say, and a unit test pins it.
 
 ## [0.3.0] - 2026-12-06
 

@@ -586,10 +586,25 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
     """A relayed ``fallback_llm`` answer with each message's text and each tool call's arguments restored
     (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
     a marker it copied into its answer would tell the requester which value they wrote is the secret (DECISIONS
-    "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays."""
+    "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays. A
+    call's arguments are restored as the JSON they encode, so a marker the model escaped (``\\u2039secret\\u203a``)
+    is found, and a value with quotes or backslashes stays JSON; they are re-encoded only when a marker was restored.
+    Under ``tools = "all"`` the restored call is the one ``Router.check`` judges."""
 
     def back(value: Any) -> Any:
         return redact.restore(value, source, marked=marked)[0] if isinstance(value, str) else value
+
+    def back_args(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            return back(value)
+        if not holds_marker(parsed):
+            return value
+        restored, _ = redact.restore(parsed, source, marked=marked)
+        return value if restored == parsed else json.dumps(restored, ensure_ascii=False)
 
     choices = []
     for choice in answer.get("choices") or []:
@@ -597,10 +612,11 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
         if "content" in message:
             message["content"] = back(message["content"])
         if isinstance(message.get("tool_calls"), list):
-            message["tool_calls"] = [{**call, "function": {**call["function"],
-                                                           "arguments": back(call["function"].get("arguments"))}}
-                                     if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
-                                     for call in message["tool_calls"]]  # fmt: skip
+            message["tool_calls"] = [
+                {**call, "function": {**call["function"], "arguments": back_args(call["function"].get("arguments"))}}
+                if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                for call in message["tool_calls"]
+            ]  # fmt: skip
         choices.append({**choice, "message": message})
     return {**answer, "choices": choices}
 

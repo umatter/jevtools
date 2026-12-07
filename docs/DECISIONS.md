@@ -4549,3 +4549,53 @@ tier or bytes (a diff of every bundled catalog's inferred tiers before and after
   `tests/unit/test_value_provenance.py::test_a_declared_observation_counts_as_shown_before_every_turn`,
   `tests/unit/test_value_provenance.py::test_a_result_that_repeats_its_own_call_did_not_show_the_value_first`,
   `tests/bench/test_tau2_agent.py::test_a_relayed_hold_runs_when_the_customer_approves_the_card`.
+
+## Merge of the 0.4 fixes (2026-12-07)
+
+`integrate/0.4` merges `fix/fail-closed-edges`, `fix/inference-provenance`, `fix/multiprocess-cards` and
+`fix/secrets-everywhere`. Where two of them meet, the merge settles:
+
+- §3.5.1 / §14 `Router.check` without `verify`, a secret beyond guessing: `verify=True` capped a write-side call
+  that carries a profile secret beyond guessing outside its secret paths (one the user typed: `C5.check.secret`
+  refuses any other) at a card (`secret_value`), but `verify=False`, the `Guard` default, executed it as
+  `C2.check.grounded`; and the honest trace of every `verify=False` call holding a hidden value outside a secret
+  path, a `C6.check.relayed` hold included, failed `jt.verify` (`secrets`: the marker without the `hidden_value`
+  flag, which only a policy input carried) → the cap applies verified or not: an unverified grounded call becomes a
+  `C2.check.grounded` confirm card with the cap and its note, and a `C3`/`C6` hold keeps its rule and gains the cap.
+  A trace without a policy input records the secret flags (`hidden_value`, `secret_value`) in its own `flags`, and
+  verify's `secrets` check reads them there when there is no policy input. With the context, a clear copy fails as
+  before; the flag only excuses a marker. Like any `verify=False` card, a resume of it asks no `authorized` answer
+  and so abstains (`P4`): the host confirms an unverified card itself (`Guard`), or checks with verification.
+- §7.2.4 `tools = "all"` and the outward view: the fallback LLM reads every profile secret as the marker, and a
+  marker it copies into its answer is restored (`serve.app._restored_answer`); `Router.check` judges the non-read
+  calls → the answer is restored first and the restored call, the one the requester would run, is checked, so a
+  restored value the user typed is grounded like the user's own, and a restored secret beyond guessing the user never
+  typed is refused (`C5.check.secret`) and dropped. A call's arguments are restored as the JSON they encode: a marker
+  the model's JSON escaped (`‹secret›`, Python's `json.dumps` default) was not found, so the call kept the
+  literal marker (dropped under `"all"`, relayed with the marker under `"read"`, which told the requester which value
+  is the secret), and a secret holding a quote or a backslash broke the JSON. The arguments are re-encoded only when
+  a marker was restored.
+- §7.2.4 derived routers: `derive_router` keeps `trace_key` and `feedback` (fail-closed-edges) and `pending_store`
+  (multiprocess-cards) beside `id_key`, so a request's derived router signs its traces, logs its cards and shares
+  the store's spent ids, claims and call links under the same key.
+- §3.3.2 `admin` arguments: the inference branch's notes said `SENSITIVE_ARGUMENTS` still held `admin` while this
+  file and THREAT_MODEL A4 say no `role` or `admin` argument counts. The code at the branch's last commit already
+  agrees with the docs (`role`, `admin`, `collaborator` are `SENSITIVE_HEADS["access"]` words, read as the head of
+  the verb's object only; `SENSITIVE_ARGUMENTS` takes `SENSITIVE_OBJECTS["access"]`: `permission`, `privilege`,
+  `acl`), and so do the unit tests (`create_ticket(admin)` is `write`). The design the branch intended is the docs'
+  (second review: plain writes name an attendee's role or a ticket's admin); the one stale text, the property
+  docstring's `add_member(role)` example, now reads `add_member(permissions)`, and a unit test pins that no access
+  head word counts as an argument.
+- Checked and unchanged: a signed trace is signed over the outward view (`build_trace` scrubs before `sign_trace`),
+  so verify with the key and the context passes and a secret written back fails both checks; the cards of one
+  secret-bearing call are linked across workers that share a store and an `id_key` (the call mark is an HMAC over
+  the real arguments, the kept handle holds them), and no store key or mark holds the secret; a backend that raises
+  in a reply turn fails the round closed and an exception that still propagates leaves the router too, and either
+  way the resume claim is released (`Router._claimed` releases in `finally`, in memory and in the store); an inferred
+  critical tool needs a click on its card like a declared one, and `tiers.critical.reply_confirms` opts it back in.
+- Not settled here (pre-existing, found while testing the merge): when a `C3`/`C6` hold's policy re-evaluation is
+  neither execute nor confirm (an `authorized` answer missing, so `P4`), the trace records no hold and `jt.verify`
+  replays the raw input to `P3.safety.refuse`, failing an honest fail-closed trace (`Pay 4812.50 to <IBAN>, note …`
+  after a relayed email, without a currency in the user's turn: the plan asks no `authorized` question).
+  Tests: `tests/unit/test_branch_interactions.py`, `tests/serve/test_fallback_outward.py`,
+  `tests/unit/test_infer.py::test_an_access_head_word_as_an_argument_keeps_a_write_a_write`.

@@ -681,9 +681,17 @@ class Router:
         s.unstated = tuple(holding) if hold else ()
         s.relayed = tuple(relayed) if hold else ()
         critical = tool.tier >= Tier.CRITICAL
-        grounded = PolicyResult(outcome=Outcome.CONFIRM if critical else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
-                                ask="confirm" if critical else None, reason="grounded")  # fmt: skip
+        # a write-side call carrying a profile secret beyond guessing outside its secret paths (one the user typed:
+        # C5 refused any other) is shown on a card first, verified or not, as the policy's cap does it for a decided
+        # call (secret_value; DECISIONS "§3.5.1 / §14 the requester sees no hidden value")
+        capped = tool.tier >= Tier.WRITE and self._unguessable_in(s.ctx, tool, proposed.arguments)
+        caps = [SECRET_VALUE_CAP] if capped else []
+        shown = critical or capped
+        grounded = PolicyResult(outcome=Outcome.CONFIRM if shown else Outcome.EXECUTE, rule=RULE_CHECK_GROUNDED,
+                                ask="confirm" if shown else None, caps=caps, reason="grounded")  # fmt: skip
         if not verify:
+            if held is not None and capped:
+                held = held.model_copy(update={"caps": [*held.caps, *caps]})
             return (yield from self._finish(s, state, held or grounded, None))
         state, result, inp = yield from self._policy_loop(s, state)
         if not s.rounds and held is None and result.outcome is Outcome.EXECUTE:
@@ -1202,9 +1210,18 @@ class Router:
             return []
         shown = [redact_value(value, redactor.slot_paths(td.tool, name)) for name, value in td.arguments.items()]
         flags = [HIDDEN_VALUE_FLAG] if any(redactor.hides(value) for value in shown) else []
-        if any(redactor.holds_unguessable(value) for value in shown):
+        if self._unguessable_in(ctx, td.tool, td.arguments):
             flags.append(SECRET_VALUE_CAP)
         return flags
+
+    def _unguessable_in(self, ctx: Context, tool: ToolSpec, arguments: Mapping[str, Any]) -> bool:
+        """Whether ``arguments`` of ``tool`` hold a profile secret beyond guessing outside the tool's secret paths
+        (:func:`jevtools.redact.unguessable`): what caps a write-side call at a card (``secret_value``)."""
+        redactor = self._redactor(ctx)
+        if not redactor.unguessable:
+            return False
+        return any(redactor.holds_unguessable(redact_value(value, redactor.slot_paths(tool, name)))
+                   for name, value in arguments.items())  # fmt: skip
 
     def _restored(self, s: _Session, value: Any) -> tuple[Any, bool]:
         """An LLM's reply or drafted value (it read the outward view) with the marker back as the hidden value it
@@ -1975,11 +1992,16 @@ class Router:
         comp: Composition | None,
         call: ToolCall | None,
     ) -> Trace:
+        td = state.decoded.decision if state is not None and state.decoded is not None else None
+        flags = _flags(td, inp)
+        if inp is None and td is not None:
+            # no policy input to carry them (Router.check without verify, C2/C3/C6): the trace's own flags say which
+            # values outside the secret paths the outward view hid, as the policy input's do (jt.verify reads them)
+            flags += [f for f in self._secret_flags(s.ctx, td) if f not in flags]
         trace = build_trace(
             ids=ids, policy=self.policy, catalog=self.catalog, context=s.ctx, rounds=s.rounds,
             decoded=state.decoded if state is not None else None, ballot=state.ballot if state is not None else None,
-            comp=comp, result=result, inp=inp, call=call, flags=_flags(state.decoded.decision if state is not None and
-            state.decoded is not None else None, inp), resumed_from=s.resumed_from, notes=s.notes,
+            comp=comp, result=result, inp=inp, call=call, flags=flags, resumed_from=s.resumed_from, notes=s.notes,
             unstated=[n for n in s.unstated if n not in s.relayed] if result.rule in _HOLDS else (),
             relayed=s.relayed if result.rule in _HOLDS else (), card_rounds=s.card_rounds,
             gate_rounds=s.gate_rounds,
