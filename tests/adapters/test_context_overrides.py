@@ -82,7 +82,16 @@ def test_the_allow_list_refuses_fields_by_name() -> None:
         merge_context(operator(), {"locale": "en"}, allowed=())
     # without an allow-list (host code), every override field may be named
     assert merge_context(operator(), dict.fromkeys(("include_system",), True)).include_system  # type: ignore[union-attr]
-    assert set(CONTEXT_FIELDS) == {"now", "tz", "locale", "user", "shareable", "include_system", "observations"}
+    assert set(CONTEXT_FIELDS) == {"now", "tz", "locale", "user", "shareable", "secret_fields", "include_system",
+                                   "observations"}  # fmt: skip
+
+
+def test_a_request_adds_secret_fields_and_never_takes_the_hosts_back() -> None:
+    base = Context(user={"name": "Ann", "office": {"door": "4417"}}, secret_fields=("office.door",))
+    merged = merge_context(base, {"secret_fields": ["alarm"]}, allowed=("secret_fields",))
+    assert merged is not None and merged.secret_fields == ("office.door", "alarm")
+    kept = merge_context(base, {"secret_fields": []}, allowed=("secret_fields",))
+    assert kept is not None and kept.secret_fields == ("office.door",)
 
 
 def test_a_context_object_from_host_code_still_replaces() -> None:

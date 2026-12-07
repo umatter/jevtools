@@ -108,7 +108,7 @@ from jevtools.backends.base import Backend, is_test_double
 from jevtools.backends.errors import BackendError, BackendFault
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
-from jevtools.context import Context, Redact, parse_messages
+from jevtools.context import Context, parse_messages
 from jevtools.decision import Decision
 from jevtools.errors import CatalogError
 from jevtools.fallback import Escalator, Filler, TextLLM
@@ -116,7 +116,7 @@ from jevtools.feedback import FeedbackLog, FeedbackRecord, Label
 from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy, Tier
-from jevtools.redact import Redactor
+from jevtools.redact import Redactor, holds_marker
 from jevtools.router import Router
 from jevtools.serve.config import (
     LOOPBACK_HOSTS,
@@ -497,17 +497,20 @@ class ServeState:
             or shape == "diffuse"  # fmt: skip
 
     async def forward(self, body: Mapping[str, Any], *, reason: str, base: Router | None = None,
-                      redact: Redact | None = None, router: Router | None = None,
+                      redact: Redactor | None = None, router: Router | None = None,
                       context: Context | None = None) -> dict[str, Any]:  # fmt: skip
         """Send the request to ``fallback_llm`` (:mod:`jevtools.serve.fallback`: the configured model, the
         forwarded tools, the allow-listed parameters) and return the relayed chat completion, marked
         ``x_jev.outcome = "fallback"`` with the backend fields every answer carries (``backend = "fallback_llm"``,
         ``test_double = false``). ``base`` supplies the sources and sidecar the tools' tiers are inferred with (the
-        tools are compiled in a worker thread, off the event loop); ``redact`` redacts the history's tool calls
-        (:func:`~jevtools.serve.fallback.fallback_payload`). With ``tools = "all"``, a returned call to a tool that
-        is not read-tier is relayed only when ``router.check`` (``router``: the request's compiled router, with the
-        request's ``context``) executes it (:meth:`_judged`); without ``router`` (the tools did not compile) it is
-        dropped. Raises :class:`~jevtools.serve.fallback.FallbackError` (upstream error 502, timeout 504),
+        tools are compiled in a worker thread, off the event loop). ``redact``: the outward view the messages are
+        forwarded in (the history's tool calls redacted, every profile secret the marker;
+        :func:`~jevtools.serve.fallback.fallback_payload`); a marker the model copied into its answer is restored
+        first (:func:`_restored_answer`). With ``tools = "all"``, a returned call to a tool that is not read-tier is
+        then relayed only when ``router.check`` (``router``: the request's compiled router, with the request's
+        ``context``) executes it as restored, the call the requester would run (:meth:`_judged`); without ``router``
+        (the tools did not compile) it is dropped. Raises :class:`~jevtools.serve.fallback.FallbackError` (upstream
+        error 502, timeout 504),
         :class:`~jevtools.serve.fallback.UnencodableRequest` (nothing sent) or an :class:`httpx.HTTPError` when the
         endpoint cannot be reached."""
         cfg = self.config.fallback_llm
@@ -520,7 +523,9 @@ class ServeState:
         tools = [ft for ft, _ in tiered]
         reads = {ft["function"]["name"] for ft, tier in tiered if tier is Tier.READ}
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
-                                   max_tokens_param=cfg.max_tokens_param, redact=redact)  # fmt: skip
+                                   max_tokens_param=cfg.max_tokens_param,
+                                   redact=redact.arguments if redact is not None else None,
+                                   scrub=redact.scrub_doc if redact is not None else None)  # fmt: skip
         content = encode_payload(payload)
         headers = {"Content-Type": "application/json", "Accept": "application/json", **cfg.headers}
         key = cfg.key()
@@ -536,6 +541,12 @@ class ServeState:
         doc = parse_answer(response.content)
         marks = {"outcome": FALLBACK, "reason": reason, "backend": FALLBACK_BACKEND, "test_double": False}
         answer = fallback_answer(doc, names={t["function"]["name"] for t in tools}, x_jev=marks)
+        if redact is not None and redact.secrets:
+            # the model read the outward view; the requester gets the values a marker it copied stands for, and the
+            # check below judges the call as restored, the one the requester would run
+            shown = fallback_payload(body, model=cfg.model, tools=[], max_tokens=cfg.max_tokens, options={},
+                                     redact=redact.arguments)["messages"]  # fmt: skip
+            answer = _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown))
         unread = [(i, j, call) for i, j, call in relayed_calls(answer) if call["function"]["name"] not in reads]
         if not unread:
             return answer
@@ -571,6 +582,29 @@ class ServeState:
         return {"name": name, "outcome": "execute" if executes else decision.outcome.value, "rule": decision.rule}
 
 
+def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool) -> dict[str, Any]:
+    """A relayed ``fallback_llm`` answer with each message's text and each tool call's arguments restored
+    (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
+    a marker it copied into its answer would tell the requester which value they wrote is the secret (DECISIONS
+    "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays."""
+
+    def back(value: Any) -> Any:
+        return redact.restore(value, source, marked=marked)[0] if isinstance(value, str) else value
+
+    choices = []
+    for choice in answer.get("choices") or []:
+        message = dict(choice.get("message") or {})
+        if "content" in message:
+            message["content"] = back(message["content"])
+        if isinstance(message.get("tool_calls"), list):
+            message["tool_calls"] = [{**call, "function": {**call["function"],
+                                                           "arguments": back(call["function"].get("arguments"))}}
+                                     if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                                     for call in message["tool_calls"]]  # fmt: skip
+        choices.append({**choice, "message": message})
+    return {**answer, "choices": choices}
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Responses
 # --------------------------------------------------------------------------------------------------------------------
@@ -596,7 +630,7 @@ def _respond(doc: Mapping[str, Any], *, stream: bool, status: int = 200) -> Resp
 
 
 async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorResponse | None, *, reason: str,
-                   stream: bool, base: Router | None = None, redact: Redact | None = None,
+                   stream: bool, base: Router | None = None, redact: Redactor | None = None,
                    router: Router | None = None, context: Context | None = None) -> Response:  # fmt: skip
     """Forward to ``fallback_llm`` when configured, else return ``err`` (``router`` and ``context``: what a call to a
     tool that is not read-tier is checked with under ``tools = "all"``, :meth:`ServeState.forward`). An upstream
@@ -604,8 +638,9 @@ async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorRespons
     ``fallback_upstream_error`` (its status named, its body never relayed), a timeout a 504 ``fallback_timeout``; an
     endpoint that cannot be reached returns ``err``, or a 502 ``fallback_unavailable`` naming the exception type; a
     request JSON cannot encode (a ``NaN`` the parser let through), or that fails to forward in any other way (logged),
-    is not sent and returns ``err``, or a 400 ``fallback_bad_request``. ``redact``: what the history's tool calls
-    are forwarded through (the request's catalog and the requester's profile secrets, never sent in clear)."""
+    is not sent and returns ``err``, or a 400 ``fallback_bad_request``. ``redact``: the outward view the messages are
+    forwarded in (the request's catalog and the requester's profile secrets, never sent in clear: the history's tool
+    calls redacted, every profile secret in any message the marker)."""
     if state.config.fallback_llm is not None:
         try:
             doc = await state.forward(body, reason=reason, base=base, redact=redact, router=router, context=context)
@@ -703,8 +738,8 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
                                      f"{exc} (jevtools.toml request_overrides)"))  # fmt: skip
     except (ValueError, TypeError) as exc:
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
-    profile = (ctx or base.context).user
-    redact = Redactor.of(base.catalog, profile).arguments  # what a forwarded history shows (fallback_llm)
+    profile = ctx or base.context
+    redact = Redactor.of(base.catalog, profile)  # what a forwarded history shows (fallback_llm)
     tools = body.get("tools") or None
     try:
         # the request's tools compile in a worker thread (inside the gate): a slow catalog never stalls the loop
@@ -724,7 +759,7 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         if err.status != 400:
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
         return await _degrade(state, body, err, reason="bad_tool", stream=stream, base=base, redact=redact)
-    redact = Redactor.of(router.catalog, profile).arguments
+    redact = Redactor.of(router.catalog, profile)
     withheld = _withheld_profile_reads(router, override, state.config.request_user_fields)
     if withheld is not None:
         # Never forwarded either: the message is the request's fault, and a fallback would hide it.

@@ -82,7 +82,9 @@ src/jevtools/
   prompts.py             confirm cards, clarify/grid/yes-no/tool menus, open questions, natural call rendering (§3.8.4)
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, sign_trace (optional HMAC), verify → VerifyReport (§3.9)
-  redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what records hold; secret_tag: id HMAC
+  redact.py              which slots and profile values are secret; Redactor: the outward view every sent or recorded
+                         text goes through (SECRET_MARKER for each profile secret), the requester view (only a
+                         secret beyond guessing hidden), restore of a marker an LLM copied; secret_tag: id HMAC
   marks.py               what a pending store keeps beside its cards (consumption, call, sequence, spent, claim
                          marks); store_lock (per-store lock + the store's atomic()); SharedCards: a Router's spent
                          ids, resume claims and call cards in its pending_store, shared across processes

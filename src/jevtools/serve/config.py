@@ -7,7 +7,8 @@ calibrators = "policy.calibrators.json"   # optional, written by `jevtools tune`
 pending_ttl_s = 900              # CONFIRM/CLARIFY handles live 15 minutes
 dev = false                      # true: a test-double backend may execute non-read calls (never in production)
 request_overrides = ["now", "tz", "locale", "user", "shareable"]   # the default: context fields a request may set
-                                 # (also: include_system, observations); `shareable` only narrows [context]'s
+                                 # (also: secret_fields, include_system, observations); `shareable` only
+                                 # narrows [context]'s, `secret_fields` only adds to it
 request_user_fields = []         # the default: [context].user fields a request's tools may bind (default_from) beyond
                                  # those Jev sees (shareable, not secret); never shown to Jev
 
@@ -436,9 +437,9 @@ class ServeConfig(_Model):
     back as a confirm card (rule ``P9.<tier>.test_double``). ``dev = true`` or ``jevtools serve --dev`` lifts that."""
     request_overrides: list[str] = Field(default_factory=lambda: list(DEFAULT_REQUEST_OVERRIDES))
     """Context fields a request's ``jevtools.context`` may set (:data:`DEFAULT_REQUEST_OVERRIDES`; any of
-    ``now, tz, locale, user, shareable, include_system, observations``). A request naming another field is a 400
-    ``jevtools_context_not_allowed``. ``shareable`` only narrows ``[context]``'s; ``trusted_tools``, ``sources`` and
-    the other host fields can never be listed."""
+    ``now, tz, locale, user, shareable, secret_fields, include_system, observations``). A request naming another
+    field is a 400 ``jevtools_context_not_allowed``. ``shareable`` only narrows ``[context]``'s and ``secret_fields``
+    only adds to it; ``trusted_tools``, ``sources`` and the other host fields can never be listed."""
     request_user_fields: list[str] = Field(default_factory=list)
     """``[context].user`` fields a tool from a request may bind through ``default_from: user.<field>`` (a derived or
     secret slot, or a default) besides those Jev sees (``shareable`` and not secret). The call comes back to the

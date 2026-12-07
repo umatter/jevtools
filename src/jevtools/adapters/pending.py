@@ -410,26 +410,32 @@ def pending_scope(router: Router, context: Context | None = None, *, principal: 
     hashes of the sources whose rows are given) and the router's tool names. ``now`` and the messages are left out
     (a wall-clock ``now`` would make every lookup miss; the messages are the prefix key itself). ``principal`` is
     the authenticated client (``jevtools serve``: the bearer token's name); a handle stored for one principal is a
-    miss for every other, whatever context they send. The profile's secret fields (:func:`jevtools.kinds.base.
-    secret_user_fields`) enter as the marker plus an HMAC of their values under the router's ``id_key``
-    (:func:`jevtools.redact.secret_tag`), so no store key is a hash a PIN's guess can be checked against; workers that
-    share a store and serve such requesters share one ``id_key``, as their ids need anyway."""
+    miss for every other, whatever context they send. The profile enters in its outward view
+    (:meth:`jevtools.redact.Redactor.outward_user`: its secret fields, every secret-named key at any depth, every
+    declared path and every profile secret the marker) plus an HMAC of the whole profile under the router's
+    ``id_key`` (:func:`jevtools.redact.secret_tag`) when that view hides anything, so no store key is a hash a PIN's
+    guess can be checked against; workers that share a store and serve such requesters share one ``id_key``, as
+    their ids need anyway."""
     from jevtools.kinds.base import secret_user_fields
+    from jevtools.redact import Redactor
 
     ctx = context if context is not None else router.context
     user = jsonable(ctx.user)
     hidden = sorted(k for k in secret_user_fields(router.catalog, ctx) if k in user)
+    shown = Redactor.of(router.catalog, ctx).outward_user(user) if user else {}
+    shown.update({k: SECRET_MARKER for k in hidden})
     doc: dict[str, Any] = {
-        "user": {k: SECRET_MARKER if k in hidden else v for k, v in user.items()},
+        "user": shown,
         "tz": ctx.tz, "locale": ctx.locale, "include_system": ctx.include_system,
         "shareable": list(ctx.shareable) if ctx.shareable is not None else None,
         "sources": {name: _source_identity(source) for name, source in sorted(ctx.sources.items())},
         "tools": sorted(router.catalog.names),
     }  # fmt: skip
-    if hidden:
-        # the secret fields only through an HMAC under the router's id key (as Router._ids mixes them in): the scope
-        # is a store key, and an unkeyed hash over a PIN is checked against 10^4 guesses
-        doc["secrets"] = secret_tag(getattr(router, "id_key", ID_KEY), canonical_str({k: user[k] for k in hidden}))
+    if shown != user:
+        # the secrets only through an HMAC under the router's id key (as Router._ids mixes them in): the scope is a
+        # store key, and an unkeyed hash over a PIN is checked against 10^4 guesses
+        secrets = {k: user[k] for k in hidden} if shown == {**user, **{k: SECRET_MARKER for k in hidden}} else user
+        doc["secrets"] = secret_tag(getattr(router, "id_key", ID_KEY), canonical_str(secrets))
     if principal is not None:
         doc["principal"] = principal
     return sha256_of(doc)

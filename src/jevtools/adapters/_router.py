@@ -135,7 +135,8 @@ def merge_context(
 
     A mapping only *narrows* ``shareable`` (:func:`narrow_shareable`): ``None`` keeps the base's, a list keeps the
     fields the base already shares, so no request can send a profile field the host withheld. Secret fields stay out
-    of the Jev state whatever ``shareable`` says (:func:`~jevtools.plan.secret_user_fields`).
+    of the Jev state whatever ``shareable`` says (:func:`~jevtools.plan.secret_user_fields`), and ``secret_fields``
+    only grows: a request's are added to the base's.
     """
     if override is None:
         return base
@@ -158,6 +159,8 @@ def merge_context(
     base = base or Context()
     if "shareable" in update:
         update["shareable"] = narrow_shareable(base.shareable, update["shareable"])
+    if "secret_fields" in update:  # a request may declare more secrets, never take the host's back
+        update["secret_fields"] = tuple(dict.fromkeys([*base.secret_fields, *update["secret_fields"]]))
     merged = base.model_copy(update=update)
     if "now" in update or "tz" in update:
         try:  # a ``now`` that does not convert to the zone (year 9999 at -23:59 into Europe/Zurich) fails here

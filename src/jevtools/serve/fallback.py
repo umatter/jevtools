@@ -217,16 +217,20 @@ def _tool_choice(choice: Any, names: set[str]) -> Any:
 
 def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[str, Any]], max_tokens: int,
                      options: Mapping[str, Any], max_tokens_param: str = "max_tokens",
-                     redact: Redact | None = None) -> dict[str, Any]:  # fmt: skip
+                     redact: Redact | None = None,
+                     scrub: Callable[[Any], Any] | None = None) -> dict[str, Any]:  # fmt: skip
     """The ``chat/completions`` body sent to ``fallback_llm``: the configured ``model``, the messages with
     ``x_jev`` stripped (and, with ``redact(tool, arguments)``, the arguments of the tool calls the history carries
-    redacted, as the Escalator gets them: ``jevtools.redact.Redactor.of(catalog, profile).arguments``), the forwarded
-    ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
+    redacted, as the Escalator gets them: ``jevtools.redact.Redactor.of(catalog, profile).arguments``; with ``scrub``,
+    every message then passed through it: ``Redactor.scrub``, every profile secret in the user's text, the tool
+    results and the assistant's turns the marker, DECISIONS "§3.5.1 / §14 secrets in every outward text"), the
+    forwarded ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
     ``options``."""
     payload: dict[str, Any] = {"model": model}
     messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
                 for m in body.get("messages") or []]  # fmt: skip
-    payload["messages"] = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
+    messages = [redacted_turn(m, redact) for m in messages] if redact is not None else messages
+    payload["messages"] = [scrub(m) for m in messages] if scrub is not None else messages
     for key, valid in FORWARDED_PARAMS.items():
         if key in body and valid(body[key]):
             payload[key] = body[key]

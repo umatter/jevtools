@@ -30,6 +30,7 @@ from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall, idempotency_key
 from jevtools.kinds.base import ResolveContext, SlotResult, context_sha256
 from jevtools.policy import (
+    HIDDEN_VALUE_FLAG,
     RULE_SLOT_SHAPE,
     TEST_DOUBLE_BAND,
     Outcome,
@@ -43,15 +44,14 @@ from jevtools.policy import (
 )
 from jevtools.qid import TOOL_QID
 from jevtools.redact import (
-    MIN_SECRET_TEXT,
+    DOCUMENT,
     SECRET_MARKER,
     Redactor,
     is_secret_slot,
     marker_paths,
-    profile_secrets,
+    number_mode,
+    scrubs_numbers,
     secret_field,
-    secret_pattern,
-    strong_secret,
     under,
 )
 from jevtools.spec.catalog import Catalog
@@ -255,25 +255,28 @@ def binding_doc(result: SlotResult, ballot: Ballot | None) -> dict[str, Any]:
 def redacted_binding(binding: Mapping[str, Any], redactor: Redactor, tool: ToolSpec | str, name: str) -> dict[str, Any]:
     """A binding document with the slot's secrets replaced by the marker (:mod:`jevtools.redact`): its value, and the
     label of each runner-up (a typed password, a span the slot could have bound), as ``Decision.slots`` and the
-    menus show them. A sentinel's name (``NOT_STATED``) is no value and stays."""
-    if not redactor.holds(tool, name):
-        return dict(binding)
+    menus show them. A sentinel's name (``NOT_STATED``) is no value and stays. Every profile secret the redactor
+    hides (:attr:`~jevtools.redact.Redactor.secrets`) is the marker anywhere in it, label and provenance included, as
+    in the round's Ballot (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
     out = dict(binding)
-    if binding.get("value") is not None:
-        out["value"] = redactor.value(tool, name, binding["value"])
-    sentinels = binding.get("sentinels")
-    keep = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
-    out["alternatives"] = [alt if not isinstance(alt, Mapping) or alt.get("label") in keep
-                           else {**alt, "label": SECRET_MARKER}
-                           for alt in binding.get("alternatives") or []]  # fmt: skip
-    return out
+    if redactor.holds(tool, name):
+        if binding.get("value") is not None:
+            out["value"] = redactor.value(tool, name, binding["value"])
+        sentinels = binding.get("sentinels")
+        keep = {None, SECRET_MARKER, *(sentinels if isinstance(sentinels, Mapping) else ())}
+        out["alternatives"] = [alt if not isinstance(alt, Mapping) or alt.get("label") in keep
+                               else {**alt, "label": SECRET_MARKER}
+                               for alt in binding.get("alternatives") or []]  # fmt: skip
+    if not redactor.secrets:
+        return out
+    shown = {k: v for k, v in out.items() if k not in ("sentinels", "p", "factor", "flags", "channel")}
+    return {**out, **redactor.scrub_doc(shown)}  # its numbers but the values are its structure (a mention's span)
 
 
 def _redacted_call(call: ToolCall, redactor: Redactor) -> ToolCall:
-    """The call as the trace keeps it: its own secret paths, else the catalog's (a call built without them)."""
-    if call.secret_paths:
-        return call.redacted()
-    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.arguments)})
+    """The call as the trace keeps it: its own secret paths (or the outward view it was built with), else the
+    catalog's (a call built without them), and every profile secret the marker."""
+    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.redacted_arguments)})
 
 
 def composition_doc(comp: Composition | None) -> dict[str, Any] | None:
@@ -346,7 +349,7 @@ def build_trace(
         tool = {"chosen": decoded.chosen, "p": decoded.tool_dist.get(decoded.chosen, 0.0),
                 "alternatives": alternatives, "call_map": decoded.call_map.call_map}  # fmt: skip
     executed = call is not None and result.outcome is Outcome.EXECUTE
-    redactor = Redactor(catalog)
+    redactor = Redactor.of(catalog, context)
     bindings = {}
     if td is not None:
         bindings = {n: redacted_binding(binding_doc(r, ballot), redactor, td.tool, n) for n, r in td.slots.items()}
@@ -363,7 +366,8 @@ def build_trace(
                             card_rounds=None if card_rounds is None else len(card_rounds), gate_rounds=gate_rounds),
         call=_redacted_call(call, redactor).to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
-        resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
+        resumed_from=resumed_from,
+        notes=redactor.scrub(list(notes) + (list(decoded.notes) if decoded is not None else [])),
         policy_input=inp.model_dump(mode="json") if inp is not None else None,
     )  # fmt: skip
 
@@ -2142,14 +2146,22 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
     - a binding of a slot that holds a secret, bound from anywhere but the user's own text (a profile field, a
       schema default), shows no value in its ``label``, ``alternatives`` or ``prov``: only the marker or nothing.
 
-    A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails.
-    Free text elsewhere (a stored request body, the state's history) is not read for values. With ``context`` (the
-    decision's), every string of the trace is also searched for the profile's secret values
-    (:func:`_profile_secret_leaks`), which finds a value written anywhere else (a note, a field of its own)."""
+    A trace that records a secret's value in one of these places, or claims a slot that is not secret is one, fails;
+    the marker in a slot that is not secret is a profile secret the outward view hid there, recorded only with the
+    policy input's ``hidden_value`` flag (which :func:`_policy_input_problems` requires). Free text elsewhere (a
+    stored request body, the state's history) is not read for values without the context. With ``context`` (the
+    decision's), every string and key of the trace, and every number but those of its structure (under a
+    :data:`~jevtools.redact.STRUCTURAL_KEYS` key, which the router leaves alone), is searched for every profile secret
+    the outward view hides (:func:`_profile_secret_leaks`): any clear copy fails (DECISIONS "§3.5.1 / §14 secrets in
+    every outward text")."""
     call = trace.call or {}
     name = call.get("name") or (trace.tool or {}).get("chosen")
     redactor = Redactor(catalog)
-    problems: list[str] = _profile_secret_leaks(trace, context, redactor) if context is not None else []
+    problems: list[str] = []
+    if context is not None:
+        problems += _profile_secret_leaks(trace, context, Redactor.of(catalog, context))
+    flags = (trace.policy_input or {}).get("flags") or ()
+    hidden = HIDDEN_VALUE_FLAG in flags  # a value outside the secret paths held a profile secret
     if isinstance(name, str) and name in catalog:
         paths = redactor.paths(catalog.get(name))
         for slot, binding in trace.bindings.items():
@@ -2163,7 +2175,7 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
                 continue
             if any(_holds_value(value, p[1:]) for p in paths if p[:1] == (slot,)):
                 problems.append(f"{where}: a secret recorded as its value")
-            if any(not under((slot, *p), paths) for p in marker_paths(value)):
+            if not hidden and any(not under((slot, *p), paths) for p in marker_paths(value)):
                 problems.append(f"{where}: the secret marker in a slot that is not secret")
         problems += _note_secrets(trace.notes, paths)
     elif not any(isinstance(r.ballot, Mapping) for r in trace.rounds):
@@ -2230,75 +2242,57 @@ _BOUND_FIELDS = frozenset({"value", "label", "alternatives"})
 
 
 def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) -> list[str]:
-    """Where the trace document holds a secret value of ``context``'s profile (:func:`jevtools.redact.profile_secrets`
-    over the redactor's catalog: the leaves a secret slot reads, or that sit under a secret name) of at least
-    :data:`~jevtools.redact.MIN_SECRET_TEXT` characters, as a whole token (:func:`~jevtools.redact.secret_pattern`)
-    in any string, number or mapping key but the trace's own digests and ids in their form (:data:`_ID_FIELDS`) and
-    the clock at its two places. A strong secret (:func:`~jevtools.redact.strong_secret`) is searched everywhere
-    else. A weak one (a PIN, a date, a short word) can equal an honest value, so it is not searched for in the stored
-    rounds (whose requests carry the host's own numbers: amounts, years, registry rows; what the router puts there is
-    checked by :func:`_ballot_secrets`), in a date or timestamp, nor in the bound value, label and alternatives of a
-    slot that is not secret and was bound from another channel than the user's (an enum member, a registry row, a
-    tool result). A value that also appears in the conversation's own text was typed there (the user's words,
-    recorded as the request) and is not searched for."""
-    said = "\n".join(turn.text for turn in context.messages if turn.text)
-    values = profile_secrets(context.user, redactor.tools)
-    patterns = [(strong_secret(v), pattern) for v in sorted(values) if len(v) >= MIN_SECRET_TEXT
-                and not (pattern := secret_pattern(v)).search(said)]  # fmt: skip
-    if not patterns:
+    """Where the trace document holds a profile secret of ``context`` that the outward view hides
+    (:attr:`jevtools.redact.Redactor.secrets` of ``Redactor.of(catalog, context)``: the values a secret slot reads,
+    under a secret name at any depth or a declared path, of at least :data:`~jevtools.redact.MIN_SECRET_TEXT`
+    characters, none a catalog or template text) as a whole token (:func:`~jevtools.redact.secret_pattern`) in any
+    string or mapping key, or as a number but one of the document's structure (under a
+    :data:`~jevtools.redact.STRUCTURAL_KEYS` key: a span, a step, ``usage``, ``latency_ms``, a probability), but the
+    trace's own digests and ids in their form (:data:`_ID_FIELDS`) and the clock at its two places. The router hides
+    every copy, weak ones (a PIN) and the ones the user typed too, in the stored rounds, bindings, call, notes and
+    context hash alike (DECISIONS "§3.5.1 / §14 secrets in every outward text"), so any clear copy is a leak; a
+    number of the trace's structure is no copy, and the router leaves it alone."""
+    if not redactor.secrets:
         return []
-    tool = (trace.call or {}).get("name") or (trace.tool or {}).get("chosen")
-    honest = {  # slots whose bound value may equal a weak secret by chance
-        str(name) for name, b in trace.bindings.items()
-        if isinstance(b, Mapping) and b.get("channel") not in (None, Channel.USER.value)
-        and not (isinstance(tool, str) and redactor.holds(tool, str(name)))
-    }  # fmt: skip
     found: list[str] = []
 
-    def weak_here(where: tuple[str, ...], text: str) -> bool:
-        if where[:1] == ("rounds",) or _ISO_TIME.fullmatch(text):
-            return False
-        if len(where) >= 3 and where[0] == "bindings" and where[1] in honest and where[2] in _BOUND_FIELDS:
-            return False
-        return not (len(where) >= 3 and where[:2] == ("call", "arguments") and where[2] in honest)
-
-    def leaks(where: tuple[str, ...], text: str) -> bool:
-        weak = weak_here(where, text)
-        return any(p.search(text) for strong, p in patterns if strong or weak)
-
-    def walk(node: Any, path: str, where: tuple[str, ...]) -> None:
+    def walk(node: Any, path: str, where: tuple[str, ...], mode: int) -> None:
         if isinstance(node, Mapping):
             skipped = _ID_FIELDS.get(where, frozenset())
             for k, v in node.items():
                 key, here = str(k), f"{path}.{k}" if path else str(k)
-                if leaks((*where, key), key):
+                if redactor.hides(key):
                     found.append(f"a key of {path or '(root)'}")
                 if (key in skipped or "*" in skipped) and (v is None or isinstance(v, str) and _ID_FORM.fullmatch(v)):
                     continue
-                walk(v, here, (*where, key))
+                walk(v, here, (*where, key), number_mode(mode, key))
         elif isinstance(node, (list, tuple)):
             for i, v in enumerate(node):
-                walk(v, f"{path}[{i}]", (*where, "[]"))
-        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
-            text = node if isinstance(node, str) else str(node)
-            if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(text):
+                walk(v, f"{path}[{i}]", (*where, "[]"), mode)
+        elif isinstance(node, str):
+            if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(node):
                 return
-            if leaks(where, text):
+            if redactor.hides(node):
+                found.append(path or "(root)")
+        elif isinstance(node, (int, float)) and not isinstance(node, bool) and scrubs_numbers(mode):
+            if redactor.hides(node):
                 found.append(path or "(root)")
 
-    walk(trace.to_doc(), "", ())
+    walk(trace.to_doc(), "", (), DOCUMENT)
     return [f"{where}: holds a secret value of the profile" for where in dict.fromkeys(found)]
 
 
 def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Catalog) -> list[str]:
     """Where a stored Ballot document holds a secret: a sentinel value (marked ``secret``, or of a question asked of
-    a secret slot) other than the marker, or a secret profile field in ``state.user``."""
+    a secret slot) other than the marker, a secret profile field in ``state.user``, or a value other than the marker
+    under a secret-named key deeper in it (:func:`jevtools.kinds.base.secret_key`)."""
     problems: list[str] = []
     state = ballot.get("state")
     user = state.get("user") if isinstance(state, Mapping) else None
     if isinstance(user, Mapping):
         problems += [f"state.user.{key}: a secret profile field" for key in user
                      if secret_field(str(key), redactor.fields)]  # fmt: skip
+        problems += [f"state.user.{path}: a secret profile value" for path in _named_secrets(user)]
     for question in ballot.get("questions") or ():
         if not isinstance(question, Mapping):
             continue
@@ -2312,6 +2306,24 @@ def _ballot_secrets(ballot: Mapping[str, Any], redactor: Redactor, catalog: Cata
             if (whole or sentinel.get("secret") is True) and sentinel["value"] != SECRET_MARKER:
                 problems.append(f"{question.get('qid')}: {sid} holds a secret's value")
     return problems
+
+
+def _named_secrets(value: Any, path: str = "", parent: str | None = None) -> Iterator[str]:
+    """The paths of the nested values under a secret-named key (:func:`jevtools.kinds.base.secret_nested`: a secret
+    value's name, or any name with a secret word) that are neither ``None`` nor the marker (the top level is
+    :func:`secret_field`'s)."""
+    from jevtools.kinds.base import secret_nested
+
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            here = f"{path}.{k}" if path else str(k)
+            if path and secret_nested(str(k), parent) and v is not None and v != SECRET_MARKER:
+                yield here
+            else:
+                yield from _named_secrets(v, here, str(k))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _named_secrets(v, path, parent)
 
 
 _CHECK_NOTE = re.compile(r"check: (\S+) proposed (.*?); offered (.*)\Z", re.DOTALL)
@@ -2530,6 +2542,12 @@ def _policy_input_problems(trace: Trace, inp: PolicyInput, catalog: Catalog | No
     if catalog is not None and inp.chosen_is_tool and inp.chosen in catalog:
         if inp.tier is not catalog.get(str(inp.chosen)).tier:
             problems.append("policy_input: tier is not the tool's")
+        paths = Redactor(catalog).paths(str(inp.chosen))
+        hidden = [name for name, b in trace.bindings.items() if isinstance(b, Mapping) and b.get("value") is not None
+                  and any(not under((name, *p), paths) for p in marker_paths(b["value"]))]  # fmt: skip
+        if hidden and HIDDEN_VALUE_FLAG not in inp.flags:
+            # the router flags every value it hid outside the secret paths; a marker without the flag is forged
+            problems.append(f"policy_input: {hidden[0]} holds the secret marker without the hidden_value flag")
     return problems
 
 
