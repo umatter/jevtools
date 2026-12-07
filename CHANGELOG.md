@@ -46,6 +46,27 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The record test asks for two values of a record's (or a list's) own beside an echoed argument, not one, and an
   argument a host base64-decodes before echoing it is read as its decoded value (DECISIONS "Echoed lookup arguments:
   two values of a record's own, base64, decide").
+- Pending cards across processes (DECISIONS "§7.2.4 pending cards across processes"). Workers sharing a pending
+  store could both resume one card when the store had no atomic `take`, `remember` was not atomic across them, a late
+  twin behind another conversation was caught only as far as their clocks agreed, and eviction past `max_entries`
+  could drop a consumption mark early. Every claim, consumption and remember now runs inside the store's `atomic()`
+  when it defines one; consumptions and the start of turns are numbered from one counter in the store that never
+  expires, so no clock orders them (a mark still expires by the reading worker's clock: a late twin is caught while
+  the workers' clocks agree within `PENDING_TTL` less the twin turn's duration); and no store evicts a mark before
+  its time.
+- One live card per call across workers: the reply turn sent again to another worker after its card came back left
+  two stored cards of one call, and "yes" on each ran it under two idempotency keys. `decide_turn` links the cards of
+  one call in the store (scope, tool and a digest of the real arguments, under an HMAC with the router's `id_key`), so
+  answering one consumes the others, and a turn that was deciding when a card of its call was consumed stores no late
+  twin of it.
+- A kept handle of a card another router answered: a router given a `pending_store` keeps its spent ids, its resume
+  claims and the live cards of each call there, so every router sharing the store refuses a spent card's kept
+  `Pending`, refuses a second resume of a pending id, and spends the other cards of a call one card of which is
+  answered. `jevtools serve` gives its routers its store, and a router derived for a request's tool list (every
+  `jevtools serve` request, and an adapter given other tools than the router's catalog) keeps it.
+- Marks past `max_entries` no longer evict cards: once marks alone exceeded the bound, every put evicted every other
+  card in `InMemoryPendingStore` and `SqlitePendingStore`, the card `remember` had just stored included, so no card
+  could be resumed. `max_entries` now bounds the cards only, and never evicts a key of the card just put.
 
 ### Breaking
 
@@ -93,6 +114,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   critical rows per principal; `tune(..., certify=...)`.
 - `jevtools.feedback.replayed_rows`; `FeedbackLog.report` records `meta.authenticated`.
 - `jevtools.backends.BackendFault`, the `BackendError` an exception that is no typed error is wrapped in.
+- `jevtools.adapters.pending.SharedPendingStore`: what a store shared by several processes implements (`atomic()`,
+  a critical section across them, and `take`), documented with what every store must keep.
+- `jevtools.adapters.pending_sqlite.SqlitePendingStore`: the reference shared store, one SQLite file (stdlib only;
+  `BEGIN IMMEDIATE` transactions), for workers on one host: `create_app(store=SqlitePendingStore(path))`.
+- `Router(pending_store=...)` and `Router.spent_by(pending_id)`; `jevtools.marks` (the marks a store keeps beside its
+  cards, `store_lock`, `SharedCards`); `remember(..., id_key=)` and `pending.call_key`.
 
 ### Changed
 
@@ -102,6 +129,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `jt.verify` replays the hold; `Verdict.needs_confirmation` and `Screened.confirm` cover `C6`.
 - The τ² guard agent (`python -m jevtools.bench.tau2_agent`) runs a held `C6` card's call on the customer's yes with
   `--guard-verify off`, as it runs `C2` and `C3` cards.
+- `InMemoryPendingStore` implements `atomic()`; `max_entries` bounds the keys holding a card (past it the oldest
+  cards go, never a key of the card just put); marks do not count against it and are never evicted before their
+  time. `len(store)` counts the keys holding a card, `store.marks()` the live marks.
+- Answering one card of a call through `decide_turn` consumes the other stored cards of that call (whichever
+  conversation raised them), where the router used to refuse the second "yes" with a `KeyError`: that reply now
+  compiles a fresh turn. A card the router already spent is still refused, and leaves the call's live card.
+- A router with a `pending_store` reads the store's spent marks before its own memory, so a card another worker
+  raised again (the same request sent to it) is no longer refused by the worker that had spent it.
 
 ### Fixed
 

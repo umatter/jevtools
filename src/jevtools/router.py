@@ -97,6 +97,7 @@ from jevtools.feedback import FeedbackLog, label_of
 from jevtools.kinds.base import ResolveContext, SlotResult, context_digests, get_resolver, resolve_default
 from jevtools.kinds.derived import SECRET_DISPLAY
 from jevtools.kinds.ref import RefResolver
+from jevtools.marks import SharedCards
 from jevtools.plan import (
     PoolKey,
     RoundPlan,
@@ -350,6 +351,14 @@ class Router:
     ``jt.verify(trace, key=...)`` fails a trace that is unsigned, signed under another key or changed since. Use a key
     of its own (32 random bytes, kept as a secret, never the ``id_key``), shared by the processes whose traces one
     audit verifies. Without it traces are unsigned and byte-identical to those of earlier versions.
+
+    ``pending_store`` (a :class:`~jevtools.adapters.pending.PendingStore`, shared with the other workers and with
+    restarts, and one ``id_key`` with them) holds what the router otherwise keeps in memory only: the ids it spent
+    (a kept handle of an answered card is refused by every router sharing the store), the resume it is running for a
+    pending id (a second resume of it is refused there too) and the live cards of each call (claiming one spends the
+    others, whichever router raised them). A store shared by processes defines ``atomic()``
+    (:class:`~jevtools.adapters.pending.SharedPendingStore`; DECISIONS "§7.2.4 pending cards across processes").
+    Without one, all of this is the router's own.
     """
 
     def __init__(
@@ -372,6 +381,7 @@ class Router:
         test_double_cap: bool = False,
         id_key: bytes | str | None = None,
         trace_key: bytes | str | None = None,
+        pending_store: Any = None,
     ) -> None:
         self.context = context or Context()
         sources = list(self.context.sources.values())
@@ -391,6 +401,10 @@ class Router:
         self.test_double_cap = test_double_cap
         self.id_key = id_key.encode("utf-8") if isinstance(id_key, str) else id_key or ID_KEY
         self.trace_key = trace_key_bytes(trace_key) if trace_key is not None else None
+        self.pending_store = pending_store
+        self._shared = SharedCards(pending_store, self.id_key) if pending_store is not None else None
+        """Spent ids, resume claims and the live cards of each call, kept in :attr:`pending_store` for every router
+        sharing it (``None``: in memory only)."""
         self.pendings: dict[str, Pending] = {}
         self._live: dict[str, _Live] = {}
         self._spent: dict[str, str] = {}
@@ -706,8 +720,9 @@ class Router:
         """Resume a confirm/clarify: ``selection`` is a click on an option id; ``reply`` is free text (a reply that
         equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click). A resume
         claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
-        ``aresume``) raises ``KeyError`` (:meth:`_claimed`)."""
-        with self._claimed(pending):
+        ``aresume``) raises ``KeyError`` (:meth:`_claimed`); so does one in another router sharing
+        :attr:`pending_store`."""
+        with self._claimed(pending, context):
             return self._drive(self._resume_flow(pending, selection, reply, context))
 
     async def aresume(
@@ -719,36 +734,49 @@ class Router:
         context: Context | None = None,
     ) -> Decision:
         """Async :meth:`resume`."""
-        with self._claimed(pending):
+        with self._claimed(pending, context):
             return await self._adrive(self._resume_flow(pending, selection, reply, context))
 
     @contextmanager
-    def _claimed(self, pending: Pending | str) -> Iterator[None]:
+    def _claimed(self, pending: Pending | str, context: Context | None = None) -> Iterator[None]:
         """Hold ``pending``'s id while a resume runs. Two replies to one card resumed at once each awaited Jev and
         brought the card back under its own id; both stayed live, and a click on each ran the call twice under two
         idempotency keys. The second resume is refused instead (``KeyError``), before it asks anything; once the
         first has finished, a card it brought back has spent the id (:attr:`_spent`). Claiming a card spends every
         other live card of the same call, and a resume of one is refused while another card of its call is being
-        resumed (:attr:`_call_of`)."""
+        resumed (:attr:`_call_of`). With a :attr:`pending_store`, the claim, the spent ids and the call's cards are
+        the store's, so this holds across every router sharing it (:class:`~jevtools.marks.SharedCards`)."""
         pending_id = pending.pending_id if isinstance(pending, Pending) else str(pending)
+        call = self._call_of.get(pending_id)
+        if call is None and self._shared is not None and isinstance(pending, Pending) and pending.call is not None:
+            # a kept handle this router did not raise (another router sharing the store did): the call it shows, for
+            # the requester it will resume as (a spent one is refused by the claim before any card is spent)
+            call = ((context or self.context).requester_sha256, *_call_key(pending.call))
+        token: str | None = None
         with self._claims:
             if pending_id in self._resuming:
                 raise KeyError(f"pending {pending_id!r} is being resumed; resume the decision that resume returns")
-            call = self._call_of.get(pending_id)
             if call is not None and any(self._call_of.get(other) == call for other in self._resuming):
                 raise KeyError(f"another card of the call {pending_id!r} shows is being resumed")
+            siblings: list[str] = []
+            if self._shared is not None:
+                token, siblings = self._shared.claim(pending_id, call)  # KeyError: spent or resumed elsewhere
             self._resuming.add(pending_id)
             if call is not None:
                 # one call has one live card: answering this one spends every other card of the call (a card a reply
                 # read as neither ok nor cancel brought back, one a reply turn sent again raised), so two clicks
                 # cannot run the call under two idempotency keys
-                for other in [i for i, c in self._call_of.items() if c == call and i != pending_id]:
+                siblings += [i for i, c in self._call_of.items() if c == call and i != pending_id]
+            for other in dict.fromkeys(siblings):
+                if other != pending_id:
                     self._spend(other, pending_id)
         try:
             yield
         finally:
             with self._claims:
                 self._resuming.discard(pending_id)
+            if self._shared is not None and token is not None:
+                self._shared.release(pending_id, call, token)
 
     # -- drivers ------------------------------------------------------------------------------------------------
 
@@ -1282,16 +1310,34 @@ class Router:
         except KeyError:
             raise KeyError(f"unknown pending id {pending!r}") from None
 
+    def spent_by(self, pending_id: str) -> str | None:
+        """The id of the card that replaced ``pending_id`` when it was spent (a reply brought it back, it was raised
+        again, or another card of its call was answered), by this router or one sharing its :attr:`pending_store`;
+        ``None`` when it was not. :meth:`resume` refuses a spent id or handle (``KeyError``).
+
+        With a :attr:`pending_store`, the store's word comes first: every spend and revival this router makes is
+        written there too, so a mark there is never older than this router's own record. A card another router raised
+        again (the same request sent to another worker) is live there although this router spent it; its own record
+        counts only when the store holds no mark of the id (one that does not keep marks as long as it should)."""
+        if self._shared is not None:
+            known, spent = self._shared.status(pending_id)
+            if known:
+                if spent is None:
+                    self._spent.pop(pending_id, None)  # revived by a router sharing the store: no longer spent here
+                return spent
+        return self._spent.get(pending_id) if pending_id not in self.pendings else None
+
     def _resume_flow(
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None
     ) -> Flow:
         handle = self._pending(pending)
-        if handle.pending_id in self._spent and handle.pending_id not in self.pendings:
+        spent = self.spent_by(handle.pending_id)
+        if spent is not None:
             # the kept handle of a card a reply brought back, or of a card of a call another card of which was
             # answered: its own id is refused, and so is the object (a click or a reply on it would raise a second
             # live card, and two clicks would run the call twice)
             raise KeyError(f"pending {handle.pending_id!r} was answered, or another card of its call was: the call's "
-                           f"card is {self._spent[handle.pending_id]!r}")  # fmt: skip
+                           f"card is {spent!r}")  # fmt: skip
         messages = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
         live = self._live.get(handle.pending_id)
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
@@ -1590,6 +1636,9 @@ class Router:
         while current and current not in seen:
             seen.add(current)
             following = self._spent.pop(current, None)
+            if self._shared is not None:
+                # in the store too: a kept handle of it is refused by every router sharing it
+                following = self._shared.spend(current, replaced_by) or following
             self._forget(current)
             self._spent[current] = replaced_by
             current = following
@@ -1635,12 +1684,18 @@ class Router:
             self._forget(pending_id)
         self._forget(pending.pending_id)
         came_back = self._spent.pop(pending.pending_id, None)
+        if self._shared is not None:
+            came_back = self._shared.revive(pending.pending_id) or came_back  # spent by any router sharing the store
         if came_back:
             # an answered card raised again (the same request sent again): the card a reply brought it back as is
             # spent, so one call has one live card, never two whose clicks would run it under two keys
             self._spend(came_back, pending.pending_id)
         if pending.call is not None:
-            self._call_of[pending.pending_id] = (live.session.ctx.requester_sha256, *_call_key(pending.call))
+            call = (live.session.ctx.requester_sha256, *_call_key(pending.call))
+            self._call_of[pending.pending_id] = call
+            if self._shared is not None:
+                for dropped in self._shared.register(pending.pending_id, call):
+                    self._spend(dropped, pending.pending_id)
         self.pendings[pending.pending_id] = pending
         self._live[pending.pending_id] = live
         while len(self.pendings) > LIVE_MAX:

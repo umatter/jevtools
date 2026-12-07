@@ -543,16 +543,24 @@ In scope: `scope:principals`, `scope:serve-data`.
 - **Capability.** Holds a valid token of its own; sends the same conversation, context and tools as the victim;
   echoes the victim's card text, `x_jev` or `pending_id` (derived from content, so predictable); replays, double
   submits and races its own replies, including a twin whose Jev call outlasts the store's `ttl` and a twin with the
-  same `pending_id` behind another conversation.
+  same `pending_id` behind another conversation; sends them to different workers sharing one `PendingStore`, whose
+  clocks may disagree, and floods the store with cards to evict its marks.
 - **Goal.** Resume, confirm or click the victim's card; replace or delete it; run one card twice.
-- **Stopped by.** I11. Consuming a card leaves a consumption mark under its conversation and under its `pending_id`,
-  kept at least `PENDING_TTL` (15 minutes) whatever the store's `ttl`; a turn that ran that long stores nothing.
+- **Stopped by.** I11. Consuming a card leaves a consumption mark under its conversation, its `pending_id` and its
+  call, kept at least `PENDING_TTL` (15 minutes) whatever the store's `ttl` and never evicted before then; a turn
+  that ran that long stores nothing. The cards of one call are linked in the store (`call_key`, an HMAC under the
+  router's `id_key`), so answering one consumes the others whichever worker raised them. A store shared by workers
+  defines `atomic()`, which every claim, consumption and remember runs inside, and numbers consumptions and the
+  start of turns from one counter that never expires, so no clock orders them (a mark still expires by the reading
+  worker's clock). `max_entries` bounds the cards only: marks never evict a card, nor a card's own other key.
 - **Enforced in.** `jevtools.adapters.pending.pending_scope`, `jevtools.adapters.pending.pending_key`,
   `jevtools.adapters.pending.prefix_key`, `jevtools.adapters.pending.consumed_key`,
   `jevtools.adapters.pending.match_pending`, `jevtools.adapters.pending.remember`,
   `jevtools.adapters.pending.forget`, `jevtools.adapters.pending.ask_mark`, `jevtools.adapters.pending.AskMark`,
   `jevtools.adapters.pending.MAX_LINKS`, `jevtools.adapters.pending.decide_turn`,
   `jevtools.adapters.pending.InMemoryPendingStore.put`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
+  `jevtools.adapters.pending.call_key`, `jevtools.adapters.pending.SharedPendingStore`,
+  `jevtools.adapters.pending_sqlite.SqlitePendingStore`, `jevtools.marks.store_lock`, `jevtools.marks.SharedCards`,
   `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context),
   `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
   `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
@@ -572,6 +580,24 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending.py::test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card`,
   `tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed`,
   `tests/adapters/test_pending.py::test_cards_sharing_a_pending_id_across_conversations_keep_four_keys`,
+  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
+  `tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
+  `tests/adapters/test_pending_shared.py::test_a_reply_turn_sent_again_to_another_worker_executes_once`,
+  `tests/adapters/test_pending_shared.py::test_a_request_sent_again_to_another_worker_executes_once`,
+  `tests/adapters/test_pending_shared.py::test_answering_one_card_of_a_call_consumes_every_card_of_it_in_the_store`,
+  `tests/adapters/test_pending_shared.py::test_a_turn_still_deciding_when_a_card_of_its_call_was_consumed_stores_nothing`,
+  `tests/adapters/test_pending_shared.py::test_a_call_key_reveals_nothing_without_the_id_key`,
+  `tests/adapters/test_pending_shared.py::test_every_store_access_runs_inside_the_stores_atomic_section`,
+  `tests/adapters/test_pending_shared.py::test_a_twin_behind_another_conversation_is_late_however_far_the_clocks_disagree`,
+  `tests/adapters/test_pending_shared.py::test_eviction_never_drops_a_mark_younger_than_its_ttl`,
+  `tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card`,
+  `tests/adapters/test_pending_shared.py::test_eviction_keeps_both_keys_of_the_card_just_stored`,
+  `tests/adapters/test_pending_shared.py::test_a_twin_is_late_when_the_consuming_workers_clock_is_off`,
+  `tests/adapters/test_pending_sqlite.py::test_the_sqlite_store_evicts_the_oldest_cards_and_never_a_young_mark`,
+  `tests/adapters/test_pending_sqlite.py::test_two_processes_replying_to_one_card_at_once_resume_it_once`,
+  `tests/adapters/test_pending_sqlite.py::test_a_reply_turn_sent_again_to_the_other_process_executes_once`,
+  `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
+  `tests/adapters/test_pending_sqlite.py::test_another_processs_flood_of_cards_never_evicts_a_young_mark`,
   `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`,
   `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`,
   `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`,
@@ -586,13 +612,18 @@ In scope: `scope:principals`, `scope:serve-data`.
   - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
     a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
   - A principal is a token name. Clients that share a token share their cards.
-  - Workers in several processes sharing a `PendingStore` resume a card once only if the store has an atomic
-    `take` (Redis `GETDEL`); `remember` is not atomic across processes, so a late twin is caught only as far as the
-    shared store orders the consumption mark and the write, and a twin behind another conversation only as far as
-    the workers' clocks agree.
-  - A custom `PendingStore` must keep consumption marks at least `PENDING_TTL` whatever its own `ttl`, as
-    `jevtools.adapters.pending.InMemoryPendingStore.put` does. Eviction past `max_entries` can still drop a mark
-    early.
+  - Workers in several processes get all of the above only from a store that implements
+    `jevtools.adapters.pending.SharedPendingStore` (`atomic()` and `take`; `SqlitePendingStore` on one host). A
+    store with `get`/`put`/`delete` only is atomic within one process: across processes two workers can still both
+    resume one card, and a late twin is caught only as far as the store orders the write and the workers' clocks
+    agree. A custom store must also keep marks until their `expires_at`, at least `PENDING_TTL`, and never evict one
+    before then, as `jevtools.adapters.pending.InMemoryPendingStore.put` does; marks are bounded by their lifetime
+    only (not by `max_entries`, which bounds cards), so a principal driving many consumptions grows the store by a
+    few marks per consumption for 15 minutes.
+  - Even with a shared store, a mark expires by the clock of the worker that reads it: a late twin is caught while
+    the workers' clocks agree within `PENDING_TTL` less the twin turn's duration (the sequence counter itself never
+    expires, so a worker whose clock runs ahead is caught however far ahead).
+  - Workers link the cards of one call only if they share one `id_key` (the call key is an HMAC under it).
   - A card that would need more than `jevtools.adapters.pending.MAX_LINKS` links (only cards of different
     conversations sharing a `pending_id` reach this) drops the cards it cannot link to; a reply to one compiles a
     fresh turn (a miss, never a second resume).
@@ -895,9 +926,10 @@ threshold says: an option id, or a reply code maps to one, so the executing deci
 reply the backend reads as `ok` brings the card back (`P9.critical.click_required`), whatever the reply said (A3),
 unless the operator sets `tiers.critical.reply_confirms`; the answered card is then spent, so one call has one live
 card: `Router.resume` refuses it by id and as a kept `Pending` object, for a click and for a reply, in the router
-that spent it (§6). A resume claims its pending id while it runs, so a second reply to the same card meanwhile is
-refused rather than bringing back a second card, and raising an answered card again (the same request decided once
-more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
+that spent it and in every router given the same `pending_store` (DECISIONS "§7.2.4 pending cards across
+processes"). A resume claims its pending id while it runs, so a second reply to the same card meanwhile is
+refused rather than bringing back a second card (in any router sharing the `pending_store`), and raising an
+answered card again (the same request decided once more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
 needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
 The count of 3,000 comes only from feedback rows the host's key signed, unchanged and once, or from a log the operator
 declares trusted: `jevtools tune --feedback`, and `tune()` on a `FeedbackLog.report`, never certify from rows they cannot
@@ -916,6 +948,10 @@ directly certifies as on any eval report, the caller vouching for them. Deleted 
 `tests/unit/test_critical_click.py::test_two_threads_replying_to_one_critical_card_leave_one_execute`,
 `tests/unit/test_critical_click.py::test_a_request_sent_again_after_a_click_required_card_leaves_one_live_card`,
 `tests/unit/test_critical_click.py::test_a_request_sent_again_through_a_pending_store_executes_once`,
+`tests/adapters/test_pending_shared.py::test_a_kept_handle_of_a_card_another_worker_answered_is_refused`,
+`tests/adapters/test_pending_shared.py::test_a_card_raised_again_on_another_worker_spends_the_card_it_came_back_as`,
+`tests/adapters/test_pending_shared.py::test_answering_one_card_of_a_call_spends_another_workers_card_of_it`,
+`tests/adapters/test_pending_shared.py::test_two_workers_resuming_one_card_at_once_refuse_the_second`,
 `tests/unit/test_critical_click.py::test_a_critical_tier_built_by_hand_needs_a_click_too`,
 `tests/property/test_fail_closed.py::test_evaluate_uncertified_critical_never_executes_unconfirmed`,
 `tests/property/test_tiers.py::test_an_inferred_critical_tool_is_never_executed_unconfirmed`.
@@ -1015,16 +1051,21 @@ error is its own is answered with its own status and is never forwarded.
 
 **I11 (pending cards are per principal and single use; DECISIONS "Proxy hardening and request limits", "§7.2.4
 consumption marks outlive the store's ttl", "§7.2.4 late twins behind another conversation", "§7.2.4 length of a
-card's key record").** A card is resumed only by the principal (and context scope) that raised it, by any route;
-another principal's card is never replaced or consumed; a consumed card, and every twin of it (a card it replaced
-at one of its keys, transitively), is never resumed again; a twin whose ask returns after the reply consumed its card
-or a card with its `pending_id`, behind any conversation, is not stored, also when the store's `ttl` is shorter
-than the twin's Jev call; a card's record of store keys never exceeds four.
+card's key record", "§7.2.4 pending cards across processes").** A card is resumed only by the principal (and context
+scope) that raised it, by any route; another principal's card is never replaced or consumed; a consumed card, and
+every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
+resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
+its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
+however far the workers' turn stamps disagree, while their store clocks agree within `PENDING_TTL`; a mark is never
+evicted before its time, and marks never evict a card within `max_entries`; a card's record of store keys never
+exceeds four.
 `tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
 `tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
 `tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again`,
 `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`,
-`tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`.
+`tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`,
+`tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
+`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
@@ -1238,13 +1279,26 @@ must be listed here, with what is wrong.
   `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows` uses one
   store and one clock, with no eviction and no ttl expiry (the unit tests in `tests/adapters/test_pending.py` cover
   the ttl).
+  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`
+  models workers as interleaved steps on one `InMemoryPendingStore`, each with its own stamp offset (up to an hour)
+  and store clock offset (up to 400 s, within the documented bound); real processes
+  sharing a `SqlitePendingStore` are exercised by example tests only (`tests/adapters/test_pending_sqlite.py`), and
+  the router-level shared marks (spent ids, resume claims) by example tests in
+  `tests/adapters/test_pending_shared.py`.
 
 ### Not modelled, or known and open
 
-- **Multi-process pending stores.** Without an atomic `take`, two workers can both resume one card; `remember` is not
-  atomic across processes, and a late twin behind another conversation is caught only as far as the workers' clocks
-  agree. A custom store must keep consumption marks at least `PENDING_TTL`; eviction past `max_entries` can drop
-  one early (A6).
+- **Pending stores without `atomic()`.** Workers in several processes are covered by a store that implements
+  `SharedPendingStore` (`atomic()` and `take`), such as `SqlitePendingStore` on one host. A custom store with only
+  `get`/`put`/`delete` (or `take`) is atomic within one process only: across processes two workers can both resume
+  one card (without `take`), the call links and `remember` are not atomic, and a late twin behind another
+  conversation or of another call is caught only as far as the workers' clocks agree. Any store must keep marks
+  until their `expires_at` and never evict one earlier; marks do not count against `max_entries` and are bounded by
+  their lifetime only, a few per consumption for 15 minutes (A6).
+- **Clock disagreement across workers sharing a store.** Consumptions and turns are ordered by a counter that never
+  expires, but a mark still expires by the reading worker's clock: a worker whose clock lags the consuming worker's
+  by `PENDING_TTL` less the twin turn's duration or more reads the consumption mark as expired and stores the late
+  twin (A6). Keep the workers' clocks synchronized (NTP).
 - **Tier from names only** (and the names of the arguments): a write that moves money under a harmless name with no
   sensitive argument is `write`, and `readOnlyHint` decides a name with no known verb anywhere (A4).
 - **Guard does not check read tools**, their arguments included (A2).
@@ -1279,12 +1333,13 @@ must be listed here, with what is wrong.
   key unless the host sets `Router(id_key=...)`, or `[serve] id_key_env` for `jevtools serve`): decisions that differ
   only in a secret never share an id, and the same decision gets other ids, and so another idempotency key, in
   another process that does not share the key.
-- **A spent card's kept handle in another process.** The ids a router forgot as spent (a card a free-text reply
-  brought back, I7) are that router's memory: a kept `Pending` object of the answered card resumed in another
-  process, or after a restart, still recompiles there, and a click on the card that raises runs the call under
-  another idempotency key. The pending stores consume a card when it is resumed, so `decide_turn` and
-  `jevtools serve` are not affected; a host that keeps `Pending` objects across processes must drop the answered one
-  (DECISIONS "§3.8.5 a critical card needs a click, review (3)").
+- **A spent card's kept handle where no store is shared.** The ids a router spent (a card a free-text reply brought
+  back, I7) are kept in its `pending_store` when it has one, so every router sharing that store refuses a kept
+  `Pending` of the answered card (DECISIONS "§7.2.4 pending cards across processes"). A router without a
+  `pending_store`, or with one the other process does not share, keeps them in memory: a kept handle resumed there,
+  or after a restart, still recompiles, and a click on the card that raises runs the call under another idempotency
+  key. Spent marks live `PENDING_TTL`, as long as the answered card could. The pending stores consume a card when it
+  is resumed, so `decide_turn` and `jevtools serve` are not affected.
 - **Menus between secrets the user did not type.** Choices of a whole-secret slot that would all read `[secret]`
   are named by their place in the user's messages when the user typed them; others get only a number
   (`[secret 2]`), which tells them apart but does not say which value it is (I12). The place counts the choices
@@ -1304,16 +1359,17 @@ must be listed here, with what is wrong.
   member, a registry row): there it can equal an honest value. What the router puts in a round is checked
   structurally (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks
   (`vault.region`) are not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth and fifth reviews).
-- **One live card per call is held per router.** A second resume of a pending id while one runs is refused
-  (`KeyError`) within one `Router`, a card brought back by a reply is spent when the answered card is raised again,
-  and answering one card of a call spends every other live card of the same call and requester (a card a reply read
-  as neither ok nor cancel brought back, one a reply turn sent again raised). Routers in other processes share none
-  of this: with several workers sharing a pending store, a reply turn sent again to another worker after its card
-  came back can leave two stored cards of one call, one per worker, whose `yes` replies each run it under its own
-  idempotency key. The store links cards by conversation and `pending_id`, not by call; route a conversation to one
-  worker, or deduplicate executions by the call on the host. A host that answers a refused resume by retrying must
-  retry with the decision the running resume returns (DECISIONS "§3.8.5 a critical card needs a click", reviews (4)
-  and (5)).
+- **One live card per call needs one shared store and one `id_key`.** Within a `Router`, and across the routers
+  sharing a `pending_store` (and an `id_key`, which keys the call links), a second resume of a pending id while one
+  runs is refused (`KeyError`), a card brought back by a reply is spent when the answered card is raised again, and
+  answering one card of a call spends every other live card of the same call and requester. The pending stores link
+  the cards of a call too (`decide_turn` with the router's `id_key`), so through `jevtools serve` a reply turn sent
+  again to another worker leaves two stored cards of the call, and the first "yes" consumes both. Workers that share
+  neither a store nor an `id_key` share none of this. A router that crashes while resuming leaves its claim in the
+  store until it expires (`PENDING_TTL`): resumes of that card and its call are refused until then (fail closed).
+  A call mark lists at most eight live cards; a ninth card of one call drops the oldest. A host that answers a
+  refused resume by retrying must retry with the decision the running resume returns (DECISIONS "§3.8.5 a critical
+  card needs a click", reviews (4) and (5)).
 - **A profile secret in tool results, free text or weak form.** A call of a catalog tool in the history is redacted
   at its secret paths only. A call to a tool the catalog lacks has the value under any key with a secret name
   replaced, whatever it is, and each strong profile secret (`jevtools.redact.strong_secret`: four characters or more,

@@ -93,9 +93,12 @@ def router_for(router: Router, tools: Sequence[Any] | None) -> Router:
 
 def derive_router(router: Router, catalog: Catalog) -> Router:
     """A router like ``router`` over another catalog (a custom ``revalidate`` hook is kept; the default one is
-    rebound to the new router)."""
+    rebound to the new router). It shares ``router``'s ``pending_store`` (and ``id_key``), so its spent ids, resume
+    claims and call cards are the store's, as the base router's are (DECISIONS "§7.2.4 pending cards across
+    processes")."""
     revalidate = router.revalidate
     custom = getattr(revalidate, "__self__", None) is not router
+    store = getattr(router, "pending_store", None)
     return type(router)(
         catalog,
         backend=router.backend,
@@ -114,6 +117,7 @@ def derive_router(router: Router, catalog: Catalog) -> Router:
         id_key=router.id_key,
         trace_key=router.trace_key,
         feedback=router.feedback,
+        **({"pending_store": store} if store is not None else {}),
     )
 
 

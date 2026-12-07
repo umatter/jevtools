@@ -317,6 +317,33 @@ behaviour and records it here. Format: `§section: issue → decision`.
   a forged execute that dropped `composition.calibrator` passed with the router's own calibrators → given a calibrator
   fitted for the composition's tier, the composition must name it (`composition` fails otherwise, whatever the
   outcome). Tests: `tests/unit/test_critical_click.py` (the "Fifth review" section).
+- §3.8.5 a critical card needs a click, across processes (2026-12-07; amends reviews (3), (4) and (5), whose
+  residual this was): the spent ids (`Router._spent`), the resume claims (`Router._resuming`) and the call each live
+  card shows (`Router._call_of`) were the router's memory, so a kept `Pending` of an answered card resumed in another
+  process recompiled there, two routers resumed one card at once, and two workers each held a live card of one call
+  → `Router(pending_store=...)` keeps them in a `PendingStore` too (`jevtools.marks.SharedCards`): a spent mark per
+  spent id (the id of the card that replaced it), a claim mark per running resume, and a call mark per call
+  (requester, tool, arguments digest, under an HMAC with `id_key`) listing its live cards' ids. A resume claims in the
+  store before it asks anything: a spent id, a running resume of the id, or a running resume of another card of its
+  call raise `KeyError`, and claiming a card spends every other card the call mark lists, whichever router raised
+  it; a kept handle this router did not raise is placed in its call by the call it shows and the requester it will
+  resume as. Raising an answered card again replaces its spent mark by a revived one (no successor) and spends the
+  card it came back as, in every router. With a store, the store's word comes first: every spend and revival a
+  router makes is written there, so a mark there is never older than the router's own record, and a router reads its
+  own record only when the store holds no mark of the id (a router that spent a card another router raised again
+  used to read its stale record first, refusing the call's live card on that worker). Every mark lives `PENDING_TTL`, as long as the card it refers to could; a router that crashes mid-resume
+  leaves its claim until then (fail closed). `Router.spent_by(pending_id)` exposes the check, and `decide_turn`
+  consumes a card the router spent without consuming the other cards of its call, so that card's "yes" is refused
+  (as before) and the call's live card still resumes. Without a `pending_store`, nothing changes. `jevtools serve`
+  passes its store to its base routers, and `adapters._router.derive_router` passes it on to every router derived for
+  a request's tool list (it used to drop it, so in `jevtools serve` and in any adapter given other tools than the
+  router's catalog the store never reached the router that decided). A click on a card that another worker raised
+  still recompiles the call there (that worker holds no live session for it: "pending expired or not in memory"),
+  as after a restart: a card again, never an execution. Tests: `tests/adapters/test_pending_shared.py` (the "a router's spent ids and claims" section),
+  `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
+  `tests/adapters/test_pending_shared.py::test_a_derived_router_keeps_the_pending_store`,
+  `tests/adapters/test_pending_shared.py::test_a_card_raised_again_on_another_worker_is_not_refused_by_a_stale_spent_record`,
+  `tests/serve/test_app.py::test_the_router_serving_a_request_keeps_its_spent_ids_in_the_apps_store`.
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -3880,6 +3907,51 @@ override) and a fix to the τ² guard harness.
   asked after the reply is stored and resumes once. Evidence:
   tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed,
   tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows.
+- §7.2.4 pending cards across processes (2026-12-07; amends "§7.2.4 concurrent replies to one card", "§7.2.4 late
+  twins", "§7.2.4 late twins behind another conversation" and "§7.2.4 consumption marks outlive the store's ttl",
+  whose multi-process residuals these were): workers sharing a store resumed a card once only with an atomic `take`;
+  `remember` and the consumption were sequences of `get`/`put`/`delete` that another process could interleave; a twin
+  behind another conversation was late only if the consuming worker's clock read at or after the asking worker's; the
+  store linked cards by conversation and `pending_id`, not by call, so the reply turn sent again to another worker
+  left two stored cards of one call; and eviction past `max_entries` dropped the oldest entries, marks included →
+  (1) `SharedPendingStore` (`atomic()`, a critical section across the processes sharing the store, and `take`) is
+  what a store shared by processes implements, and `jevtools.marks.store_lock` enters `atomic()` around matching and
+  claiming, consuming, remembering and `ask_mark`, once per thread. `PendingStore` still requires only
+  `get`/`put`/`delete`; a store without `atomic()` behaves as before (atomic within one process).
+  `InMemoryPendingStore` implements `atomic()` with a lock of its own; `pending_sqlite.SqlitePendingStore` is the
+  reference shared store (`BEGIN IMMEDIATE`, stdlib only). (2) `remember(..., id_key=)` (what `decide_turn` passes:
+  the router's) records the card's `call_key` (an HMAC under `id_key` of the scope, the tool and a digest of the real
+  arguments; the store key reveals nothing about a secret) in `Pending.state["adapter_call"]` and lists the card in
+  the call mark under that key (`adapter_call_cards`, at most `marks.MAX_CALL_CARDS` = 8; the oldest beyond are
+  dropped as `_drop` drops). Consuming a card consumes every card its call mark lists, transitively, and leaves a
+  consumption mark there, so a turn that was deciding when a card of its call was consumed stores nothing (a late
+  twin by call). The card records and links of "§7.2.4 length of a card's key record" are unchanged: the call link is
+  one more state field and one more entry, never a key in `adapter_keys`. (3) In a store with `atomic()`, every
+  consumption takes the next number of one counter per store (`marks.next_seq`, under `marks.SEQUENCE_KEY`),
+  recorded in its marks (`adapter_seq`), and `AskMark.seq` records the counter when the turn started; a consumption
+  is after the turn iff its number is higher. The counter never expires (`marks.NEVER`): a counter per scope that
+  expired after `PENDING_TTL` by the reader's clock was seen expired by a worker whose clock ran 15 minutes ahead,
+  restarted at zero there, and numbered a consumption at or below a running turn's start, so the late twin was
+  stored. The marks that carry the numbers still expire by the reading worker's clock, so a late twin is caught while
+  the workers' clocks agree within `PENDING_TTL` less the twin turn's duration (a worker that lags the consuming one
+  by more reads the consumption mark as expired). Without `atomic()` the clock comparison stays. The duration check (a turn of `PENDING_TTL` or
+  longer stores nothing) compares the asking worker's own clock. (4) Every entry that is not a card is a mark: it
+  holds `CONSUMED_STATE` and a kind (`adapter_mark`), is never matched, linked or consumed, and a store keeps it until
+  its `expires_at`, at least `PENDING_TTL`, and never evicts it earlier. In `InMemoryPendingStore` and
+  `SqlitePendingStore`, `max_entries` bounds the keys holding a card: past it the oldest cards go, never a key of the
+  card just put (a card has two). Marks do not count against it (counting them, while evicting only cards, made
+  every put evict every other card once marks alone exceeded the bound, the card `remember` had just stored
+  included); they are bounded by their lifetime, and expired entries are swept once the store holds more than
+  `max_entries` keys. `len(store)` counts the keys holding a card, `store.marks()` the live marks. Changed behaviour: a second "yes" to another card of a
+  call one card of which was answered through `decide_turn` compiles a fresh turn, where the router used to refuse it
+  (`KeyError`): its stored card was consumed with the first. A card the router spent (it was brought back, and the
+  answered card raised again) is consumed alone and still refused, leaving the call's live card. No golden fixture
+  moves: the stored cards and decisions are byte-for-byte the same, only the store holds more entries. Evidence:
+  tests/adapters/test_pending_shared.py, tests/adapters/test_pending_sqlite.py,
+  tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree,
+  ::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound,
+  tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card,
+  ::test_eviction_keeps_both_keys_of_the_card_just_stored, ::test_a_twin_is_late_when_the_consuming_workers_clock_is_off.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.

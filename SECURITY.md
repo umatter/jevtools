@@ -137,14 +137,22 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The
-  card such a reply answered is spent in the router that brought it back: a kept `Pending` object of it resumed in
-  another process, or after a restart, recompiles there, and a click on what it raises runs the call under another
-  idempotency key. Drop the answered handle when the card comes back. Within one router a second resume of a pending
-  id while one is running is refused (`KeyError`), and so is the card a reply brought back once the answered card is
-  raised again; answering one card of a call spends every other live card of the same call. Routers in other
-  processes share none of this: with several workers on one pending store, a reply turn sent again to another worker
-  after its card came back can leave two stored cards of one call whose `yes` replies each run it. Route a
-  conversation to one worker, or deduplicate executions by call on the host.
+  card such a reply answered is spent, a second resume of a pending id while one is running is refused (`KeyError`),
+  the card a reply brought back is spent once the answered card is raised again, and answering one card of a call
+  spends every other live card of the same call. A router keeps this in its `pending_store` when it has one, and the
+  pending stores link the cards of one call, so workers that share one store and one `id_key` share all of it
+  (`jevtools serve` gives its routers its store, the routers derived for a request's tools included; DECISIONS
+  "§7.2.4 pending cards across processes"). Across processes
+  the store must implement `SharedPendingStore` (`atomic()` and `take`), as `SqlitePendingStore` does on one host. A
+  router without a shared store keeps it in memory: a kept `Pending` object of an answered card resumed in another
+  process, or after a restart, recompiles there, and a click on what it raises runs the call under another
+  idempotency key; drop the answered handle when the card comes back, or give every router the same store.
+- A `PendingStore` with only `get`/`put`/`delete` is atomic within one process: workers in several processes that
+  share it can both resume one card and store a late twin of a consumed one. Share a store that implements
+  `SharedPendingStore`. Any store must keep its marks (consumption, call, spent and claim entries) for their whole
+  lifetime (at least 15 minutes); they do not count against `max_entries`, which bounds the cards, so they are
+  bounded by their lifetime only. A mark expires by the clock of the worker that reads it: keep the workers' clocks
+  synchronized, since a worker lagging the consuming one by about 15 minutes or more can store a late twin.
 - `jt.verify` checks consistency, not authenticity, unless the router signs its traces (`Router(trace_key=...)`) and
   the audit passes the key (`jt.verify(key=...)`, `jevtools verify --key-env VAR`): then a trace changed since, or
   not signed by that key, fails. A signature says the key's holder wrote the trace, not that it is true; keep the key

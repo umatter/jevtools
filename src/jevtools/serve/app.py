@@ -24,9 +24,12 @@ GET  /healthz
   resume round). A card resumes once: the reply that resumes it (a click, a cancel, free text) claims it and deletes
   it under both keys before the resume runs, whichever key found it, together with a twin card of the same
   conversation asked twice; a twin whose request was still waiting on Jev then is not stored, so a retried reply is a
-  fresh turn. Workers sharing a ``store`` resume a card once only if the store has an atomic ``take``
-  (:class:`~jevtools.adapters.pending.PendingStore`). A miss (expiry, restart, another worker, a consumed card)
-  compiles a fresh turn, which is still correct at the cost of one round.
+  fresh turn. Cards of one call are linked, so answering one consumes the others. Workers sharing a ``store`` get
+  all of this across processes when the store defines ``atomic()``
+  (:class:`~jevtools.adapters.pending.SharedPendingStore`, e.g.
+  :class:`~jevtools.adapters.pending_sqlite.SqlitePendingStore` on one host); the routers keep their spent ids and
+  resume claims in it too. A miss (expiry, restart, another worker, a consumed card) compiles a fresh turn, which is
+  still correct at the cost of one round.
 - **Graceful degradation**: with ``fallback_llm`` configured, a request jevtools cannot serve — a bad tool schema,
   Jev failure (P0), or a decision the policy would escalate while no escalator is configured (``UNSUPPORTED``, a
   diffuse tool or slot) — is forwarded to it with ``x-jev`` stripped; the answer is marked
@@ -471,7 +474,7 @@ class ServeState:
         router = Router([], backend=self.backend, policy=self.policy, context=self.config.build_context(sources),
                         filler=self.filler, escalator=self.escalator, text_llm=self.text_llm,
                         calibrators=self.calibrators, feedback=self.feedback,
-                        test_double_cap=not self.dev, id_key=self.id_key)  # fmt: skip
+                        test_double_cap=not self.dev, id_key=self.id_key, pending_store=self.store)  # fmt: skip
         with self._lock:
             router = self._routers.setdefault(key, router)
             while len(self._routers) > max(1, self.config.max_routers):

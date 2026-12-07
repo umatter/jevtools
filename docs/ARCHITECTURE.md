@@ -83,6 +83,9 @@ src/jevtools/
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, sign_trace (optional HMAC), verify → VerifyReport (§3.9)
   redact.py              which slots hold secrets; SECRET_MARKER, Redactor: what records hold; secret_tag: id HMAC
+  marks.py               what a pending store keeps beside its cards (consumption, call, sequence, spent, claim
+                         marks); store_lock (per-store lock + the store's atomic()); SharedCards: a Router's spent
+                         ids, resume claims and call cards in its pending_store, shared across processes
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)
@@ -142,7 +145,9 @@ src/jevtools/
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4); both keys
                          (pending_key, prefix_key) carry the requester's pending_scope; a reply claims its card
-                         (per-store lock, optional atomic take) and consumes it under every key before resuming
+                         (per-store lock, optional atomic take) and consumes it under every key before resuming;
+                         cards of one call linked by call_key (HMAC under id_key); SharedPendingStore: atomic()
+    pending_sqlite.py    SqlitePendingStore: the reference shared store (one SQLite file, several processes)
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;
