@@ -225,7 +225,8 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
     every message then passed through it: ``Redactor.scrub``, every profile secret in the user's text, the tool
     results and the assistant's turns the marker, DECISIONS "§3.5.1 / §14 secrets in every outward text"), the
     forwarded ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
-    ``options``."""
+    ``options``. With tools, ``parallel_tool_calls`` is sent as ``true`` only when the client set it so, else
+    ``false``, whatever the upstream's default (:func:`single_calls`)."""
     payload: dict[str, Any] = {"model": model}
     messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
                 for m in body.get("messages") or []]  # fmt: skip
@@ -239,8 +240,9 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
         choice = _tool_choice(body.get("tool_choice"), {t["function"]["name"] for t in tools})
         if choice is not None:
             payload["tool_choice"] = choice
-        if isinstance(body.get("parallel_tool_calls"), bool):
-            payload["parallel_tool_calls"] = body["parallel_tool_calls"]
+        # one call per answer unless the client asked for parallel calls: the relay keeps one non-read call anyway
+        # (single_calls), and a model told so makes the second call on its next turn instead of losing it
+        payload["parallel_tool_calls"] = body.get("parallel_tool_calls") is True
     if not any(key in options for key in TOKEN_LIMITS):
         limits = [body[key] for key in TOKEN_LIMITS if _int(body.get(key)) and body[key] >= 1]
         payload[max_tokens_param] = min([max_tokens, *limits])
@@ -393,13 +395,20 @@ def checked_answer(answer: dict[str, Any], verdicts: Mapping[tuple[int, int], Ma
 
 def single_calls(answer: dict[str, Any], reads: set[str], *, parallel: bool) -> dict[str, Any]:
     """``answer`` (a :func:`fallback_answer`, after :func:`checked_answer`) with each message's calls cut to what a
-    client may run once each: an exact copy of an earlier call (same name, same arguments as canonical JSON) is
-    dropped, and unless the request set ``parallel_tool_calls`` to ``true`` only the first call to a tool that is not
-    read-tier (``reads``) stays, as jevtools' own decide makes one call. Each judged call was checked alone, so two
-    copies of one write would both pass, and the relayed calls carry no idempotency key: a client running both makes
-    the write twice. A dropped call is listed in ``x_jev.dropped_calls``; a message left with no call and no text gets
-    :data:`DROPPED_TEXT`."""
+    client may run once each: an exact copy of an earlier call (same name, same arguments as canonical JSON, keys in
+    any order) is dropped, and unless the request set ``parallel_tool_calls`` to ``true`` only the first call to a
+    tool that is not read-tier (``reads``) stays, as jevtools' own decide makes one call. Each judged call was
+    checked alone, so two copies of one write would both pass, and the relayed calls carry no idempotency key: a
+    client running both makes the write twice. A dropped call is listed in ``x_jev.dropped_calls``; a message left
+    with no call and no text gets :data:`DROPPED_TEXT`."""
     from jevtools.canonical import canonical_str
+
+    def ordered(value: Any) -> Any:  # canonical_str keeps key order; a copy with its keys reordered is still a copy
+        if isinstance(value, Mapping):
+            return {k: ordered(value[k]) for k in sorted(value, key=str)}
+        if isinstance(value, list):
+            return [ordered(v) for v in value]
+        return value
 
     for choice in answer["choices"]:
         message = choice["message"]
@@ -413,7 +422,7 @@ def single_calls(answer: dict[str, Any], reads: set[str], *, parallel: bool) -> 
         for call in calls:
             name, raw = call["function"]["name"], call["function"].get("arguments")
             try:
-                key = canonical_str(json.loads(raw)) if isinstance(raw, str) else canonical_str(raw)
+                key = canonical_str(ordered(json.loads(raw) if isinstance(raw, str) else raw))
             except (ValueError, RecursionError, TypeError):
                 key = str(raw)
             write = name not in reads

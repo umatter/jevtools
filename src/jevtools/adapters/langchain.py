@@ -302,9 +302,9 @@ def _decide_args(args: Mapping[str, Any]) -> dict[str, Any]:
 def _outward_message(message: BaseMessage, redactor: Any) -> BaseMessage:
     """``message`` as an outward text shows it (:class:`jevtools.redact.Redactor`): its content and extra fields with
     every profile secret the marker, an AI message's tool calls redacted as the router's history shows them."""
-    update: dict[str, Any] = {"content": redactor.scrub_doc(message.content)}
+    update: dict[str, Any] = {"content": redactor.outward_text(message.content)}
     if message.additional_kwargs:
-        update["additional_kwargs"] = redactor.scrub_doc(dict(message.additional_kwargs))
+        update["additional_kwargs"] = redactor.outward_text(dict(message.additional_kwargs))
     calls = getattr(message, "tool_calls", None)
     if calls:
         update["tool_calls"] = [{**call, "args": redactor.arguments(call.get("name"), dict(call.get("args") or {}))}

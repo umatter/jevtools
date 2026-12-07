@@ -339,9 +339,9 @@ def prefix_key(messages: Sequence[MessageLike], scope: str | None = None) -> str
 
 def pending_key(pending_id: str, scope: str | None = None) -> str:
     """The store key of a ``pending_id``: the bare id without a scope, else ``sha256(canonical({"scope",
-    "pending_id"}))``. A ``pending_id`` is derived from the round's content, so two requesters (``jevtools serve``
-    principals) with the same conversation get the same id; keyed by scope, neither's card replaces or deletes the
-    other's."""
+    "pending_id"}))``. A ``pending_id`` is derived from the round's content (and the router's ``scope``, when
+    :func:`decide_turn` passes one), so two requesters with the same conversation can get the same id from a router
+    the scope did not reach; keyed by scope, neither's card replaces or deletes the other's."""
     return pending_id if scope is None else sha256_of({"scope": scope, "pending_id": pending_id})
 
 

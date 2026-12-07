@@ -2271,6 +2271,9 @@ _CLOCK_FIELDS = frozenset({("created_at",), ("context", "now")})
 _ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?")
 """A string that is a date or an ISO timestamp (``created_at``, the clock in ``context.now`` and every state)."""
 
+_STEP_PREFIX = re.compile(r"Step -?\d+: ")
+"""The step a progress line opens with (``Observation.progress_line``): a number of the state's structure."""
+
 _BOUND_FIELDS = frozenset({"value", "label", "alternatives"})
 """The fields of a binding that hold the bound value or its rivals."""
 
@@ -2289,6 +2292,17 @@ def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) ->
     if not redactor.secrets:
         return []
     found: list[str] = []
+    # a formatted or cut copy (copy_patterns) that the conversation itself writes is the writer's own text, which the
+    # router shows LLMs and Jev as it is (Redactor.outward hides whole tokens only): no leak
+    said = [t for item in [*context.messages, *context.observations]
+            for t in _string_leaves(item.model_dump(mode="json"))]  # fmt: skip
+
+    def leaks(text: str) -> bool:
+        if not redactor.hides(text):
+            return False
+        if redactor.scrub_doc(text, copies=False) != text:
+            return True
+        return any(not any(copy in t for t in said) for copy in redactor.copies_in(text))
 
     def walk(node: Any, path: str, where: tuple[str, ...], mode: int) -> None:
         if isinstance(node, Mapping):
@@ -2306,7 +2320,9 @@ def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) ->
         elif isinstance(node, str):
             if where in _CLOCK_FIELDS and _ISO_TIME.fullmatch(node):
                 return
-            if redactor.hides(node):
+            if where[-2:] == ("progress", "[]"):
+                node = _STEP_PREFIX.sub("", node, count=1)  # an observation's step is structure, kept by the router
+            if leaks(node):
                 found.append(path or "(root)")
         elif isinstance(node, (int, float)) and not isinstance(node, bool) and scrubs_numbers(mode):
             if redactor.hides(node):
@@ -2803,7 +2819,16 @@ def _check_overridden_hold(trace: Trace, inp: PolicyInput, result: PolicyResult,
         return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} != {recorded}")
     if catalog is None or trace.call is None:
         return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
-    violating = set(_violations(trace, catalog.get(trace.call["name"])))
+    tool = catalog.get(trace.call["name"])
+    # only Router.check holds, and only a write-side call: its bindings are the proposed values, and its notes name
+    # the slots it held (a hold record on any other trace, or naming other slots, is no hold the router computed)
+    if tool.tier < Tier.WRITE:
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: {tool.name} is not write-side")
+    if any(not (trace.bindings.get(name, {}).get("prov") or {}).get("proposed") for name in channels):
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not proposed values (Router.check)")
+    if _noted_hold(trace.notes) != channels:
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not the slots the check notes name")
+    violating = set(_violations(trace, tool))
     if not violating <= set(channels):
         return Check(name="policy", ok=False, detail=f"channel violations outside the hold: {sorted(violating)}")
     slots = [s.model_copy(update={"flags": [f for f in s.flags if f != "channel_violation"]}) for s in inp.slots]
@@ -2813,6 +2838,24 @@ def _check_overridden_hold(trace: Trace, inp: PolicyInput, result: PolicyResult,
             and f"{replayed.rule}/{replayed.outcome.value}" == recorded)  # fmt: skip
     detail = "" if same else f"{replayed.rule}/{replayed.outcome.value} != {recorded}"
     return Check(name="policy", ok=same, detail=detail)
+
+
+_NOTED_HOLDS: tuple[tuple[str, str], ...] = (
+    ("check: numbers neither the user nor a trusted lookup states: ", Channel.GENERATED.value),
+    ("check: values only a tool result showed before the user typed them: ", Channel.TOOL_OUTPUT.value),
+)
+"""The notes ``Router.check`` writes for the slots it holds, with the channel each held value carries."""
+
+
+def _noted_hold(notes: Sequence[str]) -> dict[str, str]:
+    """The slots ``Router.check``'s notes name as held (:data:`_NOTED_HOLDS`), as :func:`_overridden_hold` reads the
+    outcome: a relayed slot is ``tool_output`` even when its number is unstated too."""
+    held: dict[str, str] = {}
+    for prefix, channel in _NOTED_HOLDS:
+        for note in notes:
+            if note.startswith(prefix):
+                held.update({name.strip(): channel for name in note[len(prefix) :].split(",") if name.strip()})
+    return held
 
 
 def _check_reply_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:

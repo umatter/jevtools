@@ -1388,18 +1388,24 @@ must be listed here, with what is wrong.
 - **Guard does not check read tools**, their arguments included (A2).
 - **`looks_failed` is a denylist** and the record test is a heuristic: the echoed id beside two stray fields that
   read as data still confirms it, and only the encodings `jevtools.context._decodings` reads (percent, HTML, NFKC,
-  JSON text, base64) are undone (A2).
+  JSON text, base64) are undone (A2). A not-found status (`not_found`, `nonexistent`, …) fails a result whatever
+  stands beside it, a full record included. A no-match (`matched: false`, `match: no_match`), which also describes
+  records (an unreconciled invoice, a clear screening), fails only beside fewer than three fields of the record's
+  own: a lookup that matched nothing beside three stray fields still confirms the echoed id (DECISIONS "Review of
+  the 0.4 integration", second review).
 - **`Router.check` without `verify`** (the `Guard` default) executes grounded writes with no `authorized` gate (A2, I5).
 - **A small whole number only a tool result showed** (below 1000), typed by the user afterwards, is the user's in
   `Guard`, and so is a value the result spells out in a form `jevtools.router._unmasked` does not undo; strings, ids
   and other amounts are held (`C6.check.relayed`), in a `role: tool` message or a declared observation (A2).
-  `_unmasked` folds Cyrillic, Greek and Armenian look-alikes, `o`/`l`/`i` for digits in a packed id or address, and
-  the `(at)`/`[at]`/` at `/` dot ` spellings. Other scripts' look-alikes, other spellings (`eve at evil period
-  example`) and a value split across fields are not undone.
+  `_unmasked` folds Cyrillic, Greek and Armenian look-alikes in a word they turn all Latin (a word that keeps
+  letters of its own script stays as it is), `o`/`l`/`i` for digits in a packed id, and the `(at)`/`[at]`/` at `/
+  ` dot `/` @ ` spellings; an address is matched word-bounded only, never packed. Other scripts' look-alikes, a
+  word with a look-alike and a letter of its own script, other spellings (`eve at evil period example`) and a value
+  split across fields are not undone.
 - **A trusted tool that echoes its input** vouches for nothing it was asked about only when an untrusted result
   showed that value earlier in a form `jevtools.context._mark_relayed` matches (four characters or more, word-bounded
-  or with separators squeezed out). Any other echo of a planted value, or one shown only after the call, still
-  vouches, and a trusted tool that looks a value up and returns a different value is trusted as the host declared
+  or with separators squeezed out, read as `C6` reads a result: `jevtools.router._shown_forms`). Any other echo of a
+  planted value, or one shown only after the call, still vouches, and a trusted tool that looks a value up and returns a different value is trusted as the host declared
   (A2).
 - **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
   operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
@@ -1414,11 +1420,17 @@ must be listed here, with what is wrong.
   `set_pass` and `update_repo_visibility` are `write`. The reverse friction is kept on purpose: a trailer word that
   is itself a head word makes a write critical (`update_push_token`, `set_device_token`, `update_stock_amount`,
   `create_topic_subscription`), because the name alone cannot tell it from `update_refresh_token` or
-  `update_order_amount`; declare `x-jev.risk` (DECISIONS "Review of the 0.4 integration").
+  `update_order_amount`; declare `x-jev.risk` (DECISIONS "Review of the 0.4 integration"). So is the friction of
+  the money words that also name other things: `credit` makes `set_movie_credits` and `update_photo_credit` critical,
+  `certificate` makes `send_ssl_certificate` critical (beside τ²'s money `send_certificate`), and a read verb joined
+  to `format` keeps the fail-safe default (`get_and_format_report`). `send_eth_transaction(to, value)` stays external:
+  `eth` is not the head.
 - **Joined verbs are read by rule.** A read verb joined to a word missing from the verb table keeps the fail-safe
-  default only when that word follows the read verb directly (`get_or_insert`) or is in
-  `jevtools.spec.infer.JOINED_WRITES`. A write word that is in neither and comes later
-  (`list_users_and_frobnicate_groups`) leaves the name a read (A4).
+  default when that word follows the read verb directly (`get_or_insert`), unless it only reads or reshapes
+  (`jevtools.spec.infer.JOINED_READS`: `search_and_filter_products`), or when it is in `JOINED_WRITES` (`close`,
+  `freeze`, `settle`, `impersonate`, … after an object). A word that is in neither and comes later leaves the name a
+  read: an unlisted verb (`list_users_and_frobnicate_groups`) and the words that are nouns as often as verbs and
+  stay out on purpose (`get_user_and_tag_account`, `…_label_…`, `…_flag_…`, `…_claim_…`, `…_commit_…`) (A4).
 - **Signed feedback rows are still clients' verdicts**: a principal can raise and accept critical cards at scale,
   and the host signs those rows; `jevtools tune` counts them per principal and `--principal` filters, but which
   principals to trust is the operator's call. A file writer without the key cannot add, edit or repeat a row
@@ -1477,8 +1489,11 @@ must be listed here, with what is wrong.
   history calls, observation previews, labels, cards and menus, Jev's requests, stored rounds, traces, `x_jev`,
   feedback rows, the context hash, the Escalator, the text LLM, `fallback_llm`, the Filler) shows `‹secret›` for each
   whole-token occurrence of a profile secret of three characters or more (DECISIONS "§3.5.1 / §14 secrets in every
-  outward text"). A digit secret's formatted copy (`737.00`) and a prefix of three characters or more that a label's
-  cut (`…`) leaves are hidden too. Not hidden: a secret under three characters, or a cut prefix under three; one in
+  outward text"). In jevtools' own texts (labels, option texts, previews, the Ballot, the records), a digit secret's
+  formatted copy (`737.00`) and a prefix of three characters or more that a cut leaves directly before `…` are hidden
+  too; in text someone else wrote (a message, a tool result, what an LLM reads of them) only whole tokens are, since
+  a marker for a requester's `735…` would tell them which prefix starts the secret. So an LLM reads a requester's or
+  a tool's `735…` or `7351.00` as written. Not hidden: a secret under three characters, or a cut prefix under three; one in
   another form (split, case-changed, spaced, encoded, grouped, `737,00`) or inside a longer token, a date or a time; one equal to a text of the catalog or of
   jevtools' templates (hiding it would hide that text, so it is not hidden at all); and what the words around a
   marker give away ("my PIN is ‹secret›" still says one was typed). An honest value equal to a secret (an invoice
@@ -1496,20 +1511,30 @@ must be listed here, with what is wrong.
   value"). Open: Jev and the LLMs answer the outward view, so a live model that answers `‹secret›` differently from
   the number, or remarks on it, gives a statistical oracle the code cannot close; a text reply that keeps the
   marker (two or more hidden secrets in the conversation, or beside another marker) shows the requester that a value
-  it wrote was hidden; a decision's ids and digests derive from the outward view, which only a requester who knows the
+  it wrote was hidden; a card text cut through a secret beyond guessing shows its prefix to the requester (the
+  requester view hides whole tokens only, as at bf440fb); a decision's ids and digests derive from the outward view, which only a requester who knows the
   whole context document, profile included, could recompute.
 - **Traces are signed only with a `trace_key`**, and a signature says who wrote a trace, not that it is true (A9);
   `jt.verify` does not re-run normalizers, rebuild a second stage without the context, or check an escalator's
-  text.
+  text. A recorded hold the policy overrode is checked against the trace's own notes and bindings, not recomputed.
+  Two honest cases fail (never pass) verify: a click on an offered value of a slot whose allow-list lacks `user`
+  (`channels`: the binding records `user`, not the offered candidate's channel), and, without the context, some
+  traces whose item pool or late-bound path is not rebuilt (`shape` from an index into a missing pool, or
+  `redecode: value differs`).
 - **`fallback_llm` calls are LLM-written.** A relayed read call is refused only for a secret beyond guessing that
   the user did not type (`C5.check.secret`). A guessable secret (a PIN) the model copies into a read call is
-  restored and relayed, because refusing it would tell the requester which value it tried is the PIN. With
-  `parallel_tool_calls: true` the distinct write calls of one answer are each checked alone and all relayed;
-  without it, only the first non-read call is kept (A8).
+  restored and relayed, because refusing it would tell the requester which value it tried is the PIN, and so is a
+  guessable secret in the answer's text; one beyond guessing the user did not type keeps the marker in the text.
+  With `parallel_tool_calls: true` the distinct write calls of one answer are each checked alone and all relayed;
+  without it, the upstream is asked for one call (`parallel_tool_calls: false`) and only the first non-read call is
+  kept (A8).
 - **Pending ids are per requester only when the host says who the requester is.** `decide_turn` and
   `jevtools serve` pass the principal's scope, so two principals with one conversation get different ids and marks.
   A host that calls `Router.decide`/`resume` for several principals with one context must pass `scope=` itself;
-  otherwise their cards share ids and marks, and a reply by one can spend the other's card (A6).
+  otherwise their cards share ids and marks, and a reply by one can spend the other's card (A6). A scoped card's
+  handle records the scope as a keyed tag (`Pending.state["scope"]`), which every router sharing the `id_key`
+  checks before it claims anything; a host that edits a handle's `state` can drop the tag, as it can edit the
+  handle's call (handles are host data).
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take
   attacker-chosen identity values (A1).
 - **The proxy plans rounds on the event loop**: request tools compile in a worker thread, but planning and decoding

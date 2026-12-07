@@ -32,6 +32,7 @@ import math
 import re
 import secrets
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -270,12 +271,11 @@ def _named_texts(value: Any, named: bool = False, parent: str | None = None) -> 
 def secret_pattern(text: str) -> re.Pattern[str]:
     """``text`` as a whole token: not inside a longer word or number. An all-digit secret (a PIN) is also not part of
     a date, a time, a dotted or a digit-grouped number (``2026-09-24``, ``12:00``, ``1.2026``, ``12,2026``), whose
-    digits it would otherwise match, but its formatted readings are copies of it: with a zero fraction (``737.00``,
-    the label a number or money slot renders for ``737``), the whole reading is the token."""
+    digits it would otherwise match. What it matches is the secret itself, so a marker that stands for it can be
+    restored to exactly what was written (:meth:`Redactor.restore`); its copies in jevtools' own texts are
+    :func:`copy_patterns`."""
     if text.isdigit():
-        return re.compile(
-            rf"(?<![0-9A-Za-z])(?<![0-9][-:./,]){re.escape(text)}(?:\.0+)?(?![0-9A-Za-z])(?![-:./,][0-9])"
-        )
+        return re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][-:./,]){re.escape(text)}(?![0-9A-Za-z])(?![-:./,][0-9])")
     return re.compile(rf"(?<![0-9A-Za-z]){re.escape(text)}(?![0-9A-Za-z])")
 
 
@@ -283,25 +283,75 @@ CUT_MARK = "\u2026"
 """The ellipsis jevtools ends a cut text with (a label, an option's text, a progress line)."""
 
 
+def formatted_pattern(text: str) -> re.Pattern[str] | None:
+    """A formatted reading of an all-digit secret, the label a number or money slot renders for it: with a zero
+    fraction (``737.00`` for ``737``), as a whole token. ``None`` for a text that is not all digits."""
+    if not text.isdigit():
+        return None
+    return re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][-:./,]){re.escape(text)}\.0+(?![0-9A-Za-z])(?![-:./,][0-9])")
+
+
+def _prefixes(text: str, shortest: int) -> str:
+    """The prefixes of ``text`` from ``shortest`` characters to all but its last one, as one regex that tries the
+    longest first, factored as nested optional groups (``abc(?:d(?:e)?)?``): a plain alternation of every prefix costs
+    a pass per prefix at every position the first characters match."""
+    tail = ""
+    for c in reversed(text[shortest:-1]):
+        tail = f"(?:{re.escape(c)}{tail})?"
+    return re.escape(text[:shortest]) + tail
+
+
 def cut_pattern(text: str) -> re.Pattern[str] | None:
     """A cut copy of ``text``: a prefix of it of at least :data:`MIN_SECRET_TEXT` characters (and shorter than it)
-    that starts a token and ends where a cut text ends (right before :data:`CUT_MARK`). A label or an option's text
-    is cut from the real value before the scrub, so a secret the cut splits leaves no whole token for
-    :func:`secret_pattern` to find, and its prefix would stay in clear beside the marker of the same value's other
-    copies (DECISIONS "§3.5.1 / §14 secrets in every outward text"). ``None`` for a text too short to have one."""
+    that starts a token and ends where jevtools' own cut ends it, directly before :data:`CUT_MARK` (a cut text is the
+    prefix, right-stripped, then the mark). A label or an option's text is cut from the real value before the scrub,
+    so a secret the cut splits leaves no whole token for :func:`secret_pattern` to find, and its prefix would stay in
+    clear beside the marker of the same value's other copies (DECISIONS "§3.5.1 / §14 secrets in every outward
+    text"). ``None`` for a text too short to have one. Never applied to a text a requester or a tool wrote
+    (:meth:`Redactor.outward`, :meth:`Redactor.requester`): a marker there for ``<prefix>…`` would tell the writer
+    which prefix they wrote starts the secret (DECISIONS "Review of the 0.4 integration")."""
     if len(text) <= MIN_SECRET_TEXT:
         return None
-    prefixes = "|".join(re.escape(text[:n]) for n in range(len(text) - 1, MIN_SECRET_TEXT - 1, -1))
     guard = r"(?<![0-9][-:./,])" if text.isdigit() else ""
-    return re.compile(rf"(?<![0-9A-Za-z]){guard}(?:{prefixes})(?=\s*{CUT_MARK})")
+    return re.compile(rf"(?<![0-9A-Za-z]){guard}{_prefixes(text, MIN_SECRET_TEXT)}(?={CUT_MARK})")
 
 
-def secret_patterns(texts: Iterable[str]) -> list[re.Pattern[str]]:
+def copy_patterns(text: str) -> list[re.Pattern[str]]:
+    """The copies of secret ``text`` that jevtools' own texts make and :func:`secret_pattern` misses: its formatted
+    reading (:func:`formatted_pattern`) and its cut prefixes (:func:`cut_pattern`)."""
+    return [p for p in (formatted_pattern(text), cut_pattern(text)) if p is not None]
+
+
+@dataclass(frozen=True)
+class SecretPatterns:
+    """The patterns :func:`scrub` replaces for a set of secrets: ``exact``, each one's whole token (longer first);
+    ``formatted`` and ``cut``, their copies in jevtools' own texts (:func:`copy_patterns`; empty for a scrub of a text
+    someone else wrote). A cut pattern runs only on a string holding :data:`CUT_MARK`."""
+
+    exact: tuple[re.Pattern[str], ...]
+    formatted: tuple[re.Pattern[str], ...] = ()
+    cut: tuple[re.Pattern[str], ...] = ()
+
+    def sub(self, text: str) -> str:
+        """``text`` with every match the marker."""
+        for pattern in self.exact + self.formatted:
+            text = pattern.sub(SECRET_MARKER, text)
+        if self.cut and CUT_MARK in text:
+            for pattern in self.cut:
+                text = pattern.sub(SECRET_MARKER, text)
+        return text
+
+
+def secret_patterns(texts: Iterable[str], *, copies: bool = True) -> SecretPatterns:
     """The patterns :func:`scrub` replaces for secret ``texts``: each one's whole-token pattern (longer texts
-    first), then each one's cut copies (:func:`cut_pattern`)."""
+    first), then, with ``copies``, each one's formatted and cut copies (:func:`copy_patterns`)."""
     ordered = sorted(texts, key=lambda t: (-len(t), t))
-    cut = [cut_pattern(t) for t in ordered]
-    return [secret_pattern(t) for t in ordered] + [p for p in cut if p is not None]
+    exact = tuple(secret_pattern(t) for t in ordered)
+    if not copies:
+        return SecretPatterns(exact)
+    formatted = tuple(p for p in map(formatted_pattern, ordered) if p is not None)
+    cut = tuple(p for p in map(cut_pattern, ordered) if p is not None)
+    return SecretPatterns(exact, formatted, cut)
 
 
 VALUE_KEYS = frozenset({"value", "values", "arguments", "content", "user", "entities", "late", "default"})
@@ -342,22 +392,22 @@ def number_mode(mode: int, key: str) -> int:
     return _META if mode == _META or key in STRUCTURAL_KEYS else _DOC
 
 
-def scrub(value: Any, texts: Iterable[str], *, doc: bool = False) -> Any:
+def scrub(value: Any, texts: Iterable[str], *, doc: bool = False, copies: bool = True) -> Any:
     """``value`` with every whole-token occurrence (:func:`secret_pattern`) of one of ``texts`` of at least
     :data:`MIN_SECRET_TEXT` characters replaced by :data:`SECRET_MARKER`, in every string and mapping key, and every
     number whose text is one of them replaced by it (a copy). Longer texts are replaced first. ``doc``: ``value`` is
-    a document the router writes, whose numbers under a :data:`STRUCTURAL_KEYS` key are left alone."""
+    a document the router writes, whose numbers under a :data:`STRUCTURAL_KEYS` key are left alone. ``copies``: the
+    formatted and cut copies jevtools' own texts make are replaced too (:func:`copy_patterns`); never for a text a
+    requester or a tool wrote."""
     exact = frozenset(t for t in texts if len(t) >= MIN_SECRET_TEXT)
     if not exact:
         return value
-    return _scrub(value, exact, secret_patterns(exact), _DOC if doc else _VALUE)
+    return _scrub(value, exact, secret_patterns(exact, copies=copies), _DOC if doc else _VALUE)
 
 
-def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]], mode: int = _VALUE) -> Any:
+def _scrub(value: Any, exact: frozenset[str], patterns: SecretPatterns, mode: int = _VALUE) -> Any:
     if isinstance(value, str):
-        for pattern in patterns:
-            value = pattern.sub(SECRET_MARKER, value)
-        return value
+        return patterns.sub(value)
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
@@ -551,6 +601,7 @@ class Redactor:
         outcome or a text the requester sees may depend on."""
         self.declared = tuple(declared)
         self._patterns = secret_patterns(self.secrets)
+        self._exact = secret_patterns(self.secrets, copies=False)
 
     @classmethod
     def of(cls, catalog: Iterable[ToolSpec] | None, user: Context | Mapping[str, Any] | None,
@@ -607,12 +658,33 @@ class Redactor:
             return value
         return _scrub(value, self.secrets, self._patterns)
 
-    def scrub_doc(self, doc: Any) -> Any:
+    def scrub_doc(self, doc: Any, *, copies: bool = True) -> Any:
         """A document the router writes (a stored question, a binding, a message) scrubbed as :meth:`scrub` does,
-        but for its numbers under a :data:`STRUCTURAL_KEYS` key (a span, a step, a probability), its structure."""
+        but for its numbers under a :data:`STRUCTURAL_KEYS` key (a span, a step, a probability), its structure.
+        ``copies`` false: a text someone else wrote (a message, a tool result), whose secrets are hidden as whole
+        tokens only (:func:`copy_patterns`), so an LLM's reply that copies a marker is restored to exactly what was
+        written (:meth:`restore`)."""
         if not self.secrets:
             return doc
-        return _scrub(doc, self.secrets, self._patterns, _DOC)
+        return _scrub(doc, self.secrets, self._patterns if copies else self._exact, _DOC)
+
+    def copies_in(self, text: str) -> list[str]:
+        """The copies of a profile secret (:func:`copy_patterns`) that ``text`` holds once its whole tokens are hidden:
+        each formatted reading as written, each cut prefix with the :data:`CUT_MARK` after it."""
+        if not self.secrets:
+            return []
+        rest = text
+        for pattern in self._exact.exact:
+            rest = pattern.sub(SECRET_MARKER, rest)
+        found = [m.group(0) for p in self._patterns.formatted for m in p.finditer(rest)]
+        if CUT_MARK in rest:
+            found += [m.group(0) + CUT_MARK for p in self._patterns.cut for m in p.finditer(rest)]
+        return found
+
+    def outward_text(self, doc: Any) -> Any:
+        """A text someone else wrote (a message, a tool result) as an LLM reads it: :meth:`scrub_doc` with whole tokens
+        only (``copies`` false)."""
+        return self.scrub_doc(doc, copies=False)
 
     def hides(self, value: Any) -> bool:
         """Whether :meth:`scrub` changes ``value`` (it holds a profile secret)."""
@@ -622,10 +694,12 @@ class Redactor:
         """``value`` as the requester sees it: the profile secrets beyond guessing (:attr:`unguessable`) the marker,
         every other value as it is. A guessable one shown as the marker would tell whoever wrote it that it is the
         secret (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
-        return scrub(value, self.unguessable) if self.unguessable else value
+        return scrub(value, self.unguessable, copies=False) if self.unguessable else value
 
     def holds_unguessable(self, value: Any) -> bool:
-        """Whether ``value`` holds a profile secret beyond guessing (:attr:`unguessable`) as a whole token."""
+        """Whether ``value`` holds a profile secret beyond guessing (:attr:`unguessable`) as a whole token (never a
+        prefix before :data:`CUT_MARK`: a refusal for ``sk-live-Q8…`` would let the requester extend a guessed prefix
+        one character per request)."""
         return bool(self.unguessable) and self.requester(value) != value
 
     def occurring(self, source: Any) -> frozenset[str]:
@@ -740,7 +814,7 @@ class Redactor:
         changed = False
         for turn in ctx.messages:
             doc = turn.model_dump(mode="json")
-            shown = self.scrub_doc(redacted_turn(doc, self.arguments))
+            shown = self.scrub_doc(redacted_turn(doc, self.arguments), copies=False)
             if shown == doc:
                 messages.append(turn)
             else:
@@ -749,7 +823,7 @@ class Redactor:
         observations: list[Observation] = []
         for observation in ctx.observations:
             doc = observation.model_dump(mode="json")
-            shown = self.scrub_doc(_redacted_observation(doc, self.arguments))
+            shown = self.scrub_doc(_redacted_observation(doc, self.arguments), copies=False)
             if shown == doc:
                 observations.append(observation)
             else:
@@ -806,7 +880,10 @@ __all__ = [
     "secret_paths",
     "secret_pattern",
     "secret_patterns",
+    "SecretPatterns",
+    "copy_patterns",
     "cut_pattern",
+    "formatted_pattern",
     "secret_slot_fields",
     "secret_tag",
     "strong_secret",

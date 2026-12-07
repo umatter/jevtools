@@ -309,7 +309,7 @@ class _Session:
     """Who the decision is for beyond its context (``scope`` of :meth:`Router.decide`: ``jevtools serve``'s
     principal, through the adapter's :func:`~jevtools.adapters.pending.pending_scope`): mixed into the ids and the
     call identity of its cards, so two requesters with the same context and conversation never share a pending id,
-    and one's reply spends nothing of the other's (DECISIONS "§7.2.4 pending cards across processes")."""
+    and one's reply spends nothing of the other's (DECISIONS "§7.2.4 pending ids and marks per requester")."""
 
     @property
     def in_loop(self) -> bool:
@@ -773,9 +773,13 @@ class Router:
         equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click). A resume
         claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
         ``aresume``) raises ``KeyError`` (:meth:`_claimed`); so does one in another router sharing
-        :attr:`pending_store`. ``scope``: the one the card was raised under (:meth:`decide`)."""
-        with _scoped(scope), self._claimed(pending, context):
-            return self._drive(self._resume_flow(pending, selection, reply, context))
+        :attr:`pending_store`. ``scope``: the one the card was raised under (:meth:`decide`); a handle raised under
+        another scope is refused (:class:`~jevtools.errors.PendingScopeError`) before anything is claimed or spent, in
+        any router that resumes it (:meth:`_refuse_scope`)."""
+        with _scoped(scope):
+            self._refuse_scope(pending, context)
+            with self._claimed(pending, context):
+                return self._drive(self._resume_flow(pending, selection, reply, context))
 
     async def aresume(
         self,
@@ -787,8 +791,33 @@ class Router:
         scope: str | None = None,
     ) -> Decision:
         """Async :meth:`resume`."""
-        with _scoped(scope), self._claimed(pending, context):
-            return await self._adrive(self._resume_flow(pending, selection, reply, context))
+        with _scoped(scope):
+            self._refuse_scope(pending, context)
+            with self._claimed(pending, context):
+                return await self._adrive(self._resume_flow(pending, selection, reply, context))
+
+    def _scope_tag(self, scope: str | None) -> str | None:
+        """What a card's handle records of the scope it was raised under (``pending.state["scope"]``): a keyed tag, so
+        the handle names no principal; ``None`` without a scope (the handle records nothing, as before scopes)."""
+        return None if scope is None else secret_tag(self.id_key, "scope", scope)
+
+    def _refuse_scope(self, pending: Pending | str, context: Context | None) -> None:
+        """Refuse a resume of a card raised for another requester (:class:`~jevtools.errors.PendingScopeError`): another
+        context than the live decision's, or another scope than the one the handle records (``state["scope"]``,
+        :meth:`_scope_tag`), live or not, so a router that did not raise the card (another worker sharing
+        :attr:`pending_store`, this one after a restart or an eviction) refuses it too. It runs before
+        :meth:`_claimed`, so a refused resume claims nothing and spends no other card of the call."""
+        handle = pending if isinstance(pending, Pending) else self.pendings.get(str(pending))
+        if handle is None:
+            return  # unknown: _resume_flow raises KeyError
+        live = self._live.get(handle.pending_id)
+        if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
+            raise PendingScopeError(f"{handle.pending_id} was raised for a different requester (user profile or "
+                                    "sources); resume it with that requester's context")  # fmt: skip
+        scope = _SCOPE.get()
+        if (live is not None and live.session.scope != scope) or handle.state.get("scope") != self._scope_tag(scope):
+            raise PendingScopeError(f"{handle.pending_id} was raised under another requester scope; resume it under "
+                                    "that scope")  # fmt: skip
 
     @contextmanager
     def _claimed(self, pending: Pending | str, context: Context | None = None) -> Iterator[None]:
@@ -1456,13 +1485,7 @@ class Router:
             raise KeyError(f"pending {handle.pending_id!r} was answered, or another card of its call was: the call's "
                            f"card is {spent!r}")  # fmt: skip
         messages = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
-        live = self._live.get(handle.pending_id)
-        if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
-            raise PendingScopeError(f"{handle.pending_id} was raised for a different requester (user profile or "
-                                    "sources); resume it with that requester's context")  # fmt: skip
-        if live is not None and live.session.scope != _SCOPE.get():
-            raise PendingScopeError(f"{handle.pending_id} was raised under another requester scope; resume it under "
-                                    "that scope")  # fmt: skip
+        live = self._live.get(handle.pending_id)  # its requester and scope: checked by _refuse_scope
         # Without an explicit context, a live handle resumes in the context of the decision that raised it (never
         # the router default, which may belong to someone else).
         base = context if context is not None else live.session.ctx if live is not None else self.context
@@ -2012,7 +2035,8 @@ class Router:
             state={"messages": [t.model_dump(mode="json") for t in s.ctx.messages], "tool": tool,
                    "prompt_text": prompt.text, "options": [o.model_dump() for o in prompt.options],
                    "open_slot": result.bottleneck if opened else None, "rule": result.rule,
-                   **({"loop": True} if s.in_loop else {}), **({"checked": True} if s.checked else {})},
+                   **({"loop": True} if s.in_loop else {}), **({"checked": True} if s.checked else {}),
+                   **({"scope": self._scope_tag(s.scope)} if s.scope is not None else {})},
         ).hide(self._redactor(s.ctx).secrets)  # fmt: skip
 
     # -- trace --------------------------------------------------------------------------------------------------
@@ -2643,24 +2667,40 @@ _OBFUSCATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\s*[\[({<]\s*dot\s*[\])}>]\s*", re.IGNORECASE), "."),
     (re.compile(r"\s+at\s+", re.IGNORECASE), "@"),
     (re.compile(r"\s+dot\s+", re.IGNORECASE), "."),
+    (re.compile(r"\s+@\s*|\s*@\s+"), "@"),
 )
 """How a text spells an address so that no address pattern finds it (``eve (at) evil (dot) example``,
-``eve[at]evil.example``, ``eve AT evil DOT example``): :func:`_shown_forms` also matches the text with these undone."""
+``eve[at]evil.example``, ``eve AT evil DOT example``, ``eve @ evil.example``): :func:`_shown_forms` also matches the
+text with these undone. An address is matched word-bounded only (:meth:`_ToolShown.relayed`), so these are how its
+spaced spellings are found."""
 
 
 def _unmasked(text: str) -> str:
     """``text`` as a reader sees it: HTML entities unescaped (up to :data:`_SHOWN_ROUNDS` layers), Unicode
     compatibility forms folded (NFKC: fullwidth digits, no-break spaces), format characters (Unicode category
     ``Cf``: zero-width spaces and joiners, bidi marks, soft hyphens) dropped and letters of other scripts drawn like
-    Latin ones folded to them (:data:`_CONFUSABLES`). A tool result written in any of these forms is shown to the
-    assistant LLM, and so to the user, as the plain value."""
+    Latin ones folded to them in a word they turn all Latin (:data:`_CONFUSABLES`, :func:`_folded_word`). A tool
+    result written in any of these forms is shown to the assistant LLM, and so to the user, as the plain value."""
     for _ in range(_SHOWN_ROUNDS):
         unescaped = html.unescape(text)
         if unescaped == text:
             break
         text = unescaped
     text = unicodedata.normalize("NFKC", text)
-    return "".join(c for c in text if unicodedata.category(c) != "Cf").translate(_CONFUSABLES)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    return _WORD.sub(_folded_word, text)
+
+
+_WORD = re.compile(r"\w+")
+
+
+def _folded_word(match: re.Match[str]) -> str:
+    """A word with its look-alike letters folded to Latin (:data:`_CONFUSABLES`) when that leaves it all Latin (a
+    spoof: ``СН93``, ``mallоry``, ``Züriсh``); a word of another script that keeps letters of its own (``Ростов``)
+    stays as it is, so two such words never fold to the same Latin fragments."""
+    word = match.group(0)
+    folded = word.translate(_CONFUSABLES)
+    return folded if all(c.isascii() or "LATIN" in unicodedata.name(c, "") for c in folded) else word
 
 
 def _compact(text: str) -> str:
@@ -2759,7 +2799,8 @@ class _ToolShown:
                 text, compact = _norm(plain), _compact(plain)
                 if len(text) < 4 or text in self.sources.trusted or _norm(leaf) in self.sources.trusted:
                     continue
-                packed = len(compact) >= _COMPACT_CHARS and (any(c.isdigit() for c in compact) or "@" in compact)
+                # an address is matched word-bounded only: packed, ``ann@acmecom`` is inside ``joann@acmecom``
+                packed = len(compact) >= _COMPACT_CHARS and any(c.isdigit() for c in compact) and "@" not in compact
                 compact = compact.translate(_LOOKALIKE_DIGITS)
                 probe = plain
                 shows = [f" {text} " in said or (packed and compact in squeezed)

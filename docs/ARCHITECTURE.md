@@ -88,7 +88,9 @@ src/jevtools/
   marks.py               what a pending store keeps beside its cards (consumption, call, sequence, spent, claim
                          marks); store_lock (per-store lock + the store's atomic()); SharedCards: a Router's spent
                          ids, resume claims and call cards in its pending_store, shared across processes
-  router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1)
+  router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1);
+                         scope= (the requester beyond the context) mixed into ids and call marks, recorded as a
+                         keyed tag in a card's handle; a resume under another scope: PendingScopeError
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)
   feedback.py            FeedbackLog: users' verdicts on confirm cards as labelled rows, signed with a key; check_policy
@@ -146,7 +148,8 @@ src/jevtools/
     pydantic_ai.py       JevModel (§7.2.5)
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4); both keys
-                         (pending_key, prefix_key) carry the requester's pending_scope; a reply claims its card
+                         (pending_key, prefix_key) carry the requester's pending_scope (passed to the router as
+                         scope= when it says more than the context); a reply claims its card
                          (per-store lock, optional atomic take) and consumes it under every key before resuming;
                          cards of one call linked by call_key (HMAC under id_key); SharedPendingStore: atomic()
     pending_sqlite.py    SqlitePendingStore: the reference shared store (one SQLite file, several processes)

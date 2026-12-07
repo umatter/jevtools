@@ -554,3 +554,12 @@ def test_an_honest_relayed_hold_the_policy_overrode_verifies() -> None:
     # a recorded hold never makes a refused channel violation an execute: relabelled, the replay fails
     doc = json.loads(d.trace.to_json())
     assert doc["outcome"]["relayed"] == ["iban", "amount"]
+    context = router.context.with_messages(messages)
+    for rule in ("P9.write.execute", "P9.write.confirmed"):
+        forged = {**doc, "outcome": {"value": "execute", "rule": rule, "bottleneck": None, "shape": None,
+                                     "relayed": ["iban", "amount"]}}  # fmt: skip
+        forged["idempotency_key"] = idempotency_key(doc["trace_id"], doc["call"]["name"], doc["call"]["arguments"])
+        for ctx in (context, None):
+            names = {name for name, _ in _failures(verify(Trace.from_doc(forged), catalog=router.catalog,
+                                                          context=ctx))}  # fmt: skip
+            assert {"channels", "policy"} <= names, (rule, names)

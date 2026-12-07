@@ -85,7 +85,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   without tokens there is no principal, so any client that sends the same conversation, context and tools, or
   echoes a card's `pending_id`, can resume another client's pending card. With tokens, each principal's cards get
   their own ids and marks. A host that drives one `Router` for several principals outside `decide_turn` must pass
-  `scope=` to `decide`/`resume` for the same separation.
+  `scope=` to `decide`/`resume` for the same separation. A scoped card's handle records its scope as a keyed tag, so
+  every router sharing the `id_key` refuses a resume under another scope (`PendingScopeError`) before it claims
+  anything; a resume of such a card without its scope is refused too.
 - Tier inference reads only a tool's name and its arguments' names. A name with no verb jevtools knows is `critical`
   by the fail-safe default (confirm-only until certified), a money or destructive word in it makes the tool critical
   too, and so does a write verb on money, a payee, bank details, a credential, a subscription, permissions or account
@@ -108,10 +110,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   and critical tools too; a call it returns to one of them reaches the client only when `Router.check` on the
   request's tools executes it (its values grounded in the conversation, Jev's `authorized` and `verify` answers
   asked; a critical call only once the tier is certified), so while Jev is down none does. Such a call keeps the
-  LLM's values, grounded but not elected. A read call that carries a secret beyond guessing the user did not type
-  is refused (`C5.check.secret`). A guessable one (a PIN) is relayed as the model wrote it. An answer keeps one
-  copy of each call, and only its first non-read call unless the request set `parallel_tool_calls: true`; parallel
-  write calls are each checked alone.
+  LLM's values, grounded but not elected. A read call that carries a secret beyond guessing the user did not type,
+  anywhere in an argument, is refused (`C5.check.secret`), and the answer's text keeps the marker of such a secret.
+  A guessable one (a PIN) is relayed as the model wrote it. An answer keeps one copy of each call (arguments compared
+  with keys in any order), and only its first non-read call unless the request set `parallel_tool_calls: true`; the
+  upstream is sent `parallel_tool_calls: false` otherwise. Parallel write calls are each checked alone.
 - A secret slot's real value is held in two places, because execution needs it: the executable call
   (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a

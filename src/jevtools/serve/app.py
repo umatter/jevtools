@@ -526,7 +526,7 @@ class ServeState:
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
                                    max_tokens_param=cfg.max_tokens_param,
                                    redact=redact.arguments if redact is not None else None,
-                                   scrub=redact.scrub_doc if redact is not None else None)  # fmt: skip
+                                   scrub=redact.outward_text if redact is not None else None)  # fmt: skip
         content = encode_payload(payload)
         headers = {"Content-Type": "application/json", "Accept": "application/json", **cfg.headers}
         key = cfg.key()
@@ -547,7 +547,8 @@ class ServeState:
             # check below judges the call as restored, the one the requester would run
             shown = fallback_payload(body, model=cfg.model, tools=[], max_tokens=cfg.max_tokens, options={},
                                      redact=redact.arguments)["messages"]  # fmt: skip
-            answer = _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown))
+            answer = _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown),
+                                      untyped=_untyped_unguessable(redact, body.get("messages")))  # fmt: skip
         # a read-tier call is relayed unjudged, but never with a secret beyond guessing the user did not type
         # (C5.check.secret, as Router.check refuses it in a write): the restore above may have put it back into an
         # argument the model chose (a URL the client fetches)
@@ -603,6 +604,29 @@ def _user_said(messages: Any) -> str:
     return "\n".join(texts)
 
 
+def _untyped_unguessable(redact: Redactor | None, messages: Any) -> list[str]:
+    """The profile secrets beyond guessing (:attr:`jevtools.redact.Redactor.unguessable`) that the user's own turns of
+    ``messages`` do not hold as a whole token: only a tool result (or nothing) showed them to the fallback model."""
+    if redact is None or not redact.unguessable:
+        return []
+    said = _user_said(messages)
+    return [t for t in sorted(redact.unguessable) if not secret_pattern(t).search(said)]
+
+
+def _holds_any(value: Any, texts: Sequence[str]) -> bool:
+    """Whether a string or key of ``value`` holds one of ``texts`` anywhere, glued to other characters too
+    (``k=x<secret>``, ``<secret>0``): a restored marker is replaced wherever it stands, so a whole-token search would
+    miss the copy an injected instruction glued to a letter. ``texts`` are secrets beyond guessing (twelve characters
+    or more), which no honest text holds by chance."""
+    if isinstance(value, str):
+        return any(t in value for t in texts)
+    if isinstance(value, Mapping):
+        return any(_holds_any(str(k), texts) or _holds_any(v, texts) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_holds_any(v, texts) for v in value)
+    return False
+
+
 def _secret_read_verdicts(answer: Mapping[str, Any], reads: set[str], redact: Redactor | None,
                           messages: Any) -> dict[tuple[int, int], dict[str, Any]]:  # fmt: skip
     """The verdicts on the relayed read-tier calls of a ``fallback_llm`` answer that carry a profile secret beyond
@@ -611,13 +635,9 @@ def _secret_read_verdicts(answer: Mapping[str, Any], reads: set[str], redact: Re
     tool result showed it, and the model read it as the marker; jevtools would otherwise write it into an argument an
     untrusted model chose. A guessable secret is not looked for (the refusal would tell a requester which value it
     tried is the secret; DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
-    if redact is None or not redact.unguessable:
+    kept = _untyped_unguessable(redact, messages)
+    if redact is None or not kept:
         return {}
-    said = _user_said(messages)
-    kept = [t for t in sorted(redact.unguessable) if not secret_pattern(t).search(said)]
-    if not kept:
-        return {}
-    copies = Redactor(redact.tools, unguessable=kept)
     out: dict[tuple[int, int], dict[str, Any]] = {}
     for i, j, call in relayed_calls(answer):
         name = call["function"]["name"]
@@ -629,12 +649,13 @@ def _secret_read_verdicts(answer: Mapping[str, Any], reads: set[str], redact: Re
         except (ValueError, RecursionError):
             arguments = raw
         shown = redact_value(arguments, redact.paths(name)) if isinstance(arguments, dict) else arguments
-        if copies.holds_unguessable(shown):
+        if _holds_any(shown, kept):
             out[(i, j)] = {"name": name, "outcome": Outcome.REFUSE.value, "rule": RULE_CHECK_SECRET}
     return out
 
 
-def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool) -> dict[str, Any]:
+def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool,
+                     untyped: Sequence[str] = ()) -> dict[str, Any]:  # fmt: skip
     """A relayed ``fallback_llm`` answer with each message's text (``content`` and ``refusal``) and each tool call's
     arguments restored
     (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
@@ -642,10 +663,17 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
     "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays. A
     call's arguments are restored as the JSON they encode, so a marker the model escaped (``\\u2039secret\\u203a``)
     is found, and a value with quotes or backslashes stays JSON; they are re-encoded only when a marker was restored.
-    Under ``tools = "all"`` the restored call is the one ``Router.check`` judges."""
+    Under ``tools = "all"`` the restored call is the one ``Router.check`` judges. ``untyped``: secrets beyond guessing
+    the user did not type (:func:`_untyped_unguessable`); a text the requester reads keeps the marker rather than get
+    one of them back (a markdown image URL the client fetches would carry it out), which tells the requester nothing
+    they could guess."""
 
     def back(value: Any) -> Any:
         return redact.restore(value, source, marked=marked)[0] if isinstance(value, str) else value
+
+    def back_text(value: Any) -> Any:
+        restored = back(value)
+        return value if _holds_any(restored, untyped) and not _holds_any(value, untyped) else restored
 
     def back_args(value: Any) -> Any:
         if not isinstance(value, str):
@@ -664,7 +692,7 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
         message = dict(choice.get("message") or {})
         for key in ("content", "refusal"):  # every text the requester reads
             if key in message:
-                message[key] = back(message[key])
+                message[key] = back_text(message[key])
         if isinstance(message.get("tool_calls"), list):
             message["tool_calls"] = [
                 {**call, "function": {**call["function"], "arguments": back_args(call["function"].get("arguments"))}}

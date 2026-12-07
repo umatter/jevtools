@@ -555,9 +555,10 @@ async def test_building_a_request_sources_router_never_blocks_the_event_loop(mon
 
 def test_two_principals_with_one_conversation_get_their_own_pending_ids_and_cards() -> None:
     """Two principals with the same conversation get distinct ``pending_id``s (the router mixes the principal's scope
-    into its ids; DECISIONS "§7.2.4 pending cards across processes"), and each card is stored under a key that
+    into its ids; DECISIONS "§7.2.4 pending ids and marks per requester"), and each card is stored under a key that
     includes the scope, so Bob's card never replaces Alice's, and resuming his card never deletes hers: Alice still
-    resumes hers by ``pending_id`` with a click (no Jev call)."""
+    resumes hers by ``pending_id`` with a click (no Jev call). Bob echoing Alice's ``pending_id`` while her card is
+    open resumes nothing of hers."""
     c, backend = client(scripts.R2, tokens=TOKENS)
     history = scenario_messages(scripts.R2_REQUEST, history=True)
     alice = message(chat(c, history, token=ALICE))
@@ -571,19 +572,21 @@ def test_two_principals_with_one_conversation_get_their_own_pending_ids_and_card
     done = message(chat(c, [*history, widget, yes], token=ALICE, jevtools=pid))  # Bob's card did not replace hers
     assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == 2
 
-    message(chat(c, history, token=ALICE))  # a new card for Alice, then Bob resumes his own
+    assert message(chat(c, history, token=ALICE))["x_jev"]["pending_id"] == pid["pending_id"]  # a new card for Alice
+    # while Alice's card is open, Bob echoes her id: a miss (her card is not his), so a fresh turn, one more Jev call
+    calls = len(backend.requests)
+    cross = message(chat(c, [*history, widget, yes], token=BOB, jevtools=pid))
+    assert cross["x_jev"]["outcome"] != "execute" and not cross.get("tool_calls") and len(backend.requests) == calls + 1
     calls = len(backend.requests)
     assert message(chat(c, [*history, widget, yes], token=BOB, jevtools=bob_pid))["x_jev"]["outcome"] == "execute"
-    done = message(chat(c, [*history, widget, yes], token=ALICE, jevtools=pid))  # Bob's resume kept Alice's entry
+    done = message(chat(c, [*history, widget, yes], token=ALICE, jevtools=pid))  # Bob's echo and resume kept hers
     assert done["x_jev"]["outcome"] == "execute" and len(backend.requests) == calls
-    # neither principal resumes the other's card by its id: a miss, so a fresh turn (one more Jev call)
-    assert message(chat(c, [*history, widget, yes], token=BOB, jevtools=pid))["x_jev"]["outcome"] != "execute"
 
 
 def test_a_principals_consumed_card_is_gone_and_the_others_card_stays() -> None:
     """Alice consumes her card by ``pending_id`` behind a placeholder turn: her own echo of the card text is then a
-    fresh turn (her prefix entry went with the card), while Bob, who holds the same card text and ``pending_id``,
-    still resumes his by the prefix with a click."""
+    fresh turn (her prefix entry went with the card), while Bob, who holds the same card text under his own
+    ``pending_id``, still resumes his by the prefix with a click."""
     store = InMemoryPendingStore()
     c, backend = client(scripts.R2, tokens=TOKENS, store=store)
     history = scenario_messages(scripts.R2_REQUEST, history=True)

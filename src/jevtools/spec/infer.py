@@ -988,11 +988,24 @@ JOINED_WRITES: frozenset[str] = frozenset({
     "submit", "execute", "trigger", "rotate", "toggle", "activate", "deactivate", "suspend", "unblock", "ban",
     "enroll", "subscribe", "unsubscribe", "attach", "detach", "unlink", "accept", "decline", "deny", "promote",
     "demote", "install", "uninstall", "deploy", "overwrite", "regenerate", "reopen", "kill", "restart",
+    # the second review: ordinary verbs that change state, move value or act as someone
+    "close", "freeze", "unfreeze", "block", "void", "disburse", "remit", "settle", "release", "revert", "rollback",
+    "push", "authorize", "authorise", "impersonate", "elevate", "escalate", "invalidate", "expire", "kick", "mute",
+    "nuke", "mint", "burn", "redeem", "endorse", "award", "sign", "provision", "allocate", "shutdown", "reboot",
+    "sudo", "chmod", "chown",
 })  # fmt: skip
 """Verbs the table does not know that change something, joined to a read verb (``lookup_and_grant_access``,
 ``get_user_and_reset_password``): the compound does what jevtools cannot tell, so the fail-safe default holds. A word
 right after a read verb's connector is taken as a verb whatever it is (``find_and_replace``, ``fetch_and_lock``),
-since the read verb has no object yet."""
+since the read verb has no object yet, unless it is one of :data:`JOINED_READS`. Words that are nouns as often as
+verbs (``tag``, ``label``, ``issue``, ``claim``, ``commit``) are left out: ``list_repos_and_tags`` is a read."""
+JOINED_READS: frozenset[str] = frozenset({
+    "filter", "rank", "sort", "summarize", "summarise", "parse", "count", "extract", "render", "compare", "aggregate",
+    "validate", "translate", "highlight", "analyze", "analyse",
+})  # fmt: skip
+"""Verbs the table does not know that only read or reshape what was read, joined right after a read verb
+(``search_and_filter_products``, ``fetch_and_summarize_page``): the compound stays a read. Not ``format``
+(``get_and_format_disk``)."""
 
 
 def _pair_in(tokens: Sequence[str], pairs: Iterable[tuple[str, str]] = SENSITIVE_PAIRS) -> str | None:
@@ -1186,7 +1199,8 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any], *, 
         return tier, f"verb '{verb}'"
     if tier is Tier.READ and not set(joined) & set(cues):
         unknown = [body[i + 1] for i in range(len(body) - 1) if body[i] in CONNECTORS
-                   and verb_tier(body[i + 1]) is None and (i == 1 or body[i + 1] in JOINED_WRITES)]  # fmt: skip
+                   and verb_tier(body[i + 1]) is None
+                   and ((i == 1 and body[i + 1] not in JOINED_READS) or body[i + 1] in JOINED_WRITES)]  # fmt: skip
         if unknown:
             return Tier.CRITICAL, FAIL_SAFE_REASON  # a verb jevtools does not know joined to the read
         return tier, f"verb '{verb}'"  # reading a payment moves nothing

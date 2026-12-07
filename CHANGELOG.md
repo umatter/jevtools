@@ -100,6 +100,24 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `Router.check` judges is the one the requester would run, and restores markers inside a call's arguments as the
   JSON they encode: an escaped marker (`\u2039secret\u203a`) was relayed as the literal marker, which told the
   requester which value it wrote is the secret.
+- The 0.4 integration reviews (DECISIONS "Review of the 0.4 integration", both rounds). `fallback_llm`: the relayed
+  `refusal` is restored like `content`; a relayed read call carrying a profile secret beyond guessing that the user
+  did not type, anywhere in an argument (glued to other characters too), is refused (`C5.check.secret`) rather than
+  restored into a URL the client fetches, and the answer's `content`/`refusal` keep the marker of such a secret; an
+  exact copy of a call (arguments compared with keys in any order) is dropped, and so is every non-read call after
+  the first unless the request set `parallel_tool_calls: true` (`x_jev.dropped_calls`). Secrets: a digit secret's
+  formatted copy (`737.00`) and a prefix a cut leaves directly before `…` are hidden in jevtools' own texts (labels,
+  option texts, previews, the Ballot, the records), never in text a requester or a tool wrote, which an LLM reads
+  with whole tokens hidden only, so no output depends on whether a requester's `<prefix>…` starts a secret.
+  Pending cards: two principals with the same conversation get their own pending ids and call marks, and a card's
+  handle records its scope (a keyed tag), so every router sharing the store refuses a resume under another scope
+  before it claims or spends anything. Provenance: `C6.check.relayed` reads a planted value written with Cyrillic,
+  Greek or Armenian look-alikes, letters for digits or spelled-out addresses (`eve (at) evil (dot) example`), and a
+  trusted tool that repeats a value an untrusted result showed in any of those forms vouches for nothing; a
+  not-found status fails a lookup whatever stands beside it, a no-match beside fewer than three fields of its own.
+  Inference: see Breaking. `jt.verify`: with the context, an execute of a write-side call restoring a secret beyond
+  guessing outside its secret paths without the `secret_value` flag fails, a grounded execute keeping the flag fails,
+  and a hold the policy overrode (P4) is recorded on the trace and replayed, checked against the check's notes.
 
 ### Breaking
 
@@ -143,6 +161,19 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   password the user did not type, which 0.3.0 refused, is now decided like any other.
 - `Decision.to_doc(redacted=True)` and `repr` of a decision hide every profile secret in the card's text, which the
   requester-facing `Decision.prompt` shows as it is (but a secret beyond guessing).
+- A card raised under a scope resumes only under it: `decide_turn(..., scope=X)` passes `X` to the router when it
+  says more than the context, so a direct `Router.resume(card.pending)` without `scope=X` raises `PendingScopeError`
+  (as does a resume under another scope, in any router sharing the `id_key`). Pending ids differ per scope, and a
+  scoped card's `Pending.state` holds a `scope` tag. Unscoped ids and the golden fixtures are unchanged.
+- Newly critical tool names: an external verb on money (`send_tip`, `send_crypto`, `send_gift_card`, `send_voucher`,
+  τ²'s `send_certificate`), money words `crypto`, `bitcoin`, `usdc`, `eth`, `voucher`, `credit`, `gift card`
+  (`add_credit`, `create_voucher`), access heads `administrator`, `superuser`, `sudoer`, `moderator` and
+  `access_level`/`admin_group`, credential words `pwd`, `deploy key`, `public key`, `authorized key`, the trailer
+  `code` (`set_pin_code`), and a read verb joined to an unknown verb (`lookup_and_grant_access`, `get_or_insert_user`)
+  or to a listed write verb after its object (`get_user_and_close_account`; `jevtools.spec.infer.JOINED_WRITES`).
+  A read verb joined to a verb that only reads or reshapes stays a read (`search_and_filter_products`,
+  `JOINED_READS`). Declare `x-jev.risk` where the name misleads.
+- `fallback_llm` with forwarded tools always sends `parallel_tool_calls` (`false` unless the client set `true`).
 
 ### Added
 
@@ -168,6 +199,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jevtools.redact.unguessable`, `UNGUESSABLE_MIN`, `UNGUESSABLE_BITS`, `STRUCTURAL_KEYS`, `VALUE_KEYS`;
   `Redactor.requester`, `Redactor.scrub_doc`, `Redactor.restore`, `Redactor.restore_in`; `Decision.hide`;
   `policy.HIDDEN_VALUE_FLAG`; `kinds.base.secret_nested`.
+- `Router.decide`/`adecide`/`resume`/`aresume(scope=...)`; `x_jev.dropped_calls`;
+  `jevtools.serve.fallback.single_calls`.
+- `jevtools.redact.copy_patterns`, `cut_pattern`, `formatted_pattern`, `secret_patterns` (a `SecretPatterns`),
+  `CUT_MARK`; `scrub(..., copies=)`, `Redactor.scrub_doc(..., copies=)`, `Redactor.outward_text`,
+  `Redactor.copies_in`; `jevtools.spec.infer.JOINED_WRITES`, `JOINED_READS`, `EXTERNAL_MONEY_HEADS`, `ACCESS_PAIRS`;
+  `ResolveContext.replay`.
 
 ### Changed
 
@@ -193,6 +230,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - A document the router writes keeps the numbers of its structure (a mention's span, an observation's step, usage,
   latency, probabilities) when a profile secret equals one; a question text the marker made longer than its limit is
   cut back to it, so preflight never fails because a value was hidden.
+- `Context.all_observations` marks the values of a trusted call that an earlier untrusted result showed: the
+  trusted result's repeat of them confirms nothing. `matched: false` and a `no match` status no longer fail a full
+  record (an unreconciled invoice, a clear screening).
 
 ### Fixed
 

@@ -172,6 +172,22 @@ def test_consuming_a_card_leaves_another_requesters_entries() -> None:
     assert len(backend.requests) == 2 and cards(store) == 0
 
 
+def test_one_pending_id_under_two_scopes_is_two_entries() -> None:
+    """The store keys a ``pending_id`` by scope (:func:`pending_key`): a card stored under one id for two scopes (a
+    router the scope did not reach, so both got the same id) is two entries, and consuming one leaves the other."""
+    router, backend = scenario_router(scripts.R2)
+    store = InMemoryPendingStore()
+    history = scenario_messages(scripts.R2_REQUEST, history=True)
+    card = decide_turn(router, history, store=store, scope="alice")
+    remember(store, history, card, scope="bob")
+    pid = str(card.pending_id)
+    assert pending_key(pid, "alice") in store and pending_key(pid, "bob") in store and cards(store) == 4
+    widget = [*history, {"role": "assistant", "content": "(card)"}, {"role": "user", "content": "yes"}]
+    done = decide_turn(router, widget, store=store, scope="alice", pending_id=pid)
+    assert done.outcome.value == "execute" and len(backend.requests) == 1
+    assert pending_key(pid, "alice") not in store and pending_key(pid, "bob") in store and cards(store) == 2
+
+
 def _handle(pending_id: str) -> Pending:
     return Pending.new(pending_id=pending_id, decision_id="dec_" + pending_id, ballot_sha256="0" * 64)
 

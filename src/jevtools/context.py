@@ -909,9 +909,17 @@ _ERROR_KEYS = frozenset({"error", "errors", "err", "errormessage", "errormsg", "
 _ERROR_FLAGS = frozenset({"iserror", "haserror", "failed", "isfailed", "isfailure"})
 """Flags that report an error when true (an MCP ``CallToolResult``'s ``isError``)."""
 _OK_FLAGS = frozenset({"ok", "success", "succeeded", "successful", "issuccess", "found", "isfound", "exists",
-                       "valid", "isvalid", "matched", "ismatch", "hasmatch"})  # fmt: skip
-"""Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``,
-``matched``)."""
+                       "valid", "isvalid"})  # fmt: skip
+"""Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``)."""
+_MATCH_FLAGS = frozenset({"matched", "ismatch", "hasmatch"})
+"""Flags that, false, say a lookup matched nothing, or describe a record (an invoice not yet reconciled,
+``matched: false``): :func:`_mapping_failed` reads them as a failure only beside less than :data:`_RECORD_FIELDS`
+fields of the record's own (never in a list's any-item rule)."""
+_RECORD_FIELDS = 3
+"""The fewest filled fields of its own (not echoed, not a status, a message or an envelope) beside a "no match"
+(:data:`_MATCH_FLAGS`, :data:`_NO_MATCH_STATUS`) that make a result a record found: ``{"invoice_id": X, "vendor": …,
+"iban": …, "amount": …, "matched": false}`` is an invoice; ``{"payment_method_id": X, "matched": false, "region":
+"EU", "currency": "EUR"}`` found nothing. A heuristic, like the rest of :func:`looks_failed`."""
 _HTTP_STATUS_KEYS = frozenset({"status", "statuscode", "httpstatus", "httpstatuscode", "httpcode", "responsecode",
                                "responsestatus"})  # fmt: skip
 """Fields that hold an HTTP status: a 4xx/5xx there fails, as a number or as digits (a bare ``code`` only as a
@@ -923,11 +931,14 @@ _FAILED_STATUS = frozenset({"error", "errored", "fail", "failed", "failure", "ex
 fields surround them: ``{"payment_id": "p1", "status": "failed"}`` is a failed payment that was found."""
 _OK_STATUS = frozenset({"ok", "success", "succeeded", "successful", "found"})
 _NOTHING_STATUS = frozenset({
-    "notfound", "nomatch", "nomatches", "nomatchfound", "noresult", "noresults", "nonexistent", "doesnotexist",
-    "notexist", "unknownid", "norecord", "norecords",
+    "notfound", "noresult", "noresults", "nonexistent", "doesnotexist", "notexist", "unknownid", "norecord",
+    "norecords",
 })  # fmt: skip
 """Status words that say the lookup found nothing, which no record has as its state (``{"id": X, "status":
 "not_found", "region": …}``): under :data:`_NOTHING_STATUS_KEYS` they fail the result whatever stands beside them."""
+_NO_MATCH_STATUS = frozenset({"nomatch", "nomatches", "nomatchfound"})
+"""Status words that say a lookup matched nothing, or describe a record (a sanctions screening that came back clear,
+``match: no_match``): under :data:`_NOTHING_STATUS_KEYS` a failure only as :data:`_MATCH_FLAGS` are."""
 _NOTHING_STATUS_KEYS = frozenset({"status", "state", "outcome", "result", "match", "lookup", "lookupstatus",
                                   "matchstatus"})  # fmt: skip
 _MESSAGE_KEYS = frozenset({"message", "msg", "detail", "code", "statusmessage", "statustext", "reason"}) | _ERROR_KEYS
@@ -1025,13 +1036,16 @@ _RELAYED_MIN = 4
 def _mark_relayed(observations: Sequence[Observation], trusted: frozenset[str]) -> None:
     """Set each trusted result's :attr:`Observation._relayed`: the strings its call was made with (four letters and
     digits or more) that a result of an untrusted tool before it shows, word-bounded or with every separator dropped
-    (an IBAN spaced otherwise). Before any memo of the result is read."""
+    (an IBAN spaced otherwise), read as ``Router.check`` reads a result for ``C6.check.relayed``
+    (``jevtools.router._shown_forms``: HTML entities, compatibility forms, format characters, look-alike letters and
+    address spellings undone), so the two never disagree on what a result showed. Before any memo of the result is
+    read."""
+    from jevtools.router import _LOOKALIKE_DIGITS, _shown_forms, _shown_text
+
     shown: list[tuple[str, str]] = []
     for observation in observations:
         if observation.tool not in trusted:
-            content = observation.content
-            text = _echo_norm(content if isinstance(content, str) else canonical_str(jsonable(content)))
-            shown.append((f" {text} ", text.replace(" ", "")))
+            shown.append(_shown_forms(_shown_text(observation.content)))
             continue
         if not shown:
             continue
@@ -1039,6 +1053,7 @@ def _mark_relayed(observations: Sequence[Observation], trusted: frozenset[str]) 
         for echo in observation.echoes:
             if echo.startswith(_NUMBER_ECHO) or len(squeezed := echo.replace(" ", "")) < _RELAYED_MIN:
                 continue
+            squeezed = squeezed.translate(_LOOKALIKE_DIGITS)
             if any(f" {echo} " in words or squeezed in packed for words, packed in shown):
                 relayed.add(echo)
         observation._relayed = frozenset(relayed)
@@ -1379,6 +1394,8 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
         return _failed(keys["result"], echoes, depth + 1)
     if any(_flag_word(keys.get(k)) in _NOTHING_STATUS for k in _NOTHING_STATUS_KEYS):
         return True  # "not found" is no record's state, whatever fields stand beside it
+    no_match = {k for k, v in keys.items() if (k in _MATCH_FLAGS and _falsy(v))
+                or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)}  # fmt: skip
     failed_status = any(_flag_word(keys.get(k)) in _FAILED_STATUS for k in _STATUS_KEYS)
     found_status = any(_flag_word(keys.get(k)) in _OK_STATUS or (isinstance(keys.get(k), int) and not isinstance(
         keys.get(k), bool)) for k in _STATUS_KEYS)  # fmt: skip
@@ -1394,6 +1411,8 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
             continue
         payload[key] = value
     filled = {k: v for k, v in payload.items() if v not in _EMPTY}
+    if no_match and len(set(filled) - no_match) < _RECORD_FIELDS:
+        return True  # "no match" beside no record of its own
     if failed_status and (set(filled) <= {"data"} or _messages_failed(keys, echoes, depth)):
         return True  # a failure status with nothing but an envelope (JSend's data), or a message that says why
     if not filled:

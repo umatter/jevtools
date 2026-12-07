@@ -492,7 +492,10 @@ a context the operator does not allow (400 `jevtools_context_not_allowed`) or th
 `jevtools_bad_context`); SPEC §7.2.4 lists every code.
 By default only read-tier tools are forwarded to the fallback LLM, and a call it returns to any other tool is dropped
 (`tools = "all"` opts in to forwarding write and critical tools, and relays a call to one only when `Router.check`
-executes it). Its model comes from the configuration, and only an
+executes it). A returned read call that carries a profile secret beyond guessing the user did not type is refused
+(`C5.check.secret`); an exact copy of a call, and every non-read call after the first unless the request set
+`parallel_tool_calls: true` (the upstream is sent `false` otherwise), are dropped and listed in `x_jev.dropped_calls`.
+Its model comes from the configuration, and only an
 allow-list of request parameters is forwarded. See [examples/proxy/](examples/proxy/README.md). A request's
 `jevtools.context` may set only the fields in `request_overrides` (default `now`, `tz`, `locale`, `user`, `shareable`;
 any other is a 400 naming it), and its `shareable` only narrows the configured list, so a client never sends a profile
@@ -763,8 +766,9 @@ These are condensed from SPEC §14.
   (so they clarify), and all templates are English.
 - **Arithmetic and world knowledge** exist only as declared `derive` operators, sources and catalogs. The bundled
   gazetteer is compact: a few hundred cities.
-- **Single intent.** `parallel_tool_calls` is accepted but ignored: one call is decided per turn (`ext.parallel`
-  is not implemented). Planning is next-step only.
+- **Single intent.** `parallel_tool_calls` is accepted but ignored by the decision: one call is decided per turn
+  (`ext.parallel` is not implemented). Only `fallback_llm` reads it: it relays more than one write call of an answer
+  only when it is `true`. Planning is next-step only.
 - **Latency compounds.** A round costs about 0.4–2 s. Widen, fill, resume turns and loop steps each add one.
 - **Privacy.** The request, recent history, observation previews and shortlisted rows (names, emails, paths) are
   sent to TypeSafe or OpenRouter. Registry `attrs` such as balances, and secret slots and secret profile fields,

@@ -87,9 +87,10 @@ def _plural(word: str) -> str:
     return word + "s"
 
 
-PLURAL_NOUNS = tuple(_plural(w) for w in (*CRITICAL_VERBS, *MONEY_DESTRUCTIVE))
+PLURAL_NOUNS = (*(_plural(w) for w in (*CRITICAL_VERBS, *MONEY_DESTRUCTIVE)), "monies")
 """The plural of every listed word ("and the plural nouns", SPEC §3.3.2): ``payments``, ``refunds``, ``checkouts``,
-``purchases`` …; for a verb it is also its third person (``cancels``). DECISIONS "§3.3.2 plural cues"."""
+``purchases`` …; for a verb it is also its third person (``cancels``). DECISIONS "§3.3.2 plural cues". With the
+irregular ``monies``, a cue too: missing here, the filler drew it as a plain word once Hypothesis sampled it."""
 CUES = (*CRITICAL_VERBS, *MONEY_DESTRUCTIVE, *PLURAL_NOUNS)
 HANDOFF_OBJECTS = ("agent", "agents", "human", "humans", "support", "operator", "operators", "representative",
                    "representatives", "call", "chat", "conversation")  # fmt: skip
