@@ -1841,27 +1841,29 @@ def _ms(start: float) -> int:
 
 def _received(response: Any, start: float) -> CallResult:
     """The result of a call that returned ``response``: a failed call (:class:`JevProtocolError`, P0) when it is no
-    :class:`DecisionResponse` or does not validate against the wire models (a custom backend that built it with
-    ``model_construct``: a NaN probability, Noul or Score, a non-finite cost, a field of the wrong type). The response
-    itself is recorded unchanged when it passes."""
-    problem = _response_problem(response)
-    if problem is not None:
-        return CallResult(None, JevProtocolError(problem), _ms(start))
-    return CallResult(response, None, _ms(start))
+    :class:`DecisionResponse` or does not validate against the wire models when dumped and re-read (a custom backend
+    that built it with ``model_construct``: a NaN probability, Noul or Score, a non-finite cost, a field of the wrong
+    type). Otherwise the call carries the response the wire models validated, which is ``response`` itself when it
+    equals it (every honest response: recorded unchanged) and the validated copy when it does not (answers built as
+    plain dicts), so the decoder never reads an object the wire models did not build."""
+    validated = _validated(response)
+    if isinstance(validated, str):
+        return CallResult(None, JevProtocolError(validated), _ms(start))
+    return CallResult(response if validated == response else validated, None, _ms(start))
 
 
-def _response_problem(response: Any) -> str | None:
-    """Why ``response`` is no valid wire response, or ``None``."""
+def _validated(response: Any) -> DecisionResponse | str:
+    """``response`` as the wire models validate it, or why it is no valid wire response."""
     if not isinstance(response, DecisionResponse):
         return f"the backend returned {type(response).__name__}, not a DecisionResponse"
     try:
         doc = response.model_dump(warnings=False)
-        DecisionResponse.model_validate(doc)
+        validated = DecisionResponse.model_validate(doc)
     except Exception as exc:  # noqa: BLE001 - whatever a malformed model raises is a protocol error
         return f"the backend's response breaks the wire protocol ({type(exc).__name__}: {str(exc)[:200]})"
     if not _finite(doc):
         return "the backend's response breaks the wire protocol (a number that is not finite)"
-    return None
+    return validated
 
 
 def _finite(node: Any) -> bool:

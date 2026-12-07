@@ -40,6 +40,7 @@ from jevtools.canonical import canonical_json, jsonable
 from jevtools.cli import load_catalog, load_context
 from jevtools.context import Context, Observation
 from jevtools.decision import Decision, Pending
+from jevtools.errors import JevtoolsError
 from jevtools.loop import Agent, EntityStore, LoopResult
 from jevtools.policy import Policy
 from jevtools.router import Router
@@ -300,8 +301,11 @@ class RecordingBackend:
         return self.decide(request)
 
 
-class GoldenMismatch(AssertionError):
-    """A replayed request differs from the stored one (byte comparison of canonical JSON)."""
+class GoldenMismatch(JevtoolsError, AssertionError):
+    """A replayed request differs from the stored one (byte comparison of canonical JSON). A
+    :class:`~jevtools.errors.JevtoolsError`, as a replay cassette's miss is, so the router lets it propagate (the
+    conformance check fails loudly) instead of failing the round closed (DECISIONS "§8.4 a backend that raises or
+    returns garbage")."""
 
 
 class ReplayBackend:

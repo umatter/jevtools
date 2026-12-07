@@ -541,7 +541,7 @@ def _cmd_tune(args: argparse.Namespace, out: TextIO) -> int:
 def _cmd_tune_feedback(args: argparse.Namespace, out: TextIO) -> int:
     """Tune on the older labelled confirm cards, check the current and the tuned policy on the newest ones."""
     from jevtools.eval import tune
-    from jevtools.feedback import FeedbackLog, check_policy, split, unsigned_rows
+    from jevtools.feedback import FeedbackLog, check_policy, replayed_rows, split, unsigned_rows
 
     log = FeedbackLog(args.feedback)
     rows = log.records()
@@ -552,6 +552,11 @@ def _cmd_tune_feedback(args: argparse.Namespace, out: TextIO) -> int:
             print(f"jevtools tune: {len(bad)} of {len(rows)} row(s) in {args.feedback} are not signed by the key in "
                   f"{args.key_env} (missing, another key's, or edited); refusing to tune on them. Pass --trusted-log "
                   "instead of --key-env only for a log you audited.", file=out)  # fmt: skip
+            return 2
+        repeats = replayed_rows(rows)
+        if repeats:
+            print(f"jevtools tune: {len(repeats)} of {len(rows)} row(s) in {args.feedback} repeat an earlier signed "
+                  "row (a copy appended to the log); refusing to tune on them.", file=out)  # fmt: skip
             return 2
     elif not args.trusted_log:
         certify = "unauthenticated feedback rows (give --key-env, or --trusted-log for a log you audited)"

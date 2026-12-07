@@ -14,6 +14,7 @@ import pytest
 from jevtools.backends.cassette import CassetteMiss
 from jevtools.backends.errors import BackendError, BackendFault
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.errors import JevtoolsError
 from jevtools.policy import RULE_FAIL_CLOSED, Outcome
 from jevtools.validate import Limits
 from jevtools.wire import ChoiceAnswer, DecisionRequest, DecisionResponse, NoulAnswer, Usage
@@ -107,6 +108,18 @@ def test_base_exceptions_and_jevtools_own_errors_still_propagate() -> None:
         demo_router(Raising(CassetteMiss("sha256:0", Path("x.jsonl")))).decide(scripts.R1_REQUEST)
 
 
+def test_the_golden_replay_mismatch_propagates() -> None:
+    """The conformance harness's own loud signal (a replayed request that differs from the stored bytes) is a jevtools
+    error, so it fails the golden test instead of becoming a P0 decision that would pass it."""
+    from tests.golden.cases import GoldenMismatch
+
+    assert issubclass(GoldenMismatch, JevtoolsError) and issubclass(GoldenMismatch, AssertionError)
+    for use_async in (False, True):
+        router = demo_router(Raising(GoldenMismatch("request 1 differs from the stored request")))
+        with pytest.raises(GoldenMismatch):
+            asyncio.run(router.adecide(scripts.R1_REQUEST)) if use_async else router.decide(scripts.R1_REQUEST)
+
+
 def test_backend_fault_is_a_backend_error_holding_its_cause() -> None:
     cause = RuntimeError("boom")
     fault = BackendFault.of(cause)
@@ -152,3 +165,41 @@ def test_an_honest_response_is_recorded_unchanged() -> None:
     passed = demo_router(Returning(lambda r: r)).decide(scripts.R1_REQUEST)
     assert [c.response for r in plain.trace.rounds for c in r.calls] == \
         [c.response for r in passed.trace.rounds for c in r.calls]  # fmt: skip
+
+
+def _dict_answers(response: DecisionResponse, change: Any = None) -> DecisionResponse:
+    """``response`` rebuilt with ``model_construct`` and every answer a plain dict (its dump, edited by ``change``)."""
+    answers = {q: a.model_dump() for q, a in response.answers.items()}
+    if change is not None:
+        change(answers)
+    return DecisionResponse.model_construct(model=response.model, answers=answers, usage=response.usage, id=None,
+                                            provider=None)  # fmt: skip
+
+
+def test_a_response_of_plain_dict_answers_decides_as_its_validated_models() -> None:
+    """A custom backend that builds a response with ``model_construct`` and plain-dict answers: the router decodes
+    the response the wire models validate (never the unvalidated object, whose dicts crashed the decoder), so it decides
+    as the honest response and records the same bytes."""
+    plain = demo_router(ScriptedBackend(scripts.R1, model=SCENARIO_MODEL)).decide(scripts.R1_REQUEST)
+    raw = demo_router(Returning(_dict_answers)).decide(scripts.R1_REQUEST)
+    assert (raw.outcome, raw.rule, [c.arguments for c in raw.tool_calls]) == \
+        (plain.outcome, plain.rule, [c.arguments for c in plain.tool_calls])  # fmt: skip
+    assert [c.response for r in plain.trace.rounds for c in r.calls] == \
+        [c.response for r in raw.trace.rounds for c in r.calls]  # fmt: skip
+
+
+def _first_noul(answers: dict[str, Any], update: dict[str, Any]) -> None:
+    qid = next(q for q, a in answers.items() if a["type"] == "noul")
+    answers[qid] = {**answers[qid], **update}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [lambda a: _first_noul(a, {"noul": math.nan}), lambda a: _first_noul(a, {"noul": "yes"}),
+     lambda a: _first_noul(a, {"type": "bogus"}), lambda a: a.update({next(iter(a)): ["not", "an", "answer"]})],
+    ids=["dict-nan", "dict-str", "dict-type", "list"],
+)  # fmt: skip
+def test_a_plain_dict_answer_that_does_not_validate_fails_closed(change: Any) -> None:
+    d = demo_router(Returning(lambda r: _dict_answers(r, change))).decide(scripts.R1_REQUEST)
+    assert (d.outcome, d.rule, d.tool_calls) == (Outcome.ABSTAIN, RULE_FAIL_CLOSED, [])
+    assert any("protocol" in e for e in _errors(d)), _errors(d)

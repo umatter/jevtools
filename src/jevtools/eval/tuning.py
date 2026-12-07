@@ -357,7 +357,7 @@ def tune(
     calibrate: bool | EvalReport | Sequence[EvalRecord] = False,
     hysteresis: float | None = None,
     version: str | None = None,
-    certify: bool | str = True,
+    certify: bool | str | None = None,
 ) -> TuningResult:
     """Tune every tier's composition and thresholds on labelled decisions (spec §11.3).
 
@@ -372,8 +372,13 @@ def tune(
     - ``certify``: ``False`` (or the reason, a string) when the labels are not trusted to certify critical
       auto-execution (``jevtools tune --feedback`` on rows it cannot authenticate, DECISIONS "§11.3 feedback rows are
       signed by the host"): the critical tier stays confirm-only and ``certified.critical_cases`` is 0, whatever the
-      rows show; the other tiers are tuned as usual.
+      rows show; the other tiers are tuned as usual. ``True``: the caller vouches for the labels. ``None`` (the
+      default): a report of feedback rows (:meth:`jevtools.feedback.FeedbackLog.report`) certifies only when its
+      ``meta`` says the log's key authenticated every row; any other data (an eval report, a list of records)
+      certifies as before.
     """
+    if certify is None:
+        certify = _feedback_certify(data)
     base = base_policy or Policy()
     budgets = {**DEFAULT_ALPHAS, **dict(alphas or {})}
     records = records_of(data)
@@ -414,6 +419,14 @@ def tune_thresholds(
 ) -> Policy:
     """:func:`tune` returning only the tuned :class:`~jevtools.policy.Policy` (spec §9 signature)."""
     return tune(data, alphas, **kw).policy
+
+
+def _feedback_certify(data: EvalReport | Sequence[EvalRecord]) -> bool | str:
+    """``certify`` by default: a feedback report whose rows its log's key did not all authenticate never certifies."""
+    feedback = isinstance(data, EvalReport) and data.meta.get("source") == "feedback"
+    if feedback and data.meta.get("authenticated") is not True:  # type: ignore[union-attr]
+        return "feedback rows not authenticated by the log's key (give the log its key, or certify=True if audited)"
+    return True
 
 
 def _tune_tier(

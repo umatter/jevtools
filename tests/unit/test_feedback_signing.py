@@ -147,3 +147,45 @@ def test_key_env_and_trusted_log_exclude_each_other(tmp_path: Path) -> None:
     log = _log(tmp_path / "f.jsonl", 3, key=None)
     code, _, _ = _tune("--feedback", str(log), "--key-env", "X", "--trusted-log")
     assert code == 2
+
+
+CASES = 3200
+"""Enough accepted critical rows that :func:`jevtools.eval.tune` certifies them when it trusts them."""
+
+
+def test_tune_on_a_feedback_report_certifies_only_from_rows_the_log_authenticates(tmp_path: Path) -> None:
+    """The Python API keeps the CLI's rule (THREAT_MODEL I7): a report of a log's rows says whether the log's key signed
+    every row, unchanged and once; ``tune`` certifies the critical tier from it only then, or when the caller passes
+    ``certify=True`` for a log it audited."""
+    from jevtools.eval import tune
+
+    plain = FeedbackLog(_log(tmp_path / "plain.jsonl", CASES, key=None))
+    report = plain.report()
+    assert report.meta["authenticated"] is False
+    result = tune(report)
+    assert not result.certification.certified and result.certification.cases == 0
+    assert "not authenticated" in result.certification.reason
+    assert tune(report, certify=True).certification.certified  # the caller vouches for the log
+
+    signed = FeedbackLog(_log(tmp_path / "signed.jsonl", CASES, key=KEY), key=KEY)
+    assert signed.report().meta["authenticated"] is True
+    assert tune(signed.report()).certification.certified
+    assert FeedbackLog(signed.path, key="another-key-0123456789").report().meta["authenticated"] is False
+    assert FeedbackLog(signed.path).report().meta["authenticated"] is False  # no key to check the rows with
+
+
+def test_a_replayed_signed_row_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rows are signed one by one, so whoever can write the file can copy a genuine row: a row seen twice (same
+    signature) is a replay, which ``jevtools tune --key-env`` refuses and a report does not count as authenticated."""
+    from jevtools.feedback import replayed_rows
+
+    path = _log(tmp_path / "f.jsonl", 3, key=KEY)
+    lines = path.read_text().splitlines()
+    assert replayed_rows(FeedbackLog(path).records()) == []
+    path.write_text("\n".join([*lines, lines[1], lines[1]]) + "\n")
+    rows = FeedbackLog(path).records()
+    assert [r.decision_id for r in replayed_rows(rows)] == ["d1", "d1"] and unsigned_rows(rows, KEY) == []
+    assert FeedbackLog(path, key=KEY).report().meta["authenticated"] is False
+    monkeypatch.setenv("JEVTOOLS_FEEDBACK_KEY", KEY)
+    code, out, _ = _tune("--feedback", str(path), "--key-env", "JEVTOOLS_FEEDBACK_KEY", "--out", str(tmp_path / "o"))
+    assert code == 2 and "2 of 5 row(s)" in out and "repeat" in out and not (tmp_path / "o" / "policy.toml").exists()

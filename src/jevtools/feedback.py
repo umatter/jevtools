@@ -59,6 +59,7 @@ __all__ = [
     "TierCheck",
     "check_policy",
     "label_of",
+    "replayed_rows",
     "sign_row",
     "split",
     "unsigned_rows",
@@ -165,6 +166,21 @@ def unsigned_rows(records: Iterable[FeedbackRecord], key: bytes | str) -> list[F
     return [r for r in records if r.sig is None or not hmac.compare_digest(r.sig.encode(), sign_row(r, raw).encode())]
 
 
+def replayed_rows(records: Iterable[FeedbackRecord]) -> list[FeedbackRecord]:
+    """The signed rows that repeat an earlier row's signature: copies of a genuine row, which whoever can write the
+    log can append without the key (each row is signed on its own). Unsigned rows are :func:`unsigned_rows`'
+    business."""
+    seen: set[str] = set()
+    repeats: list[FeedbackRecord] = []
+    for record in records:
+        if record.sig is None:
+            continue
+        if record.sig in seen:
+            repeats.append(record)
+        seen.add(record.sig)
+    return repeats
+
+
 class FeedbackLog:
     """An append-only JSONL file of :class:`FeedbackRecord` rows (thread-safe within a process). With ``key`` (the
     host's feedback key: 32 random bytes kept as a secret, its own, never a trace or id key) every row carries its
@@ -209,12 +225,17 @@ class FeedbackLog:
         return sorted(rows, key=lambda r: r.at)
 
     def report(self, records: Iterable[FeedbackRecord] | None = None) -> EvalReport:
-        """The rows (default: all) as an :class:`EvalReport` for :func:`jevtools.eval.tune`."""
+        """The rows (default: all) as an :class:`EvalReport` for :func:`jevtools.eval.tune`. Its ``meta`` says whether
+        the log's key signed every row, unchanged and once (``authenticated``; always ``False`` for a log without a
+        key): :func:`~jevtools.eval.tune` certifies the critical tier from a feedback report only then, unless the
+        caller passes ``certify=True`` for a log it audited (DECISIONS "§11.3 feedback rows are signed by the
+        host")."""
         from jevtools.eval.report import EvalReport
 
         rows = list(self.records() if records is None else records)
-        return EvalReport(meta={"source": "feedback", "log": str(self.path), "rows": len(rows)},
-                          records=[r.to_eval_record() for r in rows])  # fmt: skip
+        authenticated = self.key is not None and not unsigned_rows(rows, self.key) and not replayed_rows(rows)
+        meta = {"source": "feedback", "log": str(self.path), "rows": len(rows), "authenticated": authenticated}
+        return EvalReport(meta=meta, records=[r.to_eval_record() for r in rows])
 
 
 def split(records: Sequence[FeedbackRecord], check: float = 0.2) -> tuple[list[FeedbackRecord], list[FeedbackRecord]]:

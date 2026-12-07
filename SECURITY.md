@@ -148,6 +148,8 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - `jevtools tune --feedback` certifies the critical tier from confirm-card labels. `jevtools serve` writes its
   `feedback_log` rows itself, naming the principal that answered each card, and signs them with the key
   `[serve] feedback_key_env` names; `jevtools tune --feedback --key-env VAR` refuses a log with a row that key did
-  not sign, and without `--key-env` or `--trusted-log` it does not certify. A signed row is still a client's verdict:
-  a principal can raise and accept critical cards at scale. Check the per-principal counts `tune` prints, and keep
-  only principals you trust with `--principal`.
+  not sign or a signed row repeated, and without `--key-env` or `--trusted-log` it does not certify (nor does
+  `jevtools.eval.tune` on a `FeedbackLog.report` the log's key did not authenticate). A signed row is still a
+  client's verdict: a principal can raise and accept critical cards at scale. Check the per-principal counts `tune`
+  prints, and keep only principals you trust with `--principal`. Rows are signed one by one: whoever can write the
+  file can delete rows or truncate it without the key, so keep the log append-only and writable by the proxy alone.

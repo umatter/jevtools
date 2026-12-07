@@ -269,6 +269,7 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
   `tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
   `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+  `tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`,
   `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
   `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
   `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
@@ -319,10 +320,12 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
     `jevtools tune --calibrate` has run.
   - Any `Exception` the backend object raises, and any response the wire models would reject (a `NaN`, a field of
     the wrong type, not a `DecisionResponse`), is a failed call: P0, recorded in the trace (DECISIONS "§8.4 a
-    backend that raises or returns garbage"). What still propagates out of `decide` and `resume` is a
-    `BaseException` (`KeyboardInterrupt`, cancellation), a `JevtoolsError` the backend raises (a `Cassette` miss) and
-    an exception in jevtools' own code: no decision is made and nothing executes, and the host must treat it as a
-    failure. The proxy answers it with an error and never forwards it to `fallback_llm`.
+    backend that raises or returns garbage"); a response that validates only when dumped (plain-dict answers) is
+    decoded as the validated copy. What still propagates out of `decide` and `resume` is a `BaseException`
+    (`KeyboardInterrupt`, cancellation), a `JevtoolsError` the backend raises (a `Cassette` miss, the golden replay's
+    `GoldenMismatch`: a test double's deliberate signal) and an exception in jevtools' own code: no decision is made
+    and nothing executes, and the host must treat it as a failure. The proxy answers it with an error and never
+    forwards it to `fallback_llm`.
   - A free-text reply to a read, write or external card that the backend reads as the card's `ok` confirms it
     (`jevtools.router.Router._apply_reply`): an adversarial or wrong Jev can turn any reply, a refusal included,
     into the confirmation of the call the card showed (never of another call). Only a test double's reading is
@@ -474,7 +477,8 @@ In scope: `scope:principals`, `scope:serve-data`.
   `jevtools.adapters.pending.InMemoryPendingStore.put`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
   `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context),
   `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
-  `jevtools.feedback.unsigned_rows`, `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
+  `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
+  `jevtools.eval.tuning.tune` (`certify=None`), `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
 - **Tests.**
   `tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
   `tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
@@ -497,7 +501,9 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/unit/test_feedback_signing.py::test_a_row_a_client_appends_without_the_key_is_not_signed`,
   `tests/unit/test_feedback_signing.py::test_an_edited_row_is_not_signed_by_the_key`,
   `tests/unit/test_feedback_signing.py::test_tune_never_certifies_from_unauthenticated_rows`,
-  `tests/unit/test_feedback_signing.py::test_tune_certifies_from_rows_the_key_signed_and_refuses_a_forged_one`.
+  `tests/unit/test_feedback_signing.py::test_tune_certifies_from_rows_the_key_signed_and_refuses_a_forged_one`,
+  `tests/unit/test_feedback_signing.py::test_tune_on_a_feedback_report_certifies_only_from_rows_the_log_authenticates`,
+  `tests/unit/test_feedback_signing.py::test_a_replayed_signed_row_is_refused`.
 - **Residual risk.**
   - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
     a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
@@ -517,11 +523,15 @@ In scope: `scope:principals`, `scope:serve-data`.
     verdict, for `jevtools tune --feedback`, which sets `certified.critical_cases` and `tiers.critical.auto_execute`
     (`src/jevtools/eval/tuning.py`). The proxy writes the rows itself, each naming the principal that answered and
     the card's trace id, signed with the key `[serve] feedback_key_env` names; `jevtools tune --feedback --key-env`
-    refuses a log with a row the key did not sign, and without `--key-env` or `--trusted-log` it never certifies
-    (DECISIONS "§11.3 feedback rows are signed by the host"). Rows the key signed are still the clients' verdicts: a
-    principal (or, without tokens, any local process) can raise and accept critical cards at scale, and the signed
-    rows record exactly that. `tune` prints the critical rows per principal and `--principal` keeps only the named
-    ones; certify on principals the operator trusts. Whoever holds the feedback key can sign any row.
+    refuses a log with a row the key did not sign or a signed row repeated, and without `--key-env` or `--trusted-log`
+    it never certifies; `tune()` on a `FeedbackLog.report` certifies only when the log's key authenticated every row,
+    unless the caller passes `certify=True` (DECISIONS "§11.3 feedback rows are signed by the host"). Rows the key
+    signed are still the clients' verdicts: a principal (or, without tokens, any local process) can raise and accept
+    critical cards at scale, and the signed rows record exactly that. `tune` prints the critical rows per principal
+    and `--principal` keeps only the named ones; certify on principals the operator trusts. Whoever holds the feedback
+    key can sign any row. Rows are signed one by one, so whoever can write the log file, without the key, can still
+    delete rows (the `cancelled` critical ones, which moves the bound toward certification) or truncate the log; its
+    integrity is file-system custody: append-only, writable by the proxy alone.
     A `jevtools.feedback.FeedbackLog` made with `keep_arguments=True` writes the calls' arguments to its
     JSONL file, a secret slot's as `‹secret›`.
 
@@ -776,6 +786,7 @@ alone (I9). Weaker inputs never turn a non-execute into an execute.
 `tests/property/test_fail_closed.py::test_missing_authorized_answer_never_executes`,
 `tests/property/test_fail_closed.py::test_executed_write_side_calls_passed_the_authorized_gate`,
 `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute`,
+`tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`,
 `tests/property/test_fail_closed.py::test_sync_and_async_drivers_agree`,
 `tests/property/test_fail_closed.py::test_ignored_answer_fields_change_nothing`,
 `tests/property/test_fail_closed.py::test_evaluate_p0_fails_closed`,
@@ -809,9 +820,10 @@ that spent it (§6). A resume claims its pending id while it runs, so a second r
 refused rather than bringing back a second card, and raising an answered card again (the same request decided once
 more) spends the card it came back as. `jt.verify` fails a trace that executes on such a reading while it keeps its reply round; recast as a click, it
 needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a grounded critical call to the host (A2).
-The count of 3,000 comes only from feedback rows the host's key signed, unchanged, or from a log the operator declares
-trusted: `tune` on rows it cannot authenticate never certifies (DECISIONS "§11.3 feedback rows are signed by the
-host").
+The count of 3,000 comes only from feedback rows the host's key signed, unchanged and once, or from a log the operator
+declares trusted: `jevtools tune --feedback`, and `tune()` on a `FeedbackLog.report`, never certify from rows they cannot
+authenticate (DECISIONS "§11.3 feedback rows are signed by the host"); `tune()` on labelled records the caller hands it
+directly certifies as on any eval report, the caller vouching for them. Deleted rows are not detected (A6).
 `tests/property/test_fail_closed.py::test_critical_tier_executes_only_after_confirmation_while_uncertified`,
 `tests/property/test_fail_closed.py::test_a_free_text_reply_never_executes_an_uncertified_critical_card`,
 `tests/property/test_fail_closed.py::test_a_click_and_a_reply_both_reach_a_critical_card`,
@@ -1073,7 +1085,7 @@ conversation or echoes a `pending_id` resumes another client's card); `create_ap
 check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
 arguments of the read calls it returns, and under `tools = "all"` a write call `Router.check` executes keeps the
 LLM's grounded values; `jt.verify` without a key checks consistency, not authenticity; feedback rows the host
-signed are still the clients' verdicts; the
+signed are still the clients' verdicts, and a file writer without the key can delete them; the
 executable call and a card's pending handle hold a secret slot's real value (every other record holds `‹secret›`), so
 a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks is not
 detected; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
@@ -1116,8 +1128,12 @@ must be listed here, with what is wrong.
 - `tests/property/test_proxy.py::test_fallback_llm_in_all_mode_relays_a_non_read_call_only_after_router_check_executes_it`
   draws the upstream's calls among the request's tools with the attacker's arguments; a call to a tool the request
   lacks is covered by the read-mode property (dropped as not forwarded).
-- `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them` checks the rows and
-  `tune(certify=False)`; the CLI's refusal is covered by `tests/unit/test_feedback_signing.py`.
+- `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them` checks the rows,
+  `tune(certify=False)` and `tune()` on reports of edited, replayed, other-key and keyless logs; it draws no deleted
+  rows (not detected, A6). The CLI's refusal is covered by `tests/unit/test_feedback_signing.py`.
+- `tests/property/test_fail_closed.py::test_a_response_of_plain_dict_answers_decides_as_its_validated_models` turns
+  every answer of a response into a dict; a response mixing models and dicts, or an answer with a model nested in a
+  dict, is left to the unit tests in `tests/unit/test_fail_closed_edges.py`.
 - Qid-targeted adversarial answers work in the dotted id mode only; under opaque ids every question gets the
   default moves.
 - The proxy properties use one process and the `InMemoryPendingStore`;
@@ -1146,11 +1162,12 @@ must be listed here, with what is wrong.
 - **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
 - **Signed feedback rows are still clients' verdicts**: a principal can raise and accept critical cards at scale,
   and the host signs those rows; `jevtools tune` counts them per principal and `--principal` filters, but which
-  principals to trust is the operator's call (A6).
+  principals to trust is the operator's call. A file writer without the key cannot add, edit or repeat a row
+  unnoticed, but can delete rows or truncate the log (A6).
 - **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
   fallback call puts the echoed value on the `registry` channel (A1).
-- **jevtools' own exceptions** (a bug, a `Cassette` miss) and `BaseException` still propagate out of the router: no
-  decision, nothing executes; the proxy answers them with an error and never forwards (A3).
+- **jevtools' own exceptions** (a bug, a `Cassette` miss, a `GoldenMismatch`) and `BaseException` still propagate
+  out of the router: no decision, nothing executes; the proxy answers them with an error and never forwards (A3).
 - **Confidence is uncalibrated** until `jevtools tune --calibrate` has run; thresholds are priors.
 - **Secret values on the host side.** A secret slot's value is never sent to Jev or the Filler, so it is in no
   cassette (they store request and response bodies only), and every record holds `‹secret›` in its place (DECISIONS

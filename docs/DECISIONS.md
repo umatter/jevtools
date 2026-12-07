@@ -352,12 +352,25 @@ behaviour and records it here. Format: `§section: issue → decision`.
   exception raised by jevtools' own code outside the backend call: a programming error surfaces and is not read as
   an outage. A returned value is re-checked before decoding (`router._received`): one that is not a
   `DecisionResponse`, does not validate against the wire models when dumped and re-read, or holds a non-finite
-  number anywhere is a `JevProtocolError` (P0). A valid response is used and recorded as it is (no copy), so traces
-  and golden fixtures do not move. `adapters.openai.error_response` maps a `BackendFault` to 503 `jev_unavailable`,
-  naming the exception type and never echoing its text. Tests: `tests/unit/test_fail_closed_edges.py`,
-  `tests/serve/test_fail_closed_edges.py`; properties `tests/property/test_fail_closed.py::
-  test_backend_exceptions_never_execute` (now requires a P0 decision and no exception) and
-  `::test_rejected_answer_shapes_fail_closed` (now with a `NaN` answer).
+  number anywhere is a `JevProtocolError` (P0). Otherwise the round decodes the response the wire models validated:
+  the response itself when it equals that copy (every honest response: used and recorded as it is, so traces and
+  golden fixtures do not move), the validated copy when it does not (a `model_construct` response whose answers are
+  plain dicts validates when dumped, and the decoder crashed on the dicts with an `AttributeError`, out of the router
+  and a 500 through the proxy). The decoder never reads an object the wire models did not build.
+  `adapters.openai.error_response` maps a `BackendFault` to 503 `jev_unavailable`, naming the exception type and
+  never echoing its text. A test double's deliberate signal must be a `JevtoolsError` to keep propagating: the golden
+  replay's `GoldenMismatch` (a changed request) is now `JevtoolsError` and `AssertionError`, as `CassetteMiss` is
+  `JevtoolsError` and `LookupError`; as a plain `AssertionError` it became a P0 decision and
+  `tests/golden/test_golden.py::test_a_changed_request_is_caught` passed nothing. The eval harness scores a backend
+  that raises as production decides it: stage `backend`, `P0.backend.fail_closed`, counted in `backend_failures`
+  (it was stage `error`, `outcome="error"`); `raise_errors=True` re-raises only what still comes out of the decision
+  (jevtools' own errors, a cassette miss), and the backend's traceback is on the `jevtools.router` logger. Tests:
+  `tests/unit/test_fail_closed_edges.py` (`::test_the_golden_replay_mismatch_propagates`,
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`),
+  `tests/eval/test_harness.py::test_backend_failure_and_harness_errors`, `tests/serve/test_fail_closed_edges.py`;
+  properties `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` (now requires a P0 decision
+  and no exception), `::test_rejected_answer_shapes_fail_closed` (now with a `NaN` answer) and
+  `::test_a_response_of_plain_dict_answers_decides_as_its_validated_models`.
 - §3.9 signed traces (2026-12-07): `jt.verify` recomputes the hashes and replays the policy, so it shows a trace
   agrees with itself; whoever can write the trace store can rewrite a trace and its hashes together, and verify
   cannot tell → `Router(trace_key=...)` (bytes, or a str read as UTF-8; empty is a `ValueError`) signs every trace it
@@ -921,7 +934,17 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
   they are (the operator audited the file); with neither, tunes the thresholds but does not certify the critical
   tier (`tune(certify=...)`: the certification records 0 cases and the reason). `--principal NAME` (repeatable) keeps
   only the rows those principals answered, and the critical rows are counted per principal in the output, so one
-  principal cannot quietly supply most of the 3,000. Tests: `tests/unit/test_feedback_signing.py`,
+  principal cannot quietly supply most of the 3,000. Rows are signed one by one, so a file writer without the key can
+  still copy a genuine row: `--key-env` also refuses a log in which a signature repeats (`feedback.replayed_rows`,
+  exit 2). The Python API keeps the same rule: `FeedbackLog.report` records `meta.authenticated` (the log has a key
+  and every row is signed by it, unchanged and once), and `tune(certify=None)`, the new default, does not certify the
+  critical tier from a feedback report unless it is authenticated; `certify=True` is the caller's declaration that it
+  audited the log (what `--trusted-log` passes), and data that is no feedback report (an eval report, a list of
+  records the caller assembled) certifies as before. Not covered, and left to the custody of the file: deleting rows
+  (a file writer can drop the `cancelled` critical rows and keep the genuine `accepted` ones, which biases the bound
+  toward certification) and truncating the log. A hash chain would catch a deletion in the middle but not at the tail,
+  and it breaks when several proxy workers append to one file; keep the log append-only and writable by the proxy
+  alone. Tests: `tests/unit/test_feedback_signing.py`,
   `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`;
   property `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`.
 

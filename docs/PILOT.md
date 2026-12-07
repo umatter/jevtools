@@ -68,9 +68,12 @@ external budgets.
 jevtools tune --feedback feedback.jsonl --key-env JEVTOOLS_FEEDBACK_KEY --out tuned/
 ```
 
-`--key-env` names the variable that holds the log's key: a log with any row the key did not sign is refused (exit 2,
-nothing tuned). `--trusted-log` instead takes the rows as they are, for a log you audited yourself. With neither,
-the thresholds are tuned but the critical tier is never certified. The output counts the critical rows per principal;
+`--key-env` names the variable that holds the log's key: a log with any row the key did not sign, or a signed row
+repeated, is refused (exit 2, nothing tuned). `--trusted-log` instead takes the rows as they are, for a log you
+audited yourself. With neither, the thresholds are tuned but the critical tier is never certified. In Python,
+`jevtools.eval.tune(log.report())` follows the same rule: it certifies only when `log` has the key and every row is
+signed by it (`certify=True` is your word that you audited the log). The signatures do not reveal deleted rows, so
+keep the log append-only and writable by the proxy alone. The output counts the critical rows per principal;
 `--principal NAME` (repeatable) keeps only the rows those principals answered, so a single client cannot supply the
 3,000 critical labels unnoticed.
 

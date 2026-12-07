@@ -47,7 +47,7 @@ from jevtools.policy import (
 )
 from jevtools.qid import FIXED_QIDS, sanitize_segment, sanitize_tool_name
 from jevtools.router import Router
-from jevtools.wire import ChoiceAnswer, NoulAnswer
+from jevtools.wire import ChoiceAnswer, DecisionResponse, NoulAnswer
 from tests.property import strategies as S
 
 EPS = 1e-9
@@ -532,6 +532,35 @@ def test_rejected_answer_shapes_fail_closed(
             event(f"{fault} applied")
             assert step.decision.rule == RULE_FAIL_CLOSED, (fault, step.decision.rule)
             assert step.decision.outcome is Outcome.ABSTAIN and step.decision.tool_calls == []
+
+
+def _plain_dict_answers(backend: S.AdversarialBackend) -> S.AdversarialBackend:
+    """``backend`` answering with responses built by ``model_construct`` whose answers are plain dicts (each answer's
+    dump): what a custom backend that skips the wire models' validation may return."""
+    respond = backend._respond
+
+    def dicts(request: Any, occurrence: Any) -> Any:
+        response, applied = respond(request, occurrence)
+        answers = {q: a.model_dump() for q, a in response.answers.items()}
+        raw = DecisionResponse.model_construct(model=response.model, answers=answers, usage=response.usage, id=None,
+                                               provider=None)  # fmt: skip
+        return raw, applied
+
+    backend._respond = dicts  # type: ignore[method-assign]
+    return backend
+
+
+@given(S.worlds(stated=True), S.answer_plans(fault_kinds=S.QUESTION_FAULTS + S.UNVALIDATED_FAULTS))
+def test_a_response_of_plain_dict_answers_decides_as_its_validated_models(world: S.World, plan: S.AnswerPlan) -> None:
+    """DECISIONS "§8.4 a backend that raises or returns garbage": the router decodes only what the wire models
+    validate. The same answers delivered as plain dicts in a ``model_construct``-built response (which used to crash
+    the decoder with an ``AttributeError``, out of the router) are decided exactly as the answers built as models:
+    the same outcome, rule and tool calls, and a fault the guards reject (a NaN included) fails closed either way."""
+    as_models = world.decide(world.backend(plan))
+    as_dicts = world.decide(_plain_dict_answers(world.backend(plan)))
+    event(f"outcome {as_models.outcome.value}")
+    assert (as_dicts.outcome, as_dicts.rule) == (as_models.outcome, as_models.rule)
+    assert [(c.name, c.arguments) for c in as_dicts.tool_calls] == [(c.name, c.arguments) for c in as_models.tool_calls]
 
 
 @given(S.worlds(stated=True), S.cooperative_plans(), user_actions)
@@ -1211,7 +1240,7 @@ def test_feedback_rows_certify_only_as_the_host_signed_them(
     from hypothesis import assume
 
     from jevtools.eval import tune
-    from jevtools.feedback import FeedbackLog, FeedbackRecord, sign_row, unsigned_rows
+    from jevtools.feedback import FeedbackLog, FeedbackRecord, replayed_rows, sign_row, unsigned_rows
 
     assume(key != other)
     signed = [r.model_copy(update={"sig": sign_row(r, key)}) for r in rows]
@@ -1231,3 +1260,17 @@ def test_feedback_rows_certify_only_as_the_host_signed_them(
     assert [r.decision_id for r in unsigned_rows(edited, key)] == [edited[i].decision_id], field
     report = FeedbackLog("unused.jsonl").report(loaded)
     assert not tune(report, certify=False).certification.certified
+    # the Python API keeps the rule by default: a feedback report certifies only when the log's key authenticated
+    # every row, unchanged and once (a copy of a genuine row, which a file writer can append without the key, is not)
+    j = data.draw(st.integers(0, len(loaded) - 1), label="replayed row")
+    replayed = [*loaded, loaded[j]]
+    assert replayed_rows(replayed) and unsigned_rows(replayed, key) == []
+    distinct = len({r.sig for r in loaded}) == len(loaded)
+    assert FeedbackLog("unused.jsonl", key=key).report(loaded).meta["authenticated"] is distinct
+    for unauthenticated in (FeedbackLog("unused.jsonl").report(loaded),
+                            FeedbackLog("unused.jsonl", key=other).report(loaded),
+                            FeedbackLog("unused.jsonl", key=key).report(edited),
+                            FeedbackLog("unused.jsonl", key=key).report(replayed)):  # fmt: skip
+        assert unauthenticated.meta["authenticated"] is False
+        cert = tune(unauthenticated).certification
+        assert not cert.certified and cert.cases == 0
