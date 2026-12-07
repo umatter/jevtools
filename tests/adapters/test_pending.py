@@ -153,14 +153,15 @@ def test_a_card_reraised_after_its_consumption_resumes_once() -> None:
 
 def test_consuming_a_card_leaves_another_requesters_entries() -> None:
     """Two requesters (``jevtools serve`` principals: the same context, another scope) with the same conversation
-    hold the same card text and ``pending_id`` under their own keys. Consuming one's card by ``pending_id`` deletes
-    all of its keys and none of the other's, which the other still resumes with a click."""
+    hold the same card text under their own keys, and their own ``pending_id``s (the router mixes the scope into its
+    ids). Consuming one's card by ``pending_id`` deletes all of its keys and none of the other's, which the other
+    still resumes with a click."""
     router, backend = scenario_router(scripts.R2)
     store = InMemoryPendingStore()
     history = scenario_messages(scripts.R2_REQUEST, history=True)
     alice = decide_turn(router, history, store=store, scope="alice")
     bob = decide_turn(router, history, store=store, scope="bob")
-    assert alice.pending_id == bob.pending_id and len(store) == 4
+    assert alice.pending_id != bob.pending_id and len(store) == 4
     widget = [*history, {"role": "assistant", "content": "(card)"}, {"role": "user", "content": "yes"}]
     done = decide_turn(router, widget, store=store, scope="alice", pending_id=alice.pending_id)
     assert done.outcome.value == "execute" and len(backend.requests) == 2

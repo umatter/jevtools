@@ -865,6 +865,17 @@ def _match(
         return match
 
 
+def _requester_scope(router: Router, context: Context | None, scope: str | None) -> str | None:
+    """The ``scope`` argument for the router (:meth:`Router.decide`, :meth:`Router.resume`) when a given ``scope`` says
+    more than the context does (it differs from the default :func:`pending_scope`: a ``jevtools serve`` principal):
+    the router mixes it into the pending ids and its cards' call identity, so two principals with the same context
+    and conversation never share a pending id, a spent mark or a call's cards in any router sharing a store. A
+    default scope adds nothing the context does not, and the ids stay as they were."""
+    if scope is None or scope == pending_scope(router, context):
+        return None
+    return scope
+
+
 def decide_turn(
     router: Router,
     messages: Sequence[MessageLike],
@@ -892,15 +903,16 @@ def decide_turn(
     With a store that defines ``atomic()`` (:class:`SharedPendingStore`), all of this holds across the processes
     sharing it.
     """
+    requester = _requester_scope(router, context, scope)
     if store is not None and scope is None:
         scope = pending_scope(router, context)
     match = _match(router, messages, tool_choice, store, pending_id, scope)  # claimed and consumed
     mark = ask_mark(store, messages, scope) if store is not None else None
     if match is not None:
-        decision = router.resume(match.pending, reply=match.reply, context=context)
+        decision = router.resume(match.pending, reply=match.reply, context=context, scope=requester)
     else:
         decision = router.decide(list(messages), context=context, tool_choice=tool_choice,
-                                  parallel_tool_calls=parallel_tool_calls)  # fmt: skip
+                                  parallel_tool_calls=parallel_tool_calls, scope=requester)  # fmt: skip
     if store is not None:
         remember(store, messages, decision, scope=scope, mark=mark, id_key=getattr(router, "id_key", None))
     return decision
@@ -918,15 +930,16 @@ async def adecide_turn(
     scope: str | None = None,
 ) -> Decision:
     """Async :func:`decide_turn`."""
+    requester = _requester_scope(router, context, scope)
     if store is not None and scope is None:
         scope = pending_scope(router, context)
     match = _match(router, messages, tool_choice, store, pending_id, scope)  # claimed before the resume awaits Jev
     mark = ask_mark(store, messages, scope) if store is not None else None
     if match is not None:
-        decision = await router.aresume(match.pending, reply=match.reply, context=context)
+        decision = await router.aresume(match.pending, reply=match.reply, context=context, scope=requester)
     else:
         decision = await router.adecide(list(messages), context=context, tool_choice=tool_choice,
-                                        parallel_tool_calls=parallel_tool_calls)  # fmt: skip
+                                        parallel_tool_calls=parallel_tool_calls, scope=requester)  # fmt: skip
     if store is not None:
         remember(store, messages, decision, scope=scope, mark=mark, id_key=getattr(router, "id_key", None))
     return decision

@@ -480,6 +480,7 @@ In scope: `scope:critical`.
   `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
   `tests/property/test_tiers.py::test_read_only_hint_never_lowers_a_verb_behind_a_prefix`,
   `tests/property/test_tiers.py::test_an_external_verb_on_a_credential_is_critical`,
+  `tests/property/test_tiers.py::test_a_read_verb_joined_to_an_unknown_verb_is_never_read`,
   `tests/property/test_tiers.py::test_a_known_x_jev_key_is_never_dropped`,
   `tests/property/test_tiers.py::test_an_unknown_key_in_any_sub_schema_is_an_error`,
   `tests/property/test_tiers.py::test_no_inline_tool_location_drops_a_declared_risk`,
@@ -616,7 +617,7 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`,
   `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`;
   `tests/serve/test_frontdoor.py::test_another_principal_never_resumes_a_pending_card`,
-  `tests/serve/test_frontdoor.py::test_a_pending_id_shared_by_two_principals_resumes_each_ones_own_card`,
+  `tests/serve/test_frontdoor.py::test_two_principals_with_one_conversation_get_their_own_pending_ids_and_cards`,
   `tests/adapters/test_pending.py::test_threads_replying_to_one_card_at_once_resume_it_once`,
   `tests/adapters/test_pending.py::test_a_twin_that_lands_after_the_reply_is_never_resumed`,
   `tests/adapters/test_pending.py::test_a_store_without_take_consumes_the_card_once`,
@@ -1038,6 +1039,7 @@ call; lint fails an identity slot fed only by chunks of the request.
 `tests/property/test_tiers.py::test_a_money_or_destructive_word_anywhere_is_critical`,
 `tests/property/test_tiers.py::test_a_read_verb_does_not_exempt_a_cue_after_a_connector`,
 `tests/property/test_tiers.py::test_a_compound_name_is_at_least_as_risky_as_its_joined_verb`,
+`tests/property/test_tiers.py::test_a_read_verb_joined_to_an_unknown_verb_is_never_read`,
 `tests/property/test_tiers.py::test_plural_money_nouns_are_cues_too`,
 `tests/property/test_tiers.py::test_every_listed_money_or_destructive_word_is_a_cue`,
 `tests/property/test_tiers.py::test_a_money_word_next_to_a_handoff_is_still_critical`,
@@ -1391,6 +1393,14 @@ must be listed here, with what is wrong.
 - **A small whole number only a tool result showed** (below 1000), typed by the user afterwards, is the user's in
   `Guard`, and so is a value the result spells out in a form `jevtools.router._unmasked` does not undo; strings, ids
   and other amounts are held (`C6.check.relayed`), in a `role: tool` message or a declared observation (A2).
+  `_unmasked` folds Cyrillic, Greek and Armenian look-alikes, `o`/`l`/`i` for digits in a packed id or address, and
+  the `(at)`/`[at]`/` at `/` dot ` spellings. Other scripts' look-alikes, other spellings (`eve at evil period
+  example`) and a value split across fields are not undone.
+- **A trusted tool that echoes its input** vouches for nothing it was asked about only when an untrusted result
+  showed that value earlier in a form `jevtools.context._mark_relayed` matches (four characters or more, word-bounded
+  or with separators squeezed out). Any other echo of a planted value, or one shown only after the call, still
+  vouches, and a trusted tool that looks a value up and returns a different value is trusted as the host declared
+  (A2).
 - **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
   operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
   of the call the card showed (A3, I7).
@@ -1399,7 +1409,16 @@ must be listed here, with what is wrong.
   not declared in `Context.secret_fields`, is sent unless `shareable` leaves it out (A3, I12).
 - **Known write verbs are taken at their word** unless the name or an argument names money, a payee, bank details,
   a credential, a subscription, access or ownership: `update_reservation(reservation_id, cabin)`,
-  `update_email_address`, `add_card` and `create_user(role)` are `write` (A4).
+  `update_email_address`, `add_card` and `create_user(role)` are `write` (A4). Words the lists do not hold
+  keep their verb's tier too: `send_tokens` is external (`token` is a credential head, never money),
+  `set_pass` and `update_repo_visibility` are `write`. The reverse friction is kept on purpose: a trailer word that
+  is itself a head word makes a write critical (`update_push_token`, `set_device_token`, `update_stock_amount`,
+  `create_topic_subscription`), because the name alone cannot tell it from `update_refresh_token` or
+  `update_order_amount`; declare `x-jev.risk` (DECISIONS "Review of the 0.4 integration").
+- **Joined verbs are read by rule.** A read verb joined to a word missing from the verb table keeps the fail-safe
+  default only when that word follows the read verb directly (`get_or_insert`) or is in
+  `jevtools.spec.infer.JOINED_WRITES`. A write word that is in neither and comes later
+  (`list_users_and_frobnicate_groups`) leaves the name a read (A4).
 - **Signed feedback rows are still clients' verdicts**: a principal can raise and accept critical cards at scale,
   and the host signs those rows; `jevtools tune` counts them per principal and `--principal` filters, but which
   principals to trust is the operator's call. A file writer without the key cannot add, edit or repeat a row
@@ -1436,9 +1455,12 @@ must be listed here, with what is wrong.
   and every number but those of the trace's structure (`jevtools.redact.STRUCTURAL_KEYS`: spans, steps, rounds,
   usage, latency, probabilities), the trace's ids and digests in their own form and the clock at `created_at` and
   `context.now` for every profile secret the router hides (`jevtools.redact.Redactor`): any clear copy fails; a
-  secret written as a number into one of those structural fields is not looked for. It shares the outward
-  view's limits (a secret under three characters, in another form, or equal to a catalog or template text is not
-  looked for), and a secret field's parts that no slot reads and no secret name marks (`vault.region`) are not
+  secret written as a number into one of those structural fields is not looked for. An execute of a write-side call
+  whose marker stands for a secret beyond guessing must carry the `secret_value` cap. verify checks that only with the
+  context, and only where the conversation holds one hidden secret the marker can stand for. Without the context, an
+  unsigned forged execute that dropped the flag passes, so sign traces (`trace_key`). It shares the outward
+  view's limits (a secret under three characters, a cut prefix under three characters, one in another form, or one
+  equal to a catalog or template text is not looked for), and a secret field's parts that no slot reads and no secret name marks (`vault.region`) are not
   secret to it (A9; DECISIONS "§3.5.1 / §14 secrets in every outward text").
 - **One live card per call needs one shared store and one `id_key`.** Within a `Router`, and across the routers
   sharing a `pending_store` (and an `id_key`, which keys the call links), a second resume of a pending id while one
@@ -1455,8 +1477,9 @@ must be listed here, with what is wrong.
   history calls, observation previews, labels, cards and menus, Jev's requests, stored rounds, traces, `x_jev`,
   feedback rows, the context hash, the Escalator, the text LLM, `fallback_llm`, the Filler) shows `‹secret›` for each
   whole-token occurrence of a profile secret of three characters or more (DECISIONS "§3.5.1 / §14 secrets in every
-  outward text"). Not hidden: a secret under three characters; one in another form (split, case-changed, spaced,
-  encoded) or inside a longer token, a date, a time or a grouped number; one equal to a text of the catalog or of
+  outward text"). A digit secret's formatted copy (`737.00`) and a prefix of three characters or more that a label's
+  cut (`…`) leaves are hidden too. Not hidden: a secret under three characters, or a cut prefix under three; one in
+  another form (split, case-changed, spaced, encoded, grouped, `737,00`) or inside a longer token, a date or a time; one equal to a text of the catalog or of
   jevtools' templates (hiding it would hide that text, so it is not hidden at all); and what the words around a
   marker give away ("my PIN is ‹secret›" still says one was typed). An honest value equal to a secret (an invoice
   number equal to a PIN) is hidden too: Jev elects it as `‹secret›` and the call runs with it. A mention's span is
@@ -1478,6 +1501,15 @@ must be listed here, with what is wrong.
 - **Traces are signed only with a `trace_key`**, and a signature says who wrote a trace, not that it is true (A9);
   `jt.verify` does not re-run normalizers, rebuild a second stage without the context, or check an escalator's
   text.
+- **`fallback_llm` calls are LLM-written.** A relayed read call is refused only for a secret beyond guessing that
+  the user did not type (`C5.check.secret`). A guessable secret (a PIN) the model copies into a read call is
+  restored and relayed, because refusing it would tell the requester which value it tried is the PIN. With
+  `parallel_tool_calls: true` the distinct write calls of one answer are each checked alone and all relayed;
+  without it, only the first non-read call is kept (A8).
+- **Pending ids are per requester only when the host says who the requester is.** `decide_turn` and
+  `jevtools serve` pass the principal's scope, so two principals with one conversation get different ids and marks.
+  A host that calls `Router.decide`/`resume` for several principals with one context must pass `scope=` itself;
+  otherwise their cards share ids and marks, and a reply by one can spend the other's card (A6).
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take
   attacker-chosen identity values (A1).
 - **The proxy plans rounds on the event loop**: request tools compile in a worker thread, but planning and decoding

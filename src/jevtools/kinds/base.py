@@ -101,6 +101,10 @@ class ResolveContext:
     - ``widen``: per slot key, the widen request of a coverage round (offsets, groups), filled by the planner.
     - ``cache``: per-round scratch space shared between resolvers (retrieval results, parsed readings).
     - ``injected``: extra candidates per slot key (FILL, Escalator, passthrough replies); subject to the allow-list.
+    - ``replay``: ``jt.verify`` re-decodes a stored Ballot, whose values that hold a profile secret are the marker
+      (:meth:`jevtools.ballot.Ballot.hide`): a value holding the marker stands for one the router checked against
+      the slot's schema, so the schema check leaves it alone (a hidden ``737`` of a number slot). Never set when
+      deciding.
     """
 
     ctx: Context
@@ -117,6 +121,7 @@ class ResolveContext:
     widen: Mapping[str, Any] = field(default_factory=dict)
     cache: dict[str, Any] = field(default_factory=dict)
     injected: Mapping[str, Sequence[Candidate]] = field(default_factory=dict)
+    replay: bool = False
 
     @property
     def now(self) -> datetime:

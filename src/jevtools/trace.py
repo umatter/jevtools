@@ -32,6 +32,7 @@ from jevtools.kinds.base import ResolveContext, SlotResult, context_sha256
 from jevtools.policy import (
     HIDDEN_VALUE_FLAG,
     RULE_SLOT_SHAPE,
+    SECRET_VALUE_CAP,
     TEST_DOUBLE_BAND,
     Outcome,
     Policy,
@@ -47,9 +48,11 @@ from jevtools.redact import (
     DOCUMENT,
     SECRET_MARKER,
     Redactor,
+    holds_marker,
     is_secret_slot,
     marker_paths,
     number_mode,
+    redact_value,
     scrubs_numbers,
     secret_field,
     under,
@@ -1298,7 +1301,7 @@ def _redecode_tail(
         answers.update(round_answers)
     assert merged is not None
     rc = ResolveContext(ctx=ctx, catalog=catalog, policy=policy, state=merged.state if isinstance(merged.state, dict)
-                        else None, mode=merged.mode)  # fmt: skip
+                        else None, mode=merged.mode, replay=True)  # fmt: skip
     decoded = decode_answers(merged, answers, rc, pools=pools, dropped=_dropped_families(trace, catalog, merged))
     proposed = _proposed(trace, merged, answers, confirmed=confirmed, redactor=Redactor(catalog))
     decoded, unrowed = _with_omitted(trace, decoded, merged, rc, pools, proposed)
@@ -2180,12 +2183,41 @@ def _check_secrets(trace: Trace, catalog: Catalog, context: Context | None = Non
             if not hidden and any(not under((slot, *p), paths) for p in marker_paths(value)):
                 problems.append(f"{where}: the secret marker in a slot that is not secret")
         problems += _note_secrets(trace.notes, paths)
+        if context is not None and SECRET_VALUE_CAP not in flags:
+            problems += _uncapped_secret(trace, catalog.get(name), catalog, context)
     elif not any(isinstance(r.ballot, Mapping) for r in trace.rounds):
         return Check(name="secrets", ok=None, detail="no tool of the catalog to read the secret slots of")
     for rnd in trace.rounds:
         if isinstance(rnd.ballot, Mapping):
             problems += [f"round {rnd.round}: {p}" for p in _ballot_secrets(rnd.ballot, redactor, catalog)]
     return Check(name="secrets", ok=not problems, detail="; ".join(problems))
+
+
+def _uncapped_secret(trace: Trace, tool: ToolSpec, catalog: Catalog, context: Context) -> list[str]:
+    """With the decision's ``context``: an execute of a write-side ``tool`` whose call shows the marker outside the
+    tool's secret paths where the conversation's one hidden secret it stands for is beyond guessing
+    (:func:`jevtools.redact.unguessable`), recorded without the ``secret_value`` cap. The router shows every such call
+    on a card first (``Router.check``, verified or not; the policy's cap for a decided call), and records the cap; an
+    unsigned trace could otherwise drop both. A marker that may stand for more than one secret is not traced (the
+    flag's absence is then not checked)."""
+    if trace.outcome.get("value") != Outcome.EXECUTE.value or tool.tier < Tier.WRITE:
+        return []
+    arguments = (trace.call or {}).get("arguments")
+    if not isinstance(arguments, Mapping) or not holds_marker(arguments):
+        return []
+    full = Redactor.of(catalog, context)
+    if not full.unguessable:
+        return []
+    restored, ok = full.restore_in(dict(arguments), context)
+    if not ok or not isinstance(restored, Mapping):
+        return []
+    if any(full.holds_unguessable(redact_value(value, full.slot_paths(tool, str(name))))
+           for name, value in restored.items()):  # fmt: skip
+        return [
+            "call: an execute of a write-side call carrying a secret beyond guessing, without the secret_value "
+            "cap (the router shows such a call on a card first)"
+        ]
+    return []
 
 
 def _binding_shows_secret(binding: Mapping[str, Any]) -> list[str]:
@@ -2365,7 +2397,7 @@ def _check_channels(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog is None or trace.call is None:
         return Check(name="channels", ok=None, detail="needs a catalog and a call")
     tool = catalog.get(trace.call["name"])
-    held = _held_channels(trace.outcome)
+    held = _held_channels(trace.outcome) or _overridden_hold(trace.outcome)
     problems = []
     for name, channel in _violations(trace, tool).items():
         # a C3 card holds the proposer's numbers (generated), a C6 card values only a tool result showed, shown
@@ -2384,6 +2416,23 @@ def _violations(trace: Trace, tool: ToolSpec) -> dict[str, str]:
         if channel not in {c.value for c in tool.slot(name).channels}:
             out[name] = channel
     return out
+
+
+def _overridden_hold(outcome: Mapping[str, Any]) -> dict[str, str]:
+    """The slots a ``Router.check`` hold would have held (``outcome["unstated"]``/``["relayed"]``) when the policy's
+    verdict was neither an execute nor a confirm, so no hold was made (an ``authorized`` doubt abstains: P4): the
+    router records them, and the replay and the channel check read them like a hold's (:func:`_check_overridden_hold`).
+    Empty for a hold itself (:func:`_held_channels`) and for an execute or a confirm, which a computed hold always
+    turns into the hold."""
+    from jevtools.router import RULE_CHECK_RELAYED, RULE_CHECK_UNSTATED
+
+    if outcome.get("rule") in (RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED):
+        return {}
+    if outcome.get("value") in (Outcome.EXECUTE.value, Outcome.CONFIRM.value):
+        return {}
+    held = {str(name): Channel.GENERATED.value for name in outcome.get("unstated") or []}
+    held.update({str(name): Channel.TOOL_OUTPUT.value for name in outcome.get("relayed") or []})
+    return held
 
 
 def _held(outcome: Mapping[str, Any]) -> list[str]:
@@ -2589,6 +2638,8 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
         return Check(name="policy", ok=True, detail=f"{result.rule} capped at confirm: a reply to a check card")
     if not same and _held(trace.outcome):
         return _check_hold(trace, inp, result, policy, catalog)
+    if not same and _overridden_hold(trace.outcome):
+        return _check_overridden_hold(trace, inp, result, policy, catalog)
     detail ="" if same else f"{result.rule}/{result.outcome.value} != {trace.outcome.get('rule')}/" \
                              f"{trace.outcome.get('value')}"  # fmt: skip
     return Check(name="policy", ok=same, detail=detail)
@@ -2597,8 +2648,10 @@ def _check_policy(trace: Trace, policy: Policy | None, catalog: Catalog | None =
 def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
     """An execute without a policy input: the only one the router makes is ``Router.check``'s grounded call
     (``C2.check.grounded``: nothing was asked, or ``verify=False``), and never of a critical tool (a grounded critical
-    call is a confirm card). Anything else executed without the policy deciding it: a policy input removed from a
-    forged execute fails here rather than skipping the replay. The tool's tier needs the ``catalog``."""
+    call is a confirm card) or of a write-side call with a secret beyond guessing (flagged ``secret_value``, a card
+    too; with the context, :func:`_uncapped_secret` finds one whose flag was dropped). Anything else executed without
+    the policy deciding it: a policy input removed from a forged execute fails here rather than skipping the replay.
+    The tool's tier needs the ``catalog``."""
     from jevtools.router import RULE_CHECK_GROUNDED
 
     rule = trace.outcome.get("rule")
@@ -2620,6 +2673,9 @@ def _check_grounded(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog.get(str(name)).tier >= Tier.CRITICAL:
         return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a critical tool: a grounded "
                                                      "critical call is a confirm card")  # fmt: skip
+    if catalog.get(str(name)).tier >= Tier.WRITE and SECRET_VALUE_CAP in trace.flags:
+        return Check(name="policy", ok=False, detail=f"{RULE_CHECK_GROUNDED} executes a write-side call flagged "
+                                                     "secret_value: such a call is a confirm card")  # fmt: skip
     return Check(name="policy", ok=None, detail=f"{RULE_CHECK_GROUNDED}: no policy input recorded")
 
 
@@ -2731,6 +2787,32 @@ def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Po
         return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
     what = "numbers only the proposer states" if reason == "unstated" else "values only a tool result showed"
     return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: {what}")
+
+
+def _check_overridden_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy,
+                           catalog: Catalog | None) -> Check:  # fmt: skip
+    """Replay ``Router._hold_unstated`` where its verdict was no hold (:func:`_overridden_hold`): the slots it would
+    have held, and only they, violate the allow-list (I2, with the ``catalog``), and the policy without that violation
+    gives the recorded outcome, which is neither an execute nor a confirm (an ``authorized`` doubt: P4)."""
+    channels = _overridden_hold(trace.outcome)
+    states = {slot.name: slot for slot in inp.slots}
+    recorded = f"{trace.outcome.get('rule')}/{trace.outcome.get('value')}"
+    if any(name not in states or states[name].channel != channel for name, channel in channels.items()):
+        return Check(name="policy", ok=False, detail=f"hold of {list(channels)}: not the values the hold names")
+    if not (result.outcome is Outcome.REFUSE and result.reason == "channel_violation"):
+        return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} != {recorded}")
+    if catalog is None or trace.call is None:
+        return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
+    violating = set(_violations(trace, catalog.get(trace.call["name"])))
+    if not violating <= set(channels):
+        return Check(name="policy", ok=False, detail=f"channel violations outside the hold: {sorted(violating)}")
+    slots = [s.model_copy(update={"flags": [f for f in s.flags if f != "channel_violation"]}) for s in inp.slots]
+    flags = [f for f in inp.flags if f != "channel_violation"]
+    replayed = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), policy)
+    same = (replayed.outcome not in (Outcome.EXECUTE, Outcome.CONFIRM)
+            and f"{replayed.rule}/{replayed.outcome.value}" == recorded)  # fmt: skip
+    detail = "" if same else f"{replayed.rule}/{replayed.outcome.value} != {recorded}"
+    return Check(name="policy", ok=same, detail=detail)
 
 
 def _check_reply_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:

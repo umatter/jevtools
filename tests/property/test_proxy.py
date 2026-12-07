@@ -433,6 +433,7 @@ class CardClient:
         self.c = http(create_app(light_config(), backend=self.backend, tokens=configured))
         self.history = scenario_messages(scripts.R2_REQUEST, history=True)
         self.card: dict[str, Any] | None = None
+        self.shown: dict[str | None, dict[str, Any]] = {}  # the first card each principal was shown
 
     def post(self, principal: str | None, messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self.configured[principal]}"} if self.configured and principal else {}
@@ -448,13 +449,15 @@ class CardClient:
         assert got["x_jev"]["outcome"] == "confirm", got
         assert self.card is None or got["content"] == self.card["content"]
         self.card = self.card or got
+        self.shown.setdefault(principal, got)
         return got
 
     def click(
         self, principal: str | None, route: str, reply: str, card: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Answer ``card`` (default: the first card raised) by ``route``."""
-        card = card or self.card
+        """Answer ``card`` by ``route``. By default the first card ``principal`` was shown, or, for a principal shown
+        none, the first card raised (another principal's, whose ``pending_id`` it then echoes)."""
+        card = card or self.shown.get(principal) or self.card
         assert card is not None
         echoed: dict[str, Any] = {"role": "assistant", "content": card["content"]}
         extra: dict[str, Any] = {}
@@ -477,7 +480,8 @@ def test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it(
     and request limits" (pending-store keys: a principal's card is neither replaced nor deleted by another's).
 
     Several principals send the same conversation (§13 R2, a ``send_email`` confirm card on a scripted backend: the
-    card text and ``pending_id`` are the same for all of them) and click in any order and by any route. A principal
+    card text is the same for all of them; the ``pending_id`` is each principal's own, DECISIONS "§7.2.4 pending ids
+    and marks per requester") and click in any order and by any route. A principal
     that never raised the card never gets it executed: its click is a fresh turn (one Jev call) that executes
     nothing. A principal holding an open card of its own executes it with its click, without a Jev call, whatever
     the other principals did. A principal whose own card was already consumed gets a fresh turn as well (see
@@ -513,7 +517,8 @@ def test_another_principals_card_neither_replaces_nor_consumes_ones_own(
     DECISIONS "Proxy hardening and request limits" (pending-store keys: a principal's card is neither replaced nor
     deleted by another's; both its ``pending_id`` key and its prefix key are scoped).
 
-    Every principal raises the same card (§13 R2: one card text and one ``pending_id`` for all of them), in any
+    Every principal raises the same card (§13 R2: one card text for all of them, each under its own ``pending_id``,
+    DECISIONS "§7.2.4 pending ids and marks per requester"), in any
     order, and then each clicks it, in any order and by any route: every click executes that principal's own
     ``send_email`` without a Jev call, whatever the others raised or clicked before it."""
     asks = data.draw(st.permutations(sorted(configured)), label="asks")

@@ -83,7 +83,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   without tokens unless `--insecure-no-auth` says so. Two gaps remain. An app you run yourself (`create_app` under
   your own uvicorn or gunicorn) has no bind check: configure its tokens and `[serve] allowed_hosts` yourself. And
   without tokens there is no principal, so any client that sends the same conversation, context and tools, or
-  echoes a card's `pending_id`, can resume another client's pending card.
+  echoes a card's `pending_id`, can resume another client's pending card. With tokens, each principal's cards get
+  their own ids and marks. A host that drives one `Router` for several principals outside `decide_turn` must pass
+  `scope=` to `decide`/`resume` for the same separation.
 - Tier inference reads only a tool's name and its arguments' names. A name with no verb jevtools knows is `critical`
   by the fail-safe default (confirm-only until certified), a money or destructive word in it makes the tool critical
   too, and so does a write verb on money, a payee, bank details, a credential, a subscription, permissions or account
@@ -92,8 +94,10 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   moves money under a harmless name with no such argument (`update_reservation(reservation_id, cabin)`, which can
   charge a fee) is inferred from its verb, and words plain writes also use (`bank`, `token`, `role`, `admin`, the
   money words) count only as the head of the verb's object, so `update_email_address`, `add_card` and
-  `create_user(role)` stay `write`. Declare `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the
-  inferred ones.
+  `create_user(role)` stay `write`. A read verb joined to an unknown verb (`lookup_and_grant_access`) keeps the
+  fail-safe default, and money sent by an external verb (`send_tip`, `send_crypto`) is critical. In the other
+  direction, a trailer word that is also a head word makes a plain write critical (`update_push_token`). Declare
+  `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the inferred ones.
 - An MCP tool's `readOnlyHint` never lowers the tier a known verb or a money word in its name gives (`send_email`
   annotated read-only is still external, and so is `gmail_send_email`: behind a server prefix the name is read from
   its first known verb), but it decides the tier of a name with no verb jevtools knows (`octopay`) or whose first
@@ -104,7 +108,10 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   and critical tools too; a call it returns to one of them reaches the client only when `Router.check` on the
   request's tools executes it (its values grounded in the conversation, Jev's `authorized` and `verify` answers
   asked; a critical call only once the tier is certified), so while Jev is down none does. Such a call keeps the
-  LLM's values, grounded but not elected.
+  LLM's values, grounded but not elected. A read call that carries a secret beyond guessing the user did not type
+  is refused (`C5.check.secret`). A guessable one (a PIN) is relayed as the model wrote it. An answer keeps one
+  copy of each call, and only its first non-read call unless the request set `parallel_tool_calls: true`; parallel
+  write calls are each checked alone.
 - A secret slot's real value is held in two places, because execution needs it: the executable call
   (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a

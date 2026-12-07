@@ -391,6 +391,46 @@ def checked_answer(answer: dict[str, Any], verdicts: Mapping[tuple[int, int], Ma
     return answer
 
 
+def single_calls(answer: dict[str, Any], reads: set[str], *, parallel: bool) -> dict[str, Any]:
+    """``answer`` (a :func:`fallback_answer`, after :func:`checked_answer`) with each message's calls cut to what a
+    client may run once each: an exact copy of an earlier call (same name, same arguments as canonical JSON) is
+    dropped, and unless the request set ``parallel_tool_calls`` to ``true`` only the first call to a tool that is not
+    read-tier (``reads``) stays, as jevtools' own decide makes one call. Each judged call was checked alone, so two
+    copies of one write would both pass, and the relayed calls carry no idempotency key: a client running both makes
+    the write twice. A dropped call is listed in ``x_jev.dropped_calls``; a message left with no call and no text gets
+    :data:`DROPPED_TEXT`."""
+    from jevtools.canonical import canonical_str
+
+    for choice in answer["choices"]:
+        message = choice["message"]
+        calls = message.get("tool_calls") or []
+        if len(calls) < 2:
+            continue
+        seen: set[tuple[str, str]] = set()
+        kept: list[dict[str, Any]] = []
+        dropped: list[str] = []
+        writes = 0
+        for call in calls:
+            name, raw = call["function"]["name"], call["function"].get("arguments")
+            try:
+                key = canonical_str(json.loads(raw)) if isinstance(raw, str) else canonical_str(raw)
+            except (ValueError, RecursionError, TypeError):
+                key = str(raw)
+            write = name not in reads
+            if (name, key) in seen or (write and writes and not parallel):
+                dropped.append(name)
+                continue
+            seen.add((name, key))
+            writes += write
+            kept.append(call)
+        if not dropped:
+            continue
+        marks = message["x_jev"]
+        marks["dropped_calls"] = [*marks.get("dropped_calls", []), *dropped]
+        message["tool_calls"] = kept
+    return answer
+
+
 __all__ = [
     "ANSWER_FIELDS",
     "DROPPED_TEXT",
@@ -409,6 +449,7 @@ __all__ = [
     "openai_tool",
     "parse_answer",
     "relayed_calls",
+    "single_calls",
     "tiered_tools",
     "tool_tier",
 ]

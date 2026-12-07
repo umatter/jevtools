@@ -29,6 +29,7 @@ import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -235,6 +236,20 @@ class _Usage:
                              cost_usd=self.cost)  # fmt: skip
 
 
+_SCOPE: ContextVar[str | None] = ContextVar("jevtools_router_scope", default=None)
+"""The requester scope of the decision or resume running (``scope`` of :meth:`Router.decide`, :meth:`Router.resume`
+and their async forms): every :class:`_Session` of it carries it (:attr:`_Session.scope`)."""
+
+
+@contextmanager
+def _scoped(scope: str | None) -> Iterator[None]:
+    token = _SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
 @dataclass
 class _Session:
     """One decision: its context, rounds, usage and the user bindings that survive re-decodes."""
@@ -290,6 +305,11 @@ class _Session:
     """An escalation's gate re-asked the tool and did not elect the drafted tool (:meth:`Router._escalate`): the
     decision is the one before it, and its last ``gate_rounds`` rounds are the gate's (``outcome["gate_rounds"]``,
     which ``jt.verify`` leaves out of the re-decode)."""
+    scope: str | None = field(default_factory=_SCOPE.get)
+    """Who the decision is for beyond its context (``scope`` of :meth:`Router.decide`: ``jevtools serve``'s
+    principal, through the adapter's :func:`~jevtools.adapters.pending.pending_scope`): mixed into the ids and the
+    call identity of its cards, so two requesters with the same context and conversation never share a pending id,
+    and one's reply spends nothing of the other's (DECISIONS "§7.2.4 pending cards across processes")."""
 
     @property
     def in_loop(self) -> bool:
@@ -494,11 +514,16 @@ class Router:
         tool_choice: ToolChoice = "auto",
         parallel_tool_calls: bool = False,
         mode: Mode = "turn",
+        scope: str | None = None,
     ) -> Decision:
         """Decide the next action for ``messages`` (``parallel_tool_calls`` is accepted; multi-intent segmentation
-        is not part of this version, so one call is decided)."""
-        session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=tool_choice)
-        return self._drive(self._flow(session))
+        is not part of this version, so one call is decided). ``scope``: who the decision is for beyond the context
+        (an authenticated principal; :attr:`_Session.scope`), mixed into its ids and its cards' call identity; a
+        card raised under one scope resumes only under it (:class:`~jevtools.errors.PendingScopeError`)."""
+        with _scoped(scope):
+            session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode,
+                               tool_choice=tool_choice)  # fmt: skip
+            return self._drive(self._flow(session))
 
     async def adecide(
         self,
@@ -508,10 +533,13 @@ class Router:
         tool_choice: ToolChoice = "auto",
         parallel_tool_calls: bool = False,
         mode: Mode = "turn",
+        scope: str | None = None,
     ) -> Decision:
         """Async :meth:`decide` (split calls run concurrently with ``asyncio.gather``)."""
-        session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=tool_choice)
-        return await self._adrive(self._flow(session))
+        with _scoped(scope):
+            session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode,
+                               tool_choice=tool_choice)  # fmt: skip
+            return await self._adrive(self._flow(session))
 
     def check(
         self,
@@ -739,13 +767,14 @@ class Router:
         selection: str | None = None,
         reply: str | None = None,
         context: Context | None = None,
+        scope: str | None = None,
     ) -> Decision:
         """Resume a confirm/clarify: ``selection`` is a click on an option id; ``reply`` is free text (a reply that
         equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click). A resume
         claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
         ``aresume``) raises ``KeyError`` (:meth:`_claimed`); so does one in another router sharing
-        :attr:`pending_store`."""
-        with self._claimed(pending, context):
+        :attr:`pending_store`. ``scope``: the one the card was raised under (:meth:`decide`)."""
+        with _scoped(scope), self._claimed(pending, context):
             return self._drive(self._resume_flow(pending, selection, reply, context))
 
     async def aresume(
@@ -755,9 +784,10 @@ class Router:
         selection: str | None = None,
         reply: str | None = None,
         context: Context | None = None,
+        scope: str | None = None,
     ) -> Decision:
         """Async :meth:`resume`."""
-        with self._claimed(pending, context):
+        with _scoped(scope), self._claimed(pending, context):
             return await self._adrive(self._resume_flow(pending, selection, reply, context))
 
     @contextmanager
@@ -774,7 +804,7 @@ class Router:
         if call is None and self._shared is not None and isinstance(pending, Pending) and pending.call is not None:
             # a kept handle this router did not raise (another router sharing the store did): the call it shows, for
             # the requester it will resume as (a spent one is refused by the claim before any card is spent)
-            call = ((context or self.context).requester_sha256, *_call_key(pending.call))
+            call = (_requester(context or self.context, _SCOPE.get()), *_call_key(pending.call))
         token: str | None = None
         with self._claims:
             if pending_id in self._resuming:
@@ -1430,6 +1460,9 @@ class Router:
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
             raise PendingScopeError(f"{handle.pending_id} was raised for a different requester (user profile or "
                                     "sources); resume it with that requester's context")  # fmt: skip
+        if live is not None and live.session.scope != _SCOPE.get():
+            raise PendingScopeError(f"{handle.pending_id} was raised under another requester scope; resume it under "
+                                    "that scope")  # fmt: skip
         # Without an explicit context, a live handle resumes in the context of the decision that raised it (never
         # the router default, which may belong to someone else).
         base = context if context is not None else live.session.ctx if live is not None else self.context
@@ -1764,6 +1797,8 @@ class Router:
         if real_ctx is not None or shown != real or hidden_call:
             call = [f"call={value_key(arguments)}"] if hidden_call else []
             parts.append(secret_tag(self.id_key, real_ctx or shown_ctx, *real, *call))
+        if s.scope is not None:
+            parts.append(secret_tag(self.id_key, "scope", s.scope))  # two requesters never share an id
         return DecisionIds.derive(*parts)
 
     def _remember(self, pending: Pending, live: _Live) -> None:
@@ -1781,7 +1816,7 @@ class Router:
             # spent, so one call has one live card, never two whose clicks would run it under two keys
             self._spend(came_back, pending.pending_id)
         if pending.call is not None:
-            call = (live.session.ctx.requester_sha256, *_call_key(pending.call))
+            call = (_requester(live.session.ctx, live.session.scope), *_call_key(pending.call))
             self._call_of[pending.pending_id] = call
             if self._shared is not None:
                 for dropped in self._shared.register(pending.pending_id, call):
@@ -2002,8 +2037,9 @@ class Router:
             ids=ids, policy=self.policy, catalog=self.catalog, context=s.ctx, rounds=s.rounds,
             decoded=state.decoded if state is not None else None, ballot=state.ballot if state is not None else None,
             comp=comp, result=result, inp=inp, call=call, flags=flags, resumed_from=s.resumed_from, notes=s.notes,
-            unstated=[n for n in s.unstated if n not in s.relayed] if result.rule in _HOLDS else (),
-            relayed=s.relayed if result.rule in _HOLDS else (), card_rounds=s.card_rounds,
+            # a computed hold is recorded also where the policy's verdict overrode it (P4), so verify replays it
+            unstated=[n for n in s.unstated if n not in s.relayed] if _recorded_hold(result) else (),
+            relayed=s.relayed if _recorded_hold(result) else (), card_rounds=s.card_rounds,
             gate_rounds=s.gate_rounds,
         )  # fmt: skip
         if self.trace_key is not None:
@@ -2591,18 +2627,40 @@ _SHOWN_ROUNDS = 3
 """How many layers of HTML escaping :func:`_shown_forms` undoes (``&amp;#67;`` → ``&#67;`` → ``C``)."""
 
 
+_CONFUSABLES = str.maketrans(
+    # Cyrillic, Greek and Armenian letters drawn like Latin ones (the UTS #39 confusables a value is spoofed with)
+    "АВЕЅІЈКМНОРСТХУҮԚԜаеіјосрхуѕԁһӏүԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧαιονρυχκօսոհ",
+    "ABESIJKMHOPCTXYYQWaeijocpxysdhlyqwABEZHIKMNOPTYXaiovpuxkounh",
+)
+"""Letters of other scripts drawn like Latin letters, folded to them by :func:`_unmasked`: an IBAN or an address a
+tool result spells with a Cyrillic ``С`` or ``о`` reads the same to the user, who types the Latin one."""
+
+_LOOKALIKE_DIGITS = str.maketrans("oli", "011")
+"""Letters drawn like digits, folded in the compact form (:func:`_shown_forms`): ``CH93 OO76`` with letters O."""
+
+_OBFUSCATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\s*[\[({<]\s*at\s*[\])}>]\s*", re.IGNORECASE), "@"),
+    (re.compile(r"\s*[\[({<]\s*dot\s*[\])}>]\s*", re.IGNORECASE), "."),
+    (re.compile(r"\s+at\s+", re.IGNORECASE), "@"),
+    (re.compile(r"\s+dot\s+", re.IGNORECASE), "."),
+)
+"""How a text spells an address so that no address pattern finds it (``eve (at) evil (dot) example``,
+``eve[at]evil.example``, ``eve AT evil DOT example``): :func:`_shown_forms` also matches the text with these undone."""
+
+
 def _unmasked(text: str) -> str:
     """``text`` as a reader sees it: HTML entities unescaped (up to :data:`_SHOWN_ROUNDS` layers), Unicode
-    compatibility forms folded (NFKC: fullwidth digits, no-break spaces) and format characters (Unicode category
-    ``Cf``: zero-width spaces and joiners, bidi marks, soft hyphens) dropped. A tool result written in any of these
-    forms is shown to the assistant LLM, and so to the user, as the plain value."""
+    compatibility forms folded (NFKC: fullwidth digits, no-break spaces), format characters (Unicode category
+    ``Cf``: zero-width spaces and joiners, bidi marks, soft hyphens) dropped and letters of other scripts drawn like
+    Latin ones folded to them (:data:`_CONFUSABLES`). A tool result written in any of these forms is shown to the
+    assistant LLM, and so to the user, as the plain value."""
     for _ in range(_SHOWN_ROUNDS):
         unescaped = html.unescape(text)
         if unescaped == text:
             break
         text = unescaped
     text = unicodedata.normalize("NFKC", text)
-    return "".join(c for c in text if unicodedata.category(c) != "Cf")
+    return "".join(c for c in text if unicodedata.category(c) != "Cf").translate(_CONFUSABLES)
 
 
 def _compact(text: str) -> str:
@@ -2611,10 +2669,18 @@ def _compact(text: str) -> str:
 
 def _shown_forms(text: str) -> tuple[str, str]:
     """The two forms :class:`_ToolShown` matches a value in: the normalized words (`` ch93 0076 … ``, padded so a
-    match is word-bounded) and the letters and digits alone (``ch9300762011623852957``), both of the unmasked text
-    (:func:`_unmasked`)."""
+    match is word-bounded) and the letters and digits alone with letters drawn like digits folded to them
+    (``ch9300762011623852957``, :data:`_LOOKALIKE_DIGITS`), both of the unmasked text (:func:`_unmasked`) and of the
+    text with address obfuscations undone (:data:`_OBFUSCATIONS`)."""
     plain = _unmasked(text)
-    return f" {_norm(plain)} ", _compact(plain)
+    words, packed = f" {_norm(plain)} ", _compact(plain).translate(_LOOKALIKE_DIGITS)
+    revealed = plain
+    for pattern, mark in _OBFUSCATIONS:
+        revealed = pattern.sub(mark, revealed)
+    if revealed != plain:
+        words += f"{_norm(revealed)} "
+        packed += " " + _compact(revealed).translate(_LOOKALIKE_DIGITS)
+    return words, packed
 
 
 def _number_readings(text: str) -> frozenset[str]:
@@ -2693,7 +2759,8 @@ class _ToolShown:
                 text, compact = _norm(plain), _compact(plain)
                 if len(text) < 4 or text in self.sources.trusted or _norm(leaf) in self.sources.trusted:
                     continue
-                packed = len(compact) >= _COMPACT_CHARS and any(c.isdigit() for c in compact)
+                packed = len(compact) >= _COMPACT_CHARS and (any(c.isdigit() for c in compact) or "@" in compact)
+                compact = compact.translate(_LOOKALIKE_DIGITS)
                 probe = plain
                 shows = [f" {text} " in said or (packed and compact in squeezed)
                          for _kind, (said, squeezed), _numbers, _call in self.turns]  # fmt: skip
@@ -2828,6 +2895,15 @@ field a declared object schema does not list). Nothing grounds it, so the call i
 shape ``undeclared``); no card, since only the proposer can drop it (:func:`undeclared_arguments`)."""
 _HOLDS = frozenset({RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED})
 """The check rules whose card holds slots the user's ok makes the user's (``Trace.outcome`` lists them)."""
+
+
+def _recorded_hold(result: PolicyResult) -> bool:
+    """Whether the trace records the session's computed hold (``unstated``/``relayed``): a hold's card, and any
+    verdict but an execute or a confirm, which ``Router._hold_unstated`` left as the policy gave it (an ``authorized``
+    doubt: P4); ``jt.verify`` replays that one too (``trace._check_overridden_hold``)."""
+    return result.rule in _HOLDS or result.outcome not in (Outcome.EXECUTE, Outcome.CONFIRM)
+
+
 CHECK_REPLY_CAP = "check_reply"
 """Cap of a would-be execute after a free-text reply to a check card that did not confirm the card's call: shown as a
 new card (``P9.<tier>.capped``) rather than run, since the card showed another call."""
@@ -2963,6 +3039,12 @@ def _secret_copies(tool: ToolSpec, arguments: Mapping[str, Any], ctx: Context, c
     copies = Redactor(catalog, unguessable=kept)
     shown = redact_value(dict(arguments), redactor.paths(tool))  # its secret paths are the slots that may hold one
     return [name for name, value in shown.items() if copies.holds_unguessable({name: value})]
+
+
+def _requester(ctx: Context, scope: str | None) -> str:
+    """Who a card's call is for: the context's ``requester_sha256``, with the decision's scope mixed in when it has one
+    (:attr:`_Session.scope`), so the cards of two requesters' identical calls are never one call's."""
+    return ctx.requester_sha256 if scope is None else sha256_of({"requester": ctx.requester_sha256, "scope": scope})
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:

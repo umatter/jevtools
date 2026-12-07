@@ -270,10 +270,38 @@ def _named_texts(value: Any, named: bool = False, parent: str | None = None) -> 
 def secret_pattern(text: str) -> re.Pattern[str]:
     """``text`` as a whole token: not inside a longer word or number. An all-digit secret (a PIN) is also not part of
     a date, a time, a dotted or a digit-grouped number (``2026-09-24``, ``12:00``, ``1.2026``, ``12,2026``), whose
-    digits it would otherwise match."""
+    digits it would otherwise match, but its formatted readings are copies of it: with a zero fraction (``737.00``,
+    the label a number or money slot renders for ``737``), the whole reading is the token."""
     if text.isdigit():
-        return re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][-:./,]){re.escape(text)}(?![0-9A-Za-z])(?![-:./,][0-9])")
+        return re.compile(
+            rf"(?<![0-9A-Za-z])(?<![0-9][-:./,]){re.escape(text)}(?:\.0+)?(?![0-9A-Za-z])(?![-:./,][0-9])"
+        )
     return re.compile(rf"(?<![0-9A-Za-z]){re.escape(text)}(?![0-9A-Za-z])")
+
+
+CUT_MARK = "\u2026"
+"""The ellipsis jevtools ends a cut text with (a label, an option's text, a progress line)."""
+
+
+def cut_pattern(text: str) -> re.Pattern[str] | None:
+    """A cut copy of ``text``: a prefix of it of at least :data:`MIN_SECRET_TEXT` characters (and shorter than it)
+    that starts a token and ends where a cut text ends (right before :data:`CUT_MARK`). A label or an option's text
+    is cut from the real value before the scrub, so a secret the cut splits leaves no whole token for
+    :func:`secret_pattern` to find, and its prefix would stay in clear beside the marker of the same value's other
+    copies (DECISIONS "§3.5.1 / §14 secrets in every outward text"). ``None`` for a text too short to have one."""
+    if len(text) <= MIN_SECRET_TEXT:
+        return None
+    prefixes = "|".join(re.escape(text[:n]) for n in range(len(text) - 1, MIN_SECRET_TEXT - 1, -1))
+    guard = r"(?<![0-9][-:./,])" if text.isdigit() else ""
+    return re.compile(rf"(?<![0-9A-Za-z]){guard}(?:{prefixes})(?=\s*{CUT_MARK})")
+
+
+def secret_patterns(texts: Iterable[str]) -> list[re.Pattern[str]]:
+    """The patterns :func:`scrub` replaces for secret ``texts``: each one's whole-token pattern (longer texts
+    first), then each one's cut copies (:func:`cut_pattern`)."""
+    ordered = sorted(texts, key=lambda t: (-len(t), t))
+    cut = [cut_pattern(t) for t in ordered]
+    return [secret_pattern(t) for t in ordered] + [p for p in cut if p is not None]
 
 
 VALUE_KEYS = frozenset({"value", "values", "arguments", "content", "user", "entities", "late", "default"})
@@ -322,8 +350,7 @@ def scrub(value: Any, texts: Iterable[str], *, doc: bool = False) -> Any:
     exact = frozenset(t for t in texts if len(t) >= MIN_SECRET_TEXT)
     if not exact:
         return value
-    patterns = [secret_pattern(t) for t in sorted(exact, key=lambda t: (-len(t), t))]
-    return _scrub(value, exact, patterns, _DOC if doc else _VALUE)
+    return _scrub(value, exact, secret_patterns(exact), _DOC if doc else _VALUE)
 
 
 def _scrub(value: Any, exact: frozenset[str], patterns: Sequence[re.Pattern[str]], mode: int = _VALUE) -> Any:
@@ -523,7 +550,7 @@ class Redactor:
         """The profile secrets beyond guessing (:func:`unguessable`), catalog texts included: the only ones an
         outcome or a text the requester sees may depend on."""
         self.declared = tuple(declared)
-        self._patterns = [secret_pattern(t) for t in sorted(self.secrets, key=lambda t: (-len(t), t))]
+        self._patterns = secret_patterns(self.secrets)
 
     @classmethod
     def of(cls, catalog: Iterable[ToolSpec] | None, user: Context | Mapping[str, Any] | None,
@@ -726,7 +753,11 @@ class Redactor:
             if shown == doc:
                 observations.append(observation)
             else:
-                observations.append(Observation.model_validate(shown))
+                # rebuilt as its own type (a loop's LoopObservation dumps its items, handle and error too, which a
+                # plain Observation forbids), and copied so its private state stays (which call it answers)
+                cls = type(observation)
+                rebuilt = cls.model_validate(shown)
+                observations.append(observation.model_copy(update={k: getattr(rebuilt, k) for k in cls.model_fields}))
                 changed = True
         user = self.outward_user(ctx.user) if ctx.user else {}
         from jevtools.canonical import jsonable
@@ -774,6 +805,8 @@ __all__ = [
     "secret_field",
     "secret_paths",
     "secret_pattern",
+    "secret_patterns",
+    "cut_pattern",
     "secret_slot_fields",
     "secret_tag",
     "strong_secret",

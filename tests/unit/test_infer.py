@@ -515,7 +515,7 @@ def test_plain_writes_and_reads_of_sensitive_objects_keep_their_tier(name: str, 
         ("create_user", "password", "password"), ("update_profile", "iban", "iban"),
         ("add_member", "permissions", "permissions"), ("save_card", "card_number", "card number"),
         ("update_vendor", "payee_name", "payee"), ("create_workspace", "api_token", "api token"),
-        ("update_account", "billing_details", "billing"), ("create_connection", "pwd", "secret"),
+        ("update_account", "billing_details", "billing"), ("create_connection", "pwd", "pwd"),
     ],
 )  # fmt: skip
 def test_a_write_with_a_sensitive_argument_is_critical(name: str, arg: str, word: str) -> None:

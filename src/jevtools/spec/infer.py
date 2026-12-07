@@ -845,7 +845,20 @@ SENSITIVE_OBJECTS: dict[str, frozenset[str]] = {
     # what signs in (``update_password``, ``set_mfa``, ``update_passkey``, ``update_2fa``): §3.3.1's SECRET_NAMES and
     # kin
     "credential": _with_plurals(
-        ("password", "passwd", "passcode", "passphrase", "credential", "apikey", "passkey", "mfa", "otp", "totp", "2fa")
+        (
+            "password",
+            "passwd",
+            "pwd",
+            "passcode",
+            "passphrase",
+            "credential",
+            "apikey",
+            "passkey",
+            "mfa",
+            "otp",
+            "totp",
+            "2fa",
+        )
     ),
     # who may do what (``set_permissions``, ``add_privilege``)
     "access": _with_plurals(("permission", "privilege", "acl")),
@@ -858,9 +871,26 @@ SENSITIVE_OBJECTS: dict[str, frozenset[str]] = {
 money, payees, credentials or access is critical"): no plain write names them. A word that plain writes also use in
 another sense is a :data:`SENSITIVE_HEADS` word instead, read only as the head of the verb's object."""
 SENSITIVE_HEADS: dict[str, frozenset[str]] = {
-    # the sum itself: §3.3.1's MONEY_WORDS and a tip (``set_price``, ``update_balance``, ``add_fee``, ``add_tip``;
-    # not ``update_cost_center`` or ``set_tip_of_the_day``)
-    "money": _with_plurals((*MONEY_WORDS, "tip")),
+    # the sum itself: §3.3.1's MONEY_WORDS, a tip, and value that moves like money (``set_price``,
+    # ``update_balance``, ``add_fee``, ``add_tip``, ``add_credit``, ``create_voucher``, ``send_crypto``; not
+    # ``update_cost_center``, ``set_tip_of_the_day`` or ``update_credit_limit``)
+    "money": _with_plurals(
+        (
+            *MONEY_WORDS,
+            "tip",
+            "crypto",
+            "bitcoin",
+            "btc",
+            "eth",
+            "ether",
+            "usdc",
+            "usdt",
+            "stablecoin",
+            "voucher",
+            "credit",
+            "giftcard",
+        )
+    ),
     # where money goes (``update_bank_details``, ``set_wallet``; not ``update_bank_holiday``)
     "bank": _with_plurals(("bank", "wallet")),
     # what signs in (``rename_secret``, ``create_token``, ``set_pin``; not ``create_secret_santa``,
@@ -869,8 +899,9 @@ SENSITIVE_HEADS: dict[str, frozenset[str]] = {
     # what is billed (``create_subscription``, ``update_billing``; not ``update_billing_contact`` or
     # ``update_billing_address``)
     "subscription": _with_plurals(("subscription", "billing")),
-    # who may do what (``update_user_role``, ``add_user_to_admins``, ``add_collaborator``; not ``set_admin_notes``)
-    "access": _with_plurals(("role", "admin", "collaborator")),
+    # who may do what (``update_user_role``, ``add_user_to_admins``, ``add_collaborator``, ``add_administrator``,
+    # ``add_superuser``; not ``set_admin_notes``)
+    "access": _with_plurals(("role", "admin", "administrator", "superuser", "sudoer", "moderator", "collaborator")),
 }
 """Words that make a write critical only as the head of the verb's object: the last word of a phrase after the verb
 (phrases split at connectors and prepositions, :data:`PHRASE_BREAKS`), passing over trailing words that name a part of
@@ -879,10 +910,10 @@ modifier of another noun (``update_bank_holiday``, ``set_admin_notes``, ``update
 HEAD_TRAILERS: frozenset[str] = frozenset(
     {"id", "ids", "detail", "details", "info", "information", "data", "setting", "settings", "config",
      "configuration", "method", "methods", "source", "sources", "instrument", "instruments", "number", "numbers",
-     "value", "values", "amount", "amounts", "token", "tokens"}
+     "value", "values", "amount", "amounts", "token", "tokens", "code", "codes"}
 )  # fmt: skip
 """Words after a head that name a part or a form of it (``payment_method``, ``bank_details``, ``pin_number``,
-``tip_amount``, ``payment_token``): the head is the word before them."""
+``pin_code``, ``tip_amount``, ``payment_token``): the word before them is a head too."""
 PHRASE_BREAKS: frozenset[str] = frozenset(
     {"to", "for", "from", "on", "in", "at", "by", "with", "into", "onto", "via", "per", "as"}
 )  # fmt: skip
@@ -890,26 +921,34 @@ PHRASE_BREAKS: frozenset[str] = frozenset(
 and ``admins``). Not ``of``: ``tip of the day`` is one phrase, and a day is its head."""
 CREDENTIAL_PAIRS: tuple[tuple[str, str], ...] = (
     ("api", "key"), ("api", "keys"), ("ssh", "key"), ("ssh", "keys"), ("access", "key"), ("access", "keys"),
+    ("deploy", "key"), ("deploy", "keys"), ("public", "key"), ("public", "keys"), ("authorized", "key"),
+    ("authorized", "keys"),
     ("private", "key"), ("private", "keys"), ("secret", "key"), ("signing", "key"), ("encryption", "key"),
     ("gpg", "key"), ("pgp", "key"), ("api", "token"), ("auth", "token"), ("access", "token"),
     ("recovery", "email"), ("recovery", "phone"), ("recovery", "code"), ("recovery", "codes"), ("recovery", "key"),
     ("backup", "code"), ("backup", "codes"), ("login", "email"), ("security", "question"),
     ("security", "questions"), ("two", "factor"), ("multi", "factor"),
 )  # fmt: skip
-"""Two adjacent words that name a credential, a key or an account's recovery or login where neither does alone
-(``create_api_key``, ``set_recovery_email``, ``update_login_email``): an external verb on one is critical too
-(``send_api_key``)."""
+"""Two words that name a credential, a key or an account's recovery or login where neither does alone
+(``create_api_key``, ``set_recovery_email``, ``update_login_email``, ``add_deploy_key``): an external verb on one is
+critical too (``send_api_key``). Adjacent, or for a key with one word between (``add_ssh_public_key``)."""
+ACCESS_PAIRS: tuple[tuple[str, str], ...] = (
+    ("access", "level"), ("access", "levels"), ("admin", "group"), ("admin", "groups"), ("admins", "group"),
+)  # fmt: skip
+"""Two adjacent words that name what someone may do (``add_member(access_level)``, GitLab's grant;
+``add_user_to_admin_group``): in a write's name or argument, and in an external verb's argument."""
 SENSITIVE_PAIRS: tuple[tuple[str, str], ...] = CREDENTIAL_PAIRS + (
     ("account", "owner"), ("account", "holder"), ("authorized", "user"), ("authorized", "users"),
     ("card", "number"), ("account", "number"), ("routing", "number"), ("sort", "code"), ("bank", "account"),
-    ("bank", "accounts"), ("wallet", "address"),
+    ("bank", "accounts"), ("wallet", "address"), ("gift", "card"), ("gift", "cards"), *ACCESS_PAIRS,
 )  # fmt: skip
 """:data:`CREDENTIAL_PAIRS` and the pairs that name bank details or account ownership where neither word does alone
 (``set_account_owner``, ``add_authorized_user``, ``card_number``, ``set_wallet_address``, ``update_bank_account``:
 not ``routing_key`` or ``routing_rules``, which name a message queue's or a network's)."""
 SENSITIVE_ARGUMENTS: frozenset[str] = (
     SENSITIVE_OBJECTS["payee"] | SENSITIVE_OBJECTS["bank"] | SENSITIVE_OBJECTS["ownership"]
-    | SENSITIVE_OBJECTS["credential"] | SENSITIVE_OBJECTS["access"] | _with_plurals(("cvv", "cvc"))
+    | SENSITIVE_OBJECTS["credential"] | SENSITIVE_OBJECTS["access"]
+    | _with_plurals(("cvv", "cvc", "superuser", "sudoer"))
 )  # fmt: skip
 """Words that, anywhere in the name of an argument of a write tool (at any depth), make the tool critical: the tool
 takes a payee, bank or card details, a credential, permissions or ownership (``create_user(password)``,
@@ -930,21 +969,49 @@ EXTERNAL_SENSITIVE: frozenset[str] = (
 """The words an external verb is critical on, anywhere after it: a credential leaves through it (``share_password``,
 ``send_credentials``, ``forward_secret``; also :data:`CREDENTIAL_PAIRS`: ``send_api_key``). Not a one-time code,
 which verification flows send by design (``send_otp``, ``send_mfa_code``), nor ``token`` or ``pin``."""
-INVITE_SENSITIVE: frozenset[str] = _with_plurals(("admin", "role", "permission", "privilege", "owner", "collaborator"))
+INVITE_SENSITIVE: frozenset[str] = _with_plurals(
+    ("admin", "administrator", "superuser", "sudoer", "moderator", "role", "permission", "privilege", "owner",
+     "collaborator")
+)  # fmt: skip
 """What ``invite`` is critical on: an invitation that grants access (``invite_admin``, ``invite_owner``); also an
 ``invite`` (or any external verb) whose tool takes a permissions argument (``invite_user(permissions)``)."""
 
 
+EXTERNAL_MONEY_HEADS: frozenset[str] = (
+    SENSITIVE_HEADS["money"] | SENSITIVE_OBJECTS["money"] | _with_plurals(("certificate",))
+)
+"""The heads an external verb is critical on: money sent (``send_tip``, ``send_crypto``, ``send_gift_card``, τ²'s
+airline ``send_certificate``, a compensation voucher), which no verb of the table but the critical ones names."""
+JOINED_WRITES: frozenset[str] = frozenset({
+    "grant", "reset", "disable", "enable", "replace", "insert", "upsert", "archive", "clear", "increment",
+    "decrement", "lock", "unlock", "approve", "reject", "assign", "unassign", "modify", "merge", "restore", "upload",
+    "submit", "execute", "trigger", "rotate", "toggle", "activate", "deactivate", "suspend", "unblock", "ban",
+    "enroll", "subscribe", "unsubscribe", "attach", "detach", "unlink", "accept", "decline", "deny", "promote",
+    "demote", "install", "uninstall", "deploy", "overwrite", "regenerate", "reopen", "kill", "restart",
+})  # fmt: skip
+"""Verbs the table does not know that change something, joined to a read verb (``lookup_and_grant_access``,
+``get_user_and_reset_password``): the compound does what jevtools cannot tell, so the fail-safe default holds. A word
+right after a read verb's connector is taken as a verb whatever it is (``find_and_replace``, ``fetch_and_lock``),
+since the read verb has no object yet."""
+
+
 def _pair_in(tokens: Sequence[str], pairs: Iterable[tuple[str, str]] = SENSITIVE_PAIRS) -> str | None:
     wanted = set(pairs)
-    return next((f"{a} {b}" for a, b in zip(tokens, tokens[1:], strict=False) if (a, b) in wanted), None)
+    found = next((f"{a} {b}" for a, b in zip(tokens, tokens[1:], strict=False) if (a, b) in wanted), None)
+    if found is not None:
+        return found
+    # a key named with one word between (ssh public key, deploy signing key)
+    return next((f"{a} {b}" for a, b in zip(tokens, tokens[2:], strict=False)
+                 if b in ("key", "keys") and (a, b) in wanted), None)  # fmt: skip
 
 
 def _heads(tokens: Sequence[str]) -> list[str]:
     """The heads of each phrase of ``tokens`` (split at connectors and :data:`PHRASE_BREAKS`; a known verb that opens
     a phrase is its verb, not its object): its last word, and while that is one of the :data:`HEAD_TRAILERS`, the
     word before it too (``bank`` and ``details`` of ``bank_details``; ``invoice`` and ``amount`` of
-    ``invoice_amount``)."""
+    ``invoice_amount``). A trailer that is a head word itself keeps counting (``update_push_token``,
+    ``set_retry_amount`` are critical: ``update_refresh_token`` and ``update_order_amount`` read the same; THREAT_MODEL
+    section 6 lists the friction)."""
     phrases: list[list[str]] = [[]]
     for token in tokens:
         if token in CONNECTORS or token in PHRASE_BREAKS:
@@ -975,7 +1042,9 @@ def _sensitive_object(body: Sequence[str], *, verb: str, tier: Tier) -> str | No
         return (_pair_in(rest) or next((t for t in rest if t in strict), None)
                 or next((h for h in _heads(rest) if h in heads), None))  # fmt: skip
     words = EXTERNAL_SENSITIVE | (INVITE_SENSITIVE if verb == "invite" else frozenset())
-    return _pair_in(rest, CREDENTIAL_PAIRS) or next((t for t in rest if t in words), None)
+    return (_pair_in(rest, CREDENTIAL_PAIRS + (("gift", "card"), ("gift", "cards")))
+            or next((t for t in rest if t in words), None)
+            or next((h for h in _heads(rest) if h in EXTERNAL_MONEY_HEADS), None))  # fmt: skip
 
 
 def _sensitive_argument(slots: Sequence[SlotSpec], *, tier: Tier) -> tuple[str, str] | None:
@@ -990,7 +1059,7 @@ def _sensitive_argument(slots: Sequence[SlotSpec], *, tier: Tier) -> tuple[str, 
     if tier is Tier.WRITE:
         words, heads, pairs = SENSITIVE_ARGUMENTS, SENSITIVE_ARGUMENT_HEADS, SENSITIVE_PAIRS
     else:
-        words, heads, pairs = SENSITIVE_OBJECTS["access"], frozenset(), ()
+        words, heads, pairs = SENSITIVE_OBJECTS["access"], frozenset(), ACCESS_PAIRS
     for slot in slots:
         for spec in slot.walk():
             tokens = name_tokens(spec.name)
@@ -1116,6 +1185,10 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any], *, 
     if tier is Tier.CRITICAL:
         return tier, f"verb '{verb}'"
     if tier is Tier.READ and not set(joined) & set(cues):
+        unknown = [body[i + 1] for i in range(len(body) - 1) if body[i] in CONNECTORS
+                   and verb_tier(body[i + 1]) is None and (i == 1 or body[i + 1] in JOINED_WRITES)]  # fmt: skip
+        if unknown:
+            return Tier.CRITICAL, FAIL_SAFE_REASON  # a verb jevtools does not know joined to the read
         return tier, f"verb '{verb}'"  # reading a payment moves nothing
     if cues:
         return Tier.CRITICAL, f"name token '{cues[0]}'"

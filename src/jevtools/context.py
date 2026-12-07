@@ -181,6 +181,11 @@ class Observation(BaseModel):
     that does not parse, an array, or nesting deeper than :data:`MAX_NESTING`). ``arguments`` is then empty, but a
     host may still have run the call with them, so its result repeating them confirms nothing either. They also hold
     whatever else the call carried outside the fields read as its arguments (an unknown shape)."""
+    _relayed: frozenset[str] = PrivateAttr(default=frozenset())
+    """The call's values (normalized like :attr:`echoes`) that a result of an untrusted tool showed before it
+    (:meth:`Context.all_observations`): the assistant took them from text anyone may have written, so this result
+    repeating them confirms nothing (:attr:`confirmed`), even when it holds them as a record's field (a validator or
+    an enrichment lookup answers about any input)."""
     _unlinked: bool = PrivateAttr(default=False)
     """A ``role: tool`` message tied to no call the conversation holds (no ``tool_call_id``, or one no earlier call
     has): what the call was made with is unknown, so the result vouches for nothing (:attr:`vouches`)."""
@@ -229,7 +234,9 @@ class Observation(BaseModel):
         """The call's values (or word-bounded parts of them) that the result holds the way it holds data
         (:func:`_confirmed`): as a field of a record that holds data of its own, a record's key, or among other items
         of a list."""
-        found: frozenset[str] = self._memoized("confirmed", lambda: frozenset(_confirmed(self.content, self.echoes)))
+        found: frozenset[str] = self._memoized(
+            "confirmed", lambda: frozenset(_confirmed(self.content, self.echoes)) - self._relayed
+        )
         return found
 
     @property
@@ -558,6 +565,8 @@ class Context(BaseModel):
             observation._call_echoes = unread
             observation._unlinked = linked is None  # what it answers is unknown: it vouches for nothing
             observations.append(observation)
+        if self.trusted_tools:
+            _mark_relayed(observations, frozenset(self.trusted_tools))
         return observations
 
     # -- user profile -------------------------------------------------------------------------------------------
@@ -900,8 +909,9 @@ _ERROR_KEYS = frozenset({"error", "errors", "err", "errormessage", "errormsg", "
 _ERROR_FLAGS = frozenset({"iserror", "haserror", "failed", "isfailed", "isfailure"})
 """Flags that report an error when true (an MCP ``CallToolResult``'s ``isError``)."""
 _OK_FLAGS = frozenset({"ok", "success", "succeeded", "successful", "issuccess", "found", "isfound", "exists",
-                       "valid", "isvalid"})  # fmt: skip
-"""Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``)."""
+                       "valid", "isvalid", "matched", "ismatch", "hasmatch"})  # fmt: skip
+"""Flags that report a failure or found nothing when false (``ok``, ``success``, ``found``, ``exists``,
+``matched``)."""
 _HTTP_STATUS_KEYS = frozenset({"status", "statuscode", "httpstatus", "httpstatuscode", "httpcode", "responsecode",
                                "responsestatus"})  # fmt: skip
 """Fields that hold an HTTP status: a 4xx/5xx there fails, as a number or as digits (a bare ``code`` only as a
@@ -912,6 +922,14 @@ _FAILED_STATUS = frozenset({"error", "errored", "fail", "failed", "failure", "ex
 """Status words (compared like keys: ``NOT_FOUND``, ``not-found``) that report a failure, unless the record's own
 fields surround them: ``{"payment_id": "p1", "status": "failed"}`` is a failed payment that was found."""
 _OK_STATUS = frozenset({"ok", "success", "succeeded", "successful", "found"})
+_NOTHING_STATUS = frozenset({
+    "notfound", "nomatch", "nomatches", "nomatchfound", "noresult", "noresults", "nonexistent", "doesnotexist",
+    "notexist", "unknownid", "norecord", "norecords",
+})  # fmt: skip
+"""Status words that say the lookup found nothing, which no record has as its state (``{"id": X, "status":
+"not_found", "region": …}``): under :data:`_NOTHING_STATUS_KEYS` they fail the result whatever stands beside them."""
+_NOTHING_STATUS_KEYS = frozenset({"status", "state", "outcome", "result", "match", "lookup", "lookupstatus",
+                                  "matchstatus"})  # fmt: skip
 _MESSAGE_KEYS = frozenset({"message", "msg", "detail", "code", "statusmessage", "statustext", "reason"}) | _ERROR_KEYS
 """Fields that explain how a call went (a message, a reason, an error code): a result of only these found
 nothing."""
@@ -998,6 +1016,32 @@ def _flagged_failed(message: Message) -> bool:
 
 def _echo_norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9@]+", " ", str(value).lower()).strip()
+
+
+_RELAYED_MIN = 4
+"""The fewest letters and digits of a call's value :func:`_mark_relayed` traces to an earlier untrusted result."""
+
+
+def _mark_relayed(observations: Sequence[Observation], trusted: frozenset[str]) -> None:
+    """Set each trusted result's :attr:`Observation._relayed`: the strings its call was made with (four letters and
+    digits or more) that a result of an untrusted tool before it shows, word-bounded or with every separator dropped
+    (an IBAN spaced otherwise). Before any memo of the result is read."""
+    shown: list[tuple[str, str]] = []
+    for observation in observations:
+        if observation.tool not in trusted:
+            content = observation.content
+            text = _echo_norm(content if isinstance(content, str) else canonical_str(jsonable(content)))
+            shown.append((f" {text} ", text.replace(" ", "")))
+            continue
+        if not shown:
+            continue
+        relayed = set()
+        for echo in observation.echoes:
+            if echo.startswith(_NUMBER_ECHO) or len(squeezed := echo.replace(" ", "")) < _RELAYED_MIN:
+                continue
+            if any(f" {echo} " in words or squeezed in packed for words, packed in shown):
+                relayed.add(echo)
+        observation._relayed = frozenset(relayed)
 
 
 _PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
@@ -1333,6 +1377,8 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
         wrapped = {"content", "structuredcontent"}
     if "result" in keys and set(keys) <= {"jsonrpc", "id", "result"}:  # a JSON-RPC response (its error: above)
         return _failed(keys["result"], echoes, depth + 1)
+    if any(_flag_word(keys.get(k)) in _NOTHING_STATUS for k in _NOTHING_STATUS_KEYS):
+        return True  # "not found" is no record's state, whatever fields stand beside it
     failed_status = any(_flag_word(keys.get(k)) in _FAILED_STATUS for k in _STATUS_KEYS)
     found_status = any(_flag_word(keys.get(k)) in _OK_STATUS or (isinstance(keys.get(k), int) and not isinstance(
         keys.get(k), bool)) for k in _STATUS_KEYS)  # fmt: skip

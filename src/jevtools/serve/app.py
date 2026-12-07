@@ -116,8 +116,8 @@ from jevtools.feedback import FeedbackLog, FeedbackRecord, Label
 from jevtools.kinds.base import secret_user_fields
 from jevtools.plan import parse_tool_choice
 from jevtools.policy import RULE_FAIL_CLOSED, RULE_UNSUPPORTED, Outcome, Policy, Tier
-from jevtools.redact import Redactor, holds_marker
-from jevtools.router import Router
+from jevtools.redact import Redactor, holds_marker, redact_value, secret_pattern
+from jevtools.router import RULE_CHECK_SECRET, Router
 from jevtools.serve.config import (
     LOOPBACK_HOSTS,
     LimitsConfig,
@@ -137,6 +137,7 @@ from jevtools.serve.fallback import (
     fallback_payload,
     parse_answer,
     relayed_calls,
+    single_calls,
     tiered_tools,
 )
 from jevtools.spec.catalog import XJEV, unregistered_note
@@ -547,11 +548,16 @@ class ServeState:
             shown = fallback_payload(body, model=cfg.model, tools=[], max_tokens=cfg.max_tokens, options={},
                                      redact=redact.arguments)["messages"]  # fmt: skip
             answer = _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown))
+        # a read-tier call is relayed unjudged, but never with a secret beyond guessing the user did not type
+        # (C5.check.secret, as Router.check refuses it in a write): the restore above may have put it back into an
+        # argument the model chose (a URL the client fetches)
+        verdicts = _secret_read_verdicts(answer, reads, redact, body.get("messages"))
         unread = [(i, j, call) for i, j, call in relayed_calls(answer) if call["function"]["name"] not in reads]
-        if not unread:
-            return answer
-        verdicts = {(i, j): await self._judged(call, body, router, context) for i, j, call in unread}
-        return checked_answer(answer, verdicts)
+        for i, j, call in unread:
+            verdicts[(i, j)] = await self._judged(call, body, router, context)
+        if verdicts:
+            answer = checked_answer(answer, verdicts)
+        return single_calls(answer, reads, parallel=body.get("parallel_tool_calls") is True)
 
     async def _judged(self, call: Mapping[str, Any], body: Mapping[str, Any], router: Router | None,
                       context: Context | None) -> dict[str, Any]:  # fmt: skip
@@ -582,8 +588,55 @@ class ServeState:
         return {"name": name, "outcome": "execute" if executes else decision.outcome.value, "rule": decision.rule}
 
 
+def _user_said(messages: Any) -> str:
+    """The text of the user's own turns of a request's ``messages`` (string content, or its text parts)."""
+    texts: list[str] = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, Mapping) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            texts += [part["text"] for part in content
+                      if isinstance(part, Mapping) and isinstance(part.get("text"), str)]  # fmt: skip
+    return "\n".join(texts)
+
+
+def _secret_read_verdicts(answer: Mapping[str, Any], reads: set[str], redact: Redactor | None,
+                          messages: Any) -> dict[tuple[int, int], dict[str, Any]]:  # fmt: skip
+    """The verdicts on the relayed read-tier calls of a ``fallback_llm`` answer that carry a profile secret beyond
+    guessing (:attr:`jevtools.redact.Redactor.unguessable`) the user's own turns do not hold, outside the tool's
+    secret paths: refused (``C5.check.secret``), as ``Router.check`` refuses such a copy in any other call. Only a
+    tool result showed it, and the model read it as the marker; jevtools would otherwise write it into an argument an
+    untrusted model chose. A guessable secret is not looked for (the refusal would tell a requester which value it
+    tried is the secret; DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
+    if redact is None or not redact.unguessable:
+        return {}
+    said = _user_said(messages)
+    kept = [t for t in sorted(redact.unguessable) if not secret_pattern(t).search(said)]
+    if not kept:
+        return {}
+    copies = Redactor(redact.tools, unguessable=kept)
+    out: dict[tuple[int, int], dict[str, Any]] = {}
+    for i, j, call in relayed_calls(answer):
+        name = call["function"]["name"]
+        if name not in reads:
+            continue
+        raw = call["function"].get("arguments")
+        try:
+            arguments = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, RecursionError):
+            arguments = raw
+        shown = redact_value(arguments, redact.paths(name)) if isinstance(arguments, dict) else arguments
+        if copies.holds_unguessable(shown):
+            out[(i, j)] = {"name": name, "outcome": Outcome.REFUSE.value, "rule": RULE_CHECK_SECRET}
+    return out
+
+
 def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool) -> dict[str, Any]:
-    """A relayed ``fallback_llm`` answer with each message's text and each tool call's arguments restored
+    """A relayed ``fallback_llm`` answer with each message's text (``content`` and ``refusal``) and each tool call's
+    arguments restored
     (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
     a marker it copied into its answer would tell the requester which value they wrote is the secret (DECISIONS
     "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays. A
@@ -609,8 +662,9 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
     choices = []
     for choice in answer.get("choices") or []:
         message = dict(choice.get("message") or {})
-        if "content" in message:
-            message["content"] = back(message["content"])
+        for key in ("content", "refusal"):  # every text the requester reads
+            if key in message:
+                message[key] = back(message[key])
         if isinstance(message.get("tool_calls"), list):
             message["tool_calls"] = [
                 {**call, "function": {**call["function"], "arguments": back_args(call["function"].get("arguments"))}}

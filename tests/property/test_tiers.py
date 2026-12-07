@@ -291,6 +291,24 @@ def test_a_read_verb_does_not_exempt_a_cue_after_a_connector(
     _assert_critical(name, slots, hints, sources)
 
 
+@given(st.sampled_from(READ_VERBS), st.sampled_from(CONNECTORS), unknown_words, word_lists(max_size=3), st.data(),
+       slot_dicts, annotations(), sources_or_none())  # fmt: skip
+def test_a_read_verb_joined_to_an_unknown_verb_is_never_read(
+    lead: str, connector: str, joined: str, tail: list[str], data: st.DataObject, slots: dict[str, Any],
+    hints: dict[str, Any], sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """DECISIONS "§3.3.2 a read verb joined to a verb jevtools does not know": ``lookup_and_grant_access``,
+    ``fetch_and_reset_password``, ``find_and_replace`` were ``read`` (only a known verb after the connector counted),
+    so ``Guard`` passed them unchecked. A word right after the read verb's connector is a verb (the read verb has no
+    object yet); one jevtools does not know leaves the compound at the fail-safe default, never ``read`` unless a
+    ``readOnlyHint: true`` (left out here) or an ``x-jev.risk`` says so."""
+    name = data.draw(rendered([lead, connector, joined, *tail]))
+    tier, reason = infer_tier(name, annotations=hints)
+    assert tier is not Tier.READ, (name, hints, reason)
+    for wire, spec in compiled_tiers(name, slots, hints, sources).items():
+        assert spec.tier is not Tier.READ, (wire, name, hints, spec.tier_reason)
+
+
 @given(st.sampled_from(sorted(KNOWN_VERBS)), word_lists(max_size=2), st.sampled_from(CONNECTORS),
        st.sampled_from(sorted(KNOWN_VERBS - {"transfer"})), word_lists(max_size=2), st.data(), slot_dicts,
        annotations(read_only=True), sources_or_none())  # fmt: skip
