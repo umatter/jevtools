@@ -3769,6 +3769,17 @@ A review of the rule above found it held only for arguments the LLM wrote as the
   Tests: tests/unit/test_trace_verify.py (click cannot rewrite a slot it did not click, recomputed value replayed,
   claiming late, late value laundered without its qid), tests/property/test_bind.py::
   test_claiming_late_does_not_hide_a_rewritten_value, ::test_a_click_cannot_rewrite_a_binding_of_its_card.
+- §3.9 verify, a late value a click does not read (amends the entry above; weekly explore run): any binding that is
+  the late value the card's rounds elected counted as recomputed from a click, whatever its recipe read, so without
+  the context a rewritten one was not compared and the forged click passed (`redecode` SKIP). Minimal: a text
+  `note` filled from the observation handle `obs:1` beside an `account_id` menu; after `pick:account_id:0`, `note`
+  rewritten with the call and the idempotency key and claimed `late` → `verify(…, card=…).ok` is `True`. → a late
+  value is recomputed from a click only when its elected recipe (placeholders, `fill` paths, `derive … of`) reads
+  the clicked slot or a slot whose `default_from` names it (`decode.rebuild_tool` refreshes those defaults before it
+  fills templates). Any other late value is filled again from what the card filled it from, so it must be the
+  card's binding, and a rewritten one fails with and without the context. Tests: tests/unit/test_trace_verify.py
+  (click cannot rewrite a late value that does not read the clicked slot),
+  tests/property/test_bind.py::test_a_click_cannot_rewrite_a_binding_of_its_card.
 - §3.9 verify, a pick beside a late-bound offer (second review): with one late-bound offer for the slot (a derived
   "half"), a click or a free-text reply pick verified with any value without a context, and `redecode` said True.
   → only a binding that is the late offer filled (above), and, for a reply, whose picked option's text names no

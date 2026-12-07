@@ -277,6 +277,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   flag in its own `flags`.
 - The property docstring of the sensitive-argument rule named `add_member(role)` as critical; no `role` or `admin`
   argument counts (`add_member(permissions)` does), as DECISIONS and the code say, and a unit test pins it.
+- `jt.verify(…, card=…)` passed a forged click without the context: a late-bound value of the card that reads no
+  clicked slot (a text filled from an observation) could be rewritten with the call and the idempotency key and
+  claimed `late`, and passed as "recomputed from the click". Only a late value whose recipe reads the clicked slot
+  (or a `default_from` of it) is recomputed now; any other must be the card's (DECISIONS "§3.9 verify, a late value
+  a click does not read").
 
 ## [0.3.0] - 2026-12-06
 
