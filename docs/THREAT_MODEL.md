@@ -165,7 +165,8 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `jevtools.context._echo_keys`, `jevtools.context._own_data`, `jevtools.context._own_value`,
   `jevtools.context.Context.all_observations`, `jevtools.context.call_arguments`,
   `jevtools.context.parse_arguments`, `jevtools.context.TOO_DEEP`, `jevtools.router._said`, `jevtools.guard._parts`, `jevtools.decode.bind_unasked`, `jevtools.kinds.base.declared_default`,
-  `jevtools.guard.Guard.check`, `jevtools.guard.Guard.screen`, `jevtools.adapters.langchain.GuardedToolNode`.
+  `jevtools.guard.Guard.check`, `jevtools.guard.Guard.screen`, `jevtools.adapters.langchain.GuardedToolNode`,
+  `jevtools.router._secret_copies`.
 - **Tests.**
   `tests/property/test_check_guard.py::test_guard_never_allows_an_untrusted_or_made_up_value_in_a_protected_argument`,
   `tests/property/test_check_guard.py::test_failed_lookups_prose_and_lookup_arguments_do_not_ground`,
@@ -209,7 +210,8 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `tests/unit/test_guard.py::test_a_text_result_does_not_confirm_the_id_it_names`,
   `tests/unit/test_guard.py::test_a_number_nobody_stated_is_held_not_run`,
   `tests/unit/test_guard.py::test_an_undeclared_argument_is_refused_and_never_passed_on`,
-  `tests/unit/test_guard.py::test_critical_calls_are_held_for_confirmation_by_default`.
+  `tests/unit/test_guard.py::test_critical_calls_are_held_for_confirmation_by_default`,
+  `tests/unit/test_secret_outward.py::test_check_refuses_a_weak_copy_of_a_profile_secret_unless_the_user_typed_it`.
 - **Residual risk.**
   - Read tools pass `Guard` unchecked, arguments included (undeclared ones too). Their arguments are an exfiltration
     channel, and a tool with side effects whose name reads as a read and that declares no risk passes too.
@@ -259,7 +261,10 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `jevtools.kinds.base.context_digests`, `jevtools.context.Context.redacted_doc`, `jevtools.redact.secret_tag`,
   `jevtools.router.Router._ids`, `jevtools.decision.ToolCall.redacted_arguments`, `jevtools.decision.Decision.to_doc`,
   `jevtools.trace.redacted_binding`, `jevtools.router._slot_reports`, `jevtools.router._bindings`,
-  `jevtools.router.Router._shown_choices`, `jevtools.router._with_real_values`.
+  `jevtools.router.Router._shown_choices`, `jevtools.router._with_real_values`, `jevtools.redact.Redactor.outward`,
+  `jevtools.redact.Redactor.outward_user`, `jevtools.redact.profile_secrets`, `jevtools.redact.hidden_secrets`,
+  `jevtools.kinds.base.secret_key`, `jevtools.kinds.base.secret_value_named`, `jevtools.ballot.Ballot.hide`, `jevtools.ballot.BallotQuestion.scrubbed`,
+  `jevtools.router.Router._secret_value`, `jevtools.policy._caps`, `jevtools.adapters.pending.pending_scope`.
 - **Tests.**
   `tests/property/test_fail_closed.py::test_failed_rounds_fail_closed`,
   `tests/property/test_fail_closed.py::test_422_isolation_never_drops_a_gate`,
@@ -303,7 +308,21 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
   `tests/unit/test_secret_redaction.py::test_the_adapters_metadata_holds_no_secret`,
   `tests/unit/test_secret_redaction.py::test_a_guard_refusal_never_echoes_a_secret`,
   `tests/unit/test_critical_click_secrets.py::test_a_critical_card_with_secrets_comes_back_redacted`,
-  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`.
+  `tests/unit/test_critical_click_secrets.py::test_a_critical_check_card_with_secrets_needs_a_click_and_records_none`,
+  `tests/unit/test_secret_outward.py::test_profile_secrets_are_found_at_any_depth_by_name_and_by_declaration`,
+  `tests/unit/test_secret_outward.py::test_the_jev_state_carries_no_nested_or_declared_secret`,
+  `tests/unit/test_secret_outward.py::test_a_weak_secret_is_the_marker_everywhere_it_stands_never_singled_out`,
+  `tests/unit/test_secret_outward.py::test_the_context_hash_cannot_tell_two_typed_pins_apart`,
+  `tests/unit/test_secret_outward.py::test_a_write_whose_slot_holds_a_secret_is_shown_on_a_card_and_the_click_runs_the_real_value`,
+  `tests/unit/test_secret_outward.py::test_a_read_whose_slot_holds_a_secret_runs_with_the_real_value`,
+  `tests/unit/test_secret_outward.py::test_secret_words_include_card_and_identity_numbers`,
+  `tests/unit/test_secret_outward.py::test_identifiers_others_pay_into_are_not_secret_words`,
+  `tests/unit/test_secret_outward.py::test_a_secret_pair_split_between_a_key_and_its_parent_names_a_secret`,
+  `tests/unit/test_secret_outward.py::test_metadata_about_a_secret_is_withheld_but_its_value_is_no_secret_text`,
+  `tests/unit/test_secret_outward.py::test_a_declared_field_is_part_of_the_context_document_only_when_set`,
+  `tests/unit/test_secret_outward.py::test_a_secret_shorter_than_the_minimum_is_not_looked_for_and_a_cvv_is`,
+  `tests/unit/test_secret_outward.py::test_a_secret_the_catalog_itself_writes_is_not_hidden_anywhere`,
+  `tests/unit/test_secret_outward.py::test_digits_inside_a_date_a_time_or_a_grouped_number_are_no_whole_token`.
 - **Residual risk.**
   - A Jev that is confidently wrong among nominated candidates gets its choice executed within the tier thresholds.
     That is the model's accuracy, not a bypass (SECURITY.md, out of scope); C is not calibrated until
@@ -322,8 +341,11 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
     risk for the critical tier; an operator who sets `reply_confirms = false` on another tier removes it there.
   - The state Jev sees holds names, emails, paths and shortlisted rows (SPEC §14, privacy). A profile field is
     withheld as a secret when its top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`:
-    `stripe_api_key`, `access_token`, `credentials`, `bank_pin`); a secret nested in a shared object
-    (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it out. Set `shareable`.
+    `stripe_api_key`, `access_token`, `credentials`, `bank_pin`, `ssn`, `cvv`) or the host declares it
+    (`Context.secret_fields`); a secret nested in a shared object under a secret name at any depth (`bank.pin`,
+    `card.number`) or at a declared path (`office.door`) is sent as `‹secret›` in its place, and so is every other
+    whole-token copy of a profile secret in any outward text (section 6). A secret under a name no secret word marks
+    and that the host does not declare is sent as it is unless `shareable` leaves it out.
   - Secrets stay out of every request to Jev and the Filler, and so out of cassettes, which store only request and
     response bodies. A secret slot's value (DECISIONS "§3.5.1 / §14 secrets never leave the host":
     `jevtools.redact.is_secret_slot`) is held only by the executable call (`Decision.call`, `Decision.tool_calls`)
@@ -332,8 +354,8 @@ In scope: `scope:fail-closed`, `scope:bind`, `scope:critical`, `scope:secrets`.
     `id_key`, never recorded, so two requesters that differ only in a secret never share a pending handle, a trace
     id or an idempotency key, and no id confirms a guess without the key. A persistent `PendingStore` holds the real
     value and must store it as a secret (section 6).
-    A secret under a name no secret word marks, read by a slot that is not of kind `secret`, is not detected and is
-    recorded as it is.
+    A secret under a name no secret word marks, read by a slot that is not of kind `secret` and not declared in
+    `Context.secret_fields`, is not detected and is recorded as it is.
   - The test-double cap is on by default only in `jevtools serve`; a library `Router` on a test double executes as
     the policy says unless the host turns the cap on.
 
@@ -510,13 +532,17 @@ In scope: `scope:bind`, `scope:channels`.
   is outside every write, external and critical identity and quantity slot, and every slot of a tool critical by its
   verb, a cue or a declaration), I5 (a draft made while Jev is unavailable is not bound).
 - **Enforced in.** `jevtools.router.Router._escalate`, `jevtools.router.Router._drafted`,
-  `jevtools.plan.inject_candidates`, `jevtools.router.Router._build`, `jevtools.candidates.default_allow_list`.
+  `jevtools.plan.inject_candidates`, `jevtools.router.Router._build`, `jevtools.candidates.default_allow_list`,
+  `jevtools.router.Router._fill` and `jevtools.router._messages` (the Filler, the Escalator and the text LLM read the
+  outward view: every profile secret `‹secret›`).
 - **Tests.**
   `tests/property/test_bind.py::test_escalator_drafts_never_bind_a_write_side_identity_slot`,
   `tests/property/test_bind.py::test_a_draft_after_a_backend_failure_is_not_bound`,
   `tests/property/test_fail_closed.py::test_escalator_draft_after_a_failed_round_is_never_bound`;
   `tests/unit/test_fallback_impl.py::test_the_escalation_gate_never_binds_generated_identity_values`,
-  `tests/unit/test_fallback_impl.py::test_filler_drops_invalid_frozen_and_unknown_values`.
+  `tests/unit/test_fallback_impl.py::test_filler_drops_invalid_frozen_and_unknown_values`,
+  `tests/unit/test_secret_outward.py::test_the_escalator_the_text_llm_and_the_filler_get_the_outward_view`,
+  `tests/unit/test_secret_outward.py::test_the_fallback_llm_gets_the_outward_view`.
 - **Residual risk.**
   - With an Escalator configured a pool can hold LLM-written values, and Jev may elect one in a content slot or a
     read's identity slot (DECISIONS "Drafted values for uncovered slots"). In external and critical calls that caps
@@ -632,7 +658,9 @@ know what a passing report means.
   `tests/unit/test_secret_redaction.py::test_a_forged_secret_binding_fails`,
   `tests/unit/test_secret_redaction.py::test_verify_fails_a_self_consistent_trace_whose_ballot_holds_a_secret`,
   `tests/unit/test_secret_redaction.py::test_verify_fails_a_note_that_quotes_a_secret`,
-  `tests/unit/test_secret_redaction.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`.
+  `tests/unit/test_secret_redaction.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`,
+  `tests/unit/test_secret_outward.py::test_verify_fails_an_execute_of_a_write_whose_secret_value_was_not_shown`,
+  `tests/unit/test_secret_outward.py::test_verify_with_the_context_finds_any_clear_copy_of_a_weak_secret`.
 - **Residual risk.**
   - The hashes are not signatures. A forger who rewrites the stored Jev responses themselves, and everything that
     follows from them, produces a trace that verifies: a passing report means "this decision follows from these
@@ -875,13 +903,17 @@ than the twin's Jev call; a card's record of store keys never exceeds four.
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
 `request_overrides`, may only narrow `shareable`, and can never set a host field such as `trusted_tools`. Jev's state
-never carries a profile field whose top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`;
-nested secrets are not detected, A3) or a field a secret slot reads, nor a field outside `shareable`; a
+never carries a profile field whose top-level name is or holds a secret word (`jevtools.kinds.base.secret_named`),
+a field the host declares secret or a field a secret slot reads, nor a field outside `shareable`; a nested value
+under a secret name or a declared path is `‹secret›` there; a
 request tool cannot bind a withheld field unless `request_user_fields` lists it. Error bodies are redacted and never
 carry the backend key. A secret slot's value (a `secret`-kind slot, a slot copying or defaulting to a secret profile
 field or a secret leaf of a sibling record, a record leaf holding one) appears in no record and no request (nor in
-the history the Escalator, the text LLM and `fallback_llm` get, nor, as a strong profile secret value or the value of
-a key with a secret name, in a history call to a tool the catalog lacks; a weak one there is passed on, section 6):
+the history the Escalator, the text LLM and `fallback_llm` get, nor the value of a key with a secret name in a
+history call to a tool the catalog lacks), and no profile secret of three characters or more appears as a whole token
+in any outward text: the user's and assistant's turns, tool results, history calls, labels, cards, requests, records
+and the context hash show `‹secret›` (DECISIONS "§3.5.1 / §14 secrets in every outward text"); a write-side call
+whose value outside a secret slot holds one is shown on a card before it runs:
 the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
 a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
@@ -899,6 +931,9 @@ it carry the real values.
 `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
 `tests/property/test_secrets.py::test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent`,
+`tests/property/test_secrets.py::test_a_profile_secret_anywhere_in_the_conversation_is_never_sent_or_recorded`,
+`tests/property/test_secrets.py::test_a_hidden_value_never_executes_a_write_unseen`,
+`tests/property/test_secrets.py::test_a_hidden_value_reaches_a_card_and_its_click`,
 `tests/unit/test_secret_redaction.py::test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret`,
 `tests/unit/test_secret_redaction.py::test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click`,
 `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
@@ -1014,8 +1049,9 @@ conversation or echoes a `pending_id` resumes another client's card); `create_ap
 check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
 arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked; the
 executable call and a card's pending handle hold a secret slot's real value (every other record holds `‹secret›`), so
-a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks is not
-detected; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
+a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks and the
+host does not declare (`Context.secret_fields`) is not detected, and a detected one is hidden by value, as a whole
+token of three characters or more; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
 
 ### Open strict xfails
 
@@ -1074,8 +1110,9 @@ must be listed here, with what is wrong.
 - **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
   operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
   of the call the card showed (A3, I7).
-- **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
-  unless `shareable` leaves it out (A3, I12).
+- **Secret detection reads names and declarations**: a secret under a name no secret word marks (`vault.region`,
+  `door`), or under a name whose head is no secret word (`password_hash`, `ssn_last4`), read by no secret slot and
+  not declared in `Context.secret_fields`, is sent unless `shareable` leaves it out (A3, I12).
 - **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
 - **Feedback logs are client-written**: certification from `jevtools tune --feedback` on the proxy's log can be
   manufactured by a client (A6).
@@ -1088,8 +1125,8 @@ must be listed here, with what is wrong.
   cassette (they store request and response bodies only), and every record holds `‹secret›` in its place (DECISIONS
   "§3.5.1 / §14 secrets never leave the host"). The executable call (`tool_calls` must carry it to run) and a card's
   pending handle hold the real value: a `PendingStore` that persists handles must store them as secrets. Secret
-  slots are read from the catalog; a secret under another name (`ssn`) in a slot of another kind is recorded as it
-  is (A3). The ids of a decision holding a secret mix in an HMAC under the router's `id_key` (a random per-process
+  slots are read from the catalog; a value that holds a profile secret (A3, I12) is `‹secret›` in every record
+  wherever it stands. The ids of a decision holding a secret mix in an HMAC under the router's `id_key` (a random per-process
   key unless the host sets `Router(id_key=...)`, or `[serve] id_key_env` for `jevtools serve`): decisions that differ
   only in a secret never share an id, and the same decision gets other ids, and so another idempotency key, in
   another process that does not share the key.
@@ -1105,19 +1142,15 @@ must be listed here, with what is wrong.
   shown and the slot's other pool values the user typed that are one token and a strong secret
   (`jevtools.redact.strong_secret`); a weak one (a PIN, a word) the menu or card does not show is not counted, so
   among typed PINs "the 2nd you typed" may skip one the menu left out.
-- **verify's secret scan needs the context, and has limits.** Without it, `jt.verify` finds a secret written into a
-  binding bound from the profile (its label, alternatives, prov) but not one written into a note, a field of its own
-  or a binding the user's text bound. With the context it searches every string but the trace's own digests and ids
-  for the profile's secret values (`jevtools.redact.profile_secrets`: the leaves a secret slot reads, or that sit
-  under a secret name), except a value the conversation itself holds; it reads strings, numbers and mapping keys, and
-  skips only the trace's ids and digests in their own form and the clock at `created_at` and `context.now`. It does
-  not look for a secret shorter than four characters, nor for one written in another form (split, case-changed,
-  encoded). A weak secret (not `jevtools.redact.strong_secret`: a PIN, a date, a short word) is not looked for in
-  the stored rounds, whose requests carry the host's own numbers, in a date or timestamp, or in the bound value,
-  label and alternatives of a slot that is not secret and was bound from another channel than the user's (an enum
-  member, a registry row): there it can equal an honest value. What the router puts in a round is checked
-  structurally (sentinels, `state.user`). A secret field's parts that no slot reads and no secret name marks
-  (`vault.region`) are not secret to it (A9; DECISIONS "§3.5.1 / §14", fourth and fifth reviews).
+- **verify's secret scan needs the context.** Without it, `jt.verify` finds a secret written into a binding bound
+  from the profile (its label, alternatives, prov), at a secret path or in a stored Ballot's sentinels and nested
+  profile, and requires the `secret_value` flag wherever a value outside a secret slot shows the marker, but cannot
+  read a value written into a note or a field of its own. With the context it searches every string, number and
+  mapping key but the trace's ids and digests in their own form and the clock at `created_at` and `context.now` for
+  every profile secret the router hides (`jevtools.redact.Redactor`): any clear copy fails. It shares the outward
+  view's limits (a secret under three characters, in another form, or equal to a catalog or template text is not
+  looked for), and a secret field's parts that no slot reads and no secret name marks (`vault.region`) are not
+  secret to it (A9; DECISIONS "§3.5.1 / §14 secrets in every outward text").
 - **One live card per call is held per router.** A second resume of a pending id while one runs is refused
   (`KeyError`) within one `Router`, a card brought back by a reply is spent when the answered card is raised again,
   and answering one card of a call spends every other live card of the same call and requester (a card a reply read
@@ -1128,23 +1161,19 @@ must be listed here, with what is wrong.
   worker, or deduplicate executions by the call on the host. A host that answers a refused resume by retrying must
   retry with the decision the running resume returns (DECISIONS "§3.8.5 a critical card needs a click", reviews (4)
   and (5)).
-- **A profile secret in tool results, free text or weak form.** A call of a catalog tool in the history is redacted
-  at its secret paths only. A call to a tool the catalog lacks has the value under any key with a secret name
-  replaced, whatever it is, and each strong profile secret (`jevtools.redact.strong_secret`: four characters or more,
-  not digits and separators only, and eight or more or not letters only) replaced wherever it stands. A weak secret
-  there (a PIN, a date, a word such as `email`, or an embedded secret under four characters) under a key without a
-  secret name is passed on and covered by the context hash: replacing a value because it equals a weak secret would
-  tell every reader which honest value (an invoice number, a year, an amount) is the secret, an oracle worse than
-  the leak. Arguments that do not read as a JSON object are replaced whole. A tool result or an assistant message
-  that quotes a profile secret is passed on as it is, to Jev (the state's `observations` previews and `history`)
-  and so into the trace's stored rounds, to the Escalator, the text LLM and `fallback_llm`; `jt.verify` does not
-  flag it, since the conversation holds it (A3, A7).
-- **`Router.check` refuses only strong copies.** A proposed call whose argument that is not secret holds a strong
-  profile secret is refused and not recorded (`C5.check.secret`); a weak one (a PIN in a note) is checked like any
-  other value and recorded as proposed (A2).
-- **The Escalator and the text LLM get the user's own text and the tool results as they are**: only the arguments
-  of the history's tool calls carry the marker. A secret the user typed, or a tool result that echoes one, reaches
-  them (A7).
+- **Profile secrets are hidden by value, as whole tokens.** Every outward text (the conversation, tool results,
+  history calls, observation previews, labels, cards and menus, Jev's requests, stored rounds, traces, `x_jev`,
+  feedback rows, the context hash, the Escalator, the text LLM, `fallback_llm`, the Filler) shows `‹secret›` for each
+  whole-token occurrence of a profile secret of three characters or more (DECISIONS "§3.5.1 / §14 secrets in every
+  outward text"). Not hidden: a secret under three characters; one in another form (split, case-changed, spaced,
+  encoded) or inside a longer token, a date, a time or a grouped number; one equal to a text of the catalog or of
+  jevtools' templates (hiding it would hide that text, so it is not hidden at all); and what the words around a
+  marker give away ("my PIN is ‹secret›" still says one was typed). An honest value equal to a secret (an invoice
+  number equal to a PIN) is hidden too: Jev elects it as `‹secret›`, a read runs with it, and a write, external or
+  critical call is capped at a card that says a hidden value is in it (`secret_value`). A non-secret slot that
+  reads a declared field therefore always shows a card for a write; declare the slot `secret` instead. A call
+  rebuilt from a stored pending handle derives its ids from its secret paths only (the outward view of its
+  arguments is held in memory), though every record is scrubbed again on the way out (A3, A7, I12).
 - **Traces are not signed** (A9), and `jt.verify` does not re-run normalizers, rebuild a second stage without the
   context, or check an escalator's text.
 - **Content slots take untrusted text** (capped at `confirm` in external and critical tools), and reads take

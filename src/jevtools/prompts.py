@@ -348,10 +348,12 @@ def confirm_card(
     *,
     bottleneck: str | None,
     click_required: bool = False,
+    secret_value: bool = False,
 ) -> tuple[Prompt, Actions]:
     """Confirm card: ``ok``, one ``alt:<slot>:<i>`` per offered runner-up, ``change`` (opens the bottleneck menu),
     ``cancel``. ``click_required``: the card came back because a free-text reply cannot confirm it; its text ends by
-    saying how to (:data:`~jevtools.templates.CLICK_REQUIRED`)."""
+    saying how to (:data:`~jevtools.templates.CLICK_REQUIRED`). ``secret_value``: a value holds a secret of the
+    profile, shown as the marker; the text says so (:data:`~jevtools.templates.SECRET_VALUE_NOTE`)."""
     options = [PromptOption(id="ok", text=ok_text(tool))]
     actions: Actions = {"ok": PendingAction(action="confirm")}
     for alt in alternatives:
@@ -363,6 +365,8 @@ def confirm_card(
     actions["change"] = PendingAction(action="open", slot=bottleneck)
     actions["cancel"] = PendingAction(action="cancel")
     text = confirm_text(tool, bindings)
+    if secret_value:
+        text += " " + templates.SECRET_VALUE_NOTE
     if click_required:
         text += " " + templates.render(templates.CLICK_REQUIRED, ok=options[0].text, yes=SHORT_CONFIRM[0])
     return Prompt(kind="confirm", text=text, options=options), actions

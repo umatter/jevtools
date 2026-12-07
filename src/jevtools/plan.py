@@ -141,9 +141,12 @@ def compile_round(
     policy = policy or Policy()
     limits = (limits or Limits()).within_budget(policy.budget)
     choice, named = parse_tool_choice(tool_choice, catalog)
-    state, notes = cut_state(build_state(ctx, mode, secret_fields=secret_user_fields(catalog, ctx),
-                                         redact=Redactor.of(catalog, ctx.user).arguments), limits,
-                             keep=pinned_mentions(ctx))  # fmt: skip
+    # one outward view (DECISIONS "§3.5.1 / §14 secrets in every outward text"): the state is built from the
+    # context's, and every question's text and labels are scrubbed like it, so no profile secret reaches Jev and no
+    # clear copy stays beside a marker; candidates keep the real values (extraction and pools read ``ctx``)
+    redactor = Redactor.of(catalog, ctx)
+    state, notes = cut_state(build_state(redactor.outward(ctx), mode, secret_fields=secret_user_fields(catalog, ctx)),
+                             limits, keep=pinned_mentions(ctx))  # fmt: skip
     rc = ResolveContext(
         ctx=ctx, catalog=catalog, policy=policy, limits=limits, mode=mode, state=state, round=round,
         has_filler=has_filler, preferred={}, widen={}, injected=injected_by_slot(catalog, extra_candidates or {}),
@@ -169,12 +172,15 @@ def compile_round(
     questions, tools = builder.build(policy)
     if reply_options:
         questions.append(reply_question(reply_options))
+    questions = [q.scrubbed(redactor.scrub, limits.label_max) for q in questions]
     questions, tools, cut_notes = _apply_budget(builder, questions, tools, state, limits, policy)
+    questions = [q.scrubbed(redactor.scrub, limits.label_max) for q in questions]  # a rebuilt shortlist too
     ballot = Ballot(
         catalog_sha256=catalog.sha256, context_sha256=context_sha256(ctx, catalog), policy_version=policy.version,
         mode=mode,
         state=state, tools=tools, questions=questions, calls=split_calls(questions, state, limits),
     )  # fmt: skip
+    ballot.hide(redactor.secrets)
     preflight(ballot, limits, catalog=catalog)
     return RoundPlan(ballot=ballot, rc=rc, pools=builder.pools, catalog=catalog, tool_choice=choice, named=named,
                      notes=notes + cut_notes)  # fmt: skip
@@ -182,10 +188,13 @@ def compile_round(
 
 def followup_ballot(base: Ballot, questions: Sequence[BallotQuestion], *, mode: Mode, limits: Limits) -> Ballot:
     """A same-state round (widen, fill, escalation gate) asking only ``questions``; previous answers stay valid
-    because the state is unchanged (I4)."""
+    because the state is unchanged (I4). The questions are scrubbed of the profile secrets ``base`` hides
+    (:meth:`~jevtools.ballot.BallotQuestion.scrubbed`), as the round-1 questions were."""
+    scrub = base.scrubber()
+    questions = [q.scrubbed(scrub, limits.label_max) for q in questions]
     ballot = base.model_copy(update={"mode": mode, "questions": list(questions),
                                      "calls": split_calls(questions, base.state, limits)})  # fmt: skip
-    ballot = Ballot.model_validate(ballot.model_dump())
+    ballot = Ballot.model_validate(ballot.model_dump()).hiding(base)
     preflight(ballot, limits)
     return ballot
 
@@ -234,7 +243,8 @@ def merge_ballots(base: Ballot, extra: Ballot) -> Ballot:
     """The decode view of two same-state rounds: ``base`` questions, replaced or extended by ``extra``'s."""
     replaced = {q.qid for q in extra.questions}
     questions = [q for q in base.questions if q.qid not in replaced] + list(extra.questions)
-    return Ballot.model_validate({**base.model_dump(), "questions": questions, "calls": [[q.qid for q in questions]]})
+    merged = Ballot.model_validate({**base.model_dump(), "questions": questions, "calls": [[q.qid for q in questions]]})
+    return merged.hiding(base)
 
 
 # --------------------------------------------------------------------------------------------------------------------

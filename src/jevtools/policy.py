@@ -395,6 +395,11 @@ TEST_DOUBLE_BAND = "test_double"
 router runs with ``test_double_cap`` (``jevtools serve`` without ``dev``). Applied by the Router, not by
 :func:`evaluate`: the policy input does not name the backend."""
 CLICK_REQUIRED_BAND = "click_required"
+SECRET_VALUE_CAP = "secret_value"
+"""Policy-input flag and cap: a value outside the elected tool's secret paths holds a profile secret, so every outward
+text (Jev's questions too) showed it as the marker. A write-side call (write, external, critical) is capped at
+CONFIRM, its card saying so without the value (``templates.SECRET_VALUE_NOTE``); a read is not capped (DECISIONS
+"§3.5.1 / §14 secrets in every outward text")."""
 """Band and cap of a call a free-text reply confirmed, shown again as its card because the tier's
 ``reply_confirms`` is off (:func:`require_click`): only a click confirms it."""
 TIER_BANDS: tuple[str, ...] = (
@@ -700,6 +705,8 @@ def _caps(inp: PolicyInput, policy: Policy, tier: Tier) -> list[str]:
         caps.append("present")
     if inp.confirm_always:
         caps.append("confirm_always")
+    if tier >= Tier.WRITE and SECRET_VALUE_CAP in inp.flags:
+        caps.append(SECRET_VALUE_CAP)
     return caps
 
 
@@ -798,6 +805,7 @@ def _shape_routing(inp: PolicyInput, policy: Policy, tier: Tier, caps: list[str]
 
 __all__ = [
     "CLICK_REQUIRED_BAND",
+    "SECRET_VALUE_CAP",
     "CONSISTENCY_FLAGS",
     "CRITICAL_CERTIFICATION_CASES",
     "RULE_CONSISTENCY",

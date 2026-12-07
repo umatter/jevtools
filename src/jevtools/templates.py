@@ -159,6 +159,9 @@ OPTION_CANCEL = "Cancel"
 CLICK_REQUIRED = 'To go ahead, choose "{ok}" or reply "{yes}" on its own.'
 """Appended to a card that came back because a free-text reply cannot confirm it (``P9.<tier>.click_required``):
 the two answers code reads as its ``ok``, the button and the short confirmation."""
+SECRET_VALUE_NOTE = "A value shown as ‹secret› matches a secret in your profile; it is sent as it is."
+"""Appended to a confirm card whose call carries a profile secret outside a secret slot (cap ``secret_value``): the
+value itself is shown nowhere, so the card says what the marker stands for."""
 SECRET_TYPED = "[secret, the {nth} you typed]"
 """A menu choice (or a card's alternative) of a whole-secret slot, one of several that would all read ``[secret]``,
 that the user typed: its place in the user's own messages among every value of the slot's pool they typed (``1st``,

@@ -1437,6 +1437,63 @@ derived copy (`prov.secret`) are marked at the source too.
   secret fields gives the same scope as before. Tests: `tests/unit/test_secret_redaction.py` (the "Fifth review"
   section).
 
+#### §3.5.1 / §14 secrets in every outward text (open problems after 0.3.0)
+
+Supersedes the fifth review's (1) and (6) and the strong/weak split. Hiding a secret in one place while a clear copy
+stays in another tells every reader which value the marker stood for; hiding none leaks it. Neither holds if every
+copy is hidden → one outward view, built at one chokepoint (`redact.Redactor`): every whole-token occurrence
+(`redact.secret_pattern`) of every profile secret is `‹secret›` in every text that leaves the host or is recorded:
+user and assistant turns, tool results, history call arguments, observation previews (`Redactor.outward`, read by
+Jev's state, the Filler, the Escalator, the text LLM, `fallback_llm` through `fallback_payload(scrub=...)`), the
+profile (`Redactor.outward_user`), candidate labels and option texts (`ballot.BallotQuestion.scrubbed`), the Ballot
+document and so the request and `ballot_sha256` (values, prov and meta through the private `Ballot.hide`, carried by
+`followup_ballot`, `merge_ballots` and the router's derived ballots), cards and menus (`Redactor.prompt`), trace
+bindings, call and notes, `Decision.slots`, `x_jev`, feedback rows, the context hash (`Redactor.outward_doc`) and
+the ids (`ToolCall.build(shown=...)`; `Router._ids` hashes the shown values plus the HMAC). The real values stay host
+side: the executable call, the pending handle, the candidates' values and the decoding.
+- **Which texts are secrets** (`redact.profile_secrets`). The values a secret slot reads, every value under a key
+  with a secret name at any depth (`kinds.base.secret_key`: its own name, or a pair split across it and its parent:
+  `card.number`, `social.security_number`), and the paths the host declares (`Context.secret_fields`, dotted; a
+  request may add paths through `request_overrides`, never remove the host's). Secret words gain `ssn`, `pan`,
+  `cvv2`, `cvc2`, `totp`, `mnemonic`; pairs gain social security, card number/no/num, security code, seed phrase,
+  recovery/backup code(s). IBAN, account and routing numbers stay out: they are shared so that others can pay, and
+  hiding them would cap every payment at a card. A value is a secret by name only when the name's head says so
+  (`kinds.base.secret_value_named`: the last word or pair, after an optional `code`/`value`/`number` word:
+  `bank_pin`, `pin_code`, `stripe_api_key`); metadata about a secret (`otp_channel: email`,
+  `password_changed: <date>`) is still withheld from Jev's state by `secret_named`, but its value is not hidden in
+  every text, where it would remove honest words and dates (fifth review (1)).
+- **Minimum length 3** (`redact.MIN_SECRET_TEXT`). Three characters cover a CVV/CVC and short PINs; two- and
+  one-character texts (`42`, `a`) occur in nearly every turn and number, so hiding them would replace honest text
+  everywhere and, through the marker, still say little. A secret under three characters is not hidden (THREAT_MODEL
+  §6). All-digit secrets are never matched inside a date, a time, a dotted or a digit-grouped number.
+- **Public text is never hidden** (`redact.hidden_secrets`). A secret that is a whole token of the catalog's tool
+  documents, of jevtools' templates and prompt constants, or of the marker itself is dropped from the hidden set:
+  hiding it would rewrite the tool descriptions and question templates (and every enum member) the protocol pins,
+  and the catalog is public anyway. Such a secret is not hidden anywhere, consistently.
+- **Fail closed on a hidden value** (`Router._secret_value`, cap `policy.SECRET_VALUE_CAP`). A value outside the
+  elected tool's secret paths that holds a profile secret was shown to Jev and to everyone else as the marker, so
+  nobody but the host has seen what would be sent. The router adds the policy-input flag `secret_value`; `_caps`
+  caps a write, external or critical call at CONFIRM, whose card says a hidden value is in the call
+  (`templates.SECRET_VALUE_NOTE`) and shows the marker; a click runs the real value. Reads are not capped. A
+  non-secret slot reading a declared field therefore always ends on a card for a write: declare the slot `secret`.
+- **`Router.check` refuses any copy** (`_secret_copies`): an argument outside the tool's secret paths holding any
+  hidden profile secret (weak ones such as a PIN in a note too) is refused with `C5.check.secret`, unless the user
+  typed that secret in the conversation.
+- **verify.** With the context, `_profile_secret_leaks` searches every string, key and number of the trace (but the
+  ids and digests in their own form and the clock at its two places) for the hidden set of
+  `Redactor.of(catalog, context)`: any clear copy fails `secrets`, stored rounds and weak secrets included, with no
+  exception for a value the conversation holds (the router hides those too). Without it, the checks stay structural;
+  the marker at a non-secret path is allowed only with the `secret_value` flag, which `_policy_input_problems`
+  requires (`decision`) wherever a binding outside the secret paths holds the marker, so a forged execute without the
+  cap fails; `_ballot_secrets` also fails a nested secret-named value in `state.user` that is not the marker.
+- **Pending scope** hashes the outward profile and adds `secret_tag(id_key, …)` over the whole profile when the view
+  hides more than the top-level secret fields (scopes of profiles without nested secrets are unchanged).
+Golden fixtures do not move: none of their profiles holds a secret that the conversation, the tools or the state
+repeat. Tests: `tests/unit/test_secret_outward.py`,
+`tests/property/test_secrets.py::test_a_profile_secret_anywhere_in_the_conversation_is_never_sent_or_recorded`,
+`tests/property/test_secrets.py::test_a_hidden_value_never_executes_a_write_unseen`,
+`tests/property/test_secrets.py::test_a_hidden_value_reaches_a_card_and_its_click`.
+
 #### §6.2 one preview implementation (review #14)
 
 Replaces the 1,000-character head cut of `Observation.preview_text()`: previews live in `jevtools.preview`

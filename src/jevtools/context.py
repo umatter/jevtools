@@ -41,7 +41,7 @@ Role = Literal["user", "assistant", "system", "tool"]
 Mode = Literal["turn", "loop", "widen", "resume", "fill", "verify"]
 """Round modes recorded in the Ballot (§3.5.7)."""
 
-SETTING_FIELDS: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable", "include_system")
+SETTING_FIELDS: tuple[str, ...] = ("now", "tz", "locale", "user", "shareable", "secret_fields", "include_system")
 """The context *settings* a host document may give (``jevtools.toml`` ``[context]``, an evaluation context file,
 a per-request override); messages, sources, observations and entities travel separately."""
 
@@ -353,6 +353,11 @@ class Context(BaseModel):
     locale: str = "en"
     user: dict[str, Any] = Field(default_factory=dict)
     shareable: tuple[str, ...] | None = None
+    secret_fields: tuple[str, ...] = ()
+    """Profile fields the host declares secret beside those a secret name or a ``secret`` slot marks: dotted paths
+    at any depth (``ssn_last4``, ``office.door``). Their values are never sent to Jev, and every whole-token
+    occurrence of one is the marker in every outward-bound text (DECISIONS "§3.5.1 / §14 secrets in every outward
+    text"). A request override may add fields, never remove the host's."""
     sources: dict[str, Any] = Field(default_factory=dict)
     observations: list[Observation] = Field(default_factory=list)
     trusted_tools: tuple[str, ...] = ()
@@ -552,6 +557,7 @@ class Context(BaseModel):
             "entities": to_json() if callable(to_json) else None,
             "include_system": self.include_system,
             **({"trusted_tools": list(self.trusted_tools)} if self.trusted_tools else {}),
+            **({"secret_fields": list(self.secret_fields)} if self.secret_fields else {}),
         }
 
     @property

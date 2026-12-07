@@ -8,16 +8,24 @@ message and to Anthropic ``tool_use`` blocks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from jevtools._version import SPEC_VERSION
 from jevtools.canonical import canonical_json, canonical_str, jsonable, round4, sha256_hex, short_id
 from jevtools.policy import Outcome
-from jevtools.redact import SECRET_MARKER, redact_value
+from jevtools.redact import SECRET_MARKER, redact_value, scrub
 
 PENDING_TTL = timedelta(minutes=15)
 """How long a pending confirm/clarify stays resumable (spec §7.2.4)."""
@@ -77,7 +85,10 @@ class ToolCall(_Doc):
 
     ``secret_paths`` are the argument paths of the tool's secret slots (:mod:`jevtools.redact`): ``arguments`` holds
     their real values, for the executor, while the ids derive from :attr:`redacted_arguments` and ``str``/``repr``
-    show those. :meth:`redacted` is the copy records keep."""
+    show those. :meth:`redacted` is the copy records keep. A call the router builds also knows how every outward
+    text shows its arguments (``shown``: the secret paths and every profile secret the marker, DECISIONS "§3.5.1 /
+    §14 secrets in every outward text"); that is then :attr:`redacted_arguments`. It is held in memory only: a call
+    rebuilt from a document redacts its secret paths alone."""
 
     name: str
     arguments: dict[str, Any]
@@ -85,29 +96,37 @@ class ToolCall(_Doc):
     idempotency_key: str
     secret_paths: tuple[tuple[str, ...], ...] = ()
 
+    _shown: dict[str, Any] | None = PrivateAttr(default=None)
+
     @classmethod
     def build(cls, name: str, arguments: dict[str, Any], *, trace_id: str,
-              secret_paths: Sequence[Sequence[str]] = ()) -> ToolCall:  # fmt: skip
+              secret_paths: Sequence[Sequence[str]] = (), shown: dict[str, Any] | None = None) -> ToolCall:  # fmt: skip
         """A call whose ids derive from ``(trace_id, name, arguments)`` with its secrets (``secret_paths``) replaced
-        by the marker: a hash of the real values would let anyone holding the key try every PIN."""
+        by the marker, or from ``shown`` (:meth:`jevtools.redact.Redactor.arguments`: every profile secret the marker
+        too) when given: a hash of the real values would let anyone holding the key try every PIN."""
         paths = tuple(tuple(p) for p in secret_paths)
-        hashed = redact_value(arguments, paths) if paths else arguments
-        return cls(
+        hashed = shown if shown is not None else redact_value(arguments, paths) if paths else arguments
+        call = cls(
             name=name,
             arguments=arguments,
             id=call_id(trace_id, name, hashed),
             idempotency_key=idempotency_key(trace_id, name, hashed),
             secret_paths=paths,
         )
+        if shown is not None and shown != arguments:
+            call._shown = dict(shown)
+        return call
 
     @property
     def redacted_arguments(self) -> dict[str, Any]:
         """The arguments with every secret replaced by :data:`~jevtools.redact.SECRET_MARKER`."""
+        if self._shown is not None:
+            return dict(self._shown)
         return dict(redact_value(self.arguments, self.secret_paths)) if self.secret_paths else dict(self.arguments)
 
     def redacted(self) -> ToolCall:
         """This call as records keep it: the same name and ids, the secrets replaced by the marker."""
-        if not self.secret_paths:
+        if not self.secret_paths and self._shown is None:
             return self
         return self.model_copy(update={"arguments": self.redacted_arguments})
 
@@ -214,21 +233,37 @@ class Pending(_Doc):
         return cls(pending_id=pending_id, decision_id=decision_id, ballot_sha256=ballot_sha256, created_at=created,
                    expires_at=created + ttl, **fields)  # fmt: skip
 
+    _hidden: frozenset[str] = PrivateAttr(default=frozenset())
+
     def expired(self, now: datetime | None = None) -> bool:
         """Whether the handle can no longer be resumed."""
         return (now or datetime.now(timezone.utc)) >= self.expires_at
 
+    def hide(self, secrets: Iterable[str]) -> Pending:
+        """Mark the profile secrets ``repr`` shows as the marker (:attr:`jevtools.redact.Redactor.secrets`; held in
+        memory only); returns this handle."""
+        self._hidden = frozenset(secrets)
+        return self
+
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
         """The handle holds a secret's real value to resume with (DECISIONS "§3.5.1 / §14 secrets never leave the
         host"), so ``repr`` (and with it ``repr`` of the decision) shows the options' values redacted at the call's
-        secret paths, and only the keys of the router-private ``state``."""
+        secret paths, every profile secret the router hid the marker (DECISIONS "§3.5.1 / §14 secrets in every
+        outward text"), and only the keys of the router-private ``state``."""
         paths = self.call.secret_paths if self.call is not None else ()
         for key, value in super().__repr_args__():
-            if key == "options" and paths:
-                value = {k: _redacted_action(a, paths) for k, a in self.options.items()}
+            if key == "options" and (paths or self._hidden):
+                value = {k: _scrubbed_action(_redacted_action(a, paths), self._hidden) for k, a in self.options.items()}
             elif key == "state":
                 value = sorted(self.state)
             yield key, value
+
+
+def _scrubbed_action(action: PendingAction, hidden: frozenset[str]) -> PendingAction:
+    """``action`` with every profile secret in ``hidden`` the marker in the value it binds and its label."""
+    if not hidden:
+        return action
+    return action.model_copy(update={"value": scrub(action.value, hidden), "label": scrub(action.label, hidden)})
 
 
 class Confidence(_Doc):

@@ -96,33 +96,30 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
   card (`Pending.call` and its options, kept in memory by the router and the proxy's `InMemoryPendingStore`). A
   `PendingStore` that persists handles must store them as it stores secrets (encrypted at rest, never logged). Every
-  record holds the marker `‹secret›` instead. Which slots are secret is read from the catalog: a profile field no
-  secret word names (`ssn`), read by a slot that is not of kind `secret`, is recorded like any other value (and sent
-  to Jev unless `shareable` leaves it out). The ids of a decision holding a secret mix in an HMAC under the router's
+  record holds the marker `‹secret›` instead. The ids of a decision holding a secret mix in an HMAC under the router's
   `id_key` (a random per-process key unless the host sets one), so they differ between processes that do not share
   the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`, and `jevtools serve`
   with several workers or restarts sets `[serve] id_key_env` to a variable holding one key for all of them.
-  `jt.verify` finds a secret written anywhere in a trace only with the context; without it, only where a binding
-  bound from the profile shows one. Its scan looks for profile secrets of at least four characters as written (not
-  split, case-changed or encoded), and for a weak one (a PIN, a date, a short word) not in the stored Jev requests,
-  which carry the host's own numbers, not in a timestamp and not in the value of a slot bound from an enum, a
-  registry row or a tool result. A menu between secrets the user did not type numbers them (`[secret 2]`) without
-  saying which is which, and "the 2nd you typed" counts the strong secrets the user typed, not a PIN the menu left
-  out.
-- Profile secrets reach the backend in some places, which is not a vulnerability report: the user's own text, a
-  tool result or an assistant message that quotes one is sent to Jev (TypeSafe or OpenRouter) as the state's
-  `history` and `observations` previews, kept in the trace's stored requests, and passed to the Escalator, the text
-  LLM and `fallback_llm` as it is. In the history's calls, a call of a catalog tool is redacted at its secret paths;
-  a call to a tool the catalog lacks has the values under keys with a secret name and every strong secret replaced,
-  but a weak secret (a PIN, a date, a word such as `email`, or one under four characters inside a string) under
-  another key is sent: replacing an honest value because it equals a weak secret would tell every reader which
-  value the secret is. Declare the tools whose calls carry secrets in the catalog, with secret slots.
-  `Router.check` refuses a proposal that copies a strong profile secret into an argument that is not secret
-  (`C5.check.secret`), but records a weak one (a PIN in a note) as proposed.
-- A profile field is withheld from Jev as a secret only when its top-level name is or holds a secret word
-  (`password`, `token`, `api_key`, `credentials`, `pin`, …: `stripe_api_key` and `access_token` are withheld). A
-  secret nested in a shared object (`bank.pin`) or under another name (`ssn`) is sent unless `shareable` leaves it
-  out: set `shareable` to the fields Jev needs.
+  `jt.verify` finds a secret written anywhere in a trace only with the context: there any clear copy of a profile
+  secret fails, as the router hides every one. Without it, it checks where secrets belong (bindings bound from the
+  profile, secret paths, stored Ballots' sentinels and profile) and that a value shown as the marker outside a secret
+  slot carries the flag that caps a write at a card. A menu between secrets the user did not type numbers them
+  (`[secret 2]`) without saying which is which, and "the 2nd you typed" counts the strong secrets the user typed, not
+  a PIN the menu left out.
+- Profile secrets are hidden as text, by value. Every text that leaves the host or is recorded (the conversation and
+  tool results in Jev's state, the stored rounds, candidate labels, cards and menus, the Escalator, the text LLM,
+  `fallback_llm`, the Filler, traces, `x_jev`, feedback rows and the context hash) shows `‹secret›` for every
+  whole-token occurrence of a profile secret: a value a secret slot reads, one under a secret name at any depth
+  (`bank.pin`, `card.number`, `ssn`, `cvv`, `api_key`, …), or one the host declares (`Context.secret_fields`, e.g.
+  `["office.door"]`). Only the executable call and the pending handle carry the real value. What this does not catch:
+  a secret shorter than three characters; one written in another form (split, case-changed, spaced, encoded) or
+  inside a longer token, a date or a time; one equal to a text the catalog or jevtools' own templates hold (it would
+  not be hidden at all, since hiding it would hide that text); one stored under a name whose last word is no secret word (`password_hash`) and not
+  declared; and what the surrounding words give away. A value that equals a profile secret is hidden even when it
+  is honest (an invoice number equal to a PIN): a read runs with it, a write, external or critical call shows a card
+  that says a hidden value is in it (cap `secret_value`). IBAN is not a secret word: an IBAN is shared to be paid.
+  `Router.check` refuses a proposal that copies any profile secret the user did not type into an argument that is
+  not secret (`C5.check.secret`).
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The

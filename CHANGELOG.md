@@ -7,6 +7,45 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- Profile secrets are hidden in every outward-bound text, not only in secret slots: every whole-token occurrence of a
+  profile secret (three characters or more) is `‹secret›` in the user's and assistant's turns, tool results,
+  history calls and observation previews that Jev, the Filler, the Escalator, the text LLM and `fallback_llm`
+  receive, in candidate labels, cards and menus, stored rounds, traces, `x_jev`, feedback rows and the context
+  hash. A PIN the user typed, or a tool result that echoes an API key, no longer reaches a backend or a record, and
+  since every copy is hidden the marker no longer tells which honest value was the secret (DECISIONS "§3.5.1 / §14
+  secrets in every outward text").
+- A write, external or critical call whose value outside a secret slot holds a profile secret is never executed
+  unseen: it is capped at a confirm card (cap `secret_value`) that says a hidden value is in the call; a click runs
+  the real value. Reads still run.
+- `Router.check` refuses any copy of a profile secret the user did not type in an argument that is not secret
+  (`C5.check.secret`), weak ones such as a PIN in a note included.
+- Secret detection reads names at any depth (`bank.pin`, `card.number`, `billing.card.cvv`) and more secret words:
+  `ssn`, social security number, card number, `pan`, `cvv2`/`cvc2`, security code, `totp`, seed phrase,
+  `mnemonic`, recovery and backup codes. IBAN and account numbers are not secrets.
+
+### Added
+
+- `Context.secret_fields`: the host declares profile paths secret (`["office.door", "alarm"]`). A top-level declared
+  field is withheld from Jev; every declared value is hidden like any other profile secret. A request may add paths
+  through `request_overrides`, never remove the host's.
+- `jevtools.redact.Redactor.outward`, `outward_user`, `MIN_SECRET_TEXT`, `hidden_secrets`, `holds_marker`;
+  `fallback_payload(scrub=...)`; `policy.SECRET_VALUE_CAP`; `templates.SECRET_VALUE_NOTE`.
+
+### Changed
+
+- `jt.verify` with the context fails any clear copy of a profile secret anywhere in the trace, stored rounds and weak
+  secrets included; without it, the marker outside a secret slot needs the policy input's `secret_value` flag, and a
+  nested secret-named profile value in a stored Ballot fails.
+- `pending_scope` covers nested profile secrets through the HMAC under `id_key` instead of a plain hash.
+
+### Breaking
+
+- The fifth review's strong/weak split is gone: a value equal to any profile secret (a four-digit invoice number equal
+  to a PIN) is the marker in every outward text, and a write that sends it shows a card. A secret that equals a text
+  of the catalog or of jevtools' templates is not hidden at all.
+
 ## [0.3.0] - 2026-12-06
 
 ### Security

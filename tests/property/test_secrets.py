@@ -15,6 +15,11 @@ and, by provenance, without it. Two requesters whose profiles differ only in the
 history that sends an executed call back with its real arguments is neither recorded nor sent. A critical card with
 secrets that a free-text reply brings back (DECISIONS "§3.8.5 a critical card needs a click") holds none either,
 while its pending handle and the click on it carry the real values.
+
+The outward view (DECISIONS "§3.5.1 / §14 secrets in every outward text"): a profile secret nested under a secret
+name, even one equal to a value the user states (an e-mail, an order id), is the marker in every turn, tool result,
+request and record wherever it stands, and a write-side call that would send it outside a secret slot runs only
+after a click on a card.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from jevtools.feedback import FeedbackRecord
 from jevtools.kinds.base import context_sha256
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome, Tier
-from jevtools.redact import SECRET_MARKER, Redactor, redact_value
+from jevtools.redact import SECRET_MARKER, Redactor, redact_value, secret_pattern
 from jevtools.trace import verify
 from tests.property import strategies as S
 
@@ -421,3 +426,121 @@ def test_a_hosts_history_carrying_secrets_is_never_recorded_or_sent(sw: SecretWo
     _assert_no_secret(sw, d)
     assert [t for t in backend.wire_texts() if sw.leaks(t)] == []
     event("decided after a history carrying secrets")
+
+
+def _planted(messages: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    """``messages`` with ``value`` quoted in every user turn, assistant text and tool result (whole token)."""
+    out = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str) and message.get("role") in ("user", "assistant", "tool"):
+            message = {**message, "content": f"{content} (ref {value})"}
+        out.append(message)
+    return out
+
+
+@st.composite
+def hidden_values(draw: st.DrawFn) -> tuple[SecretWorld, str, list[dict[str, Any]]]:
+    """A secret world whose profile holds, nested under a secret name (``card.pin``), a value the user states or a
+    registry row holds (an e-mail, an order id, an account id), quoted again in every turn of the conversation."""
+    sw = draw(secret_worlds(stated=True))
+    world = sw.world
+    user = world.user
+    value = draw(st.sampled_from([user.free_email, user.order["id"], user.account["id"], user.contact["email"]]))
+    profile = dict(world.context.user) | {"card": {"pin": value, "brand": "visa"}}
+    context = world.context.model_copy(update={"user": profile})
+    world = replace(world, context=context)
+    return SecretWorld(world, sw.secrets, sw.forms), value, _planted(world.messages, value)
+
+
+def _hidden_leaks(value: str, d: Decision) -> list[str]:
+    pattern = secret_pattern(value)
+    found = [where for where, text in _record_texts(d).items() if pattern.search(text)]
+    if d.pending is not None and pattern.search(repr(d.pending)):
+        found.append("repr(pending)")
+    return found
+
+
+@given(hidden_values(), st.one_of(S.cooperative_plans(), S.answer_plans()))
+def test_a_profile_secret_anywhere_in_the_conversation_is_never_sent_or_recorded(
+    hv: tuple[SecretWorld, str, list[dict[str, Any]]], plan: S.AnswerPlan
+) -> None:
+    """A profile secret the user's text, an assistant turn and a tool result all quote (and a registry row may hold)
+    reaches no request the backend receives and no record of any decision (trace, native document, ``x_jev``, card
+    text, ``repr``, feedback row), clicks included: every copy is the marker, so none tells which value it hides."""
+    sw, value, messages = hv
+    world = sw.world
+    if value not in Redactor.of(world.catalog, world.context).secrets:
+        event("the value is a catalog text: not hidden")  # hiding it would hide the catalog's own text
+        return
+    backend = _backend(sw, plan)
+    router = world.router(backend)
+    decisions = [router.decide(messages)]
+    for _ in range(3):
+        last = decisions[-1]
+        if last.pending_id is None or last.prompt is None or "ok" not in [o.id for o in last.prompt.options]:
+            break
+        decisions.append(router.resume(last.pending_id, selection="ok"))
+    for d in decisions:
+        assert _hidden_leaks(value, d) == [], (d.rule, _hidden_leaks(value, d))
+    pattern = secret_pattern(value)
+    assert [t for t in backend.wire_texts() if pattern.search(t)] == []
+    event(f"decided {len(decisions)} time(s) with a hidden value in every turn")
+
+
+@given(hidden_values(), st.one_of(S.cooperative_plans(), S.answer_plans()))
+def test_a_hidden_value_never_executes_a_write_unseen(
+    hv: tuple[SecretWorld, str, list[dict[str, Any]]], plan: S.AnswerPlan
+) -> None:
+    """A write, external or critical call whose argument outside a secret slot holds a profile secret (which every
+    outward text, Jev's questions included, showed as the marker) executes only after a click on its card (rule
+    ``P9.<tier>.confirmed``), never straight from a decision; the card says a value is hidden and shows none, and the
+    executed call carries the real value."""
+    sw, value, messages = hv
+    world = sw.world
+    redactor = Redactor.of(world.catalog, world.context)
+    if value not in redactor.secrets:
+        event("the value is a catalog text: not hidden")
+        return
+    router = world.router(_backend(sw, plan))
+    decisions = [router.decide(messages)]
+    for _ in range(3):
+        last = decisions[-1]
+        if last.pending_id is None or last.prompt is None or "ok" not in [o.id for o in last.prompt.options]:
+            break
+        decisions.append(router.resume(last.pending_id, selection="ok"))
+    for d in decisions:
+        if "secret_value" in (d.trace.outcome.get("caps") or []) and d.outcome is Outcome.CONFIRM:
+            assert d.prompt is not None and not secret_pattern(value).search(d.prompt.text)
+            event("a card said a value is hidden")
+        if d.outcome is not Outcome.EXECUTE:
+            continue
+        call = d.tool_calls[0]
+        spec = world.catalog[call.name]
+        shown = redact_value(dict(call.arguments), redactor.paths(spec))
+        if spec.tier is Tier.READ or not redactor.hides(shown):
+            continue
+        event("a write-side call with a hidden value executed")
+        assert d.rule.endswith(".confirmed"), d.rule
+        assert value in canonical_str(call.arguments)
+
+
+def test_a_hidden_value_reaches_a_card_and_its_click() -> None:
+    """Control for the two tests above, so they are not vacuous: in the drawn worlds a write-side call does bind a
+    hidden value, comes back as a ``secret_value`` card, and the click on it executes with the real value."""
+    pairs = st.tuples(hidden_values(), S.cooperative_plans())
+
+    def reached(pair: tuple[tuple[SecretWorld, str, list[dict[str, Any]]], S.AnswerPlan]) -> bool:
+        (sw, value, messages), plan = pair
+        router = sw.world.router(_backend(sw, plan))
+        card = router.decide(messages)
+        if card.outcome is not Outcome.CONFIRM or "secret_value" not in (card.trace.outcome.get("caps") or []):
+            return False
+        done = router.resume(card.pending_id, selection="ok") if card.pending_id is not None else None
+        return (
+            done is not None
+            and done.outcome is Outcome.EXECUTE
+            and value in canonical_str(done.tool_calls[0].arguments)
+        )
+
+    find(pairs, reached, settings=settings(max_examples=400, database=None, phases=[Phase.explicit, Phase.generate]))

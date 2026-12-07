@@ -47,7 +47,6 @@ from jevtools.context import (
     _text_number,
     call_arguments,
     parse_arguments,
-    redacted_turn,
     result_text,
     search_echo_key,
 )
@@ -107,6 +106,7 @@ from jevtools.policy import (
     RULE_NO_TOOL,
     RULE_NOT_SPECULATED,
     RULE_SLOT_SHAPE,
+    SECRET_VALUE_CAP,
     TEST_DOUBLE_BAND,
     Action,
     Outcome,
@@ -133,7 +133,15 @@ from jevtools.prompts import (
     yes_no_menu,
 )
 from jevtools.qid import TOOL_QID
-from jevtools.redact import ID_KEY, SECRET_MARKER, Redactor, secret_pattern, secret_tag, strong_secret
+from jevtools.redact import (
+    ID_KEY,
+    SECRET_MARKER,
+    Redactor,
+    redact_value,
+    secret_pattern,
+    secret_tag,
+    strong_secret,
+)
 from jevtools.spec.catalog import Catalog, ToolLike, strip_xjev
 from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
@@ -406,6 +414,11 @@ class Router:
         ratio = self.estimator.ratio(self.backend_name, self.model)
         return self.limits.model_copy(update={"token_ratio": ratio})
 
+    def _redactor(self, ctx: Context) -> Redactor:
+        """The redactor of this catalog and ``ctx``'s profile: the secret paths, and the one outward view every text
+        this decision sends or records goes through (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
+        return Redactor.of(self.catalog, ctx)
+
     # -- public API ---------------------------------------------------------------------------------------------
 
     def context_for(self, messages: str | Sequence[Message | Turn], context: Context | None = None) -> Context:
@@ -559,7 +572,7 @@ class Router:
                 s.notes.append(f"check: {slot.name} has keys nothing supports: {', '.join(map(repr, loose[:6]))}")
             if fitted is None or loose or any(m is None for m in matched):
                 ungrounded.append(slot.name)
-                redactor = Redactor(self.catalog)
+                redactor = self._redactor(s.ctx)
                 offered = [display_value(redactor.value(tool, slot.name, c.value))
                            for c in (pool.candidates if pool else [])][:6]  # fmt: skip
                 shown = redactor.value(tool, slot.name, proposed.arguments[slot.name])
@@ -914,7 +927,8 @@ class Router:
         calls = [[qid for qid in call if qid not in drop] for call in ballot.call_plan()]
         kept_calls = [i for i, call in enumerate(calls) if call]
         trimmed = Ballot.model_validate({**ballot.model_dump(), "questions": [q for q in ballot.questions
-                                         if q.qid not in drop], "calls": [calls[i] for i in kept_calls]})  # fmt: skip
+                                         if q.qid not in drop], "calls": [calls[i] for i in kept_calls]}
+                                        ).hiding(ballot)  # fmt: skip
         limits = self.round_limits()
         new_requests = trimmed.to_requests(self.model, id_mode=limits.id_mode,
                                            object_instructions=limits.instructions_as_object)  # fmt: skip
@@ -1083,8 +1097,22 @@ class Router:
                 if self._fillable(s, slot):
                     fill_ok.append(slot.name)
         confirmed = td is not None and s.confirmed_call is not None and _decode_key(td) == s.confirmed_call
-        return policy_input(decoded, comp, escalator=self._can_escalate(s), widen_ok=widen_ok, fill_ok=fill_ok,
-                            confirmed=confirmed, loop=s.in_loop)  # fmt: skip
+        inp = policy_input(decoded, comp, escalator=self._can_escalate(s), widen_ok=widen_ok, fill_ok=fill_ok,
+                           confirmed=confirmed, loop=s.in_loop)  # fmt: skip
+        if td is not None and self._secret_value(s.ctx, td):
+            inp = inp.model_copy(update={"flags": [*inp.flags, SECRET_VALUE_CAP]})
+        return inp
+
+    def _secret_value(self, ctx: Context, td: ToolDecode) -> bool:
+        """Whether a value of ``td`` outside its secret paths holds a profile secret: every outward text, Jev's
+        questions included, showed it as the marker, so nobody but the host has seen what would be sent (policy cap
+        ``secret_value``: a write-side call is shown on a card first; DECISIONS "§3.5.1 / §14 secrets in every
+        outward text")."""
+        redactor = self._redactor(ctx)
+        return bool(redactor.secrets) and any(
+            redactor.hides(redact_value(value, redactor.slot_paths(td.tool, name)))
+            for name, value in td.arguments.items()
+        )
 
     def _fillable(self, s: _Session, slot: SlotSpec) -> bool:
         if self.filler is None or s.fills >= 1 or Channel.GENERATED not in slot.channels:
@@ -1126,11 +1154,13 @@ class Router:
         if td is None:
             return False
         slot = td.tool.slot(slot_name)
+        redactor = self._redactor(s.ctx)
+        outward = redactor.outward(s.ctx)  # the Filler reads what Jev reads: no profile secret
         request = FillRequest(
-            tool=td.tool.name, tool_description=td.tool.description, request=s.ctx.request, history=s.ctx.history,
-            frozen=_frozen_arguments(td, slot_name, Redactor(self.catalog)),
+            tool=td.tool.name, tool_description=td.tool.description, request=outward.request,
+            history=outward.history, frozen=_frozen_arguments(td, slot_name, redactor),
             slots={slot_name: strip_xjev(slot.json_schema)},
-            observations=[ObservationPreview.of(o) for o in s.ctx.all_observations()],
+            observations=[ObservationPreview.of(o) for o in outward.all_observations()],
         )  # fmt: skip
         proposals: list[FillCandidate] = yield _Fill(request)
         s.usage.llm_calls += 1
@@ -1143,7 +1173,8 @@ class Router:
                      injected={**state.plan.rc.injected, ResolveContext.slot_key(td.tool, slot): extra})  # fmt: skip
         pool = inject_candidates(resolver.pool(td.tool, slot, rc), extra, slot, self.limits.label_max)
         state.pools[(td.tool.name, slot.path)] = pool
-        questions = resolver.questions(td.tool, slot, pool, rc)
+        scrub, label_max = state.plan.ballot.scrubber(), self.round_limits().label_max
+        questions = [q.scrubbed(scrub, label_max) for q in resolver.questions(td.tool, slot, pool, rc)]
         asked = {q.qid: q for q in state.ballot.questions if q.tool == td.tool.name and q.path == slot.path}
         fresh = [q for q in questions if not _same_question(asked.get(q.qid), q)]
         for question in fresh:
@@ -1474,9 +1505,10 @@ class Router:
             target = (proposed.name, proposed.name, jsonable(proposed.arguments))
         ids = self._ids(s, target[0] if target else None, target[2] if target else None)
         call = None
-        redactor = Redactor(self.catalog)
+        redactor = self._redactor(s.ctx)
         if target is not None:
-            call = ToolCall.build(target[1], target[2], trace_id=ids.trace_id, secret_paths=redactor.paths(target[0]))
+            call = ToolCall.build(target[1], target[2], trace_id=ids.trace_id, secret_paths=redactor.paths(target[0]),
+                                  shown=redactor.arguments(target[0], target[2]))  # fmt: skip
         if result.outcome is Outcome.EXECUTE and (td is None or not td.complete):
             result = result.model_copy(update={"outcome": Outcome.CLARIFY, "ask": "open"})  # defensive: never guess
         # Only the decoded call the user confirmed counts (``inp.confirmed``), never a confirmation of another call;
@@ -1501,6 +1533,7 @@ class Router:
                                                "ask": "confirm"})  # as policy shadow mode does it  # fmt: skip
         comp = self._composition(td)
         prompt, actions = self._prompt(s, state, result, td, inp)
+        prompt = redactor.prompt(prompt)  # the card as the user and every record see it: no profile secret
         pending = self._pending_handle(s, state, ids, result, call, prompt, actions, td)
         trace = self._trace(s, state, ids, result, inp, comp, call)
         decision = Decision(
@@ -1555,14 +1588,13 @@ class Router:
         (two requesters, a rotated credential) never share a pending handle, a trace id or an idempotency key.
         ``arguments``: the call the decision carries (a checked proposal binds no slot), whose secrets the HMAC
         covers too, so two proposals that differ only in a secret get two ids and two keys."""
-        redactor = Redactor(self.catalog)
+        redactor = self._redactor(s.ctx)
         shown_ctx, real_ctx = context_digests(s.ctx, self.catalog)
         parts = [self.policy.sha256, shown_ctx, s.resumed_from or ""]
         parts += [c.request_sha256 + (c.response_sha256 or "") for r in s.rounds for c in r.calls]
         bound = sorted(s.bindings.items())
         real = [f"{k}={value_key(v[0])}" for k, v in bound]
-        shown = [f"{k}={value_key(redactor.value(tool, k, v[0]))}" if redactor.holds(tool, k) else line
-                 for (k, v), line in zip(bound, real, strict=True)]  # fmt: skip
+        shown = [f"{k}={value_key(redactor.value(tool, k, v[0]))}" for k, v in bound]  # a profile secret too
         parts += shown
         parts.append("confirmed" if s.confirmed_call is not None else "")
         hidden_call = isinstance(arguments, dict) and redactor.arguments(tool, arguments) != arguments
@@ -1638,8 +1670,8 @@ class Router:
         slot = self._slot_spec(state, td, result.bottleneck)
         if ask == "confirm" and td is not None:
             return confirm_card(td.tool, _bindings(td, self.catalog), self._alternatives(td, s.ctx, state),
-                                bottleneck=_weakest(inp),
-                                click_required=CLICK_REQUIRED_BAND in result.caps)  # fmt: skip
+                                bottleneck=_weakest(inp), click_required=CLICK_REQUIRED_BAND in result.caps,
+                                secret_value=SECRET_VALUE_CAP in result.caps)  # fmt: skip
         if ask == "yes_no" and td is not None and slot is not None:
             return yes_no_menu(td.tool, slot)
         if ask == "menu" and td is not None and slot is not None:
@@ -1688,7 +1720,7 @@ class Router:
         show ``[secret]`` are told apart without their values (:func:`_told_apart`: a typed one by its place among
         every value of the slot's ``pool`` the user typed). The pending actions keep the real values
         (:func:`_with_real_values`)."""
-        redactor = Redactor(self.catalog)
+        redactor = self._redactor(ctx)
         if not redactor.holds(tool, slot.name):
             return list(choices)
         default = resolve_default(tool, slot, ctx, self.catalog) if redactor.whole(tool, slot.name) else None
@@ -1730,7 +1762,7 @@ class Router:
         place among the values of the slot's pool the user typed), never by its value, and is left out when it
         could only read ``[secret]``; the pending action keeps the value."""
         threshold = self.policy.alternatives_min(td.tool.tier)
-        redactor = Redactor(self.catalog)
+        redactor = self._redactor(ctx)
         alts: list[AltChoice] = []
         for name, result in td.slots.items():
             if result.stakes == "cosmetic" or result.is_bottom or result.kind == "text":
@@ -1775,7 +1807,7 @@ class Router:
                    "prompt_text": prompt.text, "options": [o.model_dump() for o in prompt.options],
                    "open_slot": result.bottleneck if opened else None, "rule": result.rule,
                    **({"loop": True} if s.in_loop else {}), **({"checked": True} if s.checked else {})},
-        )  # fmt: skip
+        ).hide(self._redactor(s.ctx).secrets)  # fmt: skip
 
     # -- trace --------------------------------------------------------------------------------------------------
 
@@ -1815,11 +1847,13 @@ def _asked(rounds: Sequence[RoundRecord]) -> int:
 
 
 def _messages(ctx: Context, catalog: Catalog | None = None) -> list[dict[str, Any]]:
-    """The conversation as OpenAI-style messages (for the Escalator and the text LLM). With ``catalog``, the tool
+    """The conversation as OpenAI-style messages (for the Escalator and the text LLM), from the context's outward view
+    (:meth:`jevtools.redact.Redactor.outward`; DECISIONS "§3.5.1 / §14 secrets in every outward text"): the tool
     calls the history carries (an executed call, as the host sends it back) hold the marker at their secret paths,
-    as the context hash and Jev's progress lines do (DECISIONS "§3.5.1 / §14 secrets never leave the host"), and
-    any secret value of the profile there, whatever the tool (:func:`jevtools.redact.profile_secrets`)."""
-    redact = Redactor.of(catalog, ctx.user).arguments if catalog is not None else None
+    and every profile secret in any message, the user's own text and tool results included, is the marker, as in
+    Jev's state and the context hash."""
+    if catalog is not None:
+        ctx = Redactor.of(catalog, ctx).outward(ctx)
     out: list[dict[str, Any]] = []
     for turn in ctx.messages:
         message: dict[str, Any] = {"role": turn.role, "content": turn.content if turn.content is not None
@@ -1828,7 +1862,7 @@ def _messages(ctx: Context, catalog: Catalog | None = None) -> list[dict[str, An
             message["tool_calls"] = list(turn.tool_calls)
         if turn.tool_call_id:
             message["tool_call_id"] = turn.tool_call_id
-        out.append(redacted_turn(message, redact) if redact is not None else message)
+        out.append(message)
     return out
 
 
@@ -1881,7 +1915,8 @@ def _with_slot_questions(
     """The decode view with one slot's questions replaced (after its pool changed)."""
     kept = [q for q in ballot.questions if not (q.tool == tool and q.path == path)]
     merged = [*kept, *questions]
-    return Ballot.model_validate({**ballot.model_dump(), "questions": merged, "calls": [[q.qid for q in merged]]})
+    view = Ballot.model_validate({**ballot.model_dump(), "questions": merged, "calls": [[q.qid for q in merged]]})
+    return view.hiding(ballot)
 
 
 def _confirming(state: _State, pending: Pending) -> str | None:
@@ -1947,8 +1982,8 @@ def _group_mass(state: _State, tool: str, path: tuple[str, ...]) -> dict[str, fl
 def _frozen_arguments(td: ToolDecode, slot_name: str, redactor: Redactor) -> dict[str, Any]:
     """The decided arguments shown to the Filler, never a secret (§14: secrets are never sent; the Filler must not
     change frozen arguments, so it gains nothing from one): a secret slot, or one holding a secret leaf
-    (:mod:`jevtools.redact`), is left out."""
-    return {name: value for name, value in td.arguments.items()
+    (:mod:`jevtools.redact`), is left out, and a profile secret in another is the marker (:meth:`Redactor.scrub`)."""
+    return {name: redactor.scrub(value) for name, value in td.arguments.items()
             if name != slot_name and td.tool.slot(name).kind != "secret" and not redactor.holds(td.tool, name)
             and not (name in td.slots and td.slots[name].prov.get("secret"))}  # fmt: skip
 
@@ -2420,10 +2455,11 @@ RULE_CHECK_UNSTATED = "C3.check.unstated"
 """``Router.check``: a write-side call (write, external or critical tier) carries a number that neither the user nor
 a trusted lookup states (an amount or a count the proposer computed); it is shown for confirmation, never executed."""
 RULE_CHECK_SECRET = "C5.check.secret"
-"""``Router.check``: an argument that is not secret (no secret slot's path) holds a strong secret value of the
-requester's profile (:func:`jevtools.redact.strong_secret`) as a whole token, the shape of a proposer sending a
-credential out. The call is refused and not recorded (bottleneck: the argument, shape ``secret``); the decision has
-no call, so no record holds the value (:func:`_secret_copies`)."""
+"""``Router.check``: an argument that is not secret (no secret slot's path) holds a secret value of the requester's
+profile the user did not type (any text the outward view hides, weak ones too; :attr:`jevtools.redact.Redactor.
+secrets`) as a whole token, the shape of a proposer sending a credential out. The call is refused and not recorded
+(bottleneck: the argument, shape ``secret``); the decision has no call, so no record holds the value
+(:func:`_secret_copies`)."""
 RULE_CHECK_UNDECLARED = "C4.check.undeclared"
 """``Router.check``: the call carries an argument the tool does not declare (a top-level key that is no slot, or a
 field a declared object schema does not list). Nothing grounds it, so the call is refused (bottleneck: its path,
@@ -2548,30 +2584,18 @@ def _sampled(decision_id: str, share: float) -> bool:
 
 
 def _secret_copies(tool: ToolSpec, arguments: Mapping[str, Any], ctx: Context, catalog: Catalog) -> list[str]:
-    """The top-level arguments of a proposed call of ``tool`` that hold a strong secret value of ``ctx``'s profile
-    (:func:`jevtools.redact.strong_secret`) as a whole token in a string or a key, outside the tool's secret paths. A
-    value the user typed in the conversation is theirs to send and is not counted."""
-    redactor = Redactor.of(catalog, ctx.user)
+    """The top-level arguments of a proposed call of ``tool`` that hold a profile secret of ``ctx`` (any text the
+    outward view hides, :attr:`jevtools.redact.Redactor.secrets`, weak ones such as a four-digit PIN too) as a whole
+    token in a string or a key, or as a number, outside the tool's secret paths. A secret the user typed in the
+    conversation is theirs to send and is not counted (DECISIONS "§3.5.1 / §14 secrets in every outward text")."""
+    redactor = Redactor.of(catalog, ctx)
     said = "\n".join(turn.text for turn in ctx.messages if turn.role == "user" and turn.text)
-    patterns = [p for t in sorted(redactor.secrets) if strong_secret(t) and not (p := secret_pattern(t)).search(said)]
-    if not patterns:
+    kept = [t for t in sorted(redactor.secrets) if not secret_pattern(t).search(said)]
+    if not kept:
         return []
-    shown = redactor.arguments(tool, arguments)  # a catalog tool: its secret paths hold the marker
-    return [name for name, value in shown.items()
-            if any(p.search(text) for text in (name, *_texts_of(value)) for p in patterns)]  # fmt: skip
-
-
-def _texts_of(value: Any) -> Iterator[str]:
-    """The string leaves and the keys of a JSON value."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, Mapping):
-        for k, v in value.items():
-            yield str(k)
-            yield from _texts_of(v)
-    elif isinstance(value, (list, tuple)):
-        for v in value:
-            yield from _texts_of(v)
+    copies = Redactor(catalog, kept)
+    shown = redact_value(dict(arguments), redactor.paths(tool))  # its secret paths are the slots that may hold one
+    return [name for name, value in shown.items() if copies.hides({name: value})]
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:

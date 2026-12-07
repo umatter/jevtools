@@ -7,18 +7,19 @@ implementations: :meth:`Ballot.to_requests` is the normative Ballot → JevReque
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from jevtools._version import SPEC_VERSION
-from jevtools.candidates import SENTINELS, Candidate, Channel, DecodesTo
+from jevtools.candidates import LABEL_MAX, SENTINELS, Candidate, Channel, DecodesTo, make_label
 from jevtools.canonical import canonical_json, canonical_str, jsonable, sha256_of
 from jevtools.context import Mode
 from jevtools.policy import Tier
 from jevtools.qid import is_valid_qid, make_qid, opaque_ids
 from jevtools.redact import SECRET_MARKER
+from jevtools.redact import scrub as scrub_texts
 from jevtools.wire import (
     ChoiceQuestion,
     DecisionRequest,
@@ -221,6 +222,30 @@ class BallotQuestion(BaseModel):
         """Inverse of :meth:`to_doc`."""
         return cls.model_validate({k: v for k, v in doc.items() if k != "criteria_null"})
 
+    def scrubbed(self, scrub: Callable[[Any], Any] | None, label_max: int = LABEL_MAX) -> BallotQuestion:
+        """This question as it goes on the wire with the profile secrets hidden (``scrub``:
+        :meth:`jevtools.redact.Redactor.scrub`; DECISIONS "§3.5.1 / §14 secrets in every outward text"): its
+        instructions, criteria, levels, option labels and texts and sentinel texts. A label the scrub changed is
+        made unique again (``‹secret› (2)``), so every answer still names one option. The decode entries (values,
+        provenance, ``meta``) keep the real values: the Ballot document scrubs them (:meth:`Ballot.hide`)."""
+        if scrub is None:
+            return self
+        labels = [o.label for o in self.options]
+        shown = [scrub(label) for label in labels]
+        options: list[BallotOption] = []
+        taken = [label for label, new in zip(labels, shown, strict=True) if label == new]
+        for n, (option, new) in enumerate(zip(self.options, shown, strict=True), start=1):
+            if new != option.label:
+                slot = self.path[-1] if self.path else "option"
+                new = make_label(new, slot=slot, n=n, label_max=label_max, taken=taken)
+                taken.append(new)
+            options.append(option.model_copy(update={"label": new, "text": scrub(option.text)}))
+        sentinels = {k: s.model_copy(update={"text": scrub(s.text)}) for k, s in self.sentinels.items()}
+        update = {"instructions": scrub(self.instructions), "options": options, "sentinels": sentinels,
+                  "criteria": scrub(self.criteria), "levels": scrub(self.levels)}  # fmt: skip
+        new_question = self.model_copy(update=update)
+        return self if new_question == self else new_question
+
 
 class ToolViability(BaseModel):
     """Per-tool planning record (spec §3.5.7 ``tools``)."""
@@ -250,6 +275,26 @@ class Ballot(BaseModel):
     calls: list[list[str]] = Field(default_factory=list)
     """Split plan: qids per Jev call (all calls share the state). Left empty at construction → one call with every
     question."""
+
+    _hidden: frozenset[str] = PrivateAttr(default=frozenset())
+    """The profile secrets the planner hid (:meth:`hide`): never dumped, so a document holds none of them."""
+
+    def hide(self, secrets: Iterable[str]) -> Ballot:
+        """Hide ``secrets`` (the profile secrets :meth:`jevtools.redact.Redactor.scrub` hides) in this Ballot's
+        document, and so in its hash and every stored copy: the decode entries' values, provenance and ``meta`` that
+        the questions keep real for decoding (DECISIONS "§3.5.1 / §14 secrets in every outward text"). The wire
+        texts are scrubbed when the questions are built (:meth:`BallotQuestion.scrubbed`). Returns ``self``."""
+        self._hidden = frozenset(secrets)
+        return self
+
+    def hiding(self, base: Ballot) -> Ballot:
+        """This Ballot hiding what ``base`` hides (a Ballot derived from it). Returns ``self``."""
+        return self.hide(base._hidden)
+
+    def scrubber(self) -> Callable[[Any], Any] | None:
+        """The scrub of the profile secrets this Ballot hides (``None`` without any), for questions added to it."""
+        hidden = self._hidden
+        return (lambda value: scrub_texts(value, hidden)) if hidden else None
 
     @model_validator(mode="before")
     @classmethod
@@ -330,7 +375,7 @@ class Ballot(BaseModel):
             "mode": self.mode,
             "state": jsonable(self.state),
             "tools": [jsonable(t) for t in self.tools],
-            "questions": [q.to_doc() for q in self.questions],
+            "questions": [scrub_texts(q.to_doc(), self._hidden) for q in self.questions],
             "calls": self.call_plan(),
         }
 
