@@ -67,14 +67,15 @@ def test_the_sqlite_store_rolls_back_an_atomic_section_that_raises(tmp_path: Pat
     assert store.get("a") is None
 
 
-def test_the_sqlite_store_evicts_cards_first_and_never_a_young_mark(tmp_path: Path) -> None:
+def test_the_sqlite_store_evicts_the_oldest_cards_and_never_a_young_mark(tmp_path: Path) -> None:
     store = SqlitePendingStore(tmp_path / "cards.db", max_entries=4)
     for i in range(3):
         store.put(f"mark{i}", _handle(f"m{i}", **{CONSUMED_STATE: "t"}))
     for i in range(10):
         store.put(f"card{i}", _handle(f"c{i}"))
     assert all(store.get(f"mark{i}") is not None for i in range(3))
-    assert store.get("card9") is not None and len(store) == 1
+    assert store.get("card9") is not None and len(store) == 4  # max_entries bounds the cards; marks do not count
+    assert all(store.get(f"card{i}") is None for i in range(6))
     for i in range(6):  # marks alone may hold the store past max_entries: none is evicted before its time
         store.put(f"more{i}", _handle(f"x{i}", **{CONSUMED_STATE: "t"}))
     assert all(store.get(f"more{i}") is not None for i in range(6))
@@ -113,15 +114,25 @@ def _turn(messages: list[dict[str, Any]], wait: bool = False) -> dict[str, Any]:
     from jevtools.adapters.pending import decide_turn
 
     router = _W["router"]
+    resumed: list[str] = []
+    real = router.resume
+
+    def spy(pending: Any, **kwargs: Any) -> Any:
+        resumed.append(pending.pending_id)
+        return real(pending, **kwargs)
+
+    router.resume = spy  # records whether this turn claimed a stored card and resumed it
     if wait:
         _W["barrier"].wait(timeout=30)
     try:
         d = decide_turn(router, messages, context=router.context, store=_W["store"])
     except KeyError:
-        return {"refused": True, "executed": []}
+        return {"refused": True, "resumed": bool(resumed), "executed": []}
+    finally:
+        del router.resume
     return {"outcome": d.outcome.value, "rule": d.rule, "text": d.prompt.text if d.prompt else None,
             "pending_id": d.pending_id, "pending": d.pending.model_dump_json() if d.pending else None,
-            "executed": [c.idempotency_key for c in d.tool_calls]}  # fmt: skip
+            "resumed": bool(resumed), "executed": [c.idempotency_key for c in d.tool_calls]}  # fmt: skip
 
 
 def _resume(pending_json: str, **kwargs: Any) -> dict[str, Any]:
@@ -175,8 +186,11 @@ def _shown(text: str, reply: str) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("workers", ["R2"], indirect=True)
 def test_two_processes_replying_to_one_card_at_once_resume_it_once(workers: tuple[Any, Any, Path]) -> None:
-    """Both workers answer the same card at the same moment (a barrier, and a store whose reads are slow): one
-    resumes it and executes; the other finds it claimed and compiles a fresh turn."""
+    """Both workers answer the same card at the same moment (a barrier, and a store whose reads are slow): exactly one
+    claims and resumes it, the other finds it claimed and compiles a fresh turn, and the call runs at most once. Which
+    worker wins is up to the race: worker A raised the card and holds its live session, so its click executes; worker
+    B has none, so its click recompiles the call (a card again, never an execution; the sixth review found the test
+    asserting one execution flaky for this reason)."""
     from tests.scenario import scripts
     from tests.scenario.fixtures import scenario_messages
 
@@ -187,7 +201,9 @@ def test_two_processes_replying_to_one_card_at_once_resume_it_once(workers: tupl
     yes = [*history, {"role": "assistant", "content": card["text"]}, {"role": "user", "content": "yes"}]
     results = [f.result() for f in [a.submit(_turn, yes, True), b.submit(_turn, yes, True)]]
     executed = [key for r in results for key in r["executed"]]
-    assert len(executed) == 1, results
+    assert [r["resumed"] for r in results].count(True) == 1, results
+    assert len(executed) == (1 if results[0]["resumed"] else 0), results
+    assert not results[1]["executed"], results  # B never runs the call: it either lost the claim or recompiled
 
 
 @pytest.mark.parametrize("first", [0, 1])

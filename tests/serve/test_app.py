@@ -126,6 +126,26 @@ def test_pending_confirm_resumed_by_prefix_hash() -> None:
     assert len(backend.requests) == 2  # a consumed handle is forgotten: the same request compiles afresh
 
 
+def test_the_router_serving_a_request_keeps_its_spent_ids_in_the_apps_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``jevtools serve`` gave its store only to its base router, which has no tools; every request with tools is
+    decided by a router derived from it, which dropped the store, so its spent ids and resume claims stayed in one
+    worker's memory. The router that decides a request now shares the app's store (DECISIONS "§7.2.4 pending cards
+    across processes")."""
+    seen: list[Any] = []
+    real = serve_app.adecide_turn
+
+    async def spy(router: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(router)
+        return await real(router, *args, **kwargs)
+
+    monkeypatch.setattr(serve_app, "adecide_turn", spy)
+    store = InMemoryPendingStore()
+    c, _ = client(scripts.R2, store=store)
+    message(chat(c, scenario_messages(scripts.R2_REQUEST, history=True)))
+    [router] = seen
+    assert router.catalog.names and router.pending_store is store and router._shared is not None
+
+
 def test_pending_confirm_resumed_by_pending_id() -> None:
     c, backend = client(scripts.R2)
     history = scenario_messages(scripts.R2_REQUEST, history=True)

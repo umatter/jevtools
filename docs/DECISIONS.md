@@ -326,13 +326,23 @@ behaviour and records it here. Format: `§section: issue → decision`.
   store before it asks anything: a spent id, a running resume of the id, or a running resume of another card of its
   call raise `KeyError`, and claiming a card spends every other card the call mark lists, whichever router raised
   it; a kept handle this router did not raise is placed in its call by the call it shows and the requester it will
-  resume as. Raising an answered card again deletes its spent mark and spends the card it came back as, in every
-  router. Every mark lives `PENDING_TTL`, as long as the card it refers to could; a router that crashes mid-resume
+  resume as. Raising an answered card again replaces its spent mark by a revived one (no successor) and spends the
+  card it came back as, in every router. With a store, the store's word comes first: every spend and revival a
+  router makes is written there, so a mark there is never older than the router's own record, and a router reads its
+  own record only when the store holds no mark of the id (a router that spent a card another router raised again
+  used to read its stale record first, refusing the call's live card on that worker). Every mark lives `PENDING_TTL`, as long as the card it refers to could; a router that crashes mid-resume
   leaves its claim until then (fail closed). `Router.spent_by(pending_id)` exposes the check, and `decide_turn`
   consumes a card the router spent without consuming the other cards of its call, so that card's "yes" is refused
   (as before) and the call's live card still resumes. Without a `pending_store`, nothing changes. `jevtools serve`
-  passes its store. Tests: `tests/adapters/test_pending_shared.py` (the "a router's spent ids and claims" section),
-  `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`.
+  passes its store to its base routers, and `adapters._router.derive_router` passes it on to every router derived for
+  a request's tool list (it used to drop it, so in `jevtools serve` and in any adapter given other tools than the
+  router's catalog the store never reached the router that decided). A click on a card that another worker raised
+  still recompiles the call there (that worker holds no live session for it: "pending expired or not in memory"),
+  as after a restart: a card again, never an execution. Tests: `tests/adapters/test_pending_shared.py` (the "a router's spent ids and claims" section),
+  `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
+  `tests/adapters/test_pending_shared.py::test_a_derived_router_keeps_the_pending_store`,
+  `tests/adapters/test_pending_shared.py::test_a_card_raised_again_on_another_worker_is_not_refused_by_a_stale_spent_record`,
+  `tests/serve/test_app.py::test_the_router_serving_a_request_keeps_its_spent_ids_in_the_apps_store`.
 - §3.8.4 prompts: extra fixed texts `What would you like me to do?` (open, no slot) and `Do you want {noun} to be
   true?` (flag yes/no menu); the `ok` button reads `Confirm` in the critical tier, else the intent's verb (`Send`,
   `Create`); an alternative reads `<label> instead`; menu ids are `pick:<slot>:<i>` + `other`, tool menus
@@ -3835,22 +3845,31 @@ override) and a fix to the τ² guard harness.
   consumption mark there, so a turn that was deciding when a card of its call was consumed stores nothing (a late
   twin by call). The card records and links of "§7.2.4 length of a card's key record" are unchanged: the call link is
   one more state field and one more entry, never a key in `adapter_keys`. (3) In a store with `atomic()`, every
-  consumption takes the next number of a counter per scope (`marks.next_seq`), recorded in its marks
-  (`adapter_seq`), and `AskMark.seq` records the counter when the turn started; a consumption is after the turn iff
-  its number is higher. The counter is put again by each turn that reads it, so it outlives every turn that may still
-  compare against it. Without `atomic()` the clock comparison stays. The duration check (a turn of `PENDING_TTL` or
+  consumption takes the next number of one counter per store (`marks.next_seq`, under `marks.SEQUENCE_KEY`),
+  recorded in its marks (`adapter_seq`), and `AskMark.seq` records the counter when the turn started; a consumption
+  is after the turn iff its number is higher. The counter never expires (`marks.NEVER`): a counter per scope that
+  expired after `PENDING_TTL` by the reader's clock was seen expired by a worker whose clock ran 15 minutes ahead,
+  restarted at zero there, and numbered a consumption at or below a running turn's start, so the late twin was
+  stored. The marks that carry the numbers still expire by the reading worker's clock, so a late twin is caught while
+  the workers' clocks agree within `PENDING_TTL` less the twin turn's duration (a worker that lags the consuming one
+  by more reads the consumption mark as expired). Without `atomic()` the clock comparison stays. The duration check (a turn of `PENDING_TTL` or
   longer stores nothing) compares the asking worker's own clock. (4) Every entry that is not a card is a mark: it
   holds `CONSUMED_STATE` and a kind (`adapter_mark`), is never matched, linked or consumed, and a store keeps it until
-  its `expires_at`, at least `PENDING_TTL`, and never evicts it earlier. `InMemoryPendingStore` (and
-  `SqlitePendingStore`) evict expired entries first, then the oldest cards, so marks alone can hold them past
-  `max_entries`; `len(store)` counts the keys holding a card. Changed behaviour: a second "yes" to another card of a
+  its `expires_at`, at least `PENDING_TTL`, and never evicts it earlier. In `InMemoryPendingStore` and
+  `SqlitePendingStore`, `max_entries` bounds the keys holding a card: past it the oldest cards go, never a key of the
+  card just put (a card has two). Marks do not count against it (counting them, while evicting only cards, made
+  every put evict every other card once marks alone exceeded the bound, the card `remember` had just stored
+  included); they are bounded by their lifetime, and expired entries are swept once the store holds more than
+  `max_entries` keys. `len(store)` counts the keys holding a card, `store.marks()` the live marks. Changed behaviour: a second "yes" to another card of a
   call one card of which was answered through `decide_turn` compiles a fresh turn, where the router used to refuse it
   (`KeyError`): its stored card was consumed with the first. A card the router spent (it was brought back, and the
   answered card raised again) is consumed alone and still refused, leaving the call's live card. No golden fixture
   moves: the stored cards and decisions are byte-for-byte the same, only the store holds more entries. Evidence:
   tests/adapters/test_pending_shared.py, tests/adapters/test_pending_sqlite.py,
-  tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whatever_the_clocks,
-  ::test_eviction_never_drops_a_mark_younger_than_its_ttl.
+  tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree,
+  ::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound,
+  tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card,
+  ::test_eviction_keeps_both_keys_of_the_card_just_stored, ::test_a_twin_is_late_when_the_consuming_workers_clock_is_off.
 - §7.2.4 error mapping: a body nested past the parser's recursion limit raised `RecursionError`, which came back as a
   plain-text 500 → 400 `invalid_json`. Evidence:
   tests/serve/test_frontdoor.py::test_a_deeply_nested_body_is_a_400_not_a_500.

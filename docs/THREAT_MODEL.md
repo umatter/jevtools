@@ -458,7 +458,8 @@ In scope: `scope:principals`, `scope:serve-data`.
   that ran that long stores nothing. The cards of one call are linked in the store (`call_key`, an HMAC under the
   router's `id_key`), so answering one consumes the others whichever worker raised them. A store shared by workers
   defines `atomic()`, which every claim, consumption and remember runs inside, and numbers consumptions and the
-  start of turns, so no clock decides a late twin.
+  start of turns from one counter that never expires, so no clock orders them (a mark still expires by the reading
+  worker's clock). `max_entries` bounds the cards only: marks never evict a card, nor a card's own other key.
 - **Enforced in.** `jevtools.adapters.pending.pending_scope`, `jevtools.adapters.pending.pending_key`,
   `jevtools.adapters.pending.prefix_key`, `jevtools.adapters.pending.consumed_key`,
   `jevtools.adapters.pending.match_pending`, `jevtools.adapters.pending.remember`,
@@ -483,8 +484,8 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending.py::test_a_turn_that_ran_longer_than_a_mark_is_kept_stores_no_card`,
   `tests/adapters/test_pending.py::test_a_twin_behind_another_conversation_that_lands_after_the_reply_is_never_resumed`,
   `tests/adapters/test_pending.py::test_cards_sharing_a_pending_id_across_conversations_keep_four_keys`,
-  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whatever_the_clocks`,
-  `tests/property/test_pending_store.py::test_eviction_never_drops_a_mark_younger_than_its_ttl`,
+  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
+  `tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
   `tests/adapters/test_pending_shared.py::test_a_reply_turn_sent_again_to_another_worker_executes_once`,
   `tests/adapters/test_pending_shared.py::test_a_request_sent_again_to_another_worker_executes_once`,
   `tests/adapters/test_pending_shared.py::test_answering_one_card_of_a_call_consumes_every_card_of_it_in_the_store`,
@@ -493,6 +494,10 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending_shared.py::test_every_store_access_runs_inside_the_stores_atomic_section`,
   `tests/adapters/test_pending_shared.py::test_a_twin_behind_another_conversation_is_late_however_far_the_clocks_disagree`,
   `tests/adapters/test_pending_shared.py::test_eviction_never_drops_a_mark_younger_than_its_ttl`,
+  `tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card`,
+  `tests/adapters/test_pending_shared.py::test_eviction_keeps_both_keys_of_the_card_just_stored`,
+  `tests/adapters/test_pending_shared.py::test_a_twin_is_late_when_the_consuming_workers_clock_is_off`,
+  `tests/adapters/test_pending_sqlite.py::test_the_sqlite_store_evicts_the_oldest_cards_and_never_a_young_mark`,
   `tests/adapters/test_pending_sqlite.py::test_two_processes_replying_to_one_card_at_once_resume_it_once`,
   `tests/adapters/test_pending_sqlite.py::test_a_reply_turn_sent_again_to_the_other_process_executes_once`,
   `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
@@ -507,8 +512,12 @@ In scope: `scope:principals`, `scope:serve-data`.
     store with `get`/`put`/`delete` only is atomic within one process: across processes two workers can still both
     resume one card, and a late twin is caught only as far as the store orders the write and the workers' clocks
     agree. A custom store must also keep marks until their `expires_at`, at least `PENDING_TTL`, and never evict one
-    before then, as `jevtools.adapters.pending.InMemoryPendingStore.put` does; marks can therefore hold a store
-    past `max_entries`.
+    before then, as `jevtools.adapters.pending.InMemoryPendingStore.put` does; marks are bounded by their lifetime
+    only (not by `max_entries`, which bounds cards), so a principal driving many consumptions grows the store by a
+    few marks per consumption for 15 minutes.
+  - Even with a shared store, a mark expires by the clock of the worker that reads it: a late twin is caught while
+    the workers' clocks agree within `PENDING_TTL` less the twin turn's duration (the sequence counter itself never
+    expires, so a worker whose clock runs ahead is caught however far ahead).
   - Workers link the cards of one call only if they share one `id_key` (the call key is an HMAC under it).
   - A card that would need more than `jevtools.adapters.pending.MAX_LINKS` links (only cards of different
     conversations sharing a `pending_id` reach this) drops the cards it cannot link to; a reply to one compiles a
@@ -893,15 +902,16 @@ scope) that raised it, by any route; another principal's card is never replaced 
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
-whatever the workers' clocks read; a mark is never evicted before its time; a card's record of store keys never
+however far the workers' turn stamps disagree, while their store clocks agree within `PENDING_TTL`; a mark is never
+evicted before its time, and marks never evict a card within `max_entries`; a card's record of store keys never
 exceeds four.
 `tests/property/test_proxy.py::test_a_pending_card_is_resumed_only_by_the_principal_that_raised_it`,
 `tests/property/test_proxy.py::test_another_principals_card_neither_replaces_nor_consumes_ones_own`,
 `tests/property/test_proxy.py::test_a_consumed_card_is_never_executed_again`,
 `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`,
-`tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whatever_the_clocks`,
-`tests/property/test_pending_store.py::test_eviction_never_drops_a_mark_younger_than_its_ttl`.
+`tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
+`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
@@ -1088,8 +1098,9 @@ must be listed here, with what is wrong.
   `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows` uses one
   store and one clock, with no eviction and no ttl expiry (the unit tests in `tests/adapters/test_pending.py` cover
   the ttl).
-  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whatever_the_clocks`
-  models workers as interleaved steps on one `InMemoryPendingStore`, each with its own clock offset; real processes
+  `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`
+  models workers as interleaved steps on one `InMemoryPendingStore`, each with its own stamp offset (up to an hour)
+  and store clock offset (up to 400 s, within the documented bound); real processes
   sharing a `SqlitePendingStore` are exercised by example tests only (`tests/adapters/test_pending_sqlite.py`), and
   the router-level shared marks (spent ids, resume claims) by example tests in
   `tests/adapters/test_pending_shared.py`.
@@ -1101,7 +1112,12 @@ must be listed here, with what is wrong.
   `get`/`put`/`delete` (or `take`) is atomic within one process only: across processes two workers can both resume
   one card (without `take`), the call links and `remember` are not atomic, and a late twin behind another
   conversation or of another call is caught only as far as the workers' clocks agree. Any store must keep marks
-  until their `expires_at` and never evict one earlier, so marks can hold it past its size bound (A6).
+  until their `expires_at` and never evict one earlier; marks do not count against `max_entries` and are bounded by
+  their lifetime only, a few per consumption for 15 minutes (A6).
+- **Clock disagreement across workers sharing a store.** Consumptions and turns are ordered by a counter that never
+  expires, but a mark still expires by the reading worker's clock: a worker whose clock lags the consuming worker's
+  by `PENDING_TTL` less the twin turn's duration or more reads the consumption mark as expired and stores the late
+  twin (A6). Keep the workers' clocks synchronized (NTP).
 - **Tier from names only**, and `readOnlyHint` honoured before the verb (A4).
 - **Guard does not check read tools**, their arguments included (A2).
 - **`looks_failed` is a denylist** and the record test is a heuristic: the echoed id beside one stray field that

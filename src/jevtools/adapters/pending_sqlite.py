@@ -24,8 +24,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from jevtools.canonical import canonical_str
 from jevtools.decision import PENDING_TTL, Pending
-from jevtools.marks import CONSUMED_STATE
+from jevtools.marks import CONSUMED_STATE, SCOPE_STATE
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jevtools_pending (
@@ -33,8 +34,11 @@ CREATE TABLE IF NOT EXISTS jevtools_pending (
     value TEXT NOT NULL,
     deadline REAL NOT NULL,
     mark INTEGER NOT NULL,
-    seq INTEGER NOT NULL
-)
+    seq INTEGER NOT NULL,
+    card TEXT
+);
+CREATE INDEX IF NOT EXISTS jevtools_pending_cards ON jevtools_pending (mark, seq);
+CREATE INDEX IF NOT EXISTS jevtools_pending_deadline ON jevtools_pending (deadline)
 """
 
 
@@ -44,9 +48,11 @@ class SqlitePendingStore:
 
     Entries expire as :class:`~jevtools.adapters.pending.InMemoryPendingStore`'s do: a card at the earlier of its
     ``expires_at`` and ``put`` + ``ttl``, a mark (:data:`~jevtools.marks.CONSUMED_STATE`) at the later of its
-    ``expires_at`` and ``put`` + :data:`~jevtools.decision.PENDING_TTL`. Past ``max_entries``, expired entries go
-    first, then the oldest cards; a mark is never evicted before its time. ``timeout`` is how long a connection waits
-    for another's write lock before it raises (``sqlite3.OperationalError``: database is locked)."""
+    ``expires_at`` and ``put`` + :data:`~jevtools.decision.PENDING_TTL`. ``max_entries`` bounds the keys holding a
+    card: past it the oldest cards go, never a key of the card just put. Marks do not count against it and are never
+    evicted before their time (expired entries are deleted once the table holds more than ``max_entries`` rows).
+    ``timeout`` is how long a connection waits for another's write lock before it raises
+    (``sqlite3.OperationalError``: database is locked)."""
 
     def __init__(
         self,
@@ -66,7 +72,8 @@ class SqlitePendingStore:
         if not self.path.exists():
             os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))  # handles hold secrets: owner only
         with self._write():
-            self._db().execute(_SCHEMA)
+            for statement in _SCHEMA.split(";"):
+                self._db().execute(statement)
 
     # -- connection and transactions ------------------------------------------------------------------------------
 
@@ -109,22 +116,25 @@ class SqlitePendingStore:
         return Pending.model_validate_json(row[0])
 
     def put(self, key: str, pending: Pending) -> None:
-        """Store ``pending`` under ``key`` (replacing any previous entry), then evict past ``max_entries``."""
+        """Store ``pending`` under ``key`` (replacing any previous entry), then evict cards past ``max_entries``."""
         now = self._clock()
         mark = CONSUMED_STATE in pending.state
         deadline = max(pending.expires_at, now + PENDING_TTL) if mark else min(pending.expires_at, now + self.ttl)
+        card = None if mark else canonical_str([pending.state.get(SCOPE_STATE), pending.pending_id])
         with self._write():
             db = self._db()
-            db.execute("INSERT OR REPLACE INTO jevtools_pending (key, value, deadline, mark, seq) VALUES "
-                       "(?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM jevtools_pending))",
-                       (key, pending.model_dump_json(), deadline.timestamp(), int(mark)))  # fmt: skip
-            (count,) = db.execute("SELECT COUNT(*) FROM jevtools_pending").fetchone()
-            if count > self.max_entries:
+            db.execute("INSERT OR REPLACE INTO jevtools_pending (key, value, deadline, mark, seq, card) VALUES "
+                       "(?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM jevtools_pending), ?)",
+                       (key, pending.model_dump_json(), deadline.timestamp(), int(mark), card))  # fmt: skip
+            (total,) = db.execute("SELECT COUNT(*) FROM jevtools_pending").fetchone()
+            if total > self.max_entries:  # expired entries, marks included, whatever holds the store past its bound
                 db.execute("DELETE FROM jevtools_pending WHERE deadline <= ? AND key != ?", (now.timestamp(), key))
-                (count,) = db.execute("SELECT COUNT(*) FROM jevtools_pending").fetchone()
-            if count > self.max_entries:  # the oldest cards; never a mark before its deadline
-                oldest = "SELECT key FROM jevtools_pending WHERE mark = 0 AND key != ? ORDER BY seq LIMIT ?"
-                db.execute(f"DELETE FROM jevtools_pending WHERE key IN ({oldest})", (key, count - self.max_entries))
+            (cards,) = db.execute("SELECT COUNT(*) FROM jevtools_pending WHERE mark = 0").fetchone()
+            if cards > self.max_entries:  # the oldest cards, never a key of the card just put; marks never
+                oldest = ("SELECT key FROM jevtools_pending WHERE mark = 0 AND key != ? AND card IS NOT ? "
+                          "ORDER BY seq LIMIT ?")  # fmt: skip
+                db.execute(f"DELETE FROM jevtools_pending WHERE key IN ({oldest})",
+                           (key, card, cards - self.max_entries))  # fmt: skip
 
     def delete(self, key: str) -> None:
         """Forget ``key`` (no error when absent)."""

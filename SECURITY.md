@@ -130,7 +130,8 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   the card a reply brought back is spent once the answered card is raised again, and answering one card of a call
   spends every other live card of the same call. A router keeps this in its `pending_store` when it has one, and the
   pending stores link the cards of one call, so workers that share one store and one `id_key` share all of it
-  (`jevtools serve` gives its routers its store; DECISIONS "§7.2.4 pending cards across processes"). Across processes
+  (`jevtools serve` gives its routers its store, the routers derived for a request's tools included; DECISIONS
+  "§7.2.4 pending cards across processes"). Across processes
   the store must implement `SharedPendingStore` (`atomic()` and `take`), as `SqlitePendingStore` does on one host. A
   router without a shared store keeps it in memory: a kept `Pending` object of an answered card resumed in another
   process, or after a restart, recompiles there, and a click on what it raises runs the call under another
@@ -138,7 +139,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - A `PendingStore` with only `get`/`put`/`delete` is atomic within one process: workers in several processes that
   share it can both resume one card and store a late twin of a consumed one. Share a store that implements
   `SharedPendingStore`. Any store must keep its marks (consumption, call, spent and claim entries) for their whole
-  lifetime (at least 15 minutes), so marks can hold it past its size bound.
+  lifetime (at least 15 minutes); they do not count against `max_entries`, which bounds the cards, so they are
+  bounded by their lifetime only. A mark expires by the clock of the worker that reads it: keep the workers' clocks
+  synchronized, since a worker lagging the consuming one by about 15 minutes or more can store a late twin.
 - `jt.verify` checks consistency, not authenticity, and only with the catalog says whether an execute's tier is the
   tool's: without `catalog=` an execute of a tool fails its `policy` check (`Router.check`'s grounded call too), a
   trace of another catalog (`catalog_sha256`) fails `decision`, and a calibrated C needs the calibrators

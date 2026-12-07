@@ -367,3 +367,160 @@ def test_the_in_memory_store_implements_the_shared_protocol() -> None:
     with store.atomic(), store.atomic():  # re-entrant within a thread
         store.put("k", Pending.new(pending_id="p", decision_id="d", ballot_sha256="0" * 64))
     assert store.take("k") is not None and store.take("k") is None
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# sixth review: derived routers, a revived card, eviction under many marks, a counter that never expires
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_derived_router_keeps_the_pending_store() -> None:
+    """``router_for`` derives a router for a request whose tools differ from the catalog (every ``jevtools serve``
+    request, whose base router has none). The derived router dropped ``pending_store``, so its spent ids, resume
+    claims and call cards stayed in its own memory, and the shared store's protection never reached it."""
+    from jevtools.adapters._router import derive_router, router_for
+    from tests.scenario.fixtures import scenario_tools
+
+    store = InMemoryPendingStore()
+    base = Router([], backend=LiveLike(reading(READ_AS_OK), model=MODEL), id_key=ID_KEY, pending_store=store)
+    derived = router_for(base, scenario_tools())
+    assert derived is not base and derived.pending_store is store and derived._shared is not None
+    assert derived._shared.store is store and derived.id_key == ID_KEY
+    plain = Router([], backend=base.backend)
+    assert derive_router(plain, derived.catalog).pending_store is None  # none given, none kept
+
+
+@pytest.mark.parametrize("first", ["P", "P'"])
+@pytest.mark.parametrize("route", ["a", "b"])
+def test_a_card_raised_again_on_another_worker_is_not_refused_by_a_stale_spent_record(first: str, route: str) -> None:
+    """Worker A answers card P with a free-text "yes" (it comes back as P', and A spends P); the first request is sent
+    again to worker B, which raises P again (the same id): B revives P in the store and spends P'. A's own memory
+    still said P was spent and read it before the store, so a "yes" to P load-balanced to A was refused (``KeyError``)
+    and the call could not run through A at all. The store is authoritative for a router that has one: P's "yes" on A
+    is a turn (a click A has no live session for recompiles), P' stays refused, and the call runs at most once."""
+    store = InMemoryPendingStore()
+    a, b = worker(store), worker(store)
+    d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    assert d.prompt is not None
+    shown = [*REQUEST, {"role": "assistant", "content": d.prompt.text}, {"role": "user", "content": "sure, go ahead"}]
+    came_back = decide_turn(a, shown, context=ctx(a), store=store)
+    again = decide_turn(b, REQUEST, context=ctx(b), store=store)
+    assert came_back.rule == "P9.critical.click_required" and again.pending_id == d.pending_id
+    assert a.spent_by(d.pending_id or "") is None  # revived in the store: A's stale record no longer counts
+    assert a.spent_by(came_back.pending_id or "") == d.pending_id
+    routers = {"a": a, "b": b}
+    replies = [("P", a, _yes(REQUEST, again)), ("P'", routers[route], _yes(shown, came_back))]
+    if first == "P'":
+        replies.reverse()
+    executed: list[str] = []
+    for name, router, messages in replies:
+        try:
+            done = decide_turn(router, messages, context=ctx(router), store=store)
+        except KeyError:
+            assert name == "P'", "a yes to the call's live card was refused"
+            continue
+        executed += [call.idempotency_key or "" for call in done.tool_calls]
+        if name == "P" and not done.tool_calls:
+            # recompiled on A (no live session for B's card): the card it raised is the call's live one
+            assert done.prompt is not None and done.pending_id is not None
+            executed += _executed(a, _yes(messages, done), store)
+    assert len(executed) == 1, executed
+
+
+@pytest.mark.parametrize("make", ["memory", "sqlite"])
+def test_marks_past_max_entries_never_evict_a_card(make: str, tmp_path: Any) -> None:
+    """Eviction counted marks and cards against ``max_entries`` but evicted only cards, so once marks alone exceeded
+    the bound every put evicted every other card, the card ``remember`` had just stored included (its call mark's put
+    evicted it): no card in the store could be resumed. ``max_entries`` now bounds the cards; marks are kept for
+    their lifetime and never evict one."""
+    from jevtools.adapters.pending_sqlite import SqlitePendingStore
+    from jevtools.marks import CONSUMED_STATE
+
+    store: Any = InMemoryPendingStore(max_entries=4) if make == "memory" else SqlitePendingStore(
+        tmp_path / "cards.db", max_entries=4)  # fmt: skip
+    for i in range(5):
+        store.put(f"mark{i}", Pending.new(pending_id=f"m{i}", decision_id="d", ballot_sha256="0" * 64,
+                                          state={CONSUMED_STATE: "t"}))  # fmt: skip
+    for name in ("alice", "bob", "carol"):
+        store.put(name, Pending.new(pending_id=name, decision_id="d", ballot_sha256="0" * 64))
+    assert all(store.get(name) is not None for name in ("alice", "bob", "carol"))
+    router, _ = scenario_router(scripts.R2)
+    msgs = scenario_messages(scripts.R2_REQUEST, history=True)
+    card = router.decide(msgs)
+    keys = remember(store, msgs, card, scope="me", mark=ask_mark(store, msgs, "me"), id_key=ID_KEY)
+    assert len(keys) == 2 and all(store.get(k) is not None for k in keys)
+    reply = [*msgs, {"role": "assistant", "content": card.to_openai_message()["content"]},
+             {"role": "user", "content": "yes"}]  # fmt: skip
+    assert P.match_pending(store, reply, scope="me") is not None
+    for i in range(6):  # cards past the bound: the oldest go, never the keys of the card just stored
+        store.put(f"card{i}", Pending.new(pending_id=f"c{i}", decision_id="d", ballot_sha256="0" * 64))
+    assert len(store) <= 4 and store.get("card5") is not None
+    assert all(store.get(f"mark{i}") is not None for i in range(5))
+
+
+def test_eviction_keeps_both_keys_of_the_card_just_stored() -> None:
+    """A store at its bound evicted the oldest card key when ``remember`` put a card's second key, which could be the
+    card's own first key: ``remember`` returned two keys and one was gone. The keys of the card just put stay."""
+    store = InMemoryPendingStore(max_entries=1)
+    router, _ = scenario_router(scripts.R2)
+    msgs = scenario_messages(scripts.R2_REQUEST, history=True)
+    card = router.decide(msgs)
+    keys = remember(store, msgs, card, scope="me")
+    assert len(keys) == 2 and all(store.get(k) is not None for k in keys)
+
+
+@pytest.mark.parametrize("skew", [timedelta(minutes=15), timedelta(hours=1), timedelta(minutes=-10)])
+def test_a_twin_is_late_when_the_consuming_workers_clock_is_off(skew: timedelta, tmp_path: Any) -> None:
+    """Two views of one SQLite file, the consuming worker's clock off by ``skew``. The scope's counter expired by the
+    reader's clock: a worker 15 minutes ahead saw it gone, restarted it at zero, numbered its consumption at or below
+    the twin turn's start, and the twin was stored. The counter now never expires, so a fast consumer is caught
+    whatever its lead; a slow one is caught while its marks outlive the turn by the reader's clock (a lag below
+    ``PENDING_TTL`` less the turn's duration)."""
+    from jevtools import marks as M
+    from jevtools.adapters.pending_sqlite import SqlitePendingStore
+
+    t0 = datetime.now(timezone.utc)
+    now = [t0]
+    path = tmp_path / "cards.db"
+    true_view = SqlitePendingStore(path, clock=lambda: now[0])
+    off_view = SqlitePendingStore(path, clock=lambda: now[0] + skew)
+    router, _ = scenario_router(scripts.R2)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    assert card.pending is not None
+    text = card.to_openai_message()["content"]
+
+    def with_id(pid: str, created: datetime) -> Decision:
+        handle = card.pending.model_copy(update={"pending_id": pid, "created_at": created,  # type: ignore[union-attr]
+                                                 "expires_at": created + timedelta(minutes=15)})  # fmt: skip
+        return card.model_copy(update={"pending": handle})
+
+    patch = pytest.MonkeyPatch()
+
+    def as_worker(offset: timedelta) -> None:
+        t = now[0] + offset
+        stamps = iter(t + timedelta(microseconds=i) for i in range(1, 10_000))
+        patch.setattr(P, "_stamp", lambda: next(stamps))
+        patch.setattr(M, "_utcnow", lambda: t)
+
+    try:
+        as_worker(timedelta(0))
+        seed = [{"role": "user", "content": "seed"}]
+        remember(true_view, seed, with_id("pnd_seed", now[0]), scope="me", mark=ask_mark(true_view, seed, "me"))
+        seed_reply = [*seed, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+        assert P._match(router, seed_reply, "auto", true_view, None, "me") is not None
+        now[0] = t0 + timedelta(seconds=10)
+        as_worker(skew)
+        one, two = [{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]
+        remember(off_view, one, with_id("pnd_x", now[0] + skew), scope="me", mark=ask_mark(off_view, one, "me"))
+        now[0] = t0 + timedelta(seconds=20)
+        as_worker(timedelta(0))
+        mark = ask_mark(true_view, two, "me")  # the twin's turn starts, on the worker whose clock is right
+        now[0] = t0 + timedelta(seconds=25)
+        as_worker(skew)
+        reply = [*one, {"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+        assert P._match(router, reply, "auto", off_view, "pnd_x", "me") is not None
+        now[0] = t0 + timedelta(seconds=30)
+        as_worker(timedelta(0))
+        assert remember(true_view, two, with_id("pnd_x", now[0]), scope="me", mark=mark) == []
+    finally:
+        patch.undo()

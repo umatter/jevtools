@@ -1258,11 +1258,19 @@ class Router:
     def spent_by(self, pending_id: str) -> str | None:
         """The id of the card that replaced ``pending_id`` when it was spent (a reply brought it back, it was raised
         again, or another card of its call was answered), by this router or one sharing its :attr:`pending_store`;
-        ``None`` when it was not. :meth:`resume` refuses a spent id or handle (``KeyError``)."""
-        spent = self._spent.get(pending_id) if pending_id not in self.pendings else None
-        if spent is None and self._shared is not None:
-            spent = self._shared.spent(pending_id)  # spent by any router sharing the store
-        return spent
+        ``None`` when it was not. :meth:`resume` refuses a spent id or handle (``KeyError``).
+
+        With a :attr:`pending_store`, the store's word comes first: every spend and revival this router makes is
+        written there too, so a mark there is never older than this router's own record. A card another router raised
+        again (the same request sent to another worker) is live there although this router spent it; its own record
+        counts only when the store holds no mark of the id (one that does not keep marks as long as it should)."""
+        if self._shared is not None:
+            known, spent = self._shared.status(pending_id)
+            if known:
+                if spent is None:
+                    self._spent.pop(pending_id, None)  # revived by a router sharing the store: no longer spent here
+                return spent
+        return self._spent.get(pending_id) if pending_id not in self.pendings else None
 
     def _resume_flow(
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None

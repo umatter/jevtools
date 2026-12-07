@@ -155,34 +155,43 @@ def _call(n: int) -> ToolCall:
     return ToolCall.build("send_email", {"to": f"person{n}@example.com"}, trace_id=f"trc_{n}")
 
 
+STORE_SKEW = 400
+"""The most (seconds) a step's store reads are off: marks expire by the reading worker's clock, so the guarantee holds
+while two workers' clocks agree within ``PENDING_TTL`` less the turn's duration (2 x 400 s < 15 min)."""
+
 worker_step = st.one_of(
     st.tuples(st.sampled_from(["ask", "slow"]), st.integers(0, 2), st.integers(0, 3), st.integers(0, 1),
-              st.integers(-3600, 3600)),
-    st.tuples(st.just("land"), st.just(0), st.just(0), st.just(0), st.integers(-3600, 3600)),
+              st.integers(-3600, 3600), st.integers(-STORE_SKEW, STORE_SKEW)),
+    st.tuples(st.just("land"), st.just(0), st.just(0), st.just(0), st.integers(-3600, 3600),
+              st.integers(-STORE_SKEW, STORE_SKEW)),
     st.tuples(st.sampled_from(["prefix", "pending_id"]), st.integers(0, 2), st.integers(0, 3), st.integers(0, 1),
-              st.integers(-3600, 3600)),
+              st.integers(-3600, 3600), st.integers(-STORE_SKEW, STORE_SKEW)),
 )  # fmt: skip
-"""``(kind, conversation, pending_id, call, clock offset)``: each step runs on a worker whose clock is off by the
-offset (seconds), as workers on several hosts are."""
+"""``(kind, conversation, pending_id, call, stamp offset, store clock offset)``: each step runs on a worker whose
+turn stamps are off by the first offset (seconds; the order of consumptions and turns must not depend on them at all)
+and whose store reads, and the expiry of what it writes, are off by the second."""
 
 
 @settings(max_examples=5 * settings.default.max_examples)  # type: ignore[union-attr]  # cheap: no router, no app
 @given(st.lists(worker_step, min_size=1, max_size=16))
-def test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whatever_the_clocks(
-    events: list[tuple[str, int, int, int, int]],
+def test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree(
+    events: list[tuple[str, int, int, int, int, int]],
 ) -> None:
-    """Three conversations, four ``pending_id``s and two calls, each step on a worker whose clock is up to an hour
-    off. After every step:
+    """Three conversations, four ``pending_id``s and two calls, each step on a worker whose turn stamps are up to an
+    hour off and whose store clock is up to ``STORE_SKEW`` off (the sixth review: "whatever the clocks" overclaimed,
+    since marks expire by the reader's clock). After every step:
 
     - a reply that resumes a card leaves no card of its call in the store (cards of one call are linked by the call
       key, whichever conversation or worker raised them), so the call runs once per answer;
     - an ask still deciding when a reply consumed a card of its conversation, with its ``pending_id`` or of its call
-      stores nothing, and every other ask stores its card, however the workers' clocks disagree (the store numbers
-      consumptions and the start of turns).
+      stores nothing, and every other ask stores its card, however far the stamps disagree (the store numbers
+      consumptions and the start of turns from a counter that never expires) and while the store clocks agree within
+      ``PENDING_TTL``.
     """
-    store = P.InMemoryPendingStore()
+    skew = [0]
+    store = P.InMemoryPendingStore(clock=lambda: datetime.now(timezone.utc) + timedelta(seconds=skew[0]))
     consumed: list[tuple[int, str, int]] = []  # (conversation, pending_id, call) of every consumed card, in order
-    flying: list[tuple[str, int, int, int, P.AskMark, int, int]] = []
+    flying: list[tuple[str, int, int, int, P.AskMark, int, int, int]] = []
     clock = P._stamp
     late = 0
 
@@ -200,17 +209,19 @@ def test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_whate
         late += not keys
 
     try:
-        for i, (kind, c, p, k, offset) in enumerate(events):
+        for i, (kind, c, p, k, offset, store_offset) in enumerate(events):
             P._stamp = skewed(offset)  # type: ignore[assignment]  # this step's worker clock
+            skew[0] = store_offset
             if kind == "ask":
                 remember(f"dec_{i}", c, p, k, P.ask_mark(store, _conversation(c), SCOPE), None)
             elif kind == "slow":
                 mark = P.ask_mark(store, _conversation(c), SCOPE)
-                flying.append((f"dec_{i}", c, p, k, mark, len(consumed), offset))
+                flying.append((f"dec_{i}", c, p, k, mark, len(consumed), offset, store_offset))
             elif kind == "land":
                 if flying:
-                    card, fc, fp, fk, mark, since, at = flying.pop(0)
+                    card, fc, fp, fk, mark, since, at, store_at = flying.pop(0)
                     P._stamp = skewed(at)  # type: ignore[assignment]  # it lands on the worker that asked
+                    skew[0] = store_at
                     remember(card, fc, fp, fk, mark, since)
             else:
                 messages = [*_conversation(c), {"role": "assistant", "content": f"text {k}"},
@@ -240,13 +251,18 @@ mark_or_card = st.tuples(st.booleans(), st.integers(0, 20), st.integers(0, 600))
 
 
 @given(st.integers(1, 6), st.lists(mark_or_card, min_size=1, max_size=40))
-def test_eviction_never_drops_a_mark_younger_than_its_ttl(max_entries: int, puts: list[tuple[bool, int, int]]) -> None:
+def test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound(
+    max_entries: int, puts: list[tuple[bool, int, int]]
+) -> None:
     """Whatever the order of puts and however small ``max_entries``: every mark put less than ``PENDING_TTL`` ago is
-    still held, and the store holds no more entries than ``max_entries`` or its live marks plus the entry just put
-    (marks alone may hold it past the bound; the oldest cards are evicted first)."""
+    still held, the store holds at most ``max_entries`` cards, and the ``max_entries`` cards put last that have not
+    expired are all held. Marks do not count against the bound (the sixth review: once marks alone exceeded it,
+    every put evicted every other card, so no card could be resumed)."""
     now = [datetime.now(timezone.utc)]
-    store = P.InMemoryPendingStore(max_entries=max_entries, ttl=timedelta(minutes=5), clock=lambda: now[0])
+    ttl = timedelta(minutes=5)
+    store = P.InMemoryPendingStore(max_entries=max_entries, ttl=ttl, clock=lambda: now[0])
     marks: dict[str, datetime] = {}
+    cards: dict[str, datetime] = {}  # in put order (a card put again moves to the end)
     for is_mark, key, wait in puts:
         now[0] += timedelta(seconds=wait)
         name = f"{'m' if is_mark else 'c'}{key}"
@@ -255,7 +271,13 @@ def test_eviction_never_drops_a_mark_younger_than_its_ttl(max_entries: int, puts
                                     state=state))  # fmt: skip
         if is_mark:
             marks[name] = now[0]
+        else:
+            cards.pop(name, None)
+            cards[name] = now[0]
         young = [m for m, at in marks.items() if now[0] - at < PENDING_TTL]
         missing = [m for m in young if m not in store]
         assert not missing, missing
-        assert len(store._items) <= max(max_entries, len(young) + 1)
+        recent = [c for c, at in list(cards.items())[-max_entries:] if now[0] - at < ttl]
+        evicted = [c for c in recent if c not in store]
+        assert not evicted, evicted
+        assert len(store) <= max_entries

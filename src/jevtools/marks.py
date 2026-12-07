@@ -9,7 +9,8 @@ and :data:`MARK_STATE`, its kind:
 - ``consumed``: a consumed card's conversation and ``pending_id`` (:mod:`jevtools.adapters.pending`);
 - ``call``: the live cards of one call (scope, tool and a digest of the real arguments, keyed with the router's
   ``id_key``) and when a card of it was last consumed;
-- ``sequence``: a counter per scope that orders consumptions and the start of turns without a clock;
+- ``sequence``: one counter per store that orders consumptions and the start of turns without a clock (it never
+  expires: :data:`NEVER`);
 - ``spent``, ``resuming``, ``router_call``: a router's spent ids, the resume it is running and the live cards of a
   call, shared by every router given the same ``pending_store`` (:class:`SharedCards`).
 
@@ -47,9 +48,12 @@ MARK_STATE = "adapter_mark"
 ``router_call``). Marks written before it existed (consumption marks) carry none."""
 
 SEQ_STATE = "adapter_seq"
-"""``Pending.state`` key of the scope's sequence number at a consumption (in a consumption mark and a call mark), in a
+"""``Pending.state`` key of the store's sequence number at a consumption (in a consumption mark and a call mark), in a
 store with ``atomic()``. A turn records the number when it starts (:class:`~jevtools.adapters.pending.AskMark`), and a
-consumption numbered higher came after it, whatever the workers' clocks say."""
+consumption numbered higher came after it without asking any clock. The marks that carry the number still expire by
+the clock of the worker that reads them, so a late twin is caught while the workers' clocks agree within
+:data:`~jevtools.decision.PENDING_TTL` less the twin turn's duration (DECISIONS "§7.2.4 pending cards across
+processes")."""
 
 MAX_CALL_CARDS = 8
 """The most live cards one call mark lists. A ninth card of one call drops the oldest listed (fail closed: deleted,
@@ -149,31 +153,27 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def sequence_key(scope: str | None) -> str:
-    """The store key of ``scope``'s sequence counter: ``sha256(canonical({"sequence": scope}))``, which no card,
-    consumption or call key equals."""
-    return sha256_of({"sequence": scope})
+SEQUENCE_KEY = sha256_of({"sequence": "store"})
+"""The store key of the store's sequence counter, which no card, consumption or call key equals. One counter for the
+whole store (consumptions of every scope are serialized by ``atomic()`` anyway), kept until :data:`NEVER`."""
+
+NEVER = datetime(9999, 1, 1, tzinfo=timezone.utc)
+"""The ``expires_at`` of the sequence counter. A counter that expired by one reader's clock (a worker whose clock runs
+ahead by :data:`PENDING_TTL` or more) restarted at zero there and numbered a later consumption at or below a turn's
+start, so the late twin of the consumed card was stored; the counter never expires instead (one entry per store)."""
 
 
-def current_seq(store: _Store, scope: str | None) -> int:
-    """The sequence number of ``scope`` now (``0`` before any consumption). Call under :func:`store_lock`. The counter
-    is put again (kept another :data:`PENDING_TTL`), so that it lives while a turn that read it may still remember a
-    card: a counter that expired and restarted at zero would number a later consumption below the turn's start."""
-    held = store.get(sequence_key(scope))
-    if not is_mark(held, "sequence") or held is None:
-        return 0
-    value = held.state.get(SEQ_STATE)
-    seq = value if isinstance(value, int) else 0
-    store.put(sequence_key(scope), new_mark("sequence", now=_utcnow(), scope=scope, token="", fields={SEQ_STATE: seq}))
-    return seq
-
-
-def next_seq(store: _Store, scope: str | None) -> int:
-    """Number a consumption in ``scope`` (under :func:`store_lock`): one more than the counter, which is put back."""
-    held = store.get(sequence_key(scope))
+def current_seq(store: _Store) -> int:
+    """The store's sequence number now (``0`` before any consumption). Call under :func:`store_lock`."""
+    held = store.get(SEQUENCE_KEY)
     value = held.state.get(SEQ_STATE) if is_mark(held, "sequence") and held is not None else 0
-    seq = (value if isinstance(value, int) else 0) + 1
-    store.put(sequence_key(scope), new_mark("sequence", now=_utcnow(), scope=scope, token="", fields={SEQ_STATE: seq}))
+    return value if isinstance(value, int) else 0
+
+
+def next_seq(store: _Store) -> int:
+    """Number a consumption (under :func:`store_lock`): one more than the counter, which is put back."""
+    seq = current_seq(store) + 1
+    store.put(SEQUENCE_KEY, new_mark("sequence", now=_utcnow(), token="", expires_at=NEVER, fields={SEQ_STATE: seq}))
     return seq
 
 
@@ -232,12 +232,21 @@ class SharedCards:
         ``id_key``, so the key is no hash a guess of the arguments (a secret among them) can be checked against."""
         return secret_tag(self.id_key, canonical_str({"router_call": list(call)}))
 
-    def spent(self, pending_id: str) -> str | None:
-        """The id of the card that replaced ``pending_id``, when a router sharing the store spent it."""
+    def status(self, pending_id: str) -> tuple[bool, str | None]:
+        """``(known, replaced_by)``: whether the store holds a spent mark of ``pending_id`` at all, and the id of the
+        card that replaced it (``None`` for a card raised again after it was spent: :meth:`revive`). Every change a
+        router makes to its own spent ids is written here too, so a mark found here is never older than the router's
+        own record and overrides it; a router falls back on its own record only when the store holds none."""
         with store_lock(self.store):
             held = self.store.get(self.spent_key(pending_id))
-        value = held.state.get(SPENT_STATE) if is_mark(held, "spent") and held is not None else None
-        return value if isinstance(value, str) else None
+        if not is_mark(held, "spent") or held is None:
+            return False, None
+        value = held.state.get(SPENT_STATE)
+        return True, value if isinstance(value, str) else None
+
+    def spent(self, pending_id: str) -> str | None:
+        """The id of the card that replaced ``pending_id``, when a router sharing the store spent it."""
+        return self.status(pending_id)[1]
 
     def spend(self, pending_id: str, replaced_by: str) -> str | None:
         """Mark ``pending_id`` spent, replaced by ``replaced_by``; returns the card it was replaced by before (the
@@ -250,11 +259,12 @@ class SharedCards:
 
     def revive(self, pending_id: str) -> str | None:
         """``pending_id`` was raised again (the same decision): it is live, and the card that replaced it, returned,
-        is to be spent."""
+        is to be spent. The spent mark is replaced by a revived one (no successor), kept as long, so that a router
+        that spent ``pending_id`` itself reads the store's newer word over its own record (:meth:`status`)."""
         with store_lock(self.store):
-            before = self.spent(pending_id)
-            if before is not None:
-                self.store.delete(self.spent_key(pending_id))
+            known, before = self.status(pending_id)
+            if known:
+                self.store.put(self.spent_key(pending_id), new_mark("spent", now=_utcnow(), fields={SPENT_STATE: None}))
             return before
 
     def _call(self, call: Sequence[str]) -> tuple[list[str], str | None]:
@@ -326,7 +336,9 @@ __all__ = [
     "MARK_STATE",
     "MAX_CALL_CARDS",
     "RESUMING_STATE",
+    "NEVER",
     "SCOPE_STATE",
+    "SEQUENCE_KEY",
     "SEQ_STATE",
     "SPENT_STATE",
     "SharedCards",
@@ -336,7 +348,6 @@ __all__ = [
     "is_mark",
     "new_mark",
     "next_seq",
-    "sequence_key",
     "shared",
     "store_lock",
 ]

@@ -41,8 +41,9 @@ Cards of one **call** (the requester's scope, the tool and a digest of the real 
 router's ``id_key``: :func:`call_key`) are linked through a call mark in the store, whichever conversation and worker
 raised them: consuming one consumes every other, and a turn that was deciding when a card of its call was consumed
 stores no late twin of it. In a store with ``atomic()``, consumptions and the start of turns are numbered from one
-counter per scope, so a late twin is recognized whatever the workers' clocks read (DECISIONS "§7.2.4 pending cards
-across processes").
+counter per store, which never expires, so their order asks no clock; the marks themselves expire by the reading
+worker's clock, so a late twin is recognized while the workers' clocks agree within :data:`PENDING_TTL` less the
+twin turn's duration (DECISIONS "§7.2.4 pending cards across processes").
 
 Messages are hashed in a normalized form (``role``, text ``content``, tool calls with parsed arguments,
 ``tool_call_id``) so that extra fields a client adds or drops (``x_jev``, ``refusal: null``, content-part lists)
@@ -141,6 +142,11 @@ class SharedPendingStore(PendingStore, Protocol):
     def take(self, key: str) -> Pending | None: ...
 
 
+_SWEEP_EVERY = timedelta(seconds=1)
+"""How often, at most, :class:`InMemoryPendingStore` scans for expired entries once it holds more than
+``max_entries`` keys (marks included): a store held past its bound by live marks is not scanned on every put."""
+
+
 class InMemoryPendingStore:
     """The default :class:`PendingStore`: a thread-safe in-process dict with a TTL (15 min) and a size bound. It is a
     :class:`SharedPendingStore` for the threads of one process (``atomic()`` and ``take`` hold a lock of its own).
@@ -148,9 +154,11 @@ class InMemoryPendingStore:
     An entry expires at the earlier of the handle's own ``expires_at`` and ``put`` time + ``ttl``, except a mark
     (:data:`CONSUMED_STATE`), which is kept until its ``expires_at`` and at least
     :data:`~jevtools.decision.PENDING_TTL` after ``put`` whatever ``ttl`` (a late twin is recognized, a spent card
-    refused, only while the mark lives). When more than ``max_entries`` keys are held, expired entries go first, then
-    the oldest cards; a mark is never evicted before its time, so marks alone can hold the store past ``max_entries``
-    (one to three per consumed card, each kept 15 minutes). ``len`` counts the keys holding a card.
+    refused, only while the mark lives). ``max_entries`` bounds the keys holding a card: past it the oldest cards go,
+    never a key of the card just put (a card is stored under two). Marks do not count against it and are never
+    evicted before their time: they are bounded by their lifetime (a few per consumed card, each kept 15 minutes), and
+    expired entries are dropped once the store holds more than ``max_entries`` keys. ``len`` counts the keys holding
+    a card, :meth:`marks` the live marks.
     """
 
     def __init__(
@@ -164,6 +172,9 @@ class InMemoryPendingStore:
         self.max_entries = max_entries
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._items: OrderedDict[str, tuple[Pending, datetime]] = OrderedDict()
+        self._cards: OrderedDict[str, None] = OrderedDict()
+        """The keys holding a card, oldest first (``max_entries`` bounds these)."""
+        self._swept = datetime.min.replace(tzinfo=timezone.utc)
         self._lock = threading.Lock()
         self._section = threading.RLock()
 
@@ -182,43 +193,58 @@ class InMemoryPendingStore:
                 return None
             pending, deadline = item
             if self._clock() >= deadline:
-                del self._items[key]
+                self._pop(key)
                 return None
             return pending
 
     def put(self, key: str, pending: Pending) -> None:
         """Store ``pending`` under ``key`` (replacing any previous entry)."""
         now = self._clock()
-        if CONSUMED_STATE in pending.state:
+        mark = CONSUMED_STATE in pending.state
+        if mark:
             deadline = max(pending.expires_at, now + PENDING_TTL)
         else:
             deadline = min(pending.expires_at, now + self.ttl)
         with self._lock:
-            self._items.pop(key, None)
+            self._pop(key)
             self._items[key] = (pending, deadline)
-            if len(self._items) > self.max_entries:
-                self._evict(now, key)
+            if not mark:
+                self._cards[key] = None
+            if len(self._items) > self.max_entries and now - self._swept >= _SWEEP_EVERY:
+                self._swept = now
+                for stale in [k for k, (_, d) in self._items.items() if now >= d and k != key]:
+                    self._pop(stale)
+            if len(self._cards) > self.max_entries:
+                self._evict(key, pending)
 
-    def _evict(self, now: datetime, keep: str) -> None:
-        """Bring the store back to ``max_entries`` (under ``_lock``): expired entries first, then the oldest cards,
-        never ``keep`` (the entry just put) nor a mark before its deadline."""
-        for key in [k for k, (_, deadline) in self._items.items() if now >= deadline and k != keep]:
-            del self._items[key]
-        excess = len(self._items) - self.max_entries
-        if excess > 0:
-            cards = [k for k, (p, _) in self._items.items() if k != keep and CONSUMED_STATE not in p.state]
-            for key in cards[:excess]:
-                del self._items[key]
+    def _pop(self, key: str) -> None:
+        self._items.pop(key, None)
+        self._cards.pop(key, None)
+
+    def _evict(self, keep: str, pending: Pending) -> None:
+        """Bring the cards back to ``max_entries`` (under ``_lock``): the oldest go, never ``keep`` nor another key of
+        the card just put (``remember`` puts a card under two keys). Marks do not count and are never evicted."""
+        own = (pending.pending_id, pending.state.get(SCOPE_STATE))
+        excess = len(self._cards) - self.max_entries
+        for key in list(self._cards):
+            if excess <= 0:
+                break
+            held = self._items[key][0]
+            if key == keep or (held.pending_id, held.state.get(SCOPE_STATE)) == own:
+                continue
+            self._pop(key)
+            excess -= 1
 
     def delete(self, key: str) -> None:
         """Forget ``key`` (no error when absent)."""
         with self._lock:
-            self._items.pop(key, None)
+            self._pop(key)
 
     def take(self, key: str) -> Pending | None:
         """Atomically remove and return the handle stored under ``key`` (``None`` when unknown or expired)."""
         with self._lock:
-            item = self._items.pop(key, None)
+            item = self._items.get(key)
+            self._pop(key)
             if item is None or self._clock() >= item[1]:
                 return None
             return item[0]
@@ -226,7 +252,13 @@ class InMemoryPendingStore:
     def __len__(self) -> int:
         """The number of keys holding a card (marks are not counted)."""
         with self._lock:
-            return sum(CONSUMED_STATE not in p.state for p, _ in self._items.values())
+            return len(self._cards)
+
+    def marks(self) -> int:
+        """The number of live marks held (they do not count against ``max_entries``)."""
+        now = self._clock()
+        with self._lock:
+            return sum(k not in self._cards and now < d for k, (_, d) in self._items.items())
 
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and self.get(key) is not None
@@ -542,7 +574,7 @@ def _stamp() -> datetime:
 class AskMark:
     """Where a turn's conversation stood when the turn started: its :func:`asked_key`, the consumption mark found
     there (``None``: no card of this conversation was consumed within the last :data:`PENDING_TTL`), when it was
-    taken and, in a store with ``atomic()``, the scope's sequence number then. Taken by :func:`ask_mark` before the
+    taken and, in a store with ``atomic()``, the store's sequence number then. Taken by :func:`ask_mark` before the
     turn runs Jev, and checked by :func:`remember` after."""
 
     key: str
@@ -552,8 +584,9 @@ class AskMark:
     a mark, so it stores nothing; without :attr:`seq`, a card whose ``pending_id`` or call was consumed at or after it
     is a late twin."""
     seq: int | None = None
-    """The scope's sequence number when the turn started (:func:`jevtools.marks.current_seq`; ``None`` in a store
-    without ``atomic()``). A consumption numbered higher came after the turn started, whatever the clocks say."""
+    """The store's sequence number when the turn started (:func:`jevtools.marks.current_seq`; ``None`` in a store
+    without ``atomic()``). A consumption numbered higher came after the turn started, by no clock (the mark that
+    carries the number is read while it lives by the reader's clock)."""
 
 
 def _consumed_at(store: PendingStore, key: str, scope: str | None) -> str | None:
@@ -569,7 +602,7 @@ def ask_mark(store: PendingStore, messages: Sequence[MessageLike], scope: str | 
     key = asked_key(messages, scope)
     with _claim_lock(store):
         taken_at = _stamp()
-        seq = current_seq(store, scope) if shared(store) else None
+        seq = current_seq(store) if shared(store) else None
         return AskMark(key=key, consumed=_consumed_at(store, key, scope), taken_at=taken_at, seq=seq)
 
 
@@ -751,7 +784,7 @@ def _consume(
         frontier.extend(_keys_of(held, scope))
         visit(held)
     now = _stamp()
-    seq = next_seq(store, scope) if shared(store) else None
+    seq = next_seq(store) if shared(store) else None
     for where, held in asked.items():
         store.put(where, _consumption_mark(held, scope, now, seq))
     marked: dict[str, Any] = {CALL_CARDS_STATE: [], **({SEQ_STATE: seq} if seq is not None else {})}
