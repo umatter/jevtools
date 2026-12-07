@@ -536,6 +536,26 @@ def test_ambiguous_arguments_keep_a_write_a_write() -> None:
         assert infer_tier(name, slots=[infer_slot(arg, {"type": "string"})])[0] is Tier.WRITE, (name, arg)
 
 
+@pytest.mark.parametrize(
+    ("name", "arg"),
+    [("create_user", "admin"), ("create_user", "is_admin"), ("create_user", "role"), ("add_member", "roles"),
+     ("add_member", "collaborator"), ("update_user", "admin_access")],
+)  # fmt: skip
+def test_an_access_head_word_as_an_argument_keeps_a_write_a_write(name: str, arg: str) -> None:
+    """DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical", second review: ``role``,
+    ``admin`` and ``collaborator`` count only as the head of the verb's object (``add_user_to_admins``,
+    ``update_user_role``), never in an argument's name, where plain writes use them (an attendee's role, a ticket's
+    admin). DECISIONS and THREAT_MODEL A4 list ``create_user(role)`` and ``create_user(admin)`` as ``write``; a
+    permission argument still counts (``create_user(permissions)``)."""
+    from jevtools.spec import infer
+
+    assert not {"role", "roles", "admin", "admins", "collaborator", "collaborators"} & infer.SENSITIVE_ARGUMENTS
+    verb = name.split("_")[0]
+    assert infer_tier(name, slots=[infer_slot(arg, {"type": "string"})]) == (Tier.WRITE, f"verb '{verb}'")
+    permissions = infer_slot("permissions", {"type": "array", "items": {"type": "string"}})
+    assert infer_tier(name, slots=[infer_slot(arg, {"type": "string"}), permissions])[0] is Tier.CRITICAL
+
+
 def test_money_arguments_alone_keep_a_write_a_write() -> None:
     # create_invoice(amount) and create_deal(amount) record a sum; they do not move it (DECISIONS: 'invoice' is no
     # cue). A money word makes a write critical only as the tool's own object (set_price).

@@ -504,9 +504,10 @@ def test_a_write_tool_with_a_sensitive_argument_is_critical(
     hints: dict[str, Any], sources: tuple[Any, ...],
 ) -> None:  # fmt: skip
     """DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical", the argument half
-    (``book_flight(payment_method)``, ``create_user(password)``, ``add_member(role)``): a write-led name whose tool
-    takes such an argument, at the top level or in a record, beside any drawn slots, under any annotations, is
-    critical on both wires."""
+    (``book_flight(payment_method)``, ``create_user(password)``, ``add_member(permissions)``): a write-led name whose
+    tool takes such an argument, at the top level or in a record, beside any drawn slots, under any annotations, is
+    critical on both wires. A ``role``, ``admin`` or ``collaborator`` argument is not such an argument
+    (``create_user(admin)`` stays ``write``, pinned in ``tests/unit/test_infer.py``)."""
     key, schema = argument
     name = data.draw(rendered([verb, *rest]))
     slots = {**slots, key: (schema, data.draw(st.booleans()))}
