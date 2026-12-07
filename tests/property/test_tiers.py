@@ -11,8 +11,12 @@ limitations"):
 - a write tool with a slot over people (``format: email`` or a people source) is ``external`` at least (rule 4);
 - ``openWorldHint`` is a floor and never lowers a tier; ``destructiveHint`` is ``critical``; implicit MCP defaults
   count for nothing; a declared ``x-jev.risk`` wins everywhere;
-- an MCP ``readOnlyHint`` is honoured before the verb: a documented limitation (SECURITY.md), so no property here
-  asserts against it, and the annotation strategies keep ``readOnlyHint: true`` out of the "fail safe" properties;
+- a write verb whose object, or one of whose arguments, names money, a payee, bank details, a credential, a
+  subscription, access or account ownership makes the tool ``critical`` (DECISIONS "§3.3.2 a write verb on money,
+  payees, credentials or access is critical");
+- an MCP ``readOnlyHint`` never lowers what the name infers (DECISIONS "§3.3.2 readOnlyHint never lowers the name's
+  tier"); it stands in only for the fail-safe default of a name with no verb jevtools knows, so the rule-5 property
+  alone keeps ``readOnlyHint: true`` out;
 - unknown ``x-jev`` keys are an error at ``Catalog`` construction and in ``jevtools lint`` (SPEC §3.2, README), and a
   known key is never dropped;
 - an ``x-jev.source`` the request's context does not register raises ``CatalogError`` before any Jev call;
@@ -155,7 +159,9 @@ _MAYBE_BOOL = st.sampled_from([None, False, True])
 @st.composite
 def annotations(draw: st.DrawFn, *, read_only: bool = False, destructive: bool | None = None) -> dict[str, Any]:
     """MCP annotations with each hint absent, ``None``, ``False`` or ``True``. ``readOnlyHint: true`` only when
-    ``read_only`` (it is honoured before the verb: a documented limitation); ``destructive`` pins that hint."""
+    ``read_only`` (it stands in for the fail-safe default of a name with no known verb, and a read verb with it stays
+    read whatever ``openWorldHint`` says, so rule 5 and the ``openWorldHint`` floor leave it out); ``destructive``
+    pins that hint."""
     out: dict[str, Any] = {}
     hints = {
         "readOnlyHint": _MAYBE_BOOL if read_only else st.sampled_from([None, False]),
@@ -226,7 +232,8 @@ def test_a_name_without_a_known_verb_is_critical(
     """SPEC §3.3.2 rule 5 / CHANGELOG 0.2.0 Security: "a tool whose name has no verb jevtools knows is `critical`".
     The leading word is random letters (never a §3.3.2 verb); any words may follow (known verbs after connectors,
     cues, handoff objects), in any casing and separator style, with any MCP annotations except an explicit
-    ``readOnlyHint: true`` (honoured before the verb, SECURITY.md known limitation), with or without people sources
+    ``readOnlyHint: true`` (which stands in for this default: DECISIONS "§3.3.2 readOnlyHint never lowers the name's
+    tier"), with or without people sources
     (the invitee rule). Checked on ``infer_tier`` and on the tier ``Catalog.from_openai``/``from_mcp`` compile."""
     name = data.draw(rendered([verb, *rest]))
     _assert_critical(name, slots, hints, sources)
@@ -252,7 +259,7 @@ def cue_names(draw: st.DrawFn, *, cues: Sequence[str] = CUES) -> tuple[list[str]
     return tokens, cue
 
 
-@given(cue_names(), st.data(), slot_dicts, annotations(), sources_or_none())
+@given(cue_names(), st.data(), slot_dicts, annotations(read_only=True), sources_or_none())
 def test_a_money_or_destructive_word_anywhere_is_critical(
     named: tuple[list[str], str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
     sources: tuple[Any, ...],
@@ -260,7 +267,7 @@ def test_a_money_or_destructive_word_anywhere_is_critical(
     """SPEC §3.3.2 rule 3: "Unless the verb is a read verb, a money or destructive word anywhere in the name makes the
     tool `critical`" (CHANGELOG 0.2.0: "regardless of verb", narrowed here by the spec's read-verb exception: the
     leading word is never a read verb). Cue at any position, in any casing and separator style, next to any other
-    words, under any annotations but ``readOnlyHint: true`` (documented limitation), with or without people
+    words, under any annotations (``readOnlyHint: true`` included: it never lowers a cue), with or without people
     sources (a cue is checked before the invitee rule, DECISIONS)."""
     tokens, _ = named
     name = data.draw(rendered(tokens))
@@ -269,7 +276,7 @@ def test_a_money_or_destructive_word_anywhere_is_critical(
 
 @given(st.sampled_from(READ_VERBS), word_lists(max_size=3), st.sampled_from(CONNECTORS),
        st.one_of(st.sampled_from(CUES), st.sampled_from(CRITICAL_VERBS)), word_lists(max_size=2), st.data(),
-       slot_dicts, annotations(), sources_or_none())  # fmt: skip
+       slot_dicts, annotations(read_only=True), sources_or_none())  # fmt: skip
 def test_a_read_verb_does_not_exempt_a_cue_after_a_connector(
     lead: str, middle: list[str], connector: str, cue: str, tail: list[str], data: st.DataObject,
     slots: dict[str, Any], hints: dict[str, Any], sources: tuple[Any, ...],
@@ -286,7 +293,7 @@ def test_a_read_verb_does_not_exempt_a_cue_after_a_connector(
 
 @given(st.sampled_from(sorted(KNOWN_VERBS)), word_lists(max_size=2), st.sampled_from(CONNECTORS),
        st.sampled_from(sorted(KNOWN_VERBS - {"transfer"})), word_lists(max_size=2), st.data(), slot_dicts,
-       annotations(), sources_or_none())  # fmt: skip
+       annotations(read_only=True), sources_or_none())  # fmt: skip
 def test_a_compound_name_is_at_least_as_risky_as_its_joined_verb(
     lead: str, middle: list[str], connector: str, joined: str, tail: list[str], data: st.DataObject,
     slots: dict[str, Any], hints: dict[str, Any], sources: tuple[Any, ...],
@@ -347,7 +354,7 @@ def test_every_listed_money_or_destructive_word_is_a_cue(
 
 
 @given(st.sampled_from(HANDOFF_OBJECTS), st.sampled_from([c for c in CUES if c != "transfer"]), st.data(),
-       slot_dicts, annotations(), sources_or_none())  # fmt: skip
+       slot_dicts, annotations(read_only=True), sources_or_none())  # fmt: skip
 def test_a_money_word_next_to_a_handoff_is_still_critical(
     handoff: str, cue: str, data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
     sources: tuple[Any, ...],
@@ -359,6 +366,98 @@ def test_a_money_word_next_to_a_handoff_is_still_critical(
     rest.insert(data.draw(st.integers(0, len(rest))), cue)
     name = data.draw(rendered(["transfer", *rest]))
     _assert_critical(name, slots, hints, sources)
+
+
+# ====================================================================================================================
+# A write verb on money, payees, bank details, credentials, subscriptions, access or ownership → critical
+# ====================================================================================================================
+
+SENSITIVE_OBJECT_WORDS = ("amount", "price", "cost", "total", "fee", "balance", "tip", "gratuity", "payee",
+                          "beneficiary", "bank", "iban", "bic", "password", "passwd", "passcode",
+                          "passphrase", "credential", "secret", "token", "apikey", "mfa", "otp", "totp",
+                          "subscription", "billing", "permission", "role", "privilege", "admin", "acl",
+                          "ownership")  # fmt: skip
+"""Copied from DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical" (not imported from
+``spec/infer.py``): each, or its regular plural, as the object of a write verb makes the tool critical."""
+SENSITIVE_OBJECT_PAIRS = (("api", "key"), ("ssh", "key"), ("access", "key"), ("private", "key"), ("secret", "key"),
+                          ("signing", "key"), ("encryption", "key"), ("api", "token"), ("auth", "token"),
+                          ("access", "token"), ("account", "owner"), ("account", "holder"), ("card", "number"),
+                          ("account", "number"), ("routing", "number"), ("sort", "code"))  # fmt: skip
+SENSITIVE_ARGUMENT_WORDS = ("payment", "payout", "cvv", "cvc", "payee", "beneficiary", "bank", "iban", "bic",
+                            "password", "passwd", "passcode", "passphrase", "credential", "secret", "apikey", "mfa",
+                            "otp", "totp", "billing", "permission", "privilege", "admin", "acl",
+                            "ownership")  # fmt: skip
+"""The same entry's argument words: the money words, ``token``, ``role`` and ``subscription`` alone are left out (an
+``amount`` argument records a sum; page tokens, attendee roles and webhook subscriptions are plain)."""
+_SENSITIVE = frozenset((*SENSITIVE_OBJECT_WORDS, *map(_plural, SENSITIVE_OBJECT_WORDS),
+                        *(w for pair in SENSITIVE_OBJECT_PAIRS for w in pair)))  # fmt: skip
+_NEUTRAL_FILLER = _PLAIN_FILLER.map(lambda ws: [w for w in ws if w not in _SENSITIVE])
+"""Plain filler that names nothing sensitive either: the inserted word is the only reason to be critical."""
+
+
+@st.composite
+def sensitive_objects(draw: st.DrawFn) -> list[str]:
+    """A sensitive word (or its plural) or an adjacent pair, as name tokens."""
+    if draw(st.booleans()):
+        return list(draw(st.sampled_from(SENSITIVE_OBJECT_PAIRS)))
+    word = draw(st.sampled_from(SENSITIVE_OBJECT_WORDS))
+    return [_plural(word) if draw(st.booleans()) else word]
+
+
+@given(st.sampled_from(WRITE_VERBS), _NEUTRAL_FILLER, sensitive_objects(), st.data(), slot_dicts,
+       annotations(read_only=True), sources_or_none())  # fmt: skip
+def test_a_write_verb_on_a_sensitive_object_is_critical(
+    verb: str, rest: list[str], obj: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
+    sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical" (THREAT_MODEL A4 residual
+    "known write verbs are taken at their word": ``set_payee``, ``update_password``, ``create_api_key`` were write).
+    A write-led name with the word or pair anywhere after the verb, in any casing and separator style, beside plain
+    filler, under any annotations (``readOnlyHint: true`` included: it never lowers the name's tier), with or without
+    people sources: critical on ``infer_tier`` and on the tier both wires compile. The reason names the object."""
+    tokens = [verb, *rest]
+    at = data.draw(st.integers(1, len(tokens)))
+    tokens[at:at] = obj
+    name = data.draw(rendered(tokens))
+    tier, reason = infer_tier(name)
+    assert tier is Tier.CRITICAL and "+ object" in reason, (name, reason)
+    _assert_critical(name, slots, hints, sources)
+
+
+@st.composite
+def sensitive_arguments(draw: st.DrawFn) -> tuple[str, dict[str, Any]]:
+    """``(name, schema)`` of an argument that names a payment, a payee, bank or card details, a credential, a
+    subscription, access or ownership, alone or with a suffix, at the top level or as a field of a record."""
+    if draw(st.booleans()):
+        words = list(draw(st.sampled_from(SENSITIVE_OBJECT_PAIRS)))
+    else:
+        words = [draw(st.sampled_from(SENSITIVE_ARGUMENT_WORDS))]
+    words += draw(st.lists(st.sampled_from(["id", "method", "name", "details", "info"]), max_size=1))
+    name = draw(st.sampled_from([STYLES["snake"], STYLES["camel"]]))(words)
+    leaf: dict[str, Any] = {"type": "string", "description": "A value"}
+    if draw(st.booleans()):
+        return name, leaf
+    return "details", {"type": "object", "description": "Details", "properties": {name: leaf, "note": dict(leaf)}}
+
+
+@given(st.sampled_from(WRITE_VERBS), _NEUTRAL_FILLER, sensitive_arguments(), st.data(), slot_dicts,
+       annotations(read_only=True), sources_or_none())  # fmt: skip
+def test_a_write_tool_with_a_sensitive_argument_is_critical(
+    verb: str, rest: list[str], argument: tuple[str, dict[str, Any]], data: st.DataObject, slots: dict[str, Any],
+    hints: dict[str, Any], sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical", the argument half
+    (``book_flight(payment_method)``, ``create_user(password)``, ``add_member(role)``): a write-led name whose tool
+    takes such an argument, at the top level or in a record, beside any drawn slots, under any annotations, is
+    critical on both wires."""
+    key, schema = argument
+    name = data.draw(rendered([verb, *rest]))
+    slots = {**slots, key: (schema, data.draw(st.booleans()))}
+    for wire, spec in compiled_tiers(name, slots, hints, sources).items():
+        assert spec.tier is Tier.CRITICAL, (wire, name, key, hints, spec.tier_reason)
+        inferred, reason = infer_tier(name, annotations=hints if wire == "mcp" else None, slots=spec.slots,
+                                      sources=sources)  # fmt: skip
+        assert inferred is Tier.CRITICAL, (wire, name, key, reason)
 
 
 # ====================================================================================================================
@@ -383,7 +482,9 @@ PEOPLE_BY_SOURCE: dict[str, dict[str, Any]] = {
 :func:`S.registries`): a people source only when it is registered with the catalog."""
 
 
-@given(st.sampled_from(WRITE_VERBS), word_lists(), st.data(), slot_dicts, annotations(), sources_or_none())
+@given(
+    st.sampled_from(WRITE_VERBS), word_lists(), st.data(), slot_dicts, annotations(read_only=True), sources_or_none()
+)
 def test_a_write_tool_over_people_is_at_least_external(
     verb: str, rest: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
     sources: tuple[Any, ...],
@@ -392,8 +493,9 @@ def test_a_write_tool_over_people_is_at_least_external(
     provides `email` or `person`, or `format: email`) is raised to `external`, because it notifies them" (SPEC
     Appendix A: "create_event auto-executes invitations"). A write-led name with any words after it, in any style,
     plus one or more people slots (``format: email`` anywhere a slot can be; or a declared people source when the
-    catalog has it) beside other drawn slots, under any annotations but ``readOnlyHint: true``: the compiled tier is
-    never below external, on ``Catalog.from_openai``/``from_mcp`` and on ``infer_tier`` with the compiled slots."""
+    catalog has it) beside other drawn slots, under any annotations (``readOnlyHint: true`` included): the compiled
+    tier is never below external, on ``Catalog.from_openai``/``from_mcp`` and on ``infer_tier`` with the compiled
+    slots."""
     pool = sorted(PEOPLE_BY_FORMAT) + (sorted(PEOPLE_BY_SOURCE) if sources else [])
     people = data.draw(st.lists(st.sampled_from(pool), min_size=1, max_size=2, unique=True))
     slots = {**slots, **{k: (json.loads(json.dumps({**PEOPLE_BY_FORMAT, **PEOPLE_BY_SOURCE}[k])), data.draw(
@@ -447,13 +549,13 @@ def _slot_specs(slots: dict[str, Any], sources: Sequence[Any]) -> list[Any]:
     return list(spec.slots)
 
 
-@given(any_names(), slot_dicts, annotations(destructive=True), sources_or_none())
+@given(any_names(), slot_dicts, annotations(read_only=True, destructive=True), sources_or_none())
 def test_destructive_hint_is_critical(
     name: str, slots: dict[str, Any], hints: dict[str, Any], sources: tuple[Any, ...]
 ) -> None:
-    """SPEC §3.3.2 rule 2: an explicit `destructiveHint: true` is `critical`, whatever the name says. The only
-    annotation ranked above it, ``readOnlyHint: true`` (DECISIONS §3.3.2: table order), is kept out: it is the
-    documented limitation of SECURITY.md."""
+    """SPEC §3.3.2 rule 2: an explicit `destructiveHint: true` is `critical`, whatever the name says, and beside
+    ``readOnlyHint: true`` too: the stricter of the two wins (DECISIONS "§3.3.2 readOnlyHint never lowers the name's
+    tier", which reverses the table order that ranked ``readOnlyHint`` first)."""
     assert infer_tier(name, annotations=hints)[0] is Tier.CRITICAL
     (spec,) = list(Catalog.from_mcp([mcp_tool(name, slots, hints)], sources=list(sources)))
     assert spec.tier is Tier.CRITICAL, (name, hints, spec.tier_reason)
@@ -471,6 +573,28 @@ def test_implicit_mcp_defaults_count_for_nothing(
     (bare,) = list(Catalog.from_openai([openai_tool(name, slots)], sources=list(sources)))
     (mcp,) = list(Catalog.from_mcp([mcp_tool(name, slots, hints)], sources=list(sources)))
     assert mcp.tier is bare.tier, (name, hints)
+
+
+@given(any_names(), slot_dicts, annotations(), sources_or_none())
+def test_read_only_hint_never_lowers_the_name_tier(
+    name: str, slots: dict[str, Any], hints: dict[str, Any], sources: tuple[Any, ...]
+) -> None:
+    """DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier" (THREAT_MODEL A4 residual "readOnlyHint honoured
+    before the verb"): with an explicit ``readOnlyHint: true`` the tier is never below what the name gives (under
+    the same ``destructiveHint``), unless the name alone gives only the fail-safe default (no known verb, no cue), for
+    which the hint stands in. ``openWorldHint`` beside it is left out of the comparison: a read the hint agrees with
+    stays ``read``, as before. Checked on ``infer_tier`` with the compiled slots and on ``Catalog.from_mcp``."""
+    base = {k: v for k, v in hints.items() if k not in ("readOnlyHint", "openWorldHint")}
+    specs = _slot_specs(slots, sources)
+    named, reason = infer_tier(name, annotations=base, slots=specs, sources=sources)
+    marked, marked_reason = infer_tier(name, annotations={**hints, "readOnlyHint": True}, slots=specs, sources=sources)
+    if reason == FAIL_SAFE:
+        assert marked is Tier.READ, (name, hints, marked_reason)
+        return
+    assert marked >= named, (name, hints, reason, marked_reason)
+    (spec,) = list(Catalog.from_mcp([mcp_tool(name, slots, {**hints, "readOnlyHint": True})], sources=list(sources)))
+    (bare,) = list(Catalog.from_mcp([mcp_tool(name, slots, base)], sources=list(sources)))
+    assert spec.tier >= bare.tier, (name, hints, spec.tier_reason, bare.tier_reason)
 
 
 # ====================================================================================================================

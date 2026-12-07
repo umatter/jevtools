@@ -248,11 +248,13 @@ def outcome_doc(
     result: PolicyResult,
     unstated: Sequence[str] = (),
     *,
+    relayed: Sequence[str] = (),
     card_rounds: int | None = None,
     gate_rounds: int | None = None,
 ) -> dict[str, Any]:
     """``{value, rule, bottleneck, shape}`` (+ caps and reason when set, + ``unstated``: the slots a
-    ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``card_rounds``: the leading
+    ``C3.check.unstated`` card holds, which :func:`verify` needs to replay the hold, + ``relayed``: the slots a
+    ``C6.check.relayed`` card holds for values only a tool result showed, + ``card_rounds``: the leading
     rounds that are a check card's, whose ``ok`` a free-text reply confirmed, + ``gate_rounds``: the trailing rounds
     of an escalation's gate that did not elect the drafted tool, which the decision does not rest on)."""
     doc: dict[str, Any] = {"value": result.outcome.value, "rule": result.rule, "bottleneck": result.bottleneck,
@@ -263,6 +265,8 @@ def outcome_doc(
         doc["reason"] = result.reason
     if unstated:
         doc["unstated"] = list(unstated)
+    if relayed:
+        doc["relayed"] = list(relayed)
     if card_rounds is not None:
         doc["card_rounds"] = card_rounds
     if gate_rounds is not None:
@@ -287,11 +291,13 @@ def build_trace(
     resumed_from: str | None = None,
     notes: Sequence[str] = (),
     unstated: Sequence[str] = (),
+    relayed: Sequence[str] = (),
     card_rounds: Sequence[RoundRecord] | None = None,
     gate_rounds: int | None = None,
 ) -> Trace:
     """Assemble the trace of one decision (``ballot`` is the decode view: the merged same-state rounds;
-    ``unstated``: the slots of a ``C3.check.unstated`` hold, recorded in the outcome). ``card_rounds``: a free-text
+    ``unstated``/``relayed``: the slots of a ``C3.check.unstated`` or ``C6.check.relayed`` hold, recorded in the
+    outcome). ``card_rounds``: a free-text
     reply read as a check card's ``ok`` binds the card's values, which the card's rounds decided, not the reply's;
     they are recorded before this decision's ``rounds`` and counted in ``outcome["card_rounds"]``. ``gate_rounds``:
     the last rounds of ``rounds`` are an escalation's gate that elected another tool than the draft's, so the
@@ -316,8 +322,8 @@ def build_trace(
         bindings=bindings,
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
         composition=composition_doc(comp), flags=list(flags),
-        outcome=outcome_doc(result, unstated, card_rounds=None if card_rounds is None else len(card_rounds),
-                            gate_rounds=gate_rounds),
+        outcome=outcome_doc(result, unstated, relayed=relayed,
+                            card_rounds=None if card_rounds is None else len(card_rounds), gate_rounds=gate_rounds),
         call=_redacted_call(call, redactor).to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
         resumed_from=resumed_from, notes=list(notes) + (list(decoded.notes) if decoded is not None else []),
@@ -554,8 +560,8 @@ def _shape_problems(trace: Trace, catalog: Catalog | None) -> list[str]:
     if not all(isinstance(outcome.get(k), (str, type(None))) for k in ("value", "rule", "bottleneck", "shape",
                                                                          "reason")):  # fmt: skip
         problems.append("outcome: value, rule, bottleneck, shape or reason is no string")
-    if not all(_strings(outcome.get(k)) for k in ("caps", "unstated")):
-        problems.append("outcome: caps or unstated is no list of strings")
+    if not all(_strings(outcome.get(k)) for k in ("caps", "unstated", "relayed")):
+        problems.append("outcome: caps, unstated or relayed is no list of strings")
     if not _readable_context(trace.context):
         problems.append("context: now is no ISO 8601 time or tz no time zone")
     return problems
@@ -2285,10 +2291,11 @@ def _check_channels(trace: Trace, catalog: Catalog | None) -> Check:
     if catalog is None or trace.call is None:
         return Check(name="channels", ok=None, detail="needs a catalog and a call")
     tool = catalog.get(trace.call["name"])
-    held = _held(trace.outcome)
+    held = _held_channels(trace.outcome)
     problems = []
     for name, channel in _violations(trace, tool).items():
-        if not (name in held and channel == "generated"):  # a C3 card holds the proposer's numbers, shown
+        # a C3 card holds the proposer's numbers (generated), a C6 card values only a tool result showed, shown
+        if held.get(name) != channel:
             problems.append(f"{name}: channel {channel} not allowed")
     return Check(name="channels", ok=not problems, detail="; ".join(problems))
 
@@ -2306,12 +2313,24 @@ def _violations(trace: Trace, tool: ToolSpec) -> dict[str, str]:
 
 
 def _held(outcome: Mapping[str, Any]) -> list[str]:
-    """The slots a stored ``C3.check.unstated`` card holds (``outcome["unstated"]``); empty for any other outcome."""
-    from jevtools.router import RULE_CHECK_UNSTATED
+    """The slots a stored ``C3.check.unstated`` or ``C6.check.relayed`` card holds (``outcome["unstated"]``, then
+    ``outcome["relayed"]``); empty for any other outcome."""
+    return list(_held_channels(outcome))
 
-    if outcome.get("rule") != RULE_CHECK_UNSTATED or outcome.get("value") != Outcome.CONFIRM.value:
-        return []
-    return [str(name) for name in outcome.get("unstated") or []]
+
+def _held_channels(outcome: Mapping[str, Any]) -> dict[str, str]:
+    """:func:`_held`, each slot with the channel its held value carries: ``generated`` (a number only the proposer
+    states, ``unstated``) or ``tool_output`` (a value only a tool result showed before the user typed it,
+    ``relayed``)."""
+    from jevtools.router import RULE_CHECK_RELAYED, RULE_CHECK_UNSTATED
+
+    if outcome.get("rule") not in (RULE_CHECK_UNSTATED, RULE_CHECK_RELAYED):
+        return {}
+    if outcome.get("value") != Outcome.CONFIRM.value:
+        return {}
+    held = {str(name): Channel.GENERATED.value for name in outcome.get("unstated") or []}
+    held.update({str(name): Channel.TOOL_OUTPUT.value for name in outcome.get("relayed") or []})
+    return held
 
 
 def _check_composition(
@@ -2596,14 +2615,21 @@ def _check_escalation(trace: Trace, inp: PolicyInput, result: PolicyResult, poli
 
 
 def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Policy, catalog: Catalog | None) -> Check:
-    """Replay ``Router._hold_unstated``: the held slots carry the proposer's numbers (``generated``); when they are
-    the only channel violations (I2, checked with the ``catalog``), the policy is evaluated without that violation,
-    and an execute or a confirm is held at the ``C3`` confirm with the caps, bottleneck and reason it records.
-    Anything else (an ``authorized`` doubt, another slot's violation, a different hold) fails."""
-    held = _held(trace.outcome)
+    """Replay ``Router._hold_unstated``: the held slots carry the proposer's numbers (``generated``) or values only a
+    tool result showed (``tool_output``); when they are the only channel violations (I2, checked with the
+    ``catalog``), the policy is evaluated without that violation, and an execute or a confirm is held at the ``C3``
+    (``C6``) confirm with the caps, bottleneck and reason it records. Anything else (an ``authorized`` doubt, another
+    slot's violation, a different hold) fails."""
+    from jevtools.router import RULE_CHECK_UNSTATED
+
+    channels = _held_channels(trace.outcome)
+    held = list(channels)
     states = {slot.name: slot for slot in inp.slots}
-    if any(name not in states or states[name].channel != "generated" for name in held):
-        return Check(name="policy", ok=False, detail=f"C3 hold of {held}: not the proposer's numbers")
+    if any(name not in states or states[name].channel != channel for name, channel in channels.items()):
+        return Check(name="policy", ok=False, detail=f"hold of {held}: not the values the hold names")
+    reason = "unstated" if trace.outcome.get("rule") == RULE_CHECK_UNSTATED else "relayed"
+    if (reason == "unstated") != bool(trace.outcome.get("unstated")):
+        return Check(name="policy", ok=False, detail=f"hold of {held}: not what {trace.outcome.get('rule')} holds")
     unchecked = False
     if result.outcome is Outcome.REFUSE and result.reason == "channel_violation":
         if catalog is not None and trace.call is not None:
@@ -2617,13 +2643,14 @@ def _check_hold(trace: Trace, inp: PolicyInput, result: PolicyResult, policy: Po
         flags = [f for f in inp.flags if f != "channel_violation"]
         result = evaluate(inp.model_copy(update={"slots": slots, "flags": flags}), policy)
     outcome = trace.outcome
-    same = (result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM) and outcome.get("caps") == [*result.caps, "unstated"]
-            and outcome.get("bottleneck") == held[0] and outcome.get("reason") == "unstated")  # fmt: skip
+    same = (result.outcome in (Outcome.EXECUTE, Outcome.CONFIRM) and outcome.get("caps") == [*result.caps, reason]
+            and outcome.get("bottleneck") == held[0] and outcome.get("reason") == reason)  # fmt: skip
     if not same:
         return Check(name="policy", ok=False, detail=f"{result.rule}/{result.outcome.value} is not held as recorded")
     if unchecked:
-        return Check(name="policy", ok=None, detail="C3 hold: the catalog is needed to check its channel violations")
-    return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: numbers only the proposer states")
+        return Check(name="policy", ok=None, detail="hold: the catalog is needed to check its channel violations")
+    what = "numbers only the proposer states" if reason == "unstated" else "values only a tool result showed"
+    return Check(name="policy", ok=True, detail=f"{result.rule} held at confirm: {what}")
 
 
 def _check_reply_capped(outcome: Mapping[str, Any], inp: PolicyInput) -> bool:

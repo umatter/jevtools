@@ -81,12 +81,16 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   your own uvicorn or gunicorn) has no bind check: configure its tokens and `[serve] allowed_hosts` yourself. And
   without tokens there is no principal, so any client that sends the same conversation, context and tools, or
   echoes a card's `pending_id`, can resume another client's pending card.
-- Tier inference reads only a tool's name. A name with no verb jevtools knows is `critical` by the fail-safe default
-  (confirm-only until certified), and a money or destructive word in it makes the tool critical too; but a tool that
-  moves money under a harmless name (`update_reservation`, which can charge a fee) is inferred from its verb. Declare
-  `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the inferred ones.
-- An MCP tool's `readOnlyHint` is honoured before its verb (docs/SPEC.md §3.3.2), so only connect MCP servers you
-  trust to annotate their tools honestly.
+- Tier inference reads only a tool's name and its arguments' names. A name with no verb jevtools knows is `critical`
+  by the fail-safe default (confirm-only until certified), a money or destructive word in it makes the tool critical
+  too, and so does a write verb on money, a payee, bank details, a credential, a subscription, permissions or account
+  ownership, named in the tool's name or an argument's (`set_payee`, `update_password`, `book_flight(payment_method)`);
+  but a tool that moves money under a harmless name with no such argument (`update_reservation(reservation_id,
+  cabin)`, which can charge a fee) is inferred from its verb. Declare `x-jev.risk` on every tool, and run
+  `jevtools lint --strict` to list the inferred ones.
+- An MCP tool's `readOnlyHint` never lowers the tier its name gives (`send_email` annotated read-only is still
+  external), but it decides the tier of a name with no verb jevtools knows, so only connect MCP servers you trust to
+  annotate their tools honestly.
 - With `fallback_llm` configured, a request jevtools cannot serve is answered by an LLM that writes its calls'
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write

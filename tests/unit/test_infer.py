@@ -173,7 +173,7 @@ def test_channels_follow_tier_and_declarations() -> None:
         ("do_it", {"risk": "write"}, Tier.WRITE, "x-jev.risk"),
         ("transfer_to_human_agents", {}, Tier.EXTERNAL, "verb 'transfer' + handoff object"),
         ("transfer_funds", {}, Tier.CRITICAL, "verb 'transfer'"),
-        ("send_email", {"annotations": {"readOnlyHint": True}}, Tier.READ, "annotation readOnlyHint"),
+        ("send_email", {"annotations": {"readOnlyHint": True}}, Tier.EXTERNAL, "verb 'send' over readOnlyHint"),
         ("get_x", {"annotations": {"destructiveHint": True}}, Tier.CRITICAL, "annotation destructiveHint"),
         ("get_x", {"annotations": {"openWorldHint": True}}, Tier.EXTERNAL, "annotation openWorldHint"),
         ("get_x", {"annotations": {"readOnlyHint": None, "destructiveHint": None}}, Tier.READ, "verb 'get'"),
@@ -330,8 +330,10 @@ def test_compound_names_take_their_strongest_verb(name: str, tier: Tier, reason:
 
 def test_cue_does_not_override_declarations() -> None:
     assert infer_tier("process_payment", risk="write") == (Tier.WRITE, "x-jev.risk")
+    # readOnlyHint is no declaration of the tier: it never lowers a cue (DECISIONS "§3.3.2 readOnlyHint never lowers
+    # the name's tier"; it did before)
     assert infer_tier("process_payment", annotations={"readOnlyHint": True}) == (
-        Tier.READ, "annotation readOnlyHint")  # fmt: skip
+        Tier.CRITICAL, "name token 'payment' over readOnlyHint")  # fmt: skip
 
 
 def _channels_of(tool: dict[str, Any]) -> dict[str, list[str]]:
@@ -450,3 +452,129 @@ def test_typed_branch_of_a_model_or_any_dict() -> None:
     assert typed_branch(schema) == {**model, "description": "d"}
     assert typed_branch({"anyOf": [model, {"type": "string"}]}) == {"anyOf": [model, {"type": "string"}]}
     assert infer_slot("items", {"type": "array", "items": schema}).item.kind == "record"  # type: ignore[union-attr]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical": a known write verb is no
+# longer taken at its word when its object or one of its arguments names what a write must not change unconfirmed.
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "word"),
+    [
+        # money the tool changes (the MONEY words of §3.3.1, a tip)
+        ("set_price", "price"), ("update_balance", "balance"), ("add_fee", "fee"), ("add_tip", "tip"),
+        ("updateProductPrices", "prices"), ("set_cost", "cost"),
+        # payees and bank details
+        ("set_payee", "payee"), ("add_beneficiary", "beneficiary"), ("update_bank_details", "bank"),
+        ("save_iban", "iban"), ("update_routing_number", "routing number"),
+        # credentials and keys
+        ("update_password", "password"), ("set-passcode", "passcode"), ("create_api_key", "api key"),
+        ("add_ssh_key", "ssh key"), ("createAPIKey", "apikey"), ("rename_secret", "secret"),
+        ("create_access_token", "access token"), ("update_credentials", "credentials"), ("set_mfa", "mfa"),
+        # subscriptions and billing
+        ("create_subscription", "subscription"), ("update_billing_address", "billing"),
+        # permissions, roles and account ownership
+        ("add_user_to_admins", "admins"), ("update_user_role", "role"), ("set_permissions", "permissions"),
+        ("add_privilege", "privilege"), ("move_account_ownership", "ownership"),
+        ("set_account_owner", "account owner"),
+        # a compound name whose joined write verb acts on one
+        ("get_or_create_api_key", "api key"), ("update_password_and_notify_user", "password"),
+    ],
+)  # fmt: skip
+def test_a_write_verb_on_a_sensitive_object_is_critical(name: str, word: str) -> None:
+    tier, reason = infer_tier(name)
+    assert tier is Tier.CRITICAL, (name, reason)
+    assert reason.endswith(f"+ object '{word}'"), reason
+
+
+@pytest.mark.parametrize(
+    ("name", "tier"),
+    [
+        # plain writes stay write: an order's status, an invoice, a file, a deal's stage, a note, a kanban card, a
+        # key of a key-value store, an item's owner, an account record
+        ("update_order_status", Tier.WRITE), ("create_invoice", Tier.WRITE), ("rename_file", Tier.WRITE),
+        ("update_deal_stage", Tier.WRITE), ("create_note", Tier.WRITE), ("move_card", Tier.WRITE),
+        ("set_key", Tier.WRITE), ("update_owner", Tier.WRITE), ("add_account", Tier.WRITE),
+        ("update_routing_rules", Tier.WRITE), ("create_queue_binding", Tier.WRITE),
+        # reading one moves nothing; an external verb keeps its own row
+        ("get_password", Tier.READ), ("list_payees", Tier.READ), ("get_api_key", Tier.READ),
+        ("share_role", Tier.EXTERNAL),
+    ],
+)  # fmt: skip
+def test_plain_writes_and_reads_of_sensitive_objects_keep_their_tier(name: str, tier: Tier) -> None:
+    assert infer_tier(name)[0] is tier, name
+
+
+@pytest.mark.parametrize(
+    ("name", "arg", "word"),
+    [
+        ("book_flight", "payment_method", "payment"), ("update_reservation", "payment_id", "payment"),
+        ("create_user", "password", "password"), ("update_profile", "iban", "iban"),
+        ("add_member", "permissions", "permissions"), ("save_card", "card_number", "card number"),
+        ("update_vendor", "payee_name", "payee"), ("create_workspace", "api_token", "api token"),
+        ("update_account", "billing_address", "billing"), ("create_connection", "pwd", "secret"),
+    ],
+)  # fmt: skip
+def test_a_write_with_a_sensitive_argument_is_critical(name: str, arg: str, word: str) -> None:
+    # a writeOnly argument is a secret slot (§3.3.1 row 1), whatever its name
+    schema: dict[str, Any] = {"type": "string", "writeOnly": True} if arg == "pwd" else {"type": "string"}
+    slot = infer_slot(arg, schema)
+    other = infer_slot("note", {"type": "string"})
+    tier, reason = infer_tier(name, slots=[other, slot])
+    assert tier is Tier.CRITICAL, (name, reason)
+    assert reason.endswith(f"+ argument '{arg}' ({word})"), reason
+    assert infer_tier(name, slots=[other])[0] is Tier.WRITE  # without it, the verb's row
+
+
+def test_ambiguous_arguments_keep_a_write_a_write() -> None:
+    # an attendee's role, a queue's routing key, a webhook's subscription, a page token: plain writes
+    for name, arg in (("create_meeting", "role"), ("create_queue_binding", "routing_key"),
+                      ("update_webhook", "subscription_id"), ("update_feed", "page_token")):  # fmt: skip
+        assert infer_tier(name, slots=[infer_slot(arg, {"type": "string"})])[0] is Tier.WRITE, (name, arg)
+
+
+def test_money_arguments_alone_keep_a_write_a_write() -> None:
+    # create_invoice(amount) and create_deal(amount) record a sum; they do not move it (DECISIONS: 'invoice' is no
+    # cue). A money word makes a write critical only as the tool's own object (set_price).
+    amount = infer_slot("amount", {"type": "number"})
+    currency = infer_slot("currency", {"type": "string"})
+    assert infer_tier("create_invoice", slots=[amount, currency]) == (Tier.WRITE, "verb 'create'")
+    assert infer_tier("create_deal", slots=[amount]) == (Tier.WRITE, "verb 'create'")
+    assert infer_tier("book_flight", slots=[infer_slot("flight_id", {"type": "string"})])[0] is Tier.WRITE
+    # nested arguments count: a payment object inside a booking
+    payment = {"type": "object", "properties": {"method": {"type": "string"}}}
+    flight = {"type": "string"}
+    booking = infer_slot("booking", {"type": "object", "properties": {"flight": flight, "payment": payment}})
+    assert infer_tier("book_flight", slots=[booking])[0] is Tier.CRITICAL
+
+
+@pytest.mark.parametrize(
+    ("name", "annotations", "tier", "reason"),
+    [
+        # readOnlyHint never lowers what the verb and the cues infer: the stricter wins
+        ("send_email", {"readOnlyHint": True}, Tier.EXTERNAL, "verb 'send' over readOnlyHint"),
+        ("process_payment", {"readOnlyHint": True}, Tier.CRITICAL, "name token 'payment' over readOnlyHint"),
+        ("delete_file", {"readOnlyHint": True}, Tier.CRITICAL, "verb 'delete' over readOnlyHint"),
+        ("create_note", {"readOnlyHint": True}, Tier.WRITE, "verb 'create' over readOnlyHint"),
+        (
+            "update_password",
+            {"readOnlyHint": True},
+            Tier.CRITICAL,
+            "verb 'update' + object 'password' over readOnlyHint",
+        ),
+        ("create_note", {"readOnlyHint": True, "openWorldHint": True}, Tier.EXTERNAL, "annotation openWorldHint"),
+        # it agrees with a read verb, and it fills in for a name with no verb jevtools knows
+        ("get_x", {"readOnlyHint": True}, Tier.READ, "annotation readOnlyHint"),
+        ("get_x", {"readOnlyHint": True, "openWorldHint": True}, Tier.READ, "annotation readOnlyHint"),
+        ("browser_snapshot", {"readOnlyHint": True}, Tier.READ, "annotation readOnlyHint"),
+        # destructiveHint beside it is the stricter of the two
+        ("get_x", {"readOnlyHint": True, "destructiveHint": True}, Tier.CRITICAL, "annotation destructiveHint"),
+    ],
+)
+def test_read_only_hint_never_lowers_the_name_tier(
+    name: str, annotations: dict[str, Any], tier: Tier, reason: str
+) -> None:
+    assert infer_tier(name, annotations=annotations) == (tier, reason)
+    assert infer_tier(name, risk="read", annotations=annotations) == (Tier.READ, "x-jev.risk")  # declared: wins

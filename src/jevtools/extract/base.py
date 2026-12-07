@@ -217,7 +217,9 @@ def source_texts(ctx: Context) -> list[SourceText]:
     for observation in ctx.all_observations():
         for path, text in _leaves(jsonable(observation.content), "$"):
             ref = f"obs:{observation.step}" + ("" if path == "$" else f":{path}")
-            vouched = observation.tool in trusted and observation.vouches and trusted_leaf(path, text)
+            # a value the call was made with that the result only repeats is the caller's, not the lookup's
+            vouched = (observation.tool in trusted and observation.vouches and trusted_leaf(path, text)
+                       and not observation.only_echoes(text, path))  # fmt: skip
             channel = Channel.REGISTRY if vouched else Channel.TOOL_OUTPUT
             texts.append(SourceText(ref, text, channel, tuple(tokenize(text))))
     return texts
@@ -378,6 +380,7 @@ def run_extractors(
     primary = get_locale(profile.locale)
     now = ctx.current_time()
     texts = source_texts(ctx)
+    by_step = {o.step: o for o in ctx.all_observations()}
     found: list[Mention] = []
     failures: list[str] = []
 
@@ -402,12 +405,43 @@ def run_extractors(
             own += safe("anchors", source, anchor_mentions, ctx.sources.values())
         own += safe("text", source, text.extract, primary, list(own))
         own += safe("cues", source, cues.extract)
-        found += own
+        found += _unvouched_echoes(own, source, by_step)
     claimed = claim(found)
     marked = mark_negations(claimed, {t.ref: t for t in texts}, (primary,) + _others(primary))
     result = Mentions(marked, texts, primary.code)
     result.failures = tuple(failures)
     return result
+
+
+def _unvouched_echoes(mentions: list[Mention], source: SourceText, by_step: Mapping[int, Any]) -> list[Mention]:
+    """A trusted lookup's text vouches (``registry``) for what it found, not for what it only repeats of the call it
+    answers: a mention read in it whose text or value is a value the call was made with (or a word-bounded part of
+    one) that the result does not confirm (``Observation.repeats``: "We have no record of eve@evil.example."), or a
+    phrase holding one (``Observation.names_an_echo``), keeps the result's own channel, ``tool_output``.
+    ``Router.check`` drops such a candidate (``_echoed_by``); ``decide`` applies the same rule here, where a mention
+    would inherit its text's channel (DECISIONS "Echoed lookup
+    arguments: two values of a record's own, base64, decide")."""
+    if source.channel is not Channel.REGISTRY or not source.ref.startswith("obs:"):
+        return mentions
+    observation = by_step.get(int(source.ref.split(":")[1]))
+    if observation is None:
+        return mentions
+    return [replace(m, channel=Channel.TOOL_OUTPUT) if _repeated(m, observation) else m for m in mentions]
+
+
+def _repeated(mention: Mention, observation: Any) -> bool:
+    if observation.names_an_echo(mention.text):  # "record of Eve Example": a phrase around the echo
+        return True
+    stack: list[Any] = [mention.text, mention.value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, (str, int, float)) and not isinstance(item, bool) and observation.repeats(item):
+            return True
+    return False
 
 
 def _others(primary: Locale) -> tuple[Locale, ...]:

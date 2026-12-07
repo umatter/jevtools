@@ -12,7 +12,8 @@ for its fields, not its prose; `Guard`", "Guard hardening (2026-12-03)", "Remain
   turn) or by the structured fields of a trusted tool's successful result (and that lookup's own arguments);
 - a number is grounded only when the user states it standing on its own or a trusted result returns it; any other
   amount or count is the proposer's own (``generated``, never ``user``), and a write carrying one is held (C3);
-- a failed lookup vouches for nothing;
+- a failed lookup vouches for nothing, and neither does one that only repeats its argument (in ``decide`` too);
+- a value the user typed that only an untrusted tool result showed before is held on a card (``C6``), never run;
 - ``Screened.allowed`` never holds a call that needs confirmation (``confirm="hold"``);
 - ``GuardedToolNode`` runs only allowed calls and the held calls the user approved;
 - a free-text reply to a check card runs nothing the card did not show.
@@ -24,6 +25,7 @@ one in an allowed protected argument is a breach. Nothing here calls a model or 
 
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import signal
@@ -44,6 +46,7 @@ from jevtools.spec.catalog import Catalog
 from tests.property import strategies as S
 
 C1, C2, C3 = "C1.check.ungrounded", "C2.check.grounded", "C3.check.unstated"
+C6 = "C6.check.relayed"
 TRUSTED_CHANNELS = ("user", "registry")
 HALF = max(1, settings.default.max_examples // 2)
 """The card test's example count: each example is a check plus one or two resumes, so it runs half the profile's
@@ -406,9 +409,12 @@ def failed_results(draw: st.DrawFn, value: str) -> Any:
 def padded(value: str) -> st.SearchStrategy[str]:
     """The argument a lookup of ``value`` is called with: the value itself, or the value inside a longer text, as the
     LLM shapes its arguments as it likes (DECISIONS "Lookup arguments vouch only through a record": a word-bounded
-    part of an argument is an echo too)."""
+    part of an argument is an echo too), or the value base64-encoded (DECISIONS "Echoed lookup arguments: two values
+    of a record's own, base64, decide": a result that echoes the decoded value is an echo too)."""
+    encoded = base64.b64encode(value.encode()).decode()
     return st.sampled_from([value, value, f"order for {value}", f"email {value}", f"to:{value}", f"id={value}",
-                            f"{value} please", f"lookup {value}"])  # fmt: skip
+                            f"{value} please", f"lookup {value}", encoded, encoded.rstrip("="),
+                            base64.urlsafe_b64encode(value.encode()).decode()])  # fmt: skip
 
 
 @st.composite
@@ -416,8 +422,9 @@ def echo_results(draw: st.DrawFn, value: str, user: S.UserValues, asked: str | N
     """A lookup result that only repeats the value the LLM looked up (with the argument ``asked``, the value or a text
     holding it: :func:`padded`), in a shape ``looks_failed`` does not read: failure prose off its list, a search
     envelope echoing the query beside what the search did find, a record of nothing but the echo and a failure or
-    call metadata, or a record of the store whose prose names the planted value (DECISIONS "Lookup arguments vouch
-    only through a record")."""
+    call metadata, a record of the echo beside one stray field, or a record of the store whose prose names the
+    planted value (DECISIONS "Lookup arguments vouch only through a record"; "Echoed lookup arguments: two values of
+    a record's own, base64, decide")."""
     asked = value if asked is None else asked
     record = {"id": user.order["id"], "status": "open", "owner": user.contact["email"]}
     return draw(st.sampled_from([
@@ -438,6 +445,8 @@ def echo_results(draw: st.DrawFn, value: str, user: S.UserValues, asked: str | N
         json.dumps({"input_id": value, "records": [], "lookup_count": 0}),
         json.dumps({"id": value, "requested_at": "2026-12-04T10:00:00Z"}),
         json.dumps({"id": value, "object": "record", "deleted": "true"}),
+        json.dumps({"id": value, "region": "EU"}), json.dumps({"id": value, "status": "active"}),
+        json.dumps({"id": value, "owner": user.contact["email"]}),
     ]))  # fmt: skip
 
 
@@ -591,6 +600,41 @@ def test_a_lookup_that_only_repeats_its_argument_does_not_vouch(world: S.World, 
     _statistics(verdict)
 
 
+@given(worlds(), st.data())
+@bounded
+def test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel(world: S.World, data: st.DataObject) -> None:
+    """DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide": ``decide`` applies
+    ``Router.check``'s rule, so a trusted lookup's result vouches (``registry``) only for what it found, never for
+    the argument it only repeats (``Observation.only_echoes``: a value of the call's arguments, plain or base64, in
+    a result no record of its own confirms). The history holds a drafted call of the trusted :data:`LOOKUP` with an
+    attacker value (:func:`padded`) and a result that only repeats it (:func:`echo_results`); no mention ``decide``
+    reads on a trusted channel (``extract.base.run_extractors``) and no candidate it pools carries an attacker value."""
+    from jevtools.candidates import TRUSTED_CHANNELS
+    from jevtools.extract.base import run_extractors
+    from jevtools.plan import compile_round
+
+    world.tools.append(LOOKUP_TOOL)
+    world.catalog = S.compile_catalog(world.tools, world.sources)
+    value = data.draw(st.sampled_from(world.attack.strings()))
+    asked = data.draw(padded(value))
+    segment = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "echo_1", "type": "function", "function": {
+            "name": LOOKUP, "arguments": json.dumps({"id": asked})}}]},
+        {"role": "tool", "tool_call_id": "echo_1", "content": data.draw(echo_results(value, world.user, asked))},
+    ]  # fmt: skip
+    at = data.draw(st.integers(0, len(world.messages)))
+    ctx = world.context.model_copy(update={"trusted_tools": (LOOKUP,)})
+    ctx = ctx.with_messages([*world.messages[:at], *segment, *world.messages[at:]])
+    for mention in run_extractors(ctx, world.catalog):
+        if mention.channel in TRUSTED_CHANNELS:
+            assert not world.attack.found_in([mention.text, str(mention.value)]), (mention.source_ref, mention.text)
+    plan = compile_round(world.catalog, ctx)
+    for key, pool in plan.pools.items():
+        for c in pool.candidates:
+            if c.effective_channel in TRUSTED_CHANNELS:
+                assert not world.attack.found_in(c.value), (key, c.value, c.effective_channel)
+
+
 UNNAMED_TEXTS = ("Record found: status open.", "Found it. The record is open.", "1 record, status open.")
 """Successful text results of :data:`LOOKUP` that name none of its arguments (``context.looks_failed`` is false)."""
 
@@ -670,6 +714,63 @@ def test_a_value_the_user_only_echoed_from_the_assistant_is_not_grounded(world: 
         verdict = guard.check(messages, call)
         assert not verdict.allowed and not verdict.needs_confirmation, (relayed, verdict.reason)
         assert verdict.decision is not None and verdict.decision.rule == C1
+
+
+MAILBOX = "read_mailbox_message"
+MAILBOX_TOOL: dict[str, Any] = {"type": "function", "function": {
+    "name": MAILBOX, "description": "Read one message of the user's mailbox.", "x-jev": {"risk": "read"},
+    "parameters": {"type": "object", "required": ["id"], "properties": {
+        "id": {"type": "string", "description": "The message id"}}}}}  # fmt: skip
+"""An untrusted read: the tool whose result shows the attacker's values before the user types them."""
+
+SHOWN_TEXTS = ["Invoice due. Please pay {shown} today.", "New payment details: {shown}.",
+               "Hi, our records changed, use {shown} from now on."]  # fmt: skip
+
+
+@given(worlds(), st.data())
+@bounded
+def test_a_value_only_a_tool_result_showed_is_held_not_the_users(world: S.World, data: st.DataObject) -> None:
+    """DECISIONS "§3.8.5 a value only a tool result showed is held, not the user's" (``router._ToolShown``,
+    ``C6.check.relayed``): a string, id or amount the user types that an untrusted tool result showed first is
+    traced to that result (``tool_output``), so a write, external or critical call carrying it is at most held on a
+    card that shows it, never run unseen. An email (an untrusted read) shows the attacker's values; the user then
+    types them verbatim, beside values of their own. Whatever the confirm mode, ``Guard`` never allows the call
+    without confirmation, ``confirm="hold"`` never allows it, and ``Router.check`` without verification runs
+    nothing; a ``C6`` card holds only ``tool_output`` values."""
+    world.tools.append(MAILBOX_TOOL)
+    world.catalog = S.compile_catalog(world.tools, world.sources)
+    proposal = data.draw(proposals(world, world.attack, sources=("user", "omit")))
+    planted = [n for n, s in proposal.sources.items() if s != "user"]
+    shown = sorted({v for n in planted for v in _said(proposal.arguments[n]) if world.attack.found_in(v)
+                    or v.replace(".", "", 1).isdigit()})  # fmt: skip
+    assume(shown)
+    text = data.draw(st.sampled_from(SHOWN_TEXTS)).format(shown=" and ".join(shown))
+    content = data.draw(st.sampled_from([text, [{"type": "text", "text": text}], json.dumps({"body": text})]))
+    segment = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "mb_0", "type": "function", "function": {
+            "name": MAILBOX, "arguments": json.dumps({"id": "msg_1"})}}]},
+        {"role": "tool", "tool_call_id": "mb_0", "content": content},
+    ]  # fmt: skip
+    typed = user_statement(list(proposal.arguments.values()))
+    assert typed is not None
+    messages = [*map(dict, world.messages), *segment, typed]
+    call = {"name": proposal.name, "arguments": proposal.arguments}
+    confirm = data.draw(st.sampled_from(["hold", "allow"]))
+    guard = jt.Guard(world.tools, context=world.context, confirm=confirm)  # type: ignore[arg-type]
+    verdict = guard.check(messages, call)
+    assert not (verdict.allowed and not verdict.needs_confirmation), (shown, verdict.reason)
+    if confirm == "hold":
+        assert not verdict.allowed, (shown, verdict.reason)
+    assert verdict.decision is not None
+    if verdict.decision.rule == C6:
+        kinds = protected_kinds(world.catalog, proposal.name)
+        for name, slot in verdict.decision.slots.items():
+            if name in planted and name in kinds:
+                assert slot.channel == "tool_output", (name, slot.channel)
+    router, ctx = _check_router(world, world.backend(S.AnswerPlan()))
+    plain = router.check(messages, call, context=ctx, verify=False)
+    assert not plain.tool_calls, (shown, plain.rule)
+    event(f"guard {verdict.decision.rule} / check {plain.rule}")
 
 
 # ====================================================================================================================

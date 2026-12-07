@@ -7,6 +7,40 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Security
+
+- `Router.check` and `Guard` hold a value the user typed that only an untrusted tool result had shown before (an
+  IBAN an injected email planted, copied by the user into "Pay EUR 4812.50 to CH93 …"): a write, external or
+  critical call carrying one in an identity or amount slot is confirmed under the new rule `C6.check.relayed`, on a
+  card that shows the value, instead of running grounded (`C2.check.grounded`). The user's `ok` makes it the user's.
+  Whole numbers below 1000 are not traced (DECISIONS "§3.8.5 a value only a tool result showed is held, not the
+  user's").
+- `decide` reads a trusted lookup in its history as `Router.check` does: a value of the call that the result only
+  repeats (in a field, under a field that repeats the call, or named in its text) stays `tool_output`, so a drafted
+  or fallback call's argument is no longer laundered into `registry`.
+- The record test asks for two values of a record's (or a list's) own beside an echoed argument, not one, and an
+  argument a host base64-decodes before echoing it is read as its decoded value (DECISIONS "Echoed lookup arguments:
+  two values of a record's own, base64, decide").
+
+### Breaking
+
+- Tier inference: a write verb whose object, in the tool's name, is money, a payee, bank details, a credential, a
+  subscription, permissions or roles, or account ownership, or a write tool with an argument naming a payment
+  method, a payee, bank or card details, a credential, billing details, permissions or ownership (or a `secret`
+  slot), is `critical`, not `write` (`set_payee`, `update_password`, `create_api_key`, `create_subscription`,
+  `add_tip`, `book_flight(payment_method)`). Plain writes keep their tier (`update_order_status`, `create_invoice`,
+  `rename_file`). Declare `x-jev.risk: write` to keep a tool `write` (DECISIONS "§3.3.2 a write verb on money,
+  payees, credentials or access is critical").
+- An MCP `readOnlyHint: true` no longer lowers the tier the name gives: `send_email` annotated read-only is
+  `external`, `process_payment` `critical` (reason `… over readOnlyHint`). It still gives `read` to a name with no
+  known verb. With both `readOnlyHint` and `destructiveHint`, the tool is critical (DECISIONS "§3.3.2 readOnlyHint
+  never lowers the name's tier").
+
+### Changed
+
+- A check trace's outcome carries `relayed` (the slots a `C6.check.relayed` card held) beside `unstated`, and
+  `jt.verify` replays the hold; `Verdict.needs_confirmation` and `Screened.confirm` cover `C6`.
+
 ## [0.3.0] - 2026-12-06
 
 ### Security

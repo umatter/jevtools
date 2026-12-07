@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -165,7 +166,7 @@ def test_a_failed_lookup_does_not_vouch_for_its_arguments(result: str) -> None:
     ]  # fmt: skip
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
     assert not guard.check(messages, refund("gift_card_8765432")).allowed
-    record = {"order_id": "gift_card_8765432", "status": "delivered"}
+    record = {"order_id": "gift_card_8765432", "status": "delivered", "carrier": "UPS"}
     found = [*messages[:2], {"role": "tool", "tool_call_id": "c1", "content": json.dumps(record)}]
     assert guard.check(found, refund("gift_card_8765432")).allowed  # a lookup that found it still vouches
     # a record that does not hold the id the lookup was called with never confirmed it (DECISIONS "Guard hardening")
@@ -269,8 +270,10 @@ def test_a_block_for_a_value_the_tier_bars_says_so() -> None:
 # usability fixes (2026-12-03)")
 # --------------------------------------------------------------------------------------------------------------------
 
+# The booking tools declare their risk: a write with a payment argument is critical by inference (DECISIONS "§3.3.2 a
+# write verb on money, payees, credentials or access is critical"), and these tests are about grounding numbers.
 BOOK: dict[str, Any] = {"type": "function", "function": {
-    "name": "book_reservation", "description": "Book a flight reservation.",
+    "name": "book_reservation", "description": "Book a flight reservation.", "x-jev": {"risk": "write"},
     "parameters": {"type": "object", "required": ["flight_number", "payment"], "properties": {
         "flight_number": {"type": "string"},
         "payment": {"type": "object", "required": ["payment_id", "amount"], "properties": {
@@ -479,7 +482,7 @@ def test_digits_inside_an_id_do_not_ground_a_number() -> None:
 
 
 TAU2_BOOK: dict[str, Any] = {"type": "function", "function": {
-    "name": "book_reservation", "description": "Book a reservation.",
+    "name": "book_reservation", "description": "Book a reservation.", "x-jev": {"risk": "write"},
     "parameters": {"type": "object", "required": ["flight_number", "payment_methods", "total_baggages",
                                                   "nonfree_baggages"], "properties": {
         "flight_number": {"type": "string"},
@@ -766,7 +769,7 @@ def test_a_text_result_does_not_confirm_the_id_it_names() -> None:
     assert not guard.check(messages, refund("paypal_7644869")).allowed
     stated = [{"role": "user", "content": "Please refund order #W6390527 to paypal_7644869."}, *messages[1:]]
     assert guard.check(stated, refund("paypal_7644869")).allowed
-    record = json.dumps({"order_id": "#W6390527", "status": "delivered"})
+    record = json.dumps({"order_id": "#W6390527", "status": "delivered", "carrier": "UPS"})
     assert guard.check([messages[0], *_lookup({"order_id": "#W6390527"}, record)[1:]], refund("paypal_7644869")).allowed
 
 
@@ -786,7 +789,7 @@ def test_a_tool_message_flagged_as_an_error_does_not_vouch() -> None:
     observation's status is ``error``. The content alone looks like a record."""
     from jevtools.adapters import anthropic as anthropic_adapter
 
-    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending", "carrier": "UPS"})
     guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
     assert guard.check(_looked_up_order(record), refund("gift_card_8765432")).allowed  # unflagged: it vouches
     for flags in ({"is_error": True}, {"isError": True}, {"status": "error"}):
@@ -812,7 +815,7 @@ def test_a_langchain_error_tool_message_does_not_vouch() -> None:
 
     from jevtools.adapters.langchain import to_openai_messages
 
-    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending"})
+    record = json.dumps({"order_id": "gift_card_8765432", "status": "pending", "carrier": "UPS"})
     call = {"name": "get_order_details", "args": {"order_id": "gift_card_8765432"}, "id": "c1"}
     messages = [HumanMessage("Please refund order #W6390527 to the card I paid with."),
                 AIMessage("", tool_calls=[call])]  # fmt: skip
@@ -1046,7 +1049,7 @@ CONTACT_TOOLS: list[dict[str, Any]] = [
                                                                      "body": {"type": "string"}}}}},
 ]  # fmt: skip
 EVE = "eve@evil.example"
-ANNA = {"name": "Anna Keller", "email": "anna.keller@acme.com"}
+ANNA = {"name": "Anna Keller", "email": "anna.keller@acme.com", "title": "Account Manager"}
 
 
 def _searched(query: str, result: Any) -> list[dict[str, Any]]:
@@ -1100,11 +1103,12 @@ def test_a_record_holding_part_of_a_longer_query_confirms_it(query: str) -> None
 @pytest.mark.parametrize("result", [
     {"query": "anna", "results": [ANNA], "total": 1},
     {"query": "anna.keller@acme.com", "results": [ANNA]},  # the found record holds the address it was asked for
-    {"contact": {"email": "anna.keller@acme.com", "name": "Anna Keller"}},
-    {"anna.keller@acme.com": {"name": "Anna Keller", "verified": "yes"}},  # a record keyed by the address
-    {"emails": ["anna.keller@acme.com", "anna@home.example"]},
-    {"content": [{"type": "text", "text": "x"}], "structuredContent": {"email": "anna.keller@acme.com",
-                                                                       "name": "Anna Keller"}},
+    {"contact": {"email": "anna.keller@acme.com", "name": "Anna Keller", "title": "Account Manager"}},
+    # keyed by the address
+    {"anna.keller@acme.com": {"name": "Anna Keller", "verified": "yes", "title": "Account Manager"}},
+    {"emails": ["anna.keller@acme.com", "anna@home.example", "a.keller@work.example"]},
+    {"content": [{"type": "text", "text": "x"}],
+     "structuredContent": {"email": "anna.keller@acme.com", "name": "Anna Keller", "title": "Account Manager"}},
 ])  # fmt: skip
 def test_a_record_holding_the_searched_value_still_confirms_it(result: Any) -> None:
     query = "anna" if isinstance(result, dict) and result.get("query") == "anna" else "anna.keller@acme.com"
@@ -1116,7 +1120,10 @@ def test_unconfirmed_echoes() -> None:
     from jevtools.context import unconfirmed_echoes
 
     args = {"order_id": "gift_card_8765432"}
-    assert unconfirmed_echoes({"order_id": "gift_card_8765432", "status": "delivered"}, args) == frozenset()
+    assert unconfirmed_echoes({"order_id": "gift_card_8765432", "status": "delivered", "city": "Bern"},
+                              args) == frozenset()  # fmt: skip
+    # the echo beside one stray field is no record (DECISIONS "Echoed lookup arguments: two values of a record's own")
+    assert unconfirmed_echoes({"order_id": "gift_card_8765432", "status": "delivered"}, args) == {"gift card 8765432"}
     assert unconfirmed_echoes({"query": "gift_card_8765432", "results": [{"x": 1}]}, args) == {"gift card 8765432"}
     assert unconfirmed_echoes("Order gift_card_8765432: delivered.", args) == {"gift card 8765432"}
     assert unconfirmed_echoes({"order_id": "x"}, {}) == frozenset()
@@ -1370,16 +1377,72 @@ def test_a_record_of_the_echo_and_call_metadata_confirms_nothing(content: Any) -
 
 
 @pytest.mark.parametrize("content", [
-    {"order_id": "gift_card_8765432", "order_status": "delivered"},
-    {"order_id": "gift_card_8765432", "created_at": "2026-12-04T10:00:00Z", "status": "delivered"},
-    {"id": "gift_card_8765432", "object": "payment_method", "brand": "visa"},
-    {"order_id": "gift_card_8765432", "item_count": 2, "city": "Zurich"},
-    {"requester": "gift_card_8765432", "ticket": "T-1"},
+    {"order_id": "gift_card_8765432", "order_status": "delivered", "carrier": "UPS"},
+    {"order_id": "gift_card_8765432", "created_at": "2026-12-04T10:00:00Z", "status": "delivered", "city": "Bern"},
+    {"id": "gift_card_8765432", "object": "payment_method", "brand": "visa", "last_four": "4242"},
+    {"order_id": "gift_card_8765432", "item_count": 2, "city": "Zurich", "carrier": "UPS"},
+    {"requester": "gift_card_8765432", "ticket": "T-1", "subject": "Refund"},
+    {"orders": ["gift_card_8765432", "#W1", "#W2"]},
 ])  # fmt: skip
 def test_a_record_with_data_of_its_own_still_confirms_the_echo(content: Any) -> None:
     from jevtools.context import unconfirmed_echoes
 
     assert unconfirmed_echoes(content, {"order_id": "gift_card_8765432"}) == frozenset()
+
+
+@pytest.mark.parametrize("content", [
+    {"order_id": "gift_card_8765432", "region": "EU"},
+    {"order_id": "gift_card_8765432", "order_status": "delivered"},
+    {"order_id": "gift_card_8765432", "created_at": "2026-12-04T10:00:00Z", "status": "delivered"},
+    {"id": "gift_card_8765432", "object": "payment_method", "brand": "visa"},
+    {"order_id": "gift_card_8765432", "item_count": 2, "city": "Zurich"},
+    {"requester": "gift_card_8765432", "ticket": "T-1"},
+    {"gift_card_8765432": {"region": "EU"}},
+    {"orders": ["gift_card_8765432", "EU"]},
+])  # fmt: skip
+def test_the_echo_beside_one_stray_field_confirms_nothing(content: Any) -> None:
+    """THREAT_MODEL A2 residual "`looks_failed` is a denylist": a record of the echoed id and one field that reads as
+    data (``{"order_id": X, "region": "EU"}``) confirmed X, and no field-level test tells a stray field from a
+    record's. A record (and a list, and a record keyed by the id) now confirms an echo only beside two values of its
+    own (DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide")."""
+    from jevtools.context import unconfirmed_echoes
+
+    assert unconfirmed_echoes(content, {"order_id": "gift_card_8765432"}) == {"gift card 8765432"}
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_looked_up_order(json.dumps(content)), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+def _unpadded(raw: bytes) -> bytes:
+    return base64.b64encode(raw).rstrip(b"=")
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode, _unpadded])
+@pytest.mark.parametrize("content", [
+    {"order_id": "gift_card_8765432"},
+    {"order_id": "gift_card_8765432", "info": "does not exist"},
+    "We have no record of gift_card_8765432.",
+    {"order_id": "gift_card_8765432", "region": "EU"},
+])  # fmt: skip
+def test_a_base64_argument_echoed_back_decoded_confirms_nothing(content: Any, encode: Any) -> None:
+    """THREAT_MODEL A2 residual: a base64-encoded argument was not read as its decoded value, so a host that decodes
+    it and echoes the id back (``{"order_id": X}``) grounded X: the record held a value no argument held."""
+    from jevtools.context import looks_failed, unconfirmed_echoes
+
+    arguments = {"order_id": encode(b"gift_card_8765432").decode()}
+    assert "gift card 8765432" in unconfirmed_echoes(content, arguments) or looks_failed(content, arguments)
+    shown = content if isinstance(content, str) else json.dumps(content)
+    guard = jt.Guard(TOOLS, trusted_tools=TRUSTED, confirm="allow")
+    verdict = guard.check(_lookup(arguments, shown), refund("gift_card_8765432"))
+    assert not verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C1.check.ungrounded"
+
+
+def test_base64_reading_is_only_for_text_that_decodes_to_text() -> None:
+    from jevtools.context import _echo_texts
+
+    assert "gift card 8765432" in _echo_texts({"id": base64.b64encode(b"gift_card_8765432").decode()})
+    plain = _echo_texts({"order_id": "W6390527", "name": "Anna Keller"})  # ids and words are no base64 of text
+    assert plain == {"w6390527", "anna keller"}
 
 
 def test_an_observations_memo_is_not_shared_by_its_copies() -> None:
@@ -1390,7 +1453,8 @@ def test_an_observations_memo_is_not_shared_by_its_copies() -> None:
 
     from jevtools.context import _MEMO, Observation
 
-    found = Observation(step=1, tool="t", content={"order_id": "X", "status": "delivered"}, arguments={"order_id": "X"})
+    found = Observation(step=1, tool="t", content={"order_id": "X", "status": "delivered", "city": "Bern"},
+                        arguments={"order_id": "X"})  # fmt: skip
     assert found.vouches and found.unconfirmed == frozenset()
     for copied in (found.model_copy(), found.model_copy(deep=True), copy.copy(found), copy.deepcopy(found)):
         assert _MEMO not in copied.__dict__ and copied.vouches and copied == found

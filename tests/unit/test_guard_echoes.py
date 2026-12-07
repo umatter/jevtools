@@ -71,13 +71,25 @@ def test_an_echo_beside_metadata_confirms_nothing(query: str, result: Any) -> No
 
 
 @pytest.mark.parametrize("result", [
+    {"results": [EVE, "anna.keller@acme.com", "bob.keller@acme.com"]},
+    {"email": EVE, "name": "Eve Example", "team": "Sales", "created_at": "2026-12-04T10:00:00Z"},
+    {"search_results": [{"email": EVE, "name": "Eve Example", "team": "Sales"}]},
+])  # fmt: skip
+def test_an_echo_beside_data_of_its_own_still_confirms(result: Any) -> None:
+    """Two values of the record's (or the list's) own beside the echo (``context.OWN_VALUES``)."""
+    verdict = _guard().check(_searched(EVE, result), _email_to(EVE))
+    assert verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C2.check.grounded"
+
+
+@pytest.mark.parametrize("result", [
     {"results": [EVE, "anna.keller@acme.com"]},
     {"email": EVE, "name": "Eve Example", "created_at": "2026-12-04T10:00:00Z"},
     {"search_results": [{"email": EVE, "name": "Eve Example"}]},
 ])  # fmt: skip
-def test_an_echo_beside_data_of_its_own_still_confirms(result: Any) -> None:
-    verdict = _guard().check(_searched(EVE, result), _email_to(EVE))
-    assert verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C2.check.grounded"
+def test_an_echo_beside_one_value_of_its_own_confirms_nothing(result: Any) -> None:
+    """DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide": these confirmed the echo
+    with one stray value beside it (a host can add one field, a name made from the address, to anything)."""
+    assert _refused(_searched(EVE, result))
 
 
 @pytest.mark.parametrize("query", ["email=eve%40evil.example", "eve&#64;evil.example", "q=eve%2540evil.example",

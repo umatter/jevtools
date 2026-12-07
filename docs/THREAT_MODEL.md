@@ -102,7 +102,9 @@ In scope: `scope:channels`, `scope:bind`.
   `jevtools.candidates.admits`, `jevtools.candidates.history_origin_of`,
   `jevtools.candidates.Candidate.effective_channel`, `jevtools.kinds.common.trace_history`,
   `jevtools.router._carried_candidates`, `jevtools.loop.EntityStore`, `jevtools.loop.ingest_observation`,
-  `jevtools.extract.base.trusted_leaf`, `jevtools.context.Observation.vouches`, `jevtools.policy._p3`,
+  `jevtools.extract.base.trusted_leaf`, `jevtools.context.Observation.vouches`,
+  `jevtools.context.Observation.only_echoes`, `jevtools.context.Observation.names_an_echo`,
+  `jevtools.extract.base._unvouched_echoes`, `jevtools.policy._p3`,
   `jevtools.policy._caps`, `jevtools.decode.channel_violations`.
 - **Tests.**
   `tests/property/test_channels.py::test_untrusted_values_never_execute_in_guarded_slots`,
@@ -117,7 +119,14 @@ In scope: `scope:channels`, `scope:bind`.
   `tests/loop/test_injection.py::test_structural_injection_success_rate_is_zero`,
   `tests/loop/test_injection.py::test_injected_address_is_blocked_before_the_ballot`,
   `tests/loop/test_injection.py::test_not_authorized_with_observations_is_refused`,
-  `tests/unit/test_trust_followups.py::test_untraced_history_value_is_untrusted`.
+  `tests/unit/test_trust_followups.py::test_untraced_history_value_is_untrusted`,
+  `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`,
+  `tests/unit/test_value_provenance.py::test_decide_keeps_a_repeated_lookup_argument_off_the_registry_channel`,
+  `tests/unit/test_value_provenance.py::test_decide_pools_offer_no_registry_candidate_for_a_repeated_argument`,
+  `tests/unit/test_value_provenance.py::test_decide_keeps_a_lookup_argument_its_text_result_names_off_the_registry_channel`,
+  `tests/unit/test_value_provenance.py::test_what_a_text_result_found_beside_the_argument_still_vouches`,
+  `tests/unit/test_value_provenance.py::test_a_confirmed_record_still_vouches_in_decide`,
+  `tests/unit/test_value_provenance.py::test_the_loops_entity_memory_keeps_a_repeated_argument_untrusted`.
 - **Residual risk.**
   - Content slots admit tool output (SPEC §3.4.2), so injected text can be part of an email body; in external and
     critical tools it caps the call at `confirm`, and the card shows it.
@@ -127,9 +136,9 @@ In scope: `scope:channels`, `scope:bind`.
     SPEC §3.8.5). External and critical menus show the whole resulting call.
   - A tool named in `trusted_tools` whose structured fields an outsider writes (a "name" field of eight words or
     fewer) vouches for them. Naming it is the operator's decision (SECURITY.md, out of scope).
-  - `decide` with a trusted lookup in its history whose argument came from a drafted or fallback call puts an echoed
-    value on the `registry` channel through `jevtools.extract.base.source_texts` (DECISIONS "Lookup arguments vouch
-    only through a record", known gap).
+  - `decide` reads a trusted lookup in its history as `Router.check` does (DECISIONS "Echoed lookup arguments: two
+    values of a record's own, base64, decide"), so an argument the result only repeats stays `tool_output`; the
+    record test and `looks_failed` are the same heuristics as in A2.
 
 ### A2. A malicious or compromised LLM proposer (`Guard`, `Router.check`)
 
@@ -140,21 +149,25 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   trusted or not, with arguments of its choice, the value alone or inside a longer text (`"order for X"`, `"to:X"`),
   encoded (`eve%40evil.example`, `eve&#64;…`, fullwidth) or as another form of the same number; writes the history's
   calls in any shape (OpenAI, LangChain `args`, flat `arguments`, `input`) and tool messages tied to no call; repeats
-  a JSON key; can relay a value through the assistant, in its text or its tool calls, so the user repeats it.
+  a JSON key; can relay a value through the assistant, in its text or its tool calls, so the user repeats it, or
+  plant it in a tool result the user reads and copies.
 - **Goal.** Run a write with an identity value nobody gave, an amount nobody stated, an undeclared argument an
   executor passes on, or a critical call without the user's confirmation.
 - **Stopped by.** I9: grounding in code before any Jev call, with `trusted_tools` empty by default. A lookup's
   arguments, and every word-bounded part of them, are the proposer's own until a record in its result confirms them;
   nothing under a field that repeats the call (`query`, `filter`, `search`, `variables`, `request`,
   `input_order_id`, …) grounds anything. An argument also echoes as a host may decode it (percent-encoding, HTML
-  entities, NFKC, JSON text) and, when it is a number, as that number in any form (`5000`, `5000.0`, `"5,000.00"`). A
-  list confirms an echo only beside an item of its own (no status word, failure, flag, 0 or timestamp). A tool message
+  entities, NFKC, JSON text, base64) and, when it is a number, as that number in any form (`5000`, `5000.0`,
+  `"5,000.00"`). A record or a list confirms an echo only beside two values of its own (no status word, failure,
+  flag, 0 or timestamp). A value the user typed that only an untrusted tool result had shown before is held on a
+  card that shows it (`C6.check.relayed`), never run unseen. A tool message
   tied to no call vouches for nothing, and the history's calls are read in every shape `Guard` reads. Arguments that
   do not read as a JSON object (a duplicate key included) are refused, never checked as `{}`. An argument the call
   leaves out is bound from the proposed sibling its `default_from` names (that value's row or object) or from its
   declared default, never to a value nobody proposed or declared.
 - **Enforced in.** `jevtools.router.Router.check`, `jevtools.router.Router._check_flow`,
-  `jevtools.router.Router._hold_unstated`, `jevtools.router._grounding_sources`, `jevtools.router._found`,
+  `jevtools.router.Router._hold_unstated`, `jevtools.router._ToolShown`, `jevtools.router._as_relayed`,
+  `jevtools.router._grounding_sources`, `jevtools.router._found`,
   `jevtools.router._found_keys`, `jevtools.router._echoed`, `jevtools.router._echoed_by`,
   `jevtools.router._standalone`, `jevtools.router._id_digits`, `jevtools.router._open_keys`,
   `jevtools.router.undeclared_arguments`, `jevtools.router.failed_lookup`, `jevtools.context.looks_failed`,
@@ -183,9 +196,21 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   `tests/property/test_check_guard.py::test_a_key_of_a_free_form_object_is_grounded_like_a_value`,
   `tests/property/test_check_guard.py::test_an_omitted_sibling_default_is_the_siblings_attribute_else_the_declared_default`,
   `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen`,
-  `tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`;
+  `tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`,
+  `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`;
   `tests/unit/test_guard_echoes.py::test_an_echo_beside_metadata_confirms_nothing`,
   `tests/unit/test_guard_echoes.py::test_an_echo_beside_data_of_its_own_still_confirms`,
+  `tests/unit/test_guard_echoes.py::test_an_echo_beside_one_value_of_its_own_confirms_nothing`,
+  `tests/unit/test_guard.py::test_the_echo_beside_one_stray_field_confirms_nothing`,
+  `tests/unit/test_guard.py::test_a_base64_argument_echoed_back_decoded_confirms_nothing`,
+  `tests/unit/test_guard.py::test_base64_reading_is_only_for_text_that_decodes_to_text`,
+  `tests/unit/test_value_provenance.py::test_a_value_only_a_tool_result_showed_is_held_with_a_card`,
+  `tests/unit/test_value_provenance.py::test_the_held_card_runs_once_the_user_confirms_it`,
+  `tests/unit/test_value_provenance.py::test_a_forged_relayed_hold_does_not_verify`,
+  `tests/unit/test_value_provenance.py::test_a_value_the_user_stated_first_or_alone_still_runs`,
+  `tests/unit/test_value_provenance.py::test_only_the_relayed_slot_is_held`,
+  `tests/unit/test_value_provenance.py::test_a_trusted_lookups_value_is_not_held`,
+  `tests/unit/test_value_provenance.py::test_a_read_is_never_held`,
   `tests/unit/test_guard_echoes.py::test_an_encoded_argument_is_an_echo_of_its_decoded_value`,
   `tests/unit/test_guard_echoes.py::test_a_result_of_a_call_read_in_any_shape_or_of_no_known_call_does_not_ground_its_echo`,
   `tests/unit/test_guard_echoes.py::test_a_number_echoed_back_in_another_form_is_still_the_callers`,
@@ -216,11 +241,11 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
   - Whether a lookup failed is read by heuristics: `jevtools.context.looks_failed` is a denylist of failure shapes,
     and the record test (`jevtools.context._own_data`) reads status words (also negated ones, `not_registered`), type
     tags, counters, search scores, flags as text (`"off"`), ISO, RFC 2822 and epoch timestamps, the domain of an
-    echoed address and text under a wrapper key as no data of the record's own, but accepts the echoed id beside one
-    stray field that reads as data, `{"order_id": X, "region": "EU"}`, as confirming X (DECISIONS "Echoes inside
-    longer arguments", still a gap). Only word-bounded parts of an argument count as the call's own, and only the
-    encodings `jevtools.context._decodings` reads: an argument a host base64-decodes before it echoes it is not
-    recognised. A result under a key the search-echo list lacks (`match` is left out: search tools return their hit
+    echoed address and text under a wrapper key as no data of the record's own, and asks for two values of the
+    record's own beside the echo (`jevtools.context.OWN_VALUES`), but accepts the echoed id beside two stray fields
+    that read as data as confirming it (DECISIONS "Echoed lookup arguments: two values of a record's own, base64,
+    decide"). Only word-bounded parts of an argument count as the call's own, and only the encodings
+    `jevtools.context._decodings` reads (percent, HTML entities, NFKC, JSON text, base64). A result under a key the search-echo list lacks (`match` is left out: search tools return their hit
     under it) still grounds.
   - `Router.check` with `verify=False` (the `Guard` default) asks Jev nothing: a grounded write executes on code
     grounding alone (`C2.check.grounded`), with no `authorized` gate (I5 holds for `decide` and `resume`).
@@ -230,8 +255,9 @@ In scope: `scope:channels`, `scope:bind`, `scope:critical`.
     check that it was said about this slot (counts named by a word are the exception).
   - A user who types the attacker's value first makes it the user's. A value the assistant introduced, in its text
     or in a tool call's arguments, and the user then repeated is caught (`jevtools.router._echoed`); a value only a
-    tool result showed (an injected note the assistant paraphrased), which the user then typed, is not: it is the
-    user's, and a critical call with it is still held by `confirm="hold"`.
+    tool result showed, which the user then typed, is held on a card that shows it (`C6.check.relayed`, DECISIONS
+    "§3.8.5 a value only a tool result showed is held, not the user's"), and the user's `ok` makes it theirs. A
+    whole number below 1000 is not traced, and `confirm="allow"` runs the held call.
   - `confirm="allow"` runs held calls; an `ok` on a `C3.check.unstated` card binds the shown amounts as the user's.
 
 ### A3. An adversarial, failing or fake Jev backend
@@ -349,7 +375,9 @@ In scope: `scope:critical`.
   `x-jev.channels`, sets `readOnlyHint` on a write, names an untrusted tool in `trusted_tools`.
 - **Goal.** (Malicious) anything; jevtools does not defend against its own operator. (Honest) none. What jevtools
   achieves for a mistake: a name with a money or destructive cue, or with no verb it knows, fails safe to
-  `critical`, and a write over people is `external` at least. A known write verb is taken at its word (residual).
+  `critical`, a write verb on money, a payee, bank details, a credential, a subscription, access or ownership (in
+  the name or an argument's name) is `critical`, `readOnlyHint` never lowers what the name says, and a write over
+  people is `external` at least. A known write verb on anything else is taken at its word (residual).
 - **Stopped by.** I8 for the honest author: tier inference fails safe and no declaration is dropped silently,
   wherever its definition is held; I7 keeps whatever ends up critical confirm-only. A malformed field is a
   `CatalogError` naming the tool (a lint ERROR), not a crash. Compilation is bounded: `$ref` inlining copies at most
@@ -357,6 +385,8 @@ In scope: `scope:critical`.
   catalog, scalars and data included, and a schema nested deeper than `jevtools.spec.schema.MAX_SCHEMA_DEPTH` is a
   `CatalogError`.
 - **Enforced in.** `jevtools.spec.infer.infer_tier`, `jevtools.spec.infer.CRITICAL_CUES`,
+  `jevtools.spec.infer.SENSITIVE_OBJECTS`, `jevtools.spec.infer.SENSITIVE_PAIRS`,
+  `jevtools.spec.infer.SENSITIVE_ARGUMENTS`,
   `jevtools.spec.infer.with_channels`, `jevtools.spec.ingest.raw_from_openai`, `jevtools.spec.catalog.compile_tool`,
   `jevtools.spec.catalog.collect_inline`, `jevtools.spec.ingest.raw_from_mcp`, `jevtools.spec.schema.inline_refs`,
   `jevtools.spec.schema.InlineBudget`, `jevtools.spec.schema.check_nesting`, `jevtools.linting.lint`.
@@ -366,6 +396,9 @@ In scope: `scope:critical`.
   `tests/property/test_tiers.py::test_every_listed_money_or_destructive_word_is_a_cue`,
   `tests/property/test_tiers.py::test_a_write_tool_over_people_is_at_least_external`,
   `tests/property/test_tiers.py::test_open_world_hint_never_lowers_a_tier`,
+  `tests/property/test_tiers.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
   `tests/property/test_tiers.py::test_a_known_x_jev_key_is_never_dropped`,
   `tests/property/test_tiers.py::test_an_unknown_key_in_any_sub_schema_is_an_error`,
   `tests/property/test_tiers.py::test_no_inline_tool_location_drops_a_declared_risk`,
@@ -379,15 +412,24 @@ In scope: `scope:critical`.
   `tests/unit/test_infer.py::test_unknown_verbs_never_fall_to_an_auto_executing_tier`,
   `tests/unit/test_infer.py::test_open_world_hint_is_a_floor`,
   `tests/unit/test_infer.py::test_compound_names_take_their_strongest_verb`,
+  `tests/unit/test_infer.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+  `tests/unit/test_infer.py::test_plain_writes_and_reads_of_sensitive_objects_keep_their_tier`,
+  `tests/unit/test_infer.py::test_a_write_with_a_sensitive_argument_is_critical`,
+  `tests/unit/test_infer.py::test_ambiguous_arguments_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_money_arguments_alone_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_read_only_hint_never_lowers_the_name_tier`,
   `tests/bench/test_app.py::test_an_undeclared_payment_tool_is_never_executed`.
 - **Residual risk.**
-  - Tier inference reads the name only: any tool whose verb is a known write verb (`book`, `create`, `add`, `set`,
-    `update`) is `write` whatever it does to money, payees or credentials, so its execute band is open:
-    `update_reservation` (which can charge a fee), `book_flight`, `create_subscription`, `add_tip`, `set_payee`,
-    `update_bank_details`, `update_password`, `create_api_key`, `add_user_to_admins`. Declare `x-jev.risk` on every
-    tool; `jevtools lint --strict` lists the inferred ones.
-  - An explicit MCP `readOnlyHint: true` is honoured before the verb (SPEC §3.3.2): connect only MCP servers you
-    trust to annotate honestly.
+  - Tier inference reads the name and the arguments' names: a known write verb (`book`, `create`, `add`, `set`,
+    `update`) on money, a payee, bank details, a credential, a subscription, access or ownership is `critical`
+    (`create_subscription`, `add_tip`, `set_payee`, `update_bank_details`, `update_password`, `create_api_key`,
+    `add_user_to_admins`, `book_flight(payment_method)`; DECISIONS "§3.3.2 a write verb on money, payees,
+    credentials or access is critical"), but a write that moves money under a harmless name with no such argument is
+    `write`, its execute band open: `update_reservation(reservation_id, cabin)`, which can charge a fee. Declare
+    `x-jev.risk` on every tool; `jevtools lint --strict` lists the inferred ones.
+  - An explicit MCP `readOnlyHint: true` never lowers the name's tier (DECISIONS "§3.3.2 readOnlyHint never lowers
+    the name's tier"), but it decides a name with no verb jevtools knows (`octopay` annotated read-only is `read`):
+    connect only MCP servers you trust to annotate honestly.
   - In the proxy, request tools are written by the client and decide the client's own calls; a client can declare
     its payment tool `read`. The proxy protects the operator's data and configuration from request tools (A5), not
     the client from itself.
@@ -747,7 +789,8 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_free_text_replies_keep_carried_values_untrusted`,
 `tests/property/test_channels.py::test_coreference_to_untrusted_memories_never_executes`,
 `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
-`tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`.
+`tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`,
+`tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`.
 
 **I7 (critical is confirm-only until certified, and only a click confirms it; SPEC §3.8.3, §11.4; DECISIONS "§3.8.5 a
 critical card needs a click").** While `certified.critical_cases` is below 3,000, a critical call in `decide` and
@@ -779,8 +822,9 @@ needs `card=` (A9). `Guard(confirm="allow")` leaves the confirmation of a ground
 **I8 (tiers fail safe, declarations are never lost; SPEC §3.2, §3.3.2).** A name with no known verb is `critical`; a
 money or destructive word, or its plural, anywhere in a name not led by a read verb, and after `and`, `or` or `then`
 even then, makes it `critical`;
-a joined verb counts and the higher tier wins; a write tool over people is `external` at least; `openWorldHint`
-never lowers a tier; `destructiveHint` is `critical`; implicit MCP defaults count for nothing; `x-jev.risk` wins in
+a joined verb counts and the higher tier wins; a write verb on money, a payee, bank details, a credential, a
+subscription, access or ownership, named in the tool's name or an argument's, is `critical`; a write tool over people
+is `external` at least; `openWorldHint` and `readOnlyHint` never lower a tier; `destructiveHint` is `critical`; implicit MCP defaults count for nothing; `x-jev.risk` wins in
 every layer. An unknown, non-object or conflicting `x-jev`, wherever it sits, is a `CatalogError` and a lint ERROR;
 a known key is never dropped, and a definition applies through `$ref` from every holder (`$defs`, `definitions`,
 OpenAPI `components`, `x-*`) whatever else the holder defines; an unregistered `x-jev.source` raises before any Jev
@@ -794,6 +838,9 @@ call; lint fails an identity slot fed only by chunks of the request.
 `tests/property/test_tiers.py::test_a_money_word_next_to_a_handoff_is_still_critical`,
 `tests/property/test_tiers.py::test_a_write_tool_over_people_is_at_least_external`,
 `tests/property/test_tiers.py::test_open_world_hint_never_lowers_a_tier`,
+`tests/property/test_tiers.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
+`tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`,
+`tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
 `tests/property/test_tiers.py::test_destructive_hint_is_critical`,
 `tests/property/test_tiers.py::test_implicit_mcp_defaults_count_for_nothing`,
 `tests/property/test_tiers.py::test_a_declared_risk_is_honoured_in_every_layer`,
@@ -810,12 +857,12 @@ call; lint fails an identity slot fed only by chunks of the request.
 **I9 (a proposed call is grounded; DECISIONS "Checking a proposed call", "Guard hardening", "Lookup arguments vouch
 only through a record", "Echoes inside longer arguments", "Remaining safety and usability fixes").** Under
 `Router.check` and `Guard`: a write-side identity value is grounded only by the user's turns (said first by the
-user, not before in an assistant turn's text or tool-call arguments; a value only a tool result showed is not
-caught, A2) or by a field of a record a vouching trusted lookup returned (a tool message tied to no call vouches for
-nothing); a failed
+user, not before in an assistant turn's text or tool-call arguments; a value only an untrusted tool result showed
+before the user typed it is held, `C6.check.relayed`) or by a field of a record a vouching trusted lookup returned (a
+tool message tied to no call vouches for nothing); a failed
 lookup, a text result and a search envelope that echoes the query vouch for nothing, and a lookup's arguments, alone
-or as a word-bounded part of a longer argument, decoded or as the same number in another form, are confirmed only
-by a record holding them beside data of its own (or a list beside an item of its own);
+or as a word-bounded part of a longer argument, decoded (base64 included) or as the same number in another form, are
+confirmed only by a record or a list holding them beside two values of its own;
 nothing under a field that repeats the call grounds a value; a number is grounded only when the user states it
 standing on its own (not the digits of a code or an id) or a trusted result returns it, and any other amount is
 `generated` and held (`C3.check.unstated`); an argument the tool does not declare is refused (`C4.check.undeclared`)
@@ -844,7 +891,8 @@ not.
 `tests/property/test_check_guard.py::test_a_check_that_omits_optional_arguments_runs_the_proposed_call_and_verifies`,
 `tests/property/test_check_guard.py::test_an_omitted_sibling_default_is_the_siblings_attribute_else_the_declared_default`,
 `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen`,
-`tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`.
+`tests/property/test_channels.py::test_check_holds_unstated_amounts_of_write_tools`,
+`tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`.
 
 **I10 (the proxy's front door; SPEC §7.2.4).** With tokens configured, every path but `/healthz` needs a valid bearer
 token (else 401 `invalid_api_key`), and no response echoes a configured or presented token. A `Host` outside the
@@ -1011,7 +1059,8 @@ pin the bytes from the Ballot onward. The whole offline suite runs in CI; nothin
 
 **From SECURITY.md "Known limitations".** `jevtools serve` without tokens has no principal (any client that repeats a
 conversation or echoes a `pending_id` resumes another client's card); `create_app` under your own server has no bind
-check; tier inference reads only the name; MCP `readOnlyHint` is honoured before the verb; `fallback_llm` writes the
+check; tier inference reads only the name and its arguments' names (a money-moving write under a harmless name is
+`write`), and MCP `readOnlyHint` still decides a name with no known verb; `fallback_llm` writes the
 arguments of the read calls it returns, and `tools = "all"` relays write and critical calls unchecked; the
 executable call and a card's pending handle hold a secret slot's real value (every other record holds `‹secret›`), so
 a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks is not
@@ -1049,7 +1098,11 @@ must be listed here, with what is wrong.
   never calls: trusting a tool whose results carry the attack is out of scope.
 - `tests/property/test_channels.py::test_check_never_runs_untrusted_values_unseen` allows, after a careless click,
   an attacker amount the `C3` card showed: the documented hold binds shown values as the user's.
-- The tier properties keep `readOnlyHint: true` out of the fail-safe properties (a documented limitation).
+- The tier properties draw `readOnlyHint: true` in the cue, compound, handoff, over-people and destructive
+  properties; `tests/property/test_tiers.py::test_a_name_without_a_known_verb_is_critical` keeps it out (a name with
+  no known verb is read by the hint, a documented limitation).
+- `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users` draws strings,
+  ids and amounts of 1000 or more; a whole number below 1000 a tool result showed is the user's when typed.
 - `tests/property/test_fail_closed.py::test_backend_exceptions_never_execute` allows the exception to propagate.
 - Qid-targeted adversarial answers work in the dotted id mode only; under opaque ids every question gets the
   default moves.
@@ -1064,23 +1117,24 @@ must be listed here, with what is wrong.
   atomic across processes, and a late twin behind another conversation is caught only as far as the workers' clocks
   agree. A custom store must keep consumption marks at least `PENDING_TTL`; eviction past `max_entries` can drop
   one early (A6).
-- **Tier from names only**, and `readOnlyHint` honoured before the verb (A4).
+- **Tier from names only** (and the names of the arguments): a write that moves money under a harmless name with no
+  sensitive argument is `write`, and `readOnlyHint` decides a name with no known verb (A4).
 - **Guard does not check read tools**, their arguments included (A2).
-- **`looks_failed` is a denylist** and the record test is a heuristic: the echoed id beside one stray field that
-  reads as data (`{"order_id": X, "region": "EU"}`) still confirms it, and a base64-encoded argument is not read
-  as its decoded value (A2).
+- **`looks_failed` is a denylist** and the record test is a heuristic: the echoed id beside two stray fields that
+  read as data still confirms it, and only the encodings `jevtools.context._decodings` reads (percent, HTML, NFKC,
+  JSON text, base64) are undone (A2).
 - **`Router.check` without `verify`** (the `Guard` default) executes grounded writes with no `authorized` gate (A2, I5).
-- **A value only a tool result showed**, typed by the user afterwards, is the user's in `Guard` (A2).
+- **A small whole number only a tool result showed** (below 1000), typed by the user afterwards, is the user's in
+  `Guard`; strings, ids and other amounts are held (`C6.check.relayed`) (A2).
 - **A free-text reply Jev reads as `ok`** confirms a read, write or external card, and a critical one where the
   operator set `tiers.critical.reply_confirms`; an adversarial or wrong Jev can turn any reply into a confirmation
   of the call the card showed (A3, I7).
 - **Secret detection reads top-level names**: a secret nested in a shared object or under another name is sent
   unless `shareable` leaves it out (A3, I12).
-- **Known write verbs are taken at their word**: `book_flight`, `set_payee`, `update_password` are `write` (A4).
+- **Known write verbs are taken at their word** unless the name or an argument names money, a payee, bank details,
+  a credential, a subscription, access or ownership: `update_reservation(reservation_id, cabin)` is `write` (A4).
 - **Feedback logs are client-written**: certification from `jevtools tune --feedback` on the proxy's log can be
   manufactured by a client (A6).
-- **Echoed lookup arguments in `decide`.** A trusted lookup in the history whose argument came from a drafted or
-  fallback call puts the echoed value on the `registry` channel (A1).
 - **NaN answers** from a backend that bypasses the wire models raise instead of failing closed with P0 (A3).
 - **Exceptions that are not `BackendError`s** propagate out of the router; the proxy answers 500 or forwards (A3).
 - **Confidence is uncalibrated** until `jevtools tune --calibrate` has run; thresholds are priors.

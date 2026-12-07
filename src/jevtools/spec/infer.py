@@ -833,6 +833,100 @@ each (:func:`plural`, plus the irregular ``monies``), which for a verb is also i
 PEOPLE_TAGS = frozenset({"email", "person"})
 
 
+def _with_plurals(words: Iterable[str]) -> frozenset[str]:
+    return frozenset(words) | frozenset(map(plural, words))
+
+
+SENSITIVE_OBJECTS: dict[str, frozenset[str]] = {
+    # the sum itself: §3.3.1's MONEY_WORDS and a tip (``set_price``, ``update_balance``, ``add_fee``, ``add_tip``)
+    "money": _with_plurals((*MONEY_WORDS, "tip", "gratuity")),
+    # who money goes to (``set_payee``, ``add_beneficiary``)
+    "payee": _with_plurals(("payee", "beneficiary")),
+    # where it goes (``update_bank_details``, ``save_iban``, ``update_routing_number``)
+    "bank": _with_plurals(("bank", "iban", "bic")),
+    # what signs in (``update_password``, ``create_access_token``, ``set_mfa``): §3.3.1's SECRET_NAMES and kin
+    "credential": _with_plurals(
+        (
+            "password",
+            "passwd",
+            "passcode",
+            "passphrase",
+            "credential",
+            "secret",
+            "token",
+            "apikey",
+            "mfa",
+            "otp",
+            "totp",
+        )
+    ),
+    # what is billed (``create_subscription``, ``update_billing_address``)
+    "subscription": _with_plurals(("subscription", "billing")),
+    # who may do what (``update_user_role``, ``add_user_to_admins``, ``set_permissions``)
+    "access": _with_plurals(("permission", "role", "privilege", "admin", "acl")),
+    # who owns the account (``move_account_ownership``)
+    "ownership": frozenset({"ownership"}),
+}
+"""Words that, as the object of a write verb anywhere in the tool's name, make the tool critical (DECISIONS "§3.3.2 a
+write verb on money, payees, credentials or access is critical"): a write that changes a sum, a payee, bank details,
+credentials, a subscription, permissions or account ownership is a write that must not run unconfirmed. Not here:
+``order``, ``invoice``, ``deal``, ``status``, ``account``, ``owner``, ``card`` and ``key`` alone, which plain writes
+name (``update_order_status``, ``create_invoice``, ``add_account``, ``update_owner``, ``move_card``, ``set_key``)."""
+SENSITIVE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("api", "key"), ("api", "keys"), ("ssh", "key"), ("ssh", "keys"), ("access", "key"), ("access", "keys"),
+    ("private", "key"), ("private", "keys"), ("secret", "key"), ("signing", "key"), ("encryption", "key"),
+    ("gpg", "key"), ("pgp", "key"), ("api", "token"), ("auth", "token"), ("access", "token"),
+    ("account", "owner"), ("account", "holder"), ("card", "number"), ("account", "number"), ("routing", "number"),
+    ("sort", "code"),
+)  # fmt: skip
+"""Two adjacent words that name a credential, a key, bank details or account ownership where neither does alone
+(``create_api_key``, ``set_account_owner``, ``card_number``, ``update_routing_number``: not ``routing_key`` or
+``routing_rules``, which name a message queue's or a network's)."""
+SENSITIVE_ARGUMENTS: frozenset[str] = (
+    SENSITIVE_OBJECTS["payee"] | SENSITIVE_OBJECTS["bank"] | SENSITIVE_OBJECTS["ownership"]
+    | (SENSITIVE_OBJECTS["credential"] - {"token", "tokens"})
+    | (SENSITIVE_OBJECTS["access"] - {"role", "roles"})
+    | _with_plurals(("payment", "payout", "cvv", "cvc", "billing"))
+)  # fmt: skip
+"""Words that, in the name of an argument of a write tool (at any depth), make the tool critical: the tool takes a
+payment method, a payee, bank or card details, a credential, billing details, permissions or ownership
+(``book_flight(payment_method)``, ``create_user(password)``, ``add_member(permissions)``). Not the money words: an
+``amount`` argument records a sum (``create_invoice``, ``create_deal``) and the critical cues of the name already
+cover a tool that moves one. Not ``token`` alone (page, push and idempotency tokens are no credentials; a slot of
+kind ``secret`` is, and so are the :data:`SENSITIVE_PAIRS` ``api_token``, ``access_token``), ``role`` (an attendee's
+or a message's role) or ``subscription`` (a pub/sub or webhook subscription), which arguments name in plain writes."""
+
+
+def _pair_in(tokens: Sequence[str]) -> str | None:
+    pairs = set(SENSITIVE_PAIRS)
+    return next((f"{a} {b}" for a, b in zip(tokens, tokens[1:], strict=False) if (a, b) in pairs), None)
+
+
+def _sensitive_object(tokens: Sequence[str]) -> str | None:
+    """The word (or pair) of a tool name that names money, a payee, bank details, a credential, a subscription,
+    access or account ownership (:data:`SENSITIVE_OBJECTS`, :data:`SENSITIVE_PAIRS`)."""
+    pair = _pair_in(tokens)
+    if pair is not None:
+        return pair
+    words = frozenset().union(*SENSITIVE_OBJECTS.values())
+    return next((t for t in tokens if t in words), None)
+
+
+def _sensitive_argument(slots: Sequence[SlotSpec]) -> tuple[str, str] | None:
+    """``(argument path, word)`` of the first argument, at any depth, whose name names a payment, a payee, bank or
+    card details, a credential, a subscription, a role or ownership (:data:`SENSITIVE_ARGUMENTS`,
+    :data:`SENSITIVE_PAIRS`), or that is a secret slot (§3.3.1 row 1: a secret name or ``writeOnly``)."""
+    for slot in slots:
+        for spec in slot.walk():
+            tokens = name_tokens(spec.name)
+            word = _pair_in(tokens) or next((t for t in tokens if t in SENSITIVE_ARGUMENTS), None)
+            if word is None and spec.kind == "secret":
+                word = "secret"
+            if word is not None:
+                return spec.key, word
+    return None
+
+
 def tool_verb(name: str) -> str:
     """The first ``_``/``-``/camelCase token of a tool name, lowercased."""
     tokens = name_tokens(name)
@@ -886,16 +980,21 @@ def infer_tier(
     slots: Sequence[SlotSpec] = (),
     sources: Sequence[Any] = (),
 ) -> tuple[Tier, str]:
-    """Risk tier and the reason (§3.3.2): x-jev.risk > readOnlyHint/destructiveHint > the name (verb, critical cue,
-    invitee rule, else critical: fail-safe, confirm-only until certified), raised to external by openWorldHint."""
+    """Risk tier and the reason (§3.3.2): x-jev.risk > destructiveHint > the name (verb, critical cue, a write verb
+    on a sensitive object or with a sensitive argument, invitee rule, else critical: fail-safe, confirm-only until
+    certified), raised to external by openWorldHint. ``readOnlyHint`` never lowers what the name infers (DECISIONS
+    "§3.3.2 readOnlyHint never lowers the name's tier"): it agrees with a read verb and stands in for the fail-safe
+    default of a name with no verb jevtools knows, and is overruled by any other tier the name gives."""
     if risk is not None:
         return Tier(risk), "x-jev.risk"
     hints = explicit_annotations(annotations)
-    if hints.get("readOnlyHint"):
-        return Tier.READ, "annotation readOnlyHint"
     if hints.get("destructiveHint"):
         return Tier.CRITICAL, "annotation destructiveHint"
     tier, reason = _name_tier(name, slots, sources)
+    if hints.get("readOnlyHint"):
+        if tier is Tier.READ or reason == FAIL_SAFE_REASON:
+            return Tier.READ, "annotation readOnlyHint"
+        reason = f"{reason} over readOnlyHint"
     if hints.get("openWorldHint") and tier < Tier.EXTERNAL:
         return Tier.EXTERNAL, "annotation openWorldHint"  # a floor: it never lowers what the name says
     return tier, reason
@@ -926,6 +1025,16 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any]) -> 
         return Tier.CRITICAL, f"name token '{cues[0]}'"
     if verb == "transfer" and handoff:
         return Tier.EXTERNAL, "verb 'transfer' + handoff object"
+    writer = next((w for w in (tokens[:1] + joined) if verb_tier(w) is Tier.WRITE), None)
+    if writer is not None and tier in (Tier.WRITE, Tier.EXTERNAL):
+        # a write that changes money, a payee, credentials, a subscription, access or ownership is critical, also
+        # when an external verb is joined to it (update_password_and_notify)
+        sensitive = _sensitive_object(tokens)
+        if sensitive is not None:
+            return Tier.CRITICAL, f"verb '{writer}' + object '{sensitive}'"
+        argument = _sensitive_argument(slots)
+        if argument is not None:
+            return Tier.CRITICAL, f"verb '{writer}' + argument '{argument[0]}' ({argument[1]})"
     if tier is Tier.WRITE and any(_over_people(slot, sources) for slot in slots):
         return Tier.EXTERNAL, f"verb '{verb}' + invitee rule"
     if tier is not None:
