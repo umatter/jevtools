@@ -101,7 +101,8 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   `create_user(role)` stay `write`. A read verb joined to an unknown verb (`lookup_and_grant_access`) keeps the
   fail-safe default, unless that verb only reads or reshapes (`search_and_filter_products`: `JOINED_READS`) and no
   other joined word is unknown and no money or destructive word is in the name; an unknown verb after an object
-  that is not a listed write word leaves the name a read (`list_users_and_frobnicate_groups`). Money sent by an
+  that is not a listed write word leaves the name a read (`list_users_and_frobnicate_groups`), though not after
+  `then` or another verb (`get_and_fetch_then_capture` is critical). Money sent by an
   external verb (`send_tip`, `send_crypto`) is critical. In the other direction, a trailer word that is also a head
   word makes a plain write critical (`update_push_token`), and so do write words that are nouns as often
   (`get_orders_and_close_dates`, `list_tasks_and_release_notes`, `get_user_and_sign_in_history`). Declare
@@ -164,7 +165,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   them, so a reply that echoes the requester's text shows which of the values it wrote are hidden (every PIN and
   every CVV in one message gives both); a model asked where the markers are can say so in any case. Cards and menus
   hide a secret beyond guessing as a whole token only: a part of one jevtools cut (`sk-live-Q8vR…`) or formatted
-  shows there.
+  shows there. A number equal to a secret in a history call reaches an LLM as a bare marker and comes back as a
+  number, as a wrong guess does, unless the model quotes the marker; the LangChain adapter's tool call `args` (a
+  mapping) hold a quoted one, which comes back as a string.
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The

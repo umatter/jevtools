@@ -303,9 +303,11 @@ def _text(message: MessageLike) -> str:
 def _arguments(raw: Any) -> Any:
     if isinstance(raw, str):
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
+            canonical_str(parsed)  # NaN or Infinity: no canonical form, hashed as the text
         except ValueError:
             return raw
+        return parsed
     return raw
 
 

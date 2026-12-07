@@ -660,16 +660,15 @@ def _secret_read_verdicts(answer: Mapping[str, Any], reads: set[str], redact: Re
 def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, marked: bool,
                      untyped: Sequence[str] = ()) -> dict[str, Any]:  # fmt: skip
     """A relayed ``fallback_llm`` answer with each message's text (``content`` and ``refusal``) and each tool call's
-    arguments restored
-    (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret the marker, and
-    a marker it copied into its answer would tell the requester which value they wrote is the secret (DECISIONS
-    "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value stays. A
-    call's arguments are restored as the JSON they encode, so a marker the model escaped (``\\u2039secret\\u203a``)
-    is found, and a value with quotes or backslashes stays JSON; they are re-encoded only when a marker was restored.
-    Under ``tools = "all"`` the restored call is the one ``Router.check`` judges. ``untyped``: secrets beyond guessing
-    the user did not type (:func:`_untyped_unguessable`); a text the requester reads keeps the marker rather than get
-    one of them back (a markdown image URL the client fetches would carry it out), which tells the requester nothing
-    they could guess."""
+    arguments restored (:meth:`jevtools.redact.Redactor.restore`): the model read the messages with every profile secret
+    the marker, and a marker it copied into its answer would tell the requester which value they wrote is the secret
+    (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"). A marker that may stand for more than one value
+    stays. A call's arguments are restored as the JSON they encode, so a marker the model escaped
+    (``\\u2039secret\\u203a``) is found, and a value with quotes or backslashes stays JSON; arguments that parse are
+    always re-encoded, so their form never tells whether a marker was restored. Under ``tools = "all"`` the restored
+    call is the one ``Router.check`` judges. ``untyped``: secrets beyond guessing the user did not type
+    (:func:`_untyped_unguessable`); a text the requester reads keeps the marker rather than get one of them back (a
+    markdown image URL the client fetches would carry it out), which tells the requester nothing they could guess."""
 
     def back(value: Any) -> Any:
         return redact.restore(value, source, marked=marked)[0] if isinstance(value, str) else value
@@ -684,11 +683,14 @@ def _restored_answer(answer: dict[str, Any], redact: Redactor, source: Any, *, m
         try:
             parsed = json.loads(value)
         except (ValueError, RecursionError):
-            return back(value)
-        if not holds_marker(parsed):
-            return value
-        restored, _ = redact.restore(parsed, source, marked=marked)
-        return value if restored == parsed else json.dumps(restored, ensure_ascii=False)
+            value = back(value)  # a marker written bare for a number (context._canonical_shown) is restored as text
+            try:
+                parsed = json.loads(value)
+            except (ValueError, RecursionError):
+                return value
+        # re-encoded alike whether a marker was restored or not: the form never tells which value was the secret
+        restored = redact.restore(parsed, source, marked=marked)[0] if holds_marker(parsed) else parsed
+        return json.dumps(restored, ensure_ascii=False)
 
     choices = []
     for choice in answer.get("choices") or []:

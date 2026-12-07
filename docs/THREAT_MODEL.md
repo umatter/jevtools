@@ -1397,13 +1397,15 @@ must be listed here, with what is wrong.
 - **A small whole number only a tool result showed** (below 1000), typed by the user afterwards, is the user's in
   `Guard`, and so is a value the result spells out in a form `jevtools.router._unmasked` does not undo; strings, ids
   and other amounts are held (`C6.check.relayed`), in a `role: tool` message or a declared observation (A2).
-  `_unmasked` drops format characters and the letters drawn blank (Hangul fillers, the braille blank), folds
+  `_unmasked` drops format characters, every default-ignorable code point (variation selectors, the combining
+  grapheme joiner, Khmer inherent vowels, tags) and the letters drawn blank (Hangul fillers, the braille blank, the
+  musical null notehead), folds
   Cyrillic, Greek and Armenian look-alikes in a word they turn all Latin (a word that keeps letters of its own script
   stays as it is in the word-bounded form; the packed form folds every look-alike whatever the word), `o`/`l`/`i`
   for digits in a packed id, and the `(at)`/`[at]`/` at `/` dot `/` @ ` spellings; an address is matched
   word-bounded only, never packed, so an address word with a look-alike and a letter of its own script is not
-  undone. Other scripts' look-alikes, other invisible or blank characters NFKC keeps, other spellings (`eve at evil
-  period example`) and a value split across fields are not undone.
+  undone. Other scripts' look-alikes, other characters drawn blank that NFKC keeps and Unicode does not list as
+  default-ignorable, other spellings (`eve at evil period example`) and a value split across fields are not undone.
 - **A trusted tool that echoes its input** vouches for nothing it was asked about only when an untrusted result
   showed that value earlier in a form `jevtools.context._mark_relayed` matches (four characters or more, word-bounded
   or, but for an address, with separators squeezed out, read as `C6` reads a result: `jevtools.router._shown_forms`). Any other echo of a
@@ -1431,8 +1433,9 @@ must be listed here, with what is wrong.
   default when that word follows the read verb directly (`get_or_insert`), unless it only reads or reshapes
   (`jevtools.spec.infer.JOINED_READS`: `search_and_filter_products`) while no other joined word is unknown and the
   name has no cue (`get_and_validate_then_capture`, `fetch_and_render_payment` keep the default), or when it is in
-  `JOINED_WRITES` (`close`, `freeze`, `settle`, `impersonate`, … after an object). A word that is in neither and
-  comes later after an object leaves the name a read: an unlisted verb (`list_users_and_frobnicate_groups`) and the
+  `JOINED_WRITES` (`close`, `freeze`, `settle`, `impersonate`, … after an object). A word that is in neither keeps it too
+  when joined after `then` or after another verb (`get_and_fetch_then_capture`); joined later after an object it
+  leaves the name a read (`get_order_and_capture`): an unlisted verb (`list_users_and_frobnicate_groups`) and the
   words that are nouns as often as verbs and stay out on purpose (`get_user_and_tag_account`, `…_label_…`,
   `…_flag_…`, `…_claim_…`, `…_commit_…`). The reverse friction is kept: listed write words that are nouns too make
   reads critical (`get_orders_and_close_dates`, `list_tasks_and_release_notes`, `get_repo_and_push_events`,
@@ -1520,7 +1523,10 @@ must be listed here, with what is wrong.
   it wrote was hidden where the reply copies its text (one message listing every PIN and every CVV reads both off an
   echo; telling the markers apart would need one marker per secret, a change of the outward view); a card text
   cut through a secret beyond guessing, or a formatted copy of one, shows that part to the requester (the
-  requester view hides whole tokens only, as at bf440fb); a decision's ids and digests derive from the outward view, which only a requester who knows the
+  requester view hides whole tokens only, as at bf440fb); a number equal to a secret in a history call reaches an
+  LLM as a bare marker and comes back as a number, but a model that quotes it, or the LangChain adapter, whose tool
+  call `args` are a mapping and hold a quoted marker, gives it back as a string where a wrong guess stays a number;
+  a decision's ids and digests derive from the outward view, which only a requester who knows the
   whole context document, profile included, could recompute.
 - **Traces are signed only with a `trace_key`**, and a signature says who wrote a trace, not that it is true (A9);
   `jt.verify` does not re-run normalizers, rebuild a second stage without the context, or check an escalator's

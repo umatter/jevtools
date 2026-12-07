@@ -53,7 +53,7 @@ from jevtools.candidates import (
     value_key,
 )
 from jevtools.canonical import sha256_of
-from jevtools.context import Context, build_state
+from jevtools.context import Context, build_state, canonical_turn
 from jevtools.policy import Policy
 from jevtools.redact import Redactor, secret_slot_fields
 from jevtools.spec.infer import SECRET_NAMES
@@ -507,7 +507,9 @@ def context_digests(ctx: Context, catalog: Iterable[ToolSpec] | None) -> tuple[s
     digest of the plain document (``None`` otherwise), which only an HMAC the ids mix in may cover (``Router._ids``,
     :func:`jevtools.redact.secret_tag`)."""
     doc = ctx.to_doc()
-    real = sha256_of(doc)
+    # the history's JSON-text call arguments canonical, as the outward view writes them: only a hidden secret makes
+    # the two documents differ, so the ids of a decision without one never mix in id_key (Router._ids)
+    real = sha256_of({**doc, "messages": [canonical_turn(m) for m in doc["messages"]]})
     shown = sha256_of(Redactor.of(catalog, ctx).outward_doc(ctx, secret_user_fields(catalog, ctx), doc=doc))
     return shown, (real if real != shown else None)
 

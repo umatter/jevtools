@@ -116,8 +116,10 @@ def test_restored_arguments_stay_json_whatever_the_secret_holds() -> None:
         out = restored["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
         assert json.loads(out) == {"ref": secret, "n": 1}
         kept = _restored_answer(answer, redactor, messages, marked=True)  # the marker may stand for another value
-        assert kept["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == arguments
+        # re-encoded as a restored call is, so the form never tells whether a marker was restored
+        kept_args = kept["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        assert kept_args == json.dumps(json.loads(arguments), ensure_ascii=False)
     plain = json.dumps({"ref": "nothing hidden"})
     answer = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
         {"id": "c", "type": "function", "function": {"name": "notify", "arguments": plain}}]}}]}  # fmt: skip
-    assert _restored_answer(answer, redactor, messages, marked=False) == answer  # untouched bytes
+    assert _restored_answer(answer, redactor, messages, marked=False) == answer  # already in the re-encoded form

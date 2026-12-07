@@ -4835,3 +4835,55 @@ existing rule; none adds a mechanism. Scripted answers only [I].
   found); noun-like `JOINED_WRITES` words make some reads critical.
 - Tests: the two tests that pinned sending `parallel_tool_calls: false` (`tests/serve/test_fallback.py`,
   `tests/unit/test_integration_review_2.py`) assert again that it is forwarded only as the client set it.
+
+### Fourth review (of 7e84822, the third round of fixes)
+
+A reviewer read 7e84822 and raised 8 findings. Each fails closed now and is pinned by
+`tests/unit/test_integration_review_4.py`, whose 45 tests all fail on 7e84822. Every fix narrows an existing rule;
+none adds a mechanism. Scripted answers only [I].
+
+- §3.5.1 / §14 ids and the form of a history call: 7e84822 writes every JSON-text history call of the outward view as
+  canonical JSON, and `context_digests` compared that with the document as the host sent it, so a call written with
+  spaces hid nothing yet made the digests differ, and `Router._ids` mixed in the per-process `id_key`: trace ids,
+  pending ids and idempotency keys differed across workers and restarts → the plain document's JSON-text calls are
+  canonical too (`canonical_turn`), so only a hidden secret makes the two differ. Arguments with no canonical form
+  (NaN) stay as written there. No golden fixture moves.
+- §7.2.4 `fallback_llm`'s relayed arguments: a call whose marker was restored was re-encoded with `json.dumps`
+  (spaced) and any other passed through as the model wrote it (compact when it copied the outward view), a format
+  oracle → arguments that parse are always re-encoded, restored or not; arguments that parse only once a bare marker
+  is restored as text are re-encoded too.
+- §3.5.1 / §14 a number equal to a secret in a history call: the scrub put a quoted marker in its place, restored as
+  a string, while a wrong guess stayed a number (and `7351.0`, which the scrub reads as `7351`, was not restored at
+  all, since `Redactor.occurring` read only the text) → the outward view writes such a marker bare
+  (`{"pin":‹secret›}`, `context._canonical_shown`), so a reply that copies it gets the number back, and `occurring`
+  reads a call's JSON-text arguments as the scrub reads them. The outward call is then not valid JSON; hiding only
+  string tokens instead would have left a PIN in a numeric list (`[1,7351]`) in clear, as the whole-token pattern
+  skips digit-grouped numbers. Residual (THREAT_MODEL §6, SECURITY.md): a model that quotes the bare marker, and
+  the LangChain adapter, whose tool call `args` are a mapping and so hold a quoted marker.
+- §3.5.1 / §14 NaN and Infinity in a history call: `canonical_str` raised, so `Router.decide` and `Guard.check`
+  crashed → such arguments reach an LLM as the marker, as arguments that do not read as an object do (a secret may
+  be inside, and `restore_in`'s "marked" then keeps every marker, so nothing is restored from it). The same values
+  made `jevtools serve` answer 500 since 0.3, in the pending store's conversation key → `pending._arguments` hashes
+  arguments with no canonical form as their text. A lone surrogate in a message still answers 500 there (fails
+  closed; not in this review's scope).
+- §3.8.5 invisible characters: `_unmasked` dropped `Cf` and five blank letters, so the combining grapheme joiner,
+  variation selectors, Khmer inherent vowels, Mongolian free variation selectors and tags (category `Mn` or `Cn`)
+  split a planted address, and `C6` and `_mark_relayed` missed it → `_unmasked` drops every
+  `Default_Ignorable_Code_Point` (`router._IGNORABLE`, DerivedCoreProperties.txt of Unicode 15.0, checked against
+  Perl's `\p{Default_Ignorable_Code_Point}` over every code point). U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (`So`, not
+  default-ignorable, drawn blank in common fonts) split the match too and joins `_BLANKS`.
+- §3.8.5 other no-match words: `match: false`, `matches: 0`, `match_count: 0` and a no-match under `result` still
+  confirmed the planted id → `_no_match` reads `_MATCH_COUNTS` like `_MATCH_FLAGS` and a mapping under a
+  `_NOTHING_STATUS_KEYS` key that says it matched nothing.
+- §3.3.2 joined reads, again: a word later than the first joined one counted as unknown only if it was in
+  `JOINED_WRITES`, so a read verb joined to another known verb hid an unknown verb after it
+  (`get_and_fetch_then_capture`, `search_and_get_then_finalize`) → an unknown word that is none of `JOINED_READS`
+  is unknown wherever it stands when it is joined after `then` or after a verb (a known one or one of
+  `JOINED_READS`). Joined after a noun it still leaves the name a read (`list_repos_and_tags`, which a round-two
+  test pins, and so `get_order_and_capture`: no structural rule tells the two apart). No tool of the bundled
+  catalogs (the six app-bench domains, p2a's 270 tools, the golden catalogs, the vendored BFCL sample and the τ²
+  tool names) changes tier.
+- Registry number cues: the 64-character window could start inside a word, so `pia|no 1100` read as `no. 1100` →
+  a word the window cuts is dropped.
+- Tests: `tests/serve/test_fallback_outward.py` pinned that an unrestored call passes through byte for byte (an
+  ASCII-escaped marker kept its escapes); it asserts the re-encoded form now.

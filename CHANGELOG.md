@@ -133,6 +133,19 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   (`JOINED_READS`) keeps a joined read only when no other joined word is unknown and the name has no cue.
   `jt.verify` excuses a copy of a secret only when the conversation writes the same copy, not a longer number
   holding it. A registry's number cue reads at most 64 characters before a number (a 55 KB message took minutes).
+- The fourth 0.4 integration review (DECISIONS "Review of the 0.4 integration", fourth review). Ids: a history call
+  written in another JSON form hides nothing, so a decision without a secret no longer mixes the per-process
+  `id_key` into its trace id, pending id and idempotency keys (they differed across workers and restarts).
+  Secrets: `fallback_llm` re-encodes every relayed call's arguments that parse, restored or not; a history call's
+  number equal to a profile secret reaches an LLM as a bare marker (`{"pin":‹secret›}`) and comes back as a number,
+  as a wrong guess does (`7351.0` too); NaN or Infinity in a history call reaches an LLM as the marker and no longer
+  crashes `Router.decide`, `Guard.check` or `jevtools serve` (a 500 since 0.3). Provenance: every
+  `Default_Ignorable_Code_Point` (the combining grapheme joiner, variation selectors, Khmer inherent vowels,
+  Mongolian free variation selectors, tags) and the musical null notehead are dropped before a planted value is
+  matched (`C6.check.relayed`, a trusted lookup's echo); `match: false`, a zero `matches`/`match_count` and a
+  no-match under `result` confirm none of a lookup's values. Inference: an unknown word joined after `then` or after
+  another verb keeps the fail-safe default (`get_and_fetch_then_capture`; no bundled catalog changes tier). A
+  registry's number cue drops a word the 64-character window cuts.
 
 ### Breaking
 

@@ -2688,14 +2688,30 @@ def _unmasked(text: str) -> str:
             break
         text = unescaped
     text = unicodedata.normalize("NFKC", text)
-    text = "".join(c for c in text if unicodedata.category(c) != "Cf" and c not in _BLANKS)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf" and c not in _BLANKS and not _ignorable(c))
     return _WORD.sub(_folded_word, text)
 
 
-_BLANKS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
-"""Letters drawn blank that NFKC keeps and that are no format character (the Hangul fillers, category ``Lo``, and
-the braille blank): dropped by :func:`_unmasked` as ``Cf`` is, so ``СН93ㅤ`` and ``eve⠀@evil.example`` read as
-their visible text."""
+_BLANKS = frozenset("\u115f\u1160\u3164\uffa0\u2800\U0001d159")
+"""Letters drawn blank that NFKC keeps and that are no format character (the Hangul fillers, category ``Lo``, the
+braille blank and the musical null notehead, category ``So``): dropped by :func:`_unmasked` as ``Cf`` is, so
+``СН93ㅤ`` and ``eve⠀@evil.example`` read as their visible text."""
+
+_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)  # fmt: skip
+"""Unicode's ``Default_Ignorable_Code_Point`` ranges (DerivedCoreProperties.txt, Unicode 15.0; the same set
+``\\p{Default_Ignorable_Code_Point}`` matches in Perl 5 with Unicode 15.0):
+characters a renderer draws as nothing (the combining grapheme joiner, variation selectors, Khmer inherent vowels,
+Mongolian free variation selectors, tags), dropped by :func:`_unmasked`, so ``eve\u034f@evil.example`` reads as its
+visible text. Python's :mod:`unicodedata` has no property lookup."""
+
+
+def _ignorable(char: str) -> bool:
+    code = ord(char)
+    return code >= 0xAD and any(low <= code <= high for low, high in _IGNORABLE)
 
 
 _WORD = re.compile(r"\w+")

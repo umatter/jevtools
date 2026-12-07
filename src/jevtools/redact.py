@@ -707,7 +707,13 @@ class Redactor:
         context's document) as a whole token or a number, so the outward view of it shows them as the marker."""
         if not self.secrets:
             return frozenset()
+        from jevtools.context import parse_arguments
+
         texts = list(_string_leaves(source))
+        # a call's JSON-text arguments read as the outward view reads them (a number as _scrub reads it: 7351.0 is
+        # 7351), so a marker shown for one is restored, as a number that is no secret comes back as itself
+        texts += [t for text in texts if text.lstrip().startswith("{") and (parsed := parse_arguments(text))
+                  for t in _string_leaves(parsed)]  # fmt: skip
         return frozenset(t for t in self.secrets
                          if any(secret_pattern(t).search(text) for text in texts))  # fmt: skip
 

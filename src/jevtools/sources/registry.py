@@ -73,6 +73,14 @@ def render_template(template: Template | None, row: Mapping[str, Any], default: 
     return " ".join(rendered.split())
 
 
+def _cue_window(text: str, end: int, width: int = 64) -> str:
+    """The ``width`` characters before ``end`` that :meth:`Registry._number_cue` reads, without a word the window
+    cuts (``pia|no 1100`` is no ``no.``)."""
+    start = max(0, end - width)
+    window = text[start:end]
+    return re.sub(r"^\w+", "", window) if start and re.match(r"\w", text[start - 1]) else window
+
+
 class Registry:
     """An app-owned registry of rows (spec §4.4 ``jt.Registry``)."""
 
@@ -213,7 +221,7 @@ class Registry:
             ident = found.group().rstrip(".-/#")
             if len(ident) < 2 or not any(ch.isdigit() for ch in ident):
                 continue
-            if ident.isdigit() and not self._number_cue(text[max(0, found.start() - 64) : found.start()]):
+            if ident.isdigit() and not self._number_cue(_cue_window(text, found.start())):
                 continue
             matches = self._identifier_matches(ident)
             if matches:

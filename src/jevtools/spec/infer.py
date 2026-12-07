@@ -1203,10 +1203,17 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any], *, 
         # verb or one of JOINED_READS too, and the name has no cue (get_and_validate_then_capture, fetch_and_render_
         # payment keep the fail-safe default)
         reshaped = not cues and all(w in JOINED_READS or verb_tier(w) is not None for w in joined)
+
+        # and a word that is no known verb and none of JOINED_READS, joined after "then" or after a verb (a known
+        # one or one of JOINED_READS), is unknown wherever it stands: a read verb first never hides a later one
+        # (get_and_fetch_then_capture); joined after a noun it may be one (list_repos_and_tags)
+        def after_verb(i: int) -> bool:
+            return body[i] == "then" or verb_tier(body[i - 1]) is not None or body[i - 1] in JOINED_READS
+
         unknown = [body[i + 1] for i in range(len(body) - 1) if body[i] in CONNECTORS
                    and verb_tier(body[i + 1]) is None
-                   and ((i == 1 and not (reshaped and body[i + 1] in JOINED_READS))
-                        or body[i + 1] in JOINED_WRITES)]  # fmt: skip
+                   and ((i == 1 and not (reshaped and body[i + 1] in JOINED_READS)) or body[i + 1] in JOINED_WRITES
+                        or (body[i + 1] not in JOINED_READS and after_verb(i)))]  # fmt: skip
         if unknown:
             return Tier.CRITICAL, FAIL_SAFE_REASON  # a verb jevtools does not know joined to the read
         return tier, f"verb '{verb}'"  # reading a payment moves nothing

@@ -719,6 +719,23 @@ def redacted_turn(turn: Any, redact: Redact) -> Any:
     return turn if calls == turn["tool_calls"] else {**turn, "tool_calls": calls}
 
 
+def canonical_turn(turn: Any) -> Any:
+    """A message document whose tool calls hold JSON-text arguments that read as an object as canonical JSON text, as
+    :func:`redacted_turn` writes them, with nothing hidden: the plain document ``kinds.base.context_digests`` compares
+    the outward one with, so a call written in another form hides nothing (other arguments stay as they are)."""
+    from jevtools.redact import SECRET_MARKER
+
+    if not isinstance(turn, dict) or not turn.get("tool_calls"):
+        return turn
+    calls = []
+    for call in turn["tool_calls"]:
+        name, raw = call_arguments(call) if isinstance(call, Mapping) else (None, None)
+        plain = isinstance(name, str) and isinstance(raw, str) and parse_arguments(raw)
+        shown = _redacted_call(call, lambda _tool, arguments: arguments) if plain else call
+        calls.append(call if call_arguments(shown)[1] == SECRET_MARKER else shown)  # NaN: no canonical form, kept
+    return turn if calls == turn["tool_calls"] else {**turn, "tool_calls": calls}
+
+
 def _redacted_call(call: Any, redact: Redact) -> Any:
     """A tool call (any shape :func:`call_arguments` reads) with the secrets of its arguments redacted: the field
     that holds them keeps its form (JSON text stays canonical JSON text)."""
@@ -742,7 +759,12 @@ def _redacted_call(call: Any, redact: Redact) -> Any:
             if shown == parsed:
                 return call
         else:  # always canonical text, so the form never tells whether a secret was hidden (a restored marker)
-            shown = canonical_str(shown)
+            try:
+                shown = _canonical_shown(parsed, shown)
+            except ValueError:  # NaN or Infinity, which canonical JSON has no form for: as arguments that do not read
+                from jevtools.redact import SECRET_MARKER
+
+                shown = SECRET_MARKER
             if shown == raw:
                 return call
     function = call.get("function")
@@ -750,6 +772,31 @@ def _redacted_call(call: Any, redact: Redact) -> Any:
     key = next(k for k in _ARGUMENT_FIELDS if holder.get(k) is not None)
     replaced = {**holder, key: shown}
     return {**call, "function": replaced} if holder is function else replaced
+
+
+_BARE = "\x00\u2039bare\u203a\x00"
+"""Where :func:`_canonical_shown` writes a marker that stands for a number before it unquotes it."""
+
+
+def _canonical_shown(parsed: Any, shown: Any) -> str:
+    """``shown`` (``parsed`` with secrets the marker) as canonical JSON text, a marker in place of a number written
+    bare (``{"pin":‹secret›}``), as the number it hides stands: an LLM that copies it gets it back as a number
+    (``Redactor.restore``), as it would a number that is no secret, so the JSON type never tells which one was."""
+
+    def bare(real: Any, hidden: Any) -> Any:
+        from jevtools.redact import SECRET_MARKER
+
+        if isinstance(real, (int, float)) and not isinstance(real, bool) and hidden == SECRET_MARKER:
+            return _BARE
+        if isinstance(real, Mapping) and isinstance(hidden, Mapping):
+            return {k: bare(real[k], h) if k in real else h for k, h in hidden.items()}
+        if isinstance(real, list) and isinstance(hidden, list) and len(real) == len(hidden):
+            return [bare(r, h) for r, h in zip(real, hidden, strict=True)]
+        return hidden
+
+    from jevtools.redact import SECRET_MARKER
+
+    return canonical_str(bare(parsed, shown)).replace(canonical_str(_BARE), SECRET_MARKER)
 
 
 def _redacted_observation(observation: Any, redact: Redact) -> Any:
@@ -1379,11 +1426,20 @@ def _messages_failed(keys: Mapping[str, Any], echoes: frozenset[str], depth: int
                for k in _MESSAGE_TEXT_KEYS)  # fmt: skip
 
 
-def _no_match(keys: Mapping[str, Any]) -> set[str]:
+_MATCH_COUNTS = frozenset({"match", "matches", "matchcount", "matchescount", "nummatches", "totalmatches"})
+"""Fields that, false or ``0``, say a lookup matched nothing as :data:`_MATCH_FLAGS` do (``match: false``,
+``match_count: 0``)."""
+
+
+def _no_match(keys: Mapping[str, Any], depth: int = 0) -> set[str]:
     """The keys of a mapping (keys compared like :func:`_key`) that say it matched nothing: a false
-    :data:`_MATCH_FLAGS` flag, a :data:`_NO_MATCH_STATUS` word under a :data:`_NOTHING_STATUS_KEYS` key."""
-    return {k for k, v in keys.items() if (k in _MATCH_FLAGS and _falsy(v))
-            or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)}  # fmt: skip
+    :data:`_MATCH_FLAGS` or :data:`_MATCH_COUNTS` field, a :data:`_NO_MATCH_STATUS` word under a
+    :data:`_NOTHING_STATUS_KEYS` key, or a mapping under one of those keys that says so
+    (``result: {matched: false}``)."""
+    return {k for k, v in keys.items() if (k in _MATCH_FLAGS | _MATCH_COUNTS and _falsy(v))
+            or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)
+            or (k in _NOTHING_STATUS_KEYS and isinstance(v, Mapping) and depth < _ECHO_DEPTH
+                and _no_match({_key(a): b for a, b in v.items()}, depth + 1))}  # fmt: skip
 
 
 def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: int) -> bool:
@@ -1739,6 +1795,7 @@ __all__ = [
     "Role",
     "Turn",
     "build_state",
+    "canonical_turn",
     "is_loop",
     "parse_messages",
     "redacted_turn",
