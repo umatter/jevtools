@@ -2296,13 +2296,14 @@ def _profile_secret_leaks(trace: Trace, context: Context, redactor: Redactor) ->
     # router shows LLMs and Jev as it is (Redactor.outward hides whole tokens only): no leak
     said = [t for item in [*context.messages, *context.observations]
             for t in _string_leaves(item.model_dump(mode="json"))]  # fmt: skip
+    written = {copy for t in said for copy in redactor.copies_in(t)}  # the same copy pattern, never a substring
 
     def leaks(text: str) -> bool:
         if not redactor.hides(text):
             return False
         if redactor.scrub_doc(text, copies=False) != text:
             return True
-        return any(not any(copy in t for t in said) for copy in redactor.copies_in(text))
+        return any(copy not in written for copy in redactor.copies_in(text))
 
     def walk(node: Any, path: str, where: tuple[str, ...], mode: int) -> None:
         if isinstance(node, Mapping):

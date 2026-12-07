@@ -225,8 +225,8 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
     every message then passed through it: ``Redactor.scrub``, every profile secret in the user's text, the tool
     results and the assistant's turns the marker, DECISIONS "§3.5.1 / §14 secrets in every outward text"), the
     forwarded ``tools``, the allow-listed caller parameters and one token limit (sent as ``max_tokens_param``), then
-    ``options``. With tools, ``parallel_tool_calls`` is sent as ``true`` only when the client set it so, else
-    ``false``, whatever the upstream's default (:func:`single_calls`)."""
+    ``options``. With tools, ``parallel_tool_calls`` is forwarded when the client set it (:func:`single_calls`
+    keeps one non-read call of an answer unless it is ``true``)."""
     payload: dict[str, Any] = {"model": model}
     messages = [{k: v for k, v in m.items() if k not in ("x_jev", "x-jev")} if isinstance(m, Mapping) else m
                 for m in body.get("messages") or []]  # fmt: skip
@@ -240,9 +240,10 @@ def fallback_payload(body: Mapping[str, Any], *, model: str, tools: list[dict[st
         choice = _tool_choice(body.get("tool_choice"), {t["function"]["name"] for t in tools})
         if choice is not None:
             payload["tool_choice"] = choice
-        # one call per answer unless the client asked for parallel calls: the relay keeps one non-read call anyway
-        # (single_calls), and a model told so makes the second call on its next turn instead of losing it
-        payload["parallel_tool_calls"] = body.get("parallel_tool_calls") is True
+        # forwarded only as the client set it: an upstream that rejects the key would fail every tool request, and
+        # single_calls keeps one non-read call of an answer whatever the upstream made
+        if isinstance(body.get("parallel_tool_calls"), bool):
+            payload["parallel_tool_calls"] = body["parallel_tool_calls"]
     if not any(key in options for key in TOKEN_LIMITS):
         limits = [body[key] for key in TOKEN_LIMITS if _int(body.get(key)) and body[key] >= 1]
         payload[max_tokens_param] = min([max_tokens, *limits])

@@ -65,6 +65,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from jevtools.canonical import canonical_str, jsonable, sha256_of
 from jevtools.context import Context, Turn
 from jevtools.decision import PENDING_TTL, Decision, Pending, ToolCall
+from jevtools.errors import PendingScopeError
 from jevtools.marks import (
     CONSUMED_STATE,
     MAX_CALL_CARDS,
@@ -895,7 +896,9 @@ def decide_turn(
     text, ``yes``/``ok``/``send`` or ``cancel``; else a free-text resume round); otherwise :meth:`Router.decide`
     runs on the whole conversation with ``tool_choice``. A resumed handle is claimed and consumed (:func:`forget`)
     before the resume runs, under the store's lock, so it resumes at most once whatever the threads; a request that
-    loses the claim compiles a fresh turn, and a resume that raises leaves no card, so the next reply compiles
+    loses the claim compiles a fresh turn, and so does a resume the router refuses for its scope
+    (:class:`~jevtools.errors.PendingScopeError`: the handle's scope tag was made under another ``id_key``, by
+    another worker or before a restart); a resume that raises otherwise leaves no card, so the next reply compiles
     afresh. A new pending handle is remembered under ``scope`` and linked to the other cards of its call (the
     router's ``id_key`` keys the link), unless a card of the same conversation, one with the same ``pending_id`` or
     one of the same call was consumed while this turn decided (a double submit whose second ask lands after the reply
@@ -908,9 +911,13 @@ def decide_turn(
         scope = pending_scope(router, context)
     match = _match(router, messages, tool_choice, store, pending_id, scope)  # claimed and consumed
     mark = ask_mark(store, messages, scope) if store is not None else None
+    decision = None
     if match is not None:
-        decision = router.resume(match.pending, reply=match.reply, context=context, scope=requester)
-    else:
+        try:
+            decision = router.resume(match.pending, reply=match.reply, context=context, scope=requester)
+        except PendingScopeError:
+            pass  # found under this requester's scope, tagged under another id_key (a restart): the documented miss
+    if decision is None:
         decision = router.decide(list(messages), context=context, tool_choice=tool_choice,
                                   parallel_tool_calls=parallel_tool_calls, scope=requester)  # fmt: skip
     if store is not None:
@@ -935,9 +942,13 @@ async def adecide_turn(
         scope = pending_scope(router, context)
     match = _match(router, messages, tool_choice, store, pending_id, scope)  # claimed before the resume awaits Jev
     mark = ask_mark(store, messages, scope) if store is not None else None
+    decision = None
     if match is not None:
-        decision = await router.aresume(match.pending, reply=match.reply, context=context, scope=requester)
-    else:
+        try:
+            decision = await router.aresume(match.pending, reply=match.reply, context=context, scope=requester)
+        except PendingScopeError:
+            pass  # as decide_turn: a fresh turn
+    if decision is None:
         decision = await router.adecide(list(messages), context=context, tool_choice=tool_choice,
                                         parallel_tool_calls=parallel_tool_calls, scope=requester)  # fmt: skip
     if store is not None:

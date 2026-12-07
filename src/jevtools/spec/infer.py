@@ -1004,8 +1004,9 @@ JOINED_READS: frozenset[str] = frozenset({
     "validate", "translate", "highlight", "analyze", "analyse",
 })  # fmt: skip
 """Verbs the table does not know that only read or reshape what was read, joined right after a read verb
-(``search_and_filter_products``, ``fetch_and_summarize_page``): the compound stays a read. Not ``format``
-(``get_and_format_disk``)."""
+(``search_and_filter_products``, ``fetch_and_summarize_page``): the compound stays a read, unless another joined word
+is no known verb and none of these (``get_and_validate_then_capture``) or the name has a critical cue
+(``fetch_and_render_payment``), which keep the fail-safe default. Not ``format`` (``get_and_format_disk``)."""
 
 
 def _pair_in(tokens: Sequence[str], pairs: Iterable[tuple[str, str]] = SENSITIVE_PAIRS) -> str | None:
@@ -1198,9 +1199,14 @@ def _name_tier(name: str, slots: Sequence[SlotSpec], sources: Sequence[Any], *, 
     if tier is Tier.CRITICAL:
         return tier, f"verb '{verb}'"
     if tier is Tier.READ and not set(joined) & set(cues):
+        # a word of JOINED_READS right after the read keeps it a read only when every other joined word is a known
+        # verb or one of JOINED_READS too, and the name has no cue (get_and_validate_then_capture, fetch_and_render_
+        # payment keep the fail-safe default)
+        reshaped = not cues and all(w in JOINED_READS or verb_tier(w) is not None for w in joined)
         unknown = [body[i + 1] for i in range(len(body) - 1) if body[i] in CONNECTORS
                    and verb_tier(body[i + 1]) is None
-                   and ((i == 1 and body[i + 1] not in JOINED_READS) or body[i + 1] in JOINED_WRITES)]  # fmt: skip
+                   and ((i == 1 and not (reshaped and body[i + 1] in JOINED_READS))
+                        or body[i + 1] in JOINED_WRITES)]  # fmt: skip
         if unknown:
             return Tier.CRITICAL, FAIL_SAFE_REASON  # a verb jevtools does not know joined to the read
         return tier, f"verb '{verb}'"  # reading a payment moves nothing

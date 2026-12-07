@@ -738,9 +738,13 @@ def _redacted_call(call: Any, redact: Redact) -> Any:
     else:
         assert isinstance(name, str)
         shown = dict(redact(name, parsed))
-        if shown == parsed:
-            return call
-        shown = canonical_str(shown) if isinstance(raw, str) else shown
+        if not isinstance(raw, str):
+            if shown == parsed:
+                return call
+        else:  # always canonical text, so the form never tells whether a secret was hidden (a restored marker)
+            shown = canonical_str(shown)
+            if shown == raw:
+                return call
     function = call.get("function")
     holder: Mapping[str, Any] = function if isinstance(function, Mapping) else call
     key = next(k for k in _ARGUMENT_FIELDS if holder.get(k) is not None)
@@ -1054,7 +1058,7 @@ def _mark_relayed(observations: Sequence[Observation], trusted: frozenset[str]) 
             if echo.startswith(_NUMBER_ECHO) or len(squeezed := echo.replace(" ", "")) < _RELAYED_MIN:
                 continue
             squeezed = squeezed.translate(_LOOKALIKE_DIGITS)
-            if any(f" {echo} " in words or squeezed in packed for words, packed in shown):
+            if any(f" {echo} " in words or ("@" not in squeezed and squeezed in packed) for words, packed in shown):
                 relayed.add(echo)
         observation._relayed = frozenset(relayed)
 
@@ -1375,6 +1379,13 @@ def _messages_failed(keys: Mapping[str, Any], echoes: frozenset[str], depth: int
                for k in _MESSAGE_TEXT_KEYS)  # fmt: skip
 
 
+def _no_match(keys: Mapping[str, Any]) -> set[str]:
+    """The keys of a mapping (keys compared like :func:`_key`) that say it matched nothing: a false
+    :data:`_MATCH_FLAGS` flag, a :data:`_NO_MATCH_STATUS` word under a :data:`_NOTHING_STATUS_KEYS` key."""
+    return {k for k, v in keys.items() if (k in _MATCH_FLAGS and _falsy(v))
+            or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)}  # fmt: skip
+
+
 def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: int) -> bool:
     if not content:
         return True
@@ -1394,8 +1405,7 @@ def _mapping_failed(content: Mapping[Any, Any], echoes: frozenset[str], depth: i
         return _failed(keys["result"], echoes, depth + 1)
     if any(_flag_word(keys.get(k)) in _NOTHING_STATUS for k in _NOTHING_STATUS_KEYS):
         return True  # "not found" is no record's state, whatever fields stand beside it
-    no_match = {k for k, v in keys.items() if (k in _MATCH_FLAGS and _falsy(v))
-                or (k in _NOTHING_STATUS_KEYS and _flag_word(v) in _NO_MATCH_STATUS)}  # fmt: skip
+    no_match = _no_match(keys)
     failed_status = any(_flag_word(keys.get(k)) in _FAILED_STATUS for k in _STATUS_KEYS)
     found_status = any(_flag_word(keys.get(k)) in _OK_STATUS or (isinstance(keys.get(k), int) and not isinstance(
         keys.get(k), bool)) for k in _STATUS_KEYS)  # fmt: skip
@@ -1638,7 +1648,9 @@ def _confirmed(content: Any, echoes: frozenset[str], depth: int = 0) -> set[str]
             found |= _confirmed(part, echoes, depth + 1) if part is not _DATA else set()
         return found
     if isinstance(content, Mapping):
-        own = _own_data(content, echoes)
+        # a record that says it matched nothing (a stray timestamp beside it) confirms none of the values it was
+        # asked about; its own fields still count as data
+        own = _own_data(content, echoes) and not _no_match({_key(k): v for k, v in content.items()})
         for k, v in content.items():
             key = _key(k)
             if _call_echo_key(k):

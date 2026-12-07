@@ -118,6 +118,21 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   Inference: see Breaking. `jt.verify`: with the context, an execute of a write-side call restoring a secret beyond
   guessing outside its secret paths without the `secret_value` flag fails, a grounded execute keeping the flag fails,
   and a hold the policy overrode (P4) is recorded on the trace and replayed, checked against the check's notes.
+- The third 0.4 integration review (DECISIONS "Review of the 0.4 integration", third review). Secrets: the arguments
+  of a history call reach an LLM (the Escalator, the text LLM, `fallback_llm`, the LangChain adapter) with their
+  secrets hidden as whole tokens only (`Redactor.outward_arguments`), and always re-encoded as canonical JSON, so a
+  requester's `sk-live-Q8…`, `7351.00` or `7351` in a call it sent comes back as written and in one form whatever
+  it holds (an API key had come back in 16 requests); `fallback_llm`'s restore reads the marker of a secret slot
+  only, not of every profile secret in a call. Pending cards: a scoped card resumed by a router with another
+  `id_key` (another worker, a restart, `jevtools serve` without `id_key_env`) is a miss for `decide_turn` and serve
+  (a fresh turn), not a 500 that lost the card, and the scope is checked again on the handle a resume uses.
+  Provenance: Hangul fillers and the braille blank are dropped like format characters, and the packed form folds
+  every look-alike letter whatever the word, so a planted IBAN or address with a blank or a glued letter is held
+  again (`C6.check.relayed`); a lookup that says it matched nothing confirms none of the values it was asked about;
+  a trusted lookup's echo of an address is matched word-bounded, as `C6` matches it. Inference: a reshaping word
+  (`JOINED_READS`) keeps a joined read only when no other joined word is unknown and the name has no cue.
+  `jt.verify` excuses a copy of a secret only when the conversation writes the same copy, not a longer number
+  holding it. A registry's number cue reads at most 64 characters before a number (a 55 KB message took minutes).
 
 ### Breaking
 
@@ -172,8 +187,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `code` (`set_pin_code`), and a read verb joined to an unknown verb (`lookup_and_grant_access`, `get_or_insert_user`)
   or to a listed write verb after its object (`get_user_and_close_account`; `jevtools.spec.infer.JOINED_WRITES`).
   A read verb joined to a verb that only reads or reshapes stays a read (`search_and_filter_products`,
-  `JOINED_READS`). Declare `x-jev.risk` where the name misleads.
-- `fallback_llm` with forwarded tools always sends `parallel_tool_calls` (`false` unless the client set `true`).
+  `JOINED_READS`), unless another joined word is unknown or the name has a cue (`get_and_validate_then_capture`,
+  `fetch_and_render_payment` are critical). Declare `x-jev.risk` where the name misleads.
 
 ### Added
 
@@ -203,8 +218,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `jevtools.serve.fallback.single_calls`.
 - `jevtools.redact.copy_patterns`, `cut_pattern`, `formatted_pattern`, `secret_patterns` (a `SecretPatterns`),
   `CUT_MARK`; `scrub(..., copies=)`, `Redactor.scrub_doc(..., copies=)`, `Redactor.outward_text`,
-  `Redactor.copies_in`; `jevtools.spec.infer.JOINED_WRITES`, `JOINED_READS`, `EXTERNAL_MONEY_HEADS`, `ACCESS_PAIRS`;
-  `ResolveContext.replay`.
+  `Redactor.copies_in`, `Redactor.outward_arguments`; `jevtools.spec.infer.JOINED_WRITES`, `JOINED_READS`,
+  `EXTERNAL_MONEY_HEADS`, `ACCESS_PAIRS`; `ResolveContext.replay`.
 
 ### Changed
 
@@ -232,7 +247,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   cut back to it, so preflight never fails because a value was hidden.
 - `Context.all_observations` marks the values of a trusted call that an earlier untrusted result showed: the
   trusted result's repeat of them confirms nothing. `matched: false` and a `no match` status no longer fail a full
-  record (an unreconciled invoice, a clear screening).
+  record (an unreconciled invoice, a clear screening), but such a record confirms none of the values its call was
+  made with.
+- `Redactor.outward` re-encodes every JSON-text history call as canonical JSON, changed or not (no golden fixture
+  moves).
 
 ### Fixed
 

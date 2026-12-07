@@ -213,7 +213,7 @@ class Registry:
             ident = found.group().rstrip(".-/#")
             if len(ident) < 2 or not any(ch.isdigit() for ch in ident):
                 continue
-            if ident.isdigit() and not self._number_cue(text[: found.start()]):
+            if ident.isdigit() and not self._number_cue(text[max(0, found.start() - 64) : found.start()]):
                 continue
             matches = self._identifier_matches(ident)
             if matches:

@@ -307,7 +307,8 @@ def _outward_message(message: BaseMessage, redactor: Any) -> BaseMessage:
         update["additional_kwargs"] = redactor.outward_text(dict(message.additional_kwargs))
     calls = getattr(message, "tool_calls", None)
     if calls:
-        update["tool_calls"] = [{**call, "args": redactor.arguments(call.get("name"), dict(call.get("args") or {}))}
+        shown_args = redactor.outward_arguments
+        update["tool_calls"] = [{**call, "args": shown_args(call.get("name"), dict(call.get("args") or {}))}
                                 for call in calls]  # fmt: skip
     shown = message.model_copy(update=update)
     return message if shown == message else shown

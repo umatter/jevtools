@@ -4774,3 +4774,64 @@ had wrong fails closed now and is pinned by `tests/unit/test_integration_review_
   describe the fallback's refusals, dropped calls and `parallel_tool_calls`; ARCHITECTURE names `scope`. The
   vocabulary `tests/property/test_tiers.py` copies lists the irregular cue `monies`: without it the filler drew
   `monies` as a plain word once the new string constants changed Hypothesis's draws (a test gap, not a tier change).
+
+### Third review (of a40a46c, the second round of fixes)
+
+Three adversarial reviewers read a40a46c and raised 18 findings. Each finding the code had wrong fails closed now and
+is pinned by `tests/unit/test_integration_review_3.py`, whose 34 tests all fail on a40a46c. Every fix narrows an
+existing rule; none adds a mechanism. Scripted answers only [I].
+
+- §7.2.4 a scope tag under another `id_key`: the tag is keyed, and `jevtools serve` without `id_key_env` gives each
+  process its own random key, so a card replied to after a restart or on another worker was refused
+  (`PendingScopeError`) after `decide_turn` had consumed it: a 500, then a lost card. The store had found the card
+  under this requester's scope, so → `decide_turn`/`adecide_turn` read that refusal as the documented miss and
+  compile a fresh turn; a direct `Router.resume` still raises. The tag stays keyed (an unkeyed digest of a principal
+  would name it in the handle).
+- §7.2.4 the scope checked on the handle resumed: `_refuse_scope` returned when a str id was unknown, and
+  `_resume_flow` read the id again, so a card registered between the two (another thread's decide) was resumed under
+  any scope → `_resume_flow` runs `_refuse_scope` again on the handle it resumes. The first check stays, so a
+  refused resume still claims nothing.
+- §3.5.1 / §14 a history call's arguments are someone else's text: `Redactor.arguments` scrubbed them with the copy
+  patterns, so a requester's `sk-live-Q8…` in a call it sent reached the model as `‹secret›…`, which no restore gave
+  back (64 guesses per request recovered an API key in 16 requests), and `7351.00` kept the marker → `Redactor.outward`,
+  the fallback payload and the LangChain adapter redact a history call with `Redactor.outward_arguments` (secret
+  paths, foreign secret names, profile secrets as whole tokens only); `Redactor.arguments` keeps the copies for
+  records.
+- §3.5.1 / §14 the form of a history call: a call was re-encoded as canonical JSON only when the redaction changed it,
+  so a right PIN guess came back compact and a wrong one as written → every JSON-text call of the outward view is
+  canonical JSON, changed or not. No golden fixture moves.
+- §7.2.4 `fallback_llm`'s "marked": serve read the marker shown for another reason than a profile secret through the
+  profile-scrubbing redaction, so a PIN in any history call left the marker in the relay → it reads the payload
+  redacted with the secret paths only, as `Redactor.restore_in` does.
+- §7.2.4 `parallel_tool_calls`, undone: a40a46c sent `false` with every tool-bearing request, so an upstream that
+  rejects the key answered every one 502, and no option could remove it → forwarded only as the client set it, as
+  before. `single_calls` keeps one non-read call of an answer; under `tools = "read"` nothing else is relayed.
+- §3.3.2 joined reads: a `JOINED_READS` word right after the read verb skipped the fail-safe rule, which looks only
+  there, so `get_and_validate_then_capture`, `fetch_and_parse_then_apply` and `fetch_and_render_payment` became
+  reads (`Guard` passed an injected capture unchecked) → the exception holds only when every other joined word is a
+  known verb or a `JOINED_READS` word and the name has no cue; otherwise the word counts as unknown, as before
+  a40a46c. `JOINED_WRITES` keeps its noun-like words (`close`, `release`, `push`, `sign`): the friction they bring
+  (`get_orders_and_close_dates`) fails closed and is recorded in THREAT_MODEL §6.
+- §3.8.5 blank letters and glued look-alikes: folding look-alikes only in a word they turn all Latin let a Hangul
+  filler (`Lo`, drawn blank) or one glued letter keep a spoofed IBAN Cyrillic, and an address split by a filler or
+  the braille blank next to `@` was matched by no form → `_unmasked` drops `_BLANKS` (U+115F, U+1160, U+3164,
+  U+FFA0, U+2800) as it drops `Cf`, and the packed form folds every look-alike letter whatever the word. The
+  word-bounded form keeps the per-word rule, so `Ростов` and `Росток` still differ.
+- §3.8.5 a no-match beside stray fields: `matched: false` beside a timestamp, a provider and a region read as a
+  record, and its echo of the planted id grounded a refund → a mapping that says it matched nothing
+  (`_no_match`: a false `_MATCH_FLAGS` flag or a `_NO_MATCH_STATUS` word) confirms none of its call's values; its
+  own fields still count as data, so an unreconciled invoice's IBAN still grounds a payment.
+- §3.8.5 `_mark_relayed` and addresses: it still packed an echo with `@`, which `C6` no longer does → it matches
+  such an echo word-bounded only, so the two agree.
+- §3.9 verify's copy excuse: `copy in text` excused a leaked `7351.00` beside a requester's `17351.00` → a copy is
+  excused only when `Redactor.copies_in` finds the same copy in a conversation string.
+- Registry number cues: `_number_cue` searched the whole text before each number (quadratic: a 55 KB message took
+  minutes of CPU in one request) → it reads the 64 characters before it.
+- Recorded, not changed (THREAT_MODEL §6, SECURITY.md): two or more hidden secrets leave the markers where an echo
+  copied them, which shows which values the requester wrote are hidden (a fix needs one marker per secret, a change
+  of the outward view, and a model asked where the markers are can say so anyway); a secret beyond guessing glued to
+  other characters in a tool result reaches `fallback_llm` in clear and a text repeating it is relayed; the
+  requester view hides a cut or formatted copy of a secret beyond guessing as written (no card that shows one was
+  found); noun-like `JOINED_WRITES` words make some reads critical.
+- Tests: the two tests that pinned sending `parallel_tool_calls: false` (`tests/serve/test_fallback.py`,
+  `tests/unit/test_integration_review_2.py`) assert again that it is forwarded only as the client set it.

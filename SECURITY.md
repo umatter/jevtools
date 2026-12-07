@@ -87,7 +87,9 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   their own ids and marks. A host that drives one `Router` for several principals outside `decide_turn` must pass
   `scope=` to `decide`/`resume` for the same separation. A scoped card's handle records its scope as a keyed tag, so
   every router sharing the `id_key` refuses a resume under another scope (`PendingScopeError`) before it claims
-  anything; a resume of such a card without its scope is refused too.
+  anything; a resume of such a card without its scope is refused too. A router with another `id_key` reads another
+  tag and refuses it as well, so without `[serve] id_key_env` a card replied to after a restart or on another
+  worker is not resumed: `decide_turn` and `jevtools serve` compile a fresh turn instead (the card is asked again).
 - Tier inference reads only a tool's name and its arguments' names. A name with no verb jevtools knows is `critical`
   by the fail-safe default (confirm-only until certified), a money or destructive word in it makes the tool critical
   too, and so does a write verb on money, a payee, bank details, a credential, a subscription, permissions or account
@@ -97,8 +99,12 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   charge a fee) is inferred from its verb, and words plain writes also use (`bank`, `token`, `role`, `admin`, the
   money words) count only as the head of the verb's object, so `update_email_address`, `add_card` and
   `create_user(role)` stay `write`. A read verb joined to an unknown verb (`lookup_and_grant_access`) keeps the
-  fail-safe default, and money sent by an external verb (`send_tip`, `send_crypto`) is critical. In the other
-  direction, a trailer word that is also a head word makes a plain write critical (`update_push_token`). Declare
+  fail-safe default, unless that verb only reads or reshapes (`search_and_filter_products`: `JOINED_READS`) and no
+  other joined word is unknown and no money or destructive word is in the name; an unknown verb after an object
+  that is not a listed write word leaves the name a read (`list_users_and_frobnicate_groups`). Money sent by an
+  external verb (`send_tip`, `send_crypto`) is critical. In the other direction, a trailer word that is also a head
+  word makes a plain write critical (`update_push_token`), and so do write words that are nouns as often
+  (`get_orders_and_close_dates`, `list_tasks_and_release_notes`, `get_user_and_sign_in_history`). Declare
   `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the inferred ones.
 - An MCP tool's `readOnlyHint` never lowers the tier a known verb or a money word in its name gives (`send_email`
   annotated read-only is still external, and so is `gmail_send_email`: behind a server prefix the name is read from
@@ -112,9 +118,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   asked; a critical call only once the tier is certified), so while Jev is down none does. Such a call keeps the
   LLM's values, grounded but not elected. A read call that carries a secret beyond guessing the user did not type,
   anywhere in an argument, is refused (`C5.check.secret`), and the answer's text keeps the marker of such a secret.
-  A guessable one (a PIN) is relayed as the model wrote it. An answer keeps one copy of each call (arguments compared
-  with keys in any order), and only its first non-read call unless the request set `parallel_tool_calls: true`; the
-  upstream is sent `parallel_tool_calls: false` otherwise. Parallel write calls are each checked alone.
+  A guessable one (a PIN) is relayed as the model wrote it. Such a secret glued to other characters in a tool result
+  (`…%3D<key>`) is not hidden from the model, and an answer text that repeats it is relayed. An answer keeps one copy
+  of each call (arguments compared with keys in any order), and only its first non-read call unless the request set
+  `parallel_tool_calls: true`, which is forwarded only as the client set it. Parallel write calls are each checked
+  alone.
 - A secret slot's real value is held in two places, because execution needs it: the executable call
   (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
@@ -152,7 +160,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   other, with the copy shown as `‹secret›` in every record. Jev and the LLMs read the hidden view, so a live model
   that answers `‹secret›` differently from the value, or remarks on it, can still give the requester a statistical
   signal; an LLM reply that copies the marker gets the value back only when the conversation holds exactly one
-  hidden secret and shows the marker for no other reason.
+  hidden secret and shows the marker for no other reason. With two or more, the markers stay where the model copied
+  them, so a reply that echoes the requester's text shows which of the values it wrote are hidden (every PIN and
+  every CVV in one message gives both); a model asked where the markers are can say so in any case. Cards and menus
+  hide a secret beyond guessing as a whole token only: a part of one jevtools cut (`sk-live-Q8vR…`) or formatted
+  shows there.
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The

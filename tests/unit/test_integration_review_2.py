@@ -7,8 +7,8 @@ test reproduces a finding and pins the fail-closed behaviour that fixed it.
   ``<prefix>…`` or a ``<pin>.00`` comes back as written (no prefix oracle), and no refusal depends on a prefix; a
   fallback read call holding a secret beyond guessing glued to other characters is refused; a text the requester reads
   keeps the marker of such a secret only a tool result showed; a cut copy is a prefix directly before ``…``;
-- ``jevtools serve``'s fallback: a duplicate call with its keys reordered is dropped; ``parallel_tool_calls`` is sent
-  as ``false`` unless the client set it ``true``; honest compound reads stay reads;
+- ``jevtools serve``'s fallback: a duplicate call with its keys reordered is dropped; ``parallel_tool_calls`` is
+  forwarded as the client set it (the third review undid sending ``false``); honest compound reads stay reads;
 - provenance: a trusted validator vouches for nothing an untrusted result showed in a masked form; honest records
   with ``matched: false`` or ``match: no_match`` are records; an address is matched word-bounded and a word of
   another script is not folded to Latin fragments;
@@ -291,13 +291,14 @@ def test_a_copy_of_a_write_with_its_keys_reordered_is_dropped() -> None:
     assert len(relayed["tool_calls"]) == 1 and relayed["x_jev"]["dropped_calls"] == ["notify"]
 
 
-@pytest.mark.parametrize(("parallel", "sent"), [(None, False), (False, False), (True, True)])
-def test_the_fallback_asks_for_one_call_unless_parallel_calls_were_asked_for(parallel: bool | None, sent: bool) -> None:
-    """Unset, ``parallel_tool_calls`` was not forwarded (OpenAI's default is true), and every write after the first
-    was dropped silently. The upstream is now told ``false`` unless the client set it ``true``."""
+@pytest.mark.parametrize(("parallel", "sent"), [(None, None), (False, False), (True, True)])
+def test_the_fallback_forwards_parallel_tool_calls_as_the_client_set_it(parallel: bool | None,
+                                                                        sent: bool | None) -> None:  # fmt: skip
+    """a40a46c sent ``false`` when the client left it unset, which made an upstream that rejects the key fail every
+    tool request (third review); it is forwarded as the client set it again, and ``single_calls`` keeps one write."""
     upstream = _Upstream(("notify", NOTE))
     _notify(upstream, **({} if parallel is None else {"parallel_tool_calls": parallel}))
-    assert json.loads(upstream.requests[0].content)["parallel_tool_calls"] is sent
+    assert json.loads(upstream.requests[0].content).get("parallel_tool_calls") is sent
 
 
 SEARCH = tool("search_and_filter_products", {"type": "object", "required": ["query"],

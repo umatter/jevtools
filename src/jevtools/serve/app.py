@@ -525,7 +525,7 @@ class ServeState:
         reads = {ft["function"]["name"] for ft, tier in tiered if tier is Tier.READ}
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
                                    max_tokens_param=cfg.max_tokens_param,
-                                   redact=redact.arguments if redact is not None else None,
+                                   redact=redact.outward_arguments if redact is not None else None,
                                    scrub=redact.outward_text if redact is not None else None)  # fmt: skip
         content = encode_payload(payload)
         headers = {"Content-Type": "application/json", "Accept": "application/json", **cfg.headers}
@@ -545,8 +545,11 @@ class ServeState:
         if redact is not None and redact.secrets:
             # the model read the outward view; the requester gets the values a marker it copied stands for, and the
             # check below judges the call as restored, the one the requester would run
+            # the marker shown for another reason than a profile secret (a secret slot path of a history call):
+            # read with no profile secrets, as Redactor.restore_in reads it, or a PIN in a call's argument would set it
+            slots = Redactor(redact.tools, (), declared=redact.declared)
             shown = fallback_payload(body, model=cfg.model, tools=[], max_tokens=cfg.max_tokens, options={},
-                                     redact=redact.arguments)["messages"]  # fmt: skip
+                                     redact=slots.arguments)["messages"]  # fmt: skip
             answer = _restored_answer(answer, redact, body.get("messages"), marked=holds_marker(shown),
                                       untyped=_untyped_unguessable(redact, body.get("messages")))  # fmt: skip
         # a read-tier call is relayed unjudged, but never with a secret beyond guessing the user did not type

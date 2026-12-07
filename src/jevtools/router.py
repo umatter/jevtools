@@ -1477,6 +1477,7 @@ class Router:
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None
     ) -> Flow:
         handle = self._pending(pending)
+        self._refuse_scope(handle, context)  # again, on the handle resumed: a str id unknown at the first check
         spent = self.spent_by(handle.pending_id)
         if spent is not None:
             # the kept handle of a card a reply brought back, or of a card of a call another card of which was
@@ -2687,8 +2688,14 @@ def _unmasked(text: str) -> str:
             break
         text = unescaped
     text = unicodedata.normalize("NFKC", text)
-    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf" and c not in _BLANKS)
     return _WORD.sub(_folded_word, text)
+
+
+_BLANKS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+"""Letters drawn blank that NFKC keeps and that are no format character (the Hangul fillers, category ``Lo``, and
+the braille blank): dropped by :func:`_unmasked` as ``Cf`` is, so ``СН93ㅤ`` and ``eve⠀@evil.example`` read as
+their visible text."""
 
 
 _WORD = re.compile(r"\w+")
@@ -2710,16 +2717,17 @@ def _compact(text: str) -> str:
 def _shown_forms(text: str) -> tuple[str, str]:
     """The two forms :class:`_ToolShown` matches a value in: the normalized words (`` ch93 0076 … ``, padded so a
     match is word-bounded) and the letters and digits alone with letters drawn like digits folded to them
-    (``ch9300762011623852957``, :data:`_LOOKALIKE_DIGITS`), both of the unmasked text (:func:`_unmasked`) and of the
+    (``ch9300762011623852957``, :data:`_LOOKALIKE_DIGITS`) and every look-alike letter folded to Latin, whatever the
+    word around it (``СН93ж``: :data:`_CONFUSABLES`), both of the unmasked text (:func:`_unmasked`) and of the
     text with address obfuscations undone (:data:`_OBFUSCATIONS`)."""
     plain = _unmasked(text)
-    words, packed = f" {_norm(plain)} ", _compact(plain).translate(_LOOKALIKE_DIGITS)
+    words, packed = f" {_norm(plain)} ", _compact(plain.translate(_CONFUSABLES)).translate(_LOOKALIKE_DIGITS)
     revealed = plain
     for pattern, mark in _OBFUSCATIONS:
         revealed = pattern.sub(mark, revealed)
     if revealed != plain:
         words += f"{_norm(revealed)} "
-        packed += " " + _compact(revealed).translate(_LOOKALIKE_DIGITS)
+        packed += " " + _compact(revealed.translate(_CONFUSABLES)).translate(_LOOKALIKE_DIGITS)
     return words, packed
 
 
@@ -2796,7 +2804,7 @@ class _ToolShown:
                 probe: Any = leaf
             else:
                 plain = _unmasked(str(leaf))
-                text, compact = _norm(plain), _compact(plain)
+                text, compact = _norm(plain), _compact(plain.translate(_CONFUSABLES))
                 if len(text) < 4 or text in self.sources.trusted or _norm(leaf) in self.sources.trusted:
                     continue
                 # an address is matched word-bounded only: packed, ``ann@acmecom`` is inside ``joann@acmecom``

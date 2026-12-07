@@ -337,9 +337,7 @@ def test_parameters_of_the_wrong_type_are_dropped() -> None:
     bad = {"temperature": "hot", "top_p": True, "stop": [1, 2], "seed": 1.5, "parallel_tool_calls": "yes",
            "max_tokens": "lots"}  # fmt: skip
     message(post(client(upstream), [GET_WEATHER], **bad))
-    # parallel_tool_calls is always sent with tools: true only when the client set it true (a string is not)
-    assert set(upstream.body()) == {"model", "messages", "tools", "max_tokens", "parallel_tool_calls"}
-    assert upstream.body()["parallel_tool_calls"] is False
+    assert set(upstream.body()) == {"model", "messages", "tools", "max_tokens"}
 
 
 def test_max_tokens_is_clamped_to_the_configured_cap() -> None:

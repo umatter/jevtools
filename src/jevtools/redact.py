@@ -731,11 +731,21 @@ class Redactor:
         """``arguments`` of a call of ``tool`` as records and outward texts show them: a catalog tool's secret paths
         the marker, a tool the catalog lacks with the value under any key with a secret name the marker (with a
         profile, :attr:`profile`), and every profile secret anywhere the marker (:meth:`scrub`)."""
+        return self._arguments(tool, arguments, self._patterns)
+
+    def outward_arguments(self, tool: ToolSpec | str | None, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`arguments` of a call someone else wrote (the history's calls: the requester's or an LLM's), whose
+        profile secrets are hidden as whole tokens only, as :meth:`outward_text` hides them: a ``<prefix>…`` or a
+        ``<pin>.00`` hidden there would tell the requester which prefix starts the secret."""
+        return self._arguments(tool, arguments, self._exact)
+
+    def _arguments(self, tool: ToolSpec | str | None, arguments: Mapping[str, Any],
+                   patterns: SecretPatterns) -> dict[str, Any]:  # fmt: skip
         spec = self.tool(tool)
         shown = dict(redact_value(dict(arguments), self.paths(spec)))
         if spec is None and self.profile:
             shown = dict(_foreign(shown))
-        return dict(self.scrub(shown))
+        return dict(_scrub(shown, self.secrets, patterns)) if self.secrets else shown
 
     def value(self, tool: ToolSpec | str | None, name: str, value: Any) -> Any:
         """The value of top-level slot ``name`` with its secrets, and every profile secret in it, the marker."""
@@ -814,7 +824,7 @@ class Redactor:
         changed = False
         for turn in ctx.messages:
             doc = turn.model_dump(mode="json")
-            shown = self.scrub_doc(redacted_turn(doc, self.arguments), copies=False)
+            shown = self.scrub_doc(redacted_turn(doc, self.outward_arguments), copies=False)
             if shown == doc:
                 messages.append(turn)
             else:
@@ -823,7 +833,7 @@ class Redactor:
         observations: list[Observation] = []
         for observation in ctx.observations:
             doc = observation.model_dump(mode="json")
-            shown = self.scrub_doc(_redacted_observation(doc, self.arguments), copies=False)
+            shown = self.scrub_doc(_redacted_observation(doc, self.outward_arguments), copies=False)
             if shown == doc:
                 observations.append(observation)
             else:
