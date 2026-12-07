@@ -84,13 +84,17 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - Tier inference reads only a tool's name and its arguments' names. A name with no verb jevtools knows is `critical`
   by the fail-safe default (confirm-only until certified), a money or destructive word in it makes the tool critical
   too, and so does a write verb on money, a payee, bank details, a credential, a subscription, permissions or account
-  ownership, named in the tool's name or an argument's (`set_payee`, `update_password`, `book_flight(payment_method)`);
-  but a tool that moves money under a harmless name with no such argument (`update_reservation(reservation_id,
-  cabin)`, which can charge a fee) is inferred from its verb. Declare `x-jev.risk` on every tool, and run
-  `jevtools lint --strict` to list the inferred ones.
-- An MCP tool's `readOnlyHint` never lowers the tier its name gives (`send_email` annotated read-only is still
-  external), but it decides the tier of a name with no verb jevtools knows, so only connect MCP servers you trust to
-  annotate their tools honestly.
+  ownership, named in the tool's name or an argument's (`set_payee`, `update_password`, `set_recovery_email`,
+  `book_flight(payment_method)`), or an external verb a credential leaves through (`share_password`). But a tool that
+  moves money under a harmless name with no such argument (`update_reservation(reservation_id, cabin)`, which can
+  charge a fee) is inferred from its verb, and words plain writes also use (`bank`, `token`, `role`, `admin`, the
+  money words) count only as the head of the verb's object, so `update_email_address`, `add_card` and
+  `create_user(role)` stay `write`. Declare `x-jev.risk` on every tool, and run `jevtools lint --strict` to list the
+  inferred ones.
+- An MCP tool's `readOnlyHint` never lowers the tier a known verb or a money word in its name gives (`send_email`
+  annotated read-only is still external, and so is `gmail_send_email`: behind a server prefix the name is read from
+  its first known verb), but it decides the tier of a name with no verb jevtools knows (`octopay`) or whose first
+  known verb is a read, so only connect MCP servers you trust to annotate their tools honestly.
 - With `fallback_llm` configured, a request jevtools cannot serve is answered by an LLM that writes its calls'
   arguments: nothing in them is nominated or elected. Only read-tier tools (declared, or inferred from the name as
   above) are forwarded by default, and a call it returns to any other tool is dropped. `tools = "all"` forwards write

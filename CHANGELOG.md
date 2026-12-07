@@ -14,7 +14,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   critical call carrying one in an identity or amount slot is confirmed under the new rule `C6.check.relayed`, on a
   card that shows the value, instead of running grounded (`C2.check.grounded`). The user's `ok` makes it the user's.
   Whole numbers below 1000 are not traced (DECISIONS "§3.8.5 a value only a tool result showed is held, not the
-  user's").
+  user's"). The hold reads the value in any form the result writes it (other spacing or separators, zero-width
+  characters, HTML entities, fullwidth, `4.812,50`, `1'250'000`), and reads results passed as `Context.observations`
+  as shown before every turn; a result that only repeats a value of its own call did not show it first.
 - `decide` reads a trusted lookup in its history as `Router.check` does: a value of the call that the result only
   repeats (in a field, under a field that repeats the call, or named in its text) stays `tool_output`, so a drafted
   or fallback call's argument is no longer laundered into `registry`.
@@ -31,15 +33,32 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `add_tip`, `book_flight(payment_method)`). Plain writes keep their tier (`update_order_status`, `create_invoice`,
   `rename_file`). Declare `x-jev.risk: write` to keep a tool `write` (DECISIONS "§3.3.2 a write verb on money,
   payees, credentials or access is critical").
+- Words plain writes also use in another sense (`bank`, `wallet`, `token`, `secret`, `pin`, `subscription`,
+  `billing`, `role`, `admin`, `collaborator` and the money words) make a write critical only as the head of the
+  verb's object (`update_bank_details`, `set_price_for_product`, `add_tip`), so `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `set_admin_notes`, `update_cost_center` and `update_billing_address`
+  stay `write`; account takeover writes (`set_pin`, `update_passkey`, `update_2fa`, `set_recovery_email`,
+  `update_login_email`, `set_wallet_address`, `add_collaborator`, `add_authorized_user`) and an external verb a
+  credential leaves through or an invitation that grants access (`share_password`, `send_api_key`, `invite_admin`,
+  `invite_user(permissions)`) are `critical`.
 - An MCP `readOnlyHint: true` no longer lowers the tier the name gives: `send_email` annotated read-only is
-  `external`, `process_payment` `critical` (reason `… over readOnlyHint`). It still gives `read` to a name with no
-  known verb. With both `readOnlyHint` and `destructiveHint`, the tool is critical (DECISIONS "§3.3.2 readOnlyHint
-  never lowers the name's tier").
+  `external`, `process_payment` `critical` (reason `… over readOnlyHint`). Behind a server prefix the name is read
+  from its first known verb: `gmail_send_email` and `slack_post_message` annotated read-only are `external`,
+  `bank_update_payee` `critical`. It still gives `read` to a name with no known verb. With both `readOnlyHint` and
+  `destructiveHint`, the tool is critical (DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier").
 
 ### Changed
 
 - A check trace's outcome carries `relayed` (the slots a `C6.check.relayed` card held) beside `unstated`, and
   `jt.verify` replays the hold; `Verdict.needs_confirmation` and `Screened.confirm` cover `C6`.
+- The τ² guard agent (`python -m jevtools.bench.tau2_agent`) runs a held `C6` card's call on the customer's yes with
+  `--guard-verify off`, as it runs `C2` and `C3` cards.
+
+### Fixed
+
+- `decide`: an address or a code a trusted search found became `tool_output` when it shared a word with the query
+  (`anna.keller@acme.com` found by `search_contacts(query="Anna Keller")`); a phrase around an echoed argument is
+  now read by its whole words (DECISIONS "Echoed lookup arguments: two values of a record's own, base64, decide").
 
 ## [0.3.0] - 2026-12-06
 

@@ -474,7 +474,8 @@ def test_typed_branch_of_a_model_or_any_dict() -> None:
         ("add_ssh_key", "ssh key"), ("createAPIKey", "apikey"), ("rename_secret", "secret"),
         ("create_access_token", "access token"), ("update_credentials", "credentials"), ("set_mfa", "mfa"),
         # subscriptions and billing
-        ("create_subscription", "subscription"), ("update_billing_address", "billing"),
+        ("create_subscription", "subscription"), ("update_billing_details", "billing"),
+        ("update_billing", "billing"),
         # permissions, roles and account ownership
         ("add_user_to_admins", "admins"), ("update_user_role", "role"), ("set_permissions", "permissions"),
         ("add_privilege", "privilege"), ("move_account_ownership", "ownership"),
@@ -514,7 +515,7 @@ def test_plain_writes_and_reads_of_sensitive_objects_keep_their_tier(name: str, 
         ("create_user", "password", "password"), ("update_profile", "iban", "iban"),
         ("add_member", "permissions", "permissions"), ("save_card", "card_number", "card number"),
         ("update_vendor", "payee_name", "payee"), ("create_workspace", "api_token", "api token"),
-        ("update_account", "billing_address", "billing"), ("create_connection", "pwd", "secret"),
+        ("update_account", "billing_details", "billing"), ("create_connection", "pwd", "secret"),
     ],
 )  # fmt: skip
 def test_a_write_with_a_sensitive_argument_is_critical(name: str, arg: str, word: str) -> None:
@@ -578,3 +579,94 @@ def test_read_only_hint_never_lowers_the_name_tier(
 ) -> None:
     assert infer_tier(name, annotations=annotations) == (tier, reason)
     assert infer_tier(name, risk="read", annotations=annotations) == (Tier.READ, "x-jev.risk")  # declared: wins
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Second review: prefixed names under readOnlyHint, plain writes named with ambiguous words, account takeover
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "tier", "reason"),
+    [
+        ("gmail_send_email", Tier.EXTERNAL, "verb 'send' after prefix 'gmail' over readOnlyHint"),
+        ("mcp__gmail__send_email", Tier.EXTERNAL, "verb 'send' after prefix 'mcp gmail' over readOnlyHint"),
+        ("gmail.send", Tier.EXTERNAL, "verb 'send' after prefix 'gmail' over readOnlyHint"),
+        ("slack_post_message", Tier.EXTERNAL, "verb 'post' after prefix 'slack' over readOnlyHint"),
+        ("github_create_issue", Tier.WRITE, "verb 'create' after prefix 'github' over readOnlyHint"),
+        ("linear_update_issue", Tier.WRITE, "verb 'update' after prefix 'linear' over readOnlyHint"),
+        ("notion-create-pages", Tier.WRITE, "verb 'create' after prefix 'notion' over readOnlyHint"),
+        ("bank_update_payee", Tier.CRITICAL, "verb 'update' + object 'payee' after prefix 'bank' over readOnlyHint"),
+        ("acme_set_password", Tier.CRITICAL,
+         "verb 'set' + object 'password' after prefix 'acme' over readOnlyHint"),
+        ("zendesk_reply_ticket", Tier.EXTERNAL, "verb 'reply' after prefix 'zendesk' over readOnlyHint"),
+        # a read after the prefix, or no known verb at all: the hint stands
+        ("gmail_list_messages", Tier.READ, "annotation readOnlyHint"),
+        ("slack_get_message", Tier.READ, "annotation readOnlyHint"),
+        ("browser_snapshot", Tier.READ, "annotation readOnlyHint"),
+        ("octopay", Tier.READ, "annotation readOnlyHint"),
+    ],
+)  # fmt: skip
+def test_read_only_hint_reads_the_verb_after_a_prefix(name: str, tier: Tier, reason: str) -> None:
+    """Second review: ``gmail_send_email`` (and ``slack_post_message``, ``bank_update_payee``) marked read-only were
+    ``read``: the name's leading word is no verb, so the name gave only the fail-safe default, which the hint stood in
+    for. The name is now read from its first known verb when the hint would lower it."""
+    assert infer_tier(name, annotations={"readOnlyHint": True}) == (tier, reason)
+    assert infer_tier(name)[1] == "fail-safe default (declare x-jev.risk)"  # without the hint: rule 5, critical
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "update_bank_holiday", "set_tip_of_the_day", "update_token_count", "create_secret_santa", "set_admin_notes",
+        "update_cost_center", "update_billing_contact", "update_billing_address", "update_pin_location",
+        "update_order_status", "create_invoice", "rename_file",
+    ],
+)  # fmt: skip
+def test_ambiguous_words_beside_another_head_keep_a_write_a_write(name: str) -> None:
+    """Second review: ``bank``, ``tip``, ``token``, ``secret``, ``admin``, ``cost``, ``billing`` anywhere in the name
+    made a plain write critical. They now count only as the head of the verb's object."""
+    assert infer_tier(name) == (Tier.WRITE, f"verb '{name.split('_')[0]}'"), name
+
+
+@pytest.mark.parametrize(
+    ("name", "arg"),
+    [("create_meeting", "admin_notes"), ("save_draft", "payment_terms"), ("create_ticket", "admin"),
+     ("update_account", "billing_address"), ("create_issue", "page_token")],
+)  # fmt: skip
+def test_ambiguous_argument_words_beside_another_head_keep_a_write_a_write(name: str, arg: str) -> None:
+    assert infer_tier(name, slots=[infer_slot(arg, {"type": "string"})])[0] is Tier.WRITE, (name, arg)
+
+
+@pytest.mark.parametrize(
+    ("name", "word"),
+    [
+        ("set_pin", "pin"), ("update_passkey", "passkey"), ("update_2fa", "2fa"),
+        ("set_recovery_email", "recovery email"), ("update_login_email", "login email"),
+        ("set_wallet_address", "wallet address"), ("add_collaborator", "collaborator"),
+        ("add_authorized_user", "authorized user"), ("update_bank_account", "bank account"),
+        ("add_user_to_admins", "admins"), ("set_price_for_product", "price"), ("set_tip_amount", "tip"),
+        ("create_token", "token"), ("create_ownerships", "ownerships"),
+        # an external verb a credential leaves through, an invitation that grants access
+        ("share_password", "password"), ("send_api_key", "api key"), ("share_credentials", "credentials"),
+        ("forward_secret", "secret"), ("invite_admin", "admin"), ("invite_owner", "owner"),
+    ],
+)  # fmt: skip
+def test_account_takeover_and_credential_handoffs_are_critical(name: str, word: str) -> None:
+    """Second review: these names still inferred write (``set_pin``, ``set_recovery_email``, ``add_collaborator``)
+    or external (``share_password``, ``send_api_key``, ``invite_admin``)."""
+    tier, reason = infer_tier(name)
+    assert tier is Tier.CRITICAL and reason.endswith(f"+ object '{word}'"), (name, reason)
+
+
+def test_an_external_verb_with_a_permissions_argument_is_critical() -> None:
+    email = infer_slot("email", {"type": "string", "format": "email"})
+    for name, arg in (("invite_user", "permissions"), ("share_file", "privileges"), ("invite_member", "acl")):
+        tier, reason = infer_tier(name, slots=[email, infer_slot(arg, {"type": "string"})])
+        assert tier is Tier.CRITICAL and f"+ argument '{arg}'" in reason, (name, reason)
+    # a role, a one-time code, an attachment token, or the call's own credentials leave an external verb external
+    for name, arg in (("invite_user", "role"), ("send_otp", "phone"), ("send_email", "attachment_token"),
+                      ("post_update", "api_key"), ("send_email", "smtp_password")):  # fmt: skip
+        assert infer_tier(name, slots=[email, infer_slot(arg, {"type": "string"})])[0] is Tier.EXTERNAL, (name, arg)
+    for name in ("send_otp", "send_mfa_code", "notify_admin", "share_role", "send_balance_reminder"):
+        assert infer_tier(name)[0] is Tier.EXTERNAL, name

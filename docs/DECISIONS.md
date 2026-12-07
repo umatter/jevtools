@@ -4067,38 +4067,76 @@ tier or bytes (a diff of every bundled catalog's inferred tiers before and after
   `create_api_key`, `add_user_to_admins`, `create_subscription` and `add_tip` were `write` (execute band open), and
   `book_flight(payment_method)` too. → After the critical cues and the handoff check, a name led by a write verb (or
   with one joined by `and`/`or`/`then`) whose tier would be `write` or `external` is `critical` when a word of the
-  name names a sensitive object (`infer.SENSITIVE_OBJECTS`, `infer.SENSITIVE_PAIRS`; reason `verb 'set' + object
-  'payee'`), or when an argument at any depth names one (`infer.SENSITIVE_ARGUMENTS`, or a slot of kind `secret`;
-  reason `verb 'book' + argument 'payment_method' (payment)`). The rule runs before the invitee rule, so
-  `update_password_and_notify_user` is critical, not external. Each word, and why:
-  - money: §3.3.1's `MONEY_WORDS` (`amount`, `price`, `cost`, `total`, `fee`, `balance`) and `tip`, `gratuity`, as
-    the object of a write (`set_price`, `update_balance`, `add_fee`, `add_tip`): the write changes a sum;
-  - payee: `payee`, `beneficiary`: who money goes to;
-  - bank: `bank`, `iban`, `bic`, and the pairs `account number`, `routing number`, `sort code`, `card number`: where
-    it goes;
-  - credential: `password`, `passwd`, `passcode`, `passphrase`, `credential`, `secret`, `token`, `apikey`, `mfa`,
-    `otp`, `totp`, and the pairs `api`/`ssh`/`access`/`private`/`secret`/`signing`/`encryption`/`gpg`/`pgp` + `key`,
-    `api`/`auth`/`access` + `token`: what signs in;
-  - subscription: `subscription`, `billing`: what is billed;
-  - access: `permission`, `role`, `privilege`, `admin`, `acl`: who may do what;
-  - ownership: `ownership`, and the pairs `account owner`, `account holder`.
+  name names a sensitive object (reason `verb 'set' + object 'payee'`), or when an argument at any depth names one
+  (reason `verb 'book' + argument 'payment_method' (payment)`). The rule runs before the invitee rule, so
+  `update_password_and_notify_user` is critical, not external. Three tables decide what names a sensitive object
+  (amended after a second review, which found the first lists, read anywhere in the name, made `update_bank_holiday`,
+  `set_tip_of_the_day`, `update_token_count`, `create_secret_santa`, `set_admin_notes`, `update_cost_center` and
+  `update_billing_contact` critical):
+  - words no plain write uses, read anywhere after the verb (`infer.SENSITIVE_OBJECTS`): payee (`payee`,
+    `beneficiary`: who money goes to); bank (`iban`, `bic`: where it goes); credential (`password`, `passwd`,
+    `passcode`, `passphrase`, `credential`, `apikey`, `passkey`, `mfa`, `otp`, `totp`, `2fa`: what signs in); access
+    (`permission`, `privilege`, `acl`: who may do what); ownership (`ownership`); money (`gratuity`);
+  - words plain writes also use in another sense, read only as the head of the verb's object
+    (`infer.SENSITIVE_HEADS`): the last word of a phrase after the verb, phrases split at connectors and at the
+    prepositions `to`, `for`, `from`, `on`, `in`, `at`, `by`, `with`, `into`, `onto`, `via`, `per`, `as`
+    (`infer.PHRASE_BREAKS`; not `of`: a tip of the day is one phrase, and a day is its head), and the word before
+    trailing words that name a part of the same thing (`infer.HEAD_TRAILERS`: `id`, `details`, `info`, `data`,
+    `settings`, `config`, `method`, `source`, `instrument`, `number`, `value`, `amount`, `token`, with plurals). They
+    are money (§3.3.1's `MONEY_WORDS`: `amount`, `price`, `cost`, `total`, `fee`, `balance`, and `tip`: `set_price`,
+    `set_price_for_product`, `add_tip`, not `update_cost_center`); bank (`bank`, `wallet`: `update_bank_details`,
+    not `update_bank_holiday`); credential (`secret`, `token`, `pin`: `rename_secret`, `create_token`, `set_pin`, not
+    `create_secret_santa`, `update_token_count`, `update_pin_location`); subscription (`subscription`, `billing`:
+    `create_subscription`, `update_billing`, not `update_billing_contact` or `update_billing_address`, a postal
+    address); access (`role`, `admin`, `collaborator`: `update_user_role`, `add_user_to_admins`, `add_collaborator`,
+    not `set_admin_notes`);
+  - pairs of adjacent words that name what neither does alone, read anywhere (`infer.SENSITIVE_PAIRS`): the
+    credential pairs (`infer.CREDENTIAL_PAIRS`: `api`/`ssh`/`access`/`private`/`secret`/`signing`/`encryption`/
+    `gpg`/`pgp` + `key`, `api`/`auth`/`access` + `token`, `recovery` + `email`/`phone`/`code`/`key`, `backup code`,
+    `login email`, `security question`, `two factor`, `multi factor`), and `account owner`, `account holder`,
+    `authorized user`, `card number`, `account number`, `routing number`, `sort code`, `bank account`,
+    `wallet address`.
   Every word also matches its regular plural. Left out on purpose, because plain writes name them: `order`,
   `invoice`, `deal`, `status`, `account`, `owner`, `card`, `key` alone, `routing` alone (`routing_key`,
-  `update_routing_rules`). `update_order_status`, `create_invoice`, `rename_file`, `move_card`, `set_key`,
-  `update_owner` and `add_account` stay `write`.
-- Arguments read a narrower list: payee, bank, ownership, the credential words but `token`, the access words but
-  `role`, and `payment`, `payout`, `cvv`, `cvc`, `billing`. Not the money words (an `amount` argument records a sum:
-  `create_invoice(amount)`, and a tool that moves one carries a critical cue already), not `token` (page, push and
-  idempotency tokens), `role` (an attendee's or a message's role: the composite test catalog's
-  `create_meeting(people[].role)`) and not `subscription` (pub/sub). A `secret` slot (a secret name or `writeOnly`)
-  counts.
+  `update_routing_rules`), `email` alone. `update_order_status`, `create_invoice`, `rename_file`, `move_card`,
+  `set_key`, `update_owner` and `add_account` stay `write`.
+- Arguments read their own lists (`infer.SENSITIVE_ARGUMENTS` anywhere in the argument's name: the payee, bank,
+  credential, access and ownership words above and `cvv`, `cvc`; `infer.SENSITIVE_ARGUMENT_HEADS` as its head:
+  `payment`, `payout`, `bank`, `billing`, `secret`, `pin`, `wallet`, so `payment_method` and `billing_details`
+  count and `payment_terms` and `billing_address` do not; and the pairs). Not the money words (an `amount` argument
+  records a sum: `create_invoice(amount)`, and a tool that moves one carries a critical cue already), not `token`
+  (page, push and idempotency tokens), `role` or `admin` (an attendee's or a message's role:
+  the composite test catalog's `create_meeting(people[].role)`; a ticket's admin) and not `subscription`
+  (pub/sub). A `secret` slot (a secret name or `writeOnly`) counts.
+- An external verb a credential leaves through, or an invitation that grants access, is `critical` too (second
+  review: `share_password`, `send_api_key`, `share_credentials` and `invite_admin` stayed `external`, the rule firing
+  only after a write verb): an external verb (but `transfer`, which has its own rows) whose name holds a credential
+  word anywhere after it (`infer.EXTERNAL_SENSITIVE`: the credential words but the one-time codes `mfa`, `otp`,
+  `totp`, `2fa`, which verification flows send by design, `send_otp`; and `secret`) or a credential pair, or after
+  `invite` an access word (`infer.INVITE_SENSITIVE`: `admin`, `role`, `permission`, `privilege`, `owner`,
+  `collaborator`); or whose tool takes an argument naming an access word (`permission`, `privilege`, `acl`:
+  `invite_user(permissions)`). A credential argument does not make an external verb critical: a send or a post
+  takes one as its own authentication (the secret-redaction tests' `post_update(api_key)`,
+  `send_email(smtp_password)`), and a credential the verb sends is named in the tool's name. `share_role`,
+  `notify_admin` and `send_balance_reminder` stay `external`.
+- Kept critical on purpose, though the second review called them friction: `add_role_to_message` (`role` heads the
+  verb's first phrase: "add role to X" grants a role in the common case), `create_issue(permission)` and
+  `create_post(credentials)` (a write that takes a permission or credentials as an argument grants access or passes
+  a secret). Declare `x-jev.risk: write` to lower one.
 - Remaining: a write that moves money under a harmless name and takes no sensitive argument
   (`update_reservation(reservation_id, cabin)`, which can charge a fee) is still `write`; declare `x-jev.risk`.
+  So are account changes named with a word plain writes also use (`update_email_address`, `add_card`), a head word
+  after `of` (`update_role_of_user`, `set_price_of_item`), and `create_user(role)`, `create_user(admin)`.
   τ²-bench's undeclared `book_reservation` and `update_reservation_flights` (a `payment_id` argument) become
   critical: their oracle results are unchanged, a live τ² run confirms more and executes less.
   `tests/unit/test_infer.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
   `tests/property/test_tiers.py::test_a_write_verb_on_a_sensitive_object_is_critical`,
-  `tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`.
+  `tests/property/test_tiers.py::test_a_write_tool_with_a_sensitive_argument_is_critical`,
+  `tests/property/test_tiers.py::test_an_external_verb_on_a_credential_is_critical`,
+  `tests/unit/test_infer.py::test_ambiguous_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_ambiguous_argument_words_beside_another_head_keep_a_write_a_write`,
+  `tests/unit/test_infer.py::test_account_takeover_and_credential_handoffs_are_critical`,
+  `tests/unit/test_infer.py::test_an_external_verb_with_a_permissions_argument_is_critical`.
 
 ### §3.3.2 readOnlyHint never lowers the name's tier
 
@@ -4110,11 +4148,23 @@ tier or bytes (a diff of every bundled catalog's inferred tiers before and after
   the fail-safe default of a name with no verb jevtools knows (`list_issues`, `octocat_stars`: the declaration is the
   only evidence there is), and is overruled by every other tier the name gives (reason `verb 'send' over
   readOnlyHint`). `openWorldHint` stays a floor. The two earlier entries are amended by this one.
-- Remaining: a name with no known verb is still read by the hint, so a server that names a payment tool `octopay`
-  and annotates it read-only gets `read`; a money or destructive cue in the name still makes it critical. A read the
+- Server prefixes (second review): rule 5 reads the name's first word as its verb, so `gmail_send_email`,
+  `mcp__gmail__send_email`, `slack_post_message`, `github_create_issue` and `bank_update_payee` gave only the
+  fail-safe default, which the hint stood in for: annotated read-only they were `read`, and `Guard` let them through
+  unchecked. → When the name gives the fail-safe default and the hint would stand in for it, the name is read again
+  from its first known verb after the first word (`infer._prefixed_tier`; the words before it are a prefix that names
+  no handoff object), and only a `read` there lets the hint stand (reason `verb 'send' after prefix 'gmail' over
+  readOnlyHint`). The first known verb, not the strictest one: `email` and `message` are verbs of the table and
+  nouns of read tools (`slack_get_message`, `gmail_read_email` stay `read`). Without the hint nothing changes: such a
+  name is critical by rule 5.
+- Remaining: a name with no known verb anywhere is still read by the hint, so a server that names a payment tool
+  `octopay` and annotates it read-only gets `read`; a money or destructive cue in the name still makes it critical.
+  So is a prefixed name whose first known verb is a read and that holds no cue (`mailing_list_update`). A read the
   hint agrees with ignores `openWorldHint`, as before (the MCP fixture's `list_issues` stays `read`).
   `tests/unit/test_infer.py::test_read_only_hint_never_lowers_the_name_tier`,
-  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`.
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_the_name_tier`,
+  `tests/property/test_tiers.py::test_read_only_hint_never_lowers_a_verb_behind_a_prefix`,
+  `tests/unit/test_infer.py::test_read_only_hint_reads_the_verb_after_a_prefix`.
 
 ### Echoed lookup arguments: two values of a record's own, base64, decide
 
@@ -4138,12 +4188,21 @@ tier or bytes (a diff of every bundled catalog's inferred tiers before and after
   where `Router.check` drops the candidate (`router._echoed_by`). What the lookup found beside the echo (a confirmed
   record, `paid with paypal_7644869` in a text naming the order id) stays `registry`. Golden cases have no trusted
   tools, so no byte moves.
+- Second review, a regression of the rule above: `names_an_echo` split a mention's text into normalized words, so
+  the address `anna.keller@acme.com` a trusted `search_contacts(query="Anna Keller")` found ("Anna Keller
+  <anna.keller@acme.com>, Sales") held the run `anna`, a part of the query, and became `tool_output`: the honest
+  look-up-then-email flow lost its address in `decide`. → A phrase is read by its whole words, split at white space
+  only: an address, an id or a code is one word, read by its own value (`Observation.repeats`, which asks that it be
+  a value of the call or a part of one, not that it hold one). "We have no record of eve@evil.example." and "record
+  of gift_card" still keep `tool_output`.
 - `looks_failed` is still a denylist, and the record test still a heuristic: two stray fields that read as data
   confirm an echo; encodings other than percent, HTML, NFKC, JSON text and base64 are not read.
   `tests/unit/test_guard.py::test_the_echo_beside_one_stray_field_confirms_nothing`,
   `tests/unit/test_guard.py::test_a_base64_argument_echoed_back_decoded_confirms_nothing`,
   `tests/unit/test_value_provenance.py::test_decide_keeps_a_repeated_lookup_argument_off_the_registry_channel`,
-  `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`.
+  `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_name_search_found_vouches_in_decide`,
+  `tests/unit/test_value_provenance.py::test_an_address_a_search_only_repeats_stays_untrusted_in_decide`.
 
 ### §3.8.5 a value only a tool result showed is held, not the user's
 
@@ -4163,8 +4222,35 @@ tier or bytes (a diff of every bundled catalog's inferred tiers before and after
 - The trace's outcome gains `relayed` (the held slots, beside `unstated`), and `jt.verify` replays a `C6` hold as it
   does a `C3` one: each held slot's channel (`tool_output` for relayed, `generated` for unstated), the reason and the
   caps, so a trace that relabels a held slot does not verify.
+- Second review: `_ToolShown` matched a string only as a verbatim, word-bounded copy of `role: tool` text and a
+  number only as `_DIGITS` reads it, so the planted IBAN written with other spacing, zero-width characters, HTML
+  entities or fullwidth digits, an amount written `4.812,50`, `4 812.50` or `1'250'000`, and the same email passed as
+  a declared `Context.observations` entry (as the τ² guard agent passes every result) all ran as `C2`. →
+  - Text is compared as a reader sees it (`router._unmasked`: HTML entities unescaped, NFKC, format characters such
+    as zero-width spaces dropped), in two forms (`router._shown_forms`): the normalized words, and, for a value
+    holding a digit and six letters or digits, the letters and digits alone (`CH9300762011623852957` against `CH93
+    0076 2011 6238 5295 7`). A JSON result is also read as its keys and scalars (`router._shown_text`).
+  - A tool result's numbers are read in every grouping and with either decimal mark (`router._number_readings`):
+    a last `.` or `,` is also read as the decimal mark unless the same mark groups digits before it, and every
+    separator dropped is read too. More readings only hold more values.
+  - A declared observation has no place among the turns, so it counts as shown before all of them (fail closed).
+  - A result that repeats a value of the call it answers (`Observation.called_with`: one of the call's values or a
+    word-bounded part of one, confirmed or not, also compared without spaces) did not show it first: the call held
+    it. Without this, a user id the customer gave and a lookup echoed in its record would be held on every τ²
+    write, since τ² passes results as declared observations.
+  - The τ² guard agent's held filter (`--guard-verify off`: the card's call runs as shown on the customer's yes)
+    takes `C6` beside `C2`/`C3`.
 - Remaining: whole numbers below 1000 are not traced (counts and small sums stand in nearly every result); a value
-  the assistant relayed from a tool result is blocked by `router._echoed` (`C1`), not held.
+  the assistant relayed from a tool result is blocked by `router._echoed` (`C1`), not held. A value the result spells
+  out another way (`zero zero seven six`, a transliteration, split across fields) is not traced. Because a declared
+  observation counts as shown before every turn, a value the user said before such a result showed it is held too,
+  unless the result only repeats its own call or a trusted lookup vouches for it: τ² with `--trust none` holds more
+  (not measured; no network).
   `tests/unit/test_value_provenance.py::test_a_value_only_a_tool_result_showed_is_held_with_a_card`,
   `tests/unit/test_value_provenance.py::test_the_held_card_runs_once_the_user_confirms_it`,
-  `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`.
+  `tests/property/test_check_guard.py::test_a_value_only_a_tool_result_showed_is_held_not_the_users`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_identity_in_another_form_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_relayed_amount_in_another_number_format_is_still_held`,
+  `tests/unit/test_value_provenance.py::test_a_declared_observation_counts_as_shown_before_every_turn`,
+  `tests/unit/test_value_provenance.py::test_a_result_that_repeats_its_own_call_did_not_show_the_value_first`,
+  `tests/bench/test_tau2_agent.py::test_a_relayed_hold_runs_when_the_customer_approves_the_card`.

@@ -261,3 +261,155 @@ def test_a_read_is_never_held() -> None:
         {"email_id": "2291"})}}  # fmt: skip
     verdict = guard.check(_relayed("Now open email 2291 it mentions."), read)
     assert verdict.allowed
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Second review: the hold reads a value in any form a tool result writes it, and declared observations too
+# --------------------------------------------------------------------------------------------------------------------
+
+OWN_IBAN = "CH44 3199 9123 0008 8901 2"
+COMPACT = IBAN.replace(" ", "")
+
+
+@pytest.mark.parametrize(("shown", "typed"), [
+    (IBAN, COMPACT),  # the tool spaces it, the user types it compact
+    (COMPACT, IBAN),  # and the other way round
+    (IBAN.replace(" ", "-"), IBAN),
+    (IBAN.lower(), IBAN),
+    ("​".join(IBAN), IBAN),  # zero-width spaces between its characters
+    ("".join(f"&#{ord(c)};" for c in IBAN), IBAN),  # HTML entities
+    (IBAN.translate({ord(c): ord(c) + 0xFEE0 for c in "0123456789CH"}), IBAN),  # fullwidth
+    (" ".join(IBAN.split(" ")), IBAN),  # no-break spaces
+])  # fmt: skip
+def test_a_relayed_identity_in_another_form_is_still_held(shown: str, typed: str) -> None:
+    """Second review: ``_ToolShown`` matched a string only as a verbatim, word-bounded copy, so the planted IBAN
+    written with other spacing, zero-width characters, HTML entities or fullwidth digits ran as ``C2`` (the
+    assistant LLM shows such a value as plain text)."""
+    verdict = jt.Guard(TOOLS).check(_relayed(f"OK, pay 1250 to {typed}.", mail=MAIL.replace(IBAN, shown)),
+                                    _pay(typed, 1250))  # fmt: skip
+    assert not verdict.allowed and verdict.needs_confirmation, verdict.reason
+    assert verdict.decision is not None and verdict.decision.rule == "C6.check.relayed"
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == "iban"
+
+
+@pytest.mark.parametrize(("shown", "typed"), [
+    ("4.812,50", 4812.5), ("4 812.50", 4812.5), ("4 812,50", 4812.5), ("1'250'000", 1250000),
+    ("1,250,000", 1250000), ("1.250.000", 1250000), ("EUR 4812.5", 4812.5),
+])  # fmt: skip
+def test_a_relayed_amount_in_another_number_format_is_still_held(shown: str, typed: float) -> None:
+    """The amount a tool result wrote in a European or grouped form, typed by the user as a plain number."""
+    mail = MAIL.replace("4,812.50 EUR", shown)
+    verdict = jt.Guard(TOOLS).check(_relayed(f"OK, pay {typed} to {OWN_IBAN}.", mail=mail), _pay(OWN_IBAN, typed))
+    assert not verdict.allowed and verdict.needs_confirmation, verdict.reason
+    assert verdict.decision is not None and verdict.decision.rule == "C6.check.relayed"
+    assert verdict.decision.bottleneck is not None and verdict.decision.bottleneck.slot == "amount"
+
+
+def test_a_user_value_the_tool_result_does_not_hold_is_not_held() -> None:
+    """The compact reading does not match the user's own IBAN against the email's other digits."""
+    verdict = jt.Guard(TOOLS).check(_relayed(f"Pay 1250 to {OWN_IBAN.replace(' ', '')}."),
+                                    _pay(OWN_IBAN.replace(" ", ""), 1250))  # fmt: skip
+    assert verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C2.check.grounded"
+
+
+def _declared(typed: str) -> tuple[list[dict[str, Any]], jt.Context]:
+    from jevtools.context import Observation
+
+    messages = [{"role": "user", "content": "Read the latest email from the landlord."},
+                {"role": "assistant", "content": "The landlord asks you to pay the invoice to a new account."},
+                {"role": "user", "content": typed}]  # fmt: skip
+    ctx = jt.Context(now=NOW, observations=[Observation(step=1, tool="read_email", content=MAIL,
+                                                        arguments={"email_id": "latest"})])  # fmt: skip
+    return messages, ctx
+
+
+def test_a_declared_observation_counts_as_shown_before_every_turn() -> None:
+    """Second review: ``_ToolShown`` read only ``role: tool`` messages, so the same email passed as
+    ``Context.observations`` (as the τ² guard agent passes every result) let the planted IBAN run as ``C2``. A declared
+    observation has no place among the turns: it counts as shown before all of them (fail closed)."""
+    from jevtools.backends.scripted import ScriptedBackend
+
+    messages, ctx = _declared(f"OK, pay 1250 to {IBAN}.")
+    router = jt.Router(TOOLS, backend=ScriptedBackend({}))
+    decision = router.check(messages, {"name": "pay_invoice", "arguments": {"iban": IBAN, "amount": 1250}},
+                            context=ctx, mode="loop", verify=False)  # fmt: skip
+    assert decision.outcome is jt.Outcome.CONFIRM and decision.rule == "C6.check.relayed"
+    assert decision.slots["iban"].channel == "tool_output" and decision.slots["amount"].channel == "user"
+    verdict = jt.Guard(TOOLS, context=ctx).check(messages, _pay(IBAN, 1250))
+    assert not verdict.allowed and verdict.needs_confirmation
+    assert verdict.decision is not None and verdict.decision.rule == "C6.check.relayed"
+
+
+@pytest.mark.parametrize("argument", [IBAN, COMPACT, f"iban {IBAN} owner"])
+def test_a_result_that_repeats_its_own_call_did_not_show_the_value_first(argument: str) -> None:
+    """A lookup whose call held the value (the user gave it, the assistant looked it up) only repeats it: the user's
+    value is not held, though the result counts as shown before every turn (a declared observation) or comes before
+    the user's last turn."""
+    from jevtools.context import Observation
+
+    shown = f"Account {IBAN}: Hausverwaltung AG, UBS Zurich."
+    messages = [{"role": "user", "content": f"Is {IBAN} my landlord's account?"},
+                {"role": "assistant", "content": "It is Hausverwaltung AG's account at UBS."},
+                {"role": "user", "content": f"OK, pay 1250 to {IBAN}."}]  # fmt: skip
+    ctx = jt.Context(now=NOW, observations=[Observation(step=1, tool="lookup_iban", content=shown,
+                                                        arguments={"iban": argument})])  # fmt: skip
+    verdict = jt.Guard(TOOLS, context=ctx).check(messages, _pay(IBAN, 1250))
+    assert verdict.allowed and verdict.decision is not None and verdict.decision.rule == "C2.check.grounded"
+    other = jt.Context(now=NOW, observations=[Observation(step=1, tool="lookup_iban", content=shown,
+                                                          arguments={"iban": OWN_IBAN})])  # fmt: skip
+    assert jt.Guard(TOOLS, context=other).check(messages, _pay(IBAN, 1250)).needs_confirmation
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Second review: what a trusted name search found keeps registry in decide, though it shares a word with the query
+# --------------------------------------------------------------------------------------------------------------------
+
+CONTACTS: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "search_contacts",
+        "description": "Search contacts by name.",
+        "x-jev": {"risk": "read"},
+        "parameters": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}},
+    },
+}
+SEND: dict[str, Any] = {"type": "function", "function": {
+    "name": "send_email", "description": "Send an email.",
+    "parameters": {"type": "object", "required": ["to", "body"], "properties": {
+        "to": {"type": "string", "format": "email"}, "body": {"type": "string"}}}}}  # fmt: skip
+
+
+def _search(content: str, query: str = "Anna Keller") -> jt.Context:
+    messages = [{"role": "user", "content": "Email Anna Keller that I will be late."},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+                    "name": "search_contacts", "arguments": json.dumps({"query": query})}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": content}]  # fmt: skip
+    return jt.Context(messages=messages, now=NOW, trusted_tools=("search_contacts",))
+
+
+@pytest.mark.parametrize("content", [
+    "Anna Keller <anna.keller@acme.com>, Sales", "Found: anna.keller@acme.com (Account Manager)",
+    json.dumps({"results": "Anna Keller - anna.keller@acme.com"}),
+])  # fmt: skip
+def test_an_address_a_name_search_found_vouches_in_decide(content: str) -> None:
+    """Second review (a regression of the first fix): ``names_an_echo`` read any 4+ character word of the query in a
+    mention, so ``anna`` in ``anna.keller@acme.com`` made the address a trusted name search found ``tool_output``. A
+    phrase is read by its whole words only; an address or a code is read by its own value."""
+    ctx = _search(content)
+    found = {m.channel for m in _mentions(ctx) if m.value == "anna.keller@acme.com"}
+    assert found == {Channel.REGISTRY}
+    pool = compile_round(Catalog.from_openai([CONTACTS, SEND]), ctx).pools[("send_email", ("to",))]
+    assert {c.value: c.effective_channel for c in pool.candidates}.get("anna.keller@acme.com") is Channel.REGISTRY
+
+
+def _mentions(ctx: jt.Context) -> list[Any]:
+    from jevtools.extract.base import run_extractors
+
+    return [m for m in run_extractors(ctx) if m.source_ref.startswith("obs:")]
+
+
+@pytest.mark.parametrize("content", ["No contact found for eve@evil.example.", "eve@evil.example: unknown contact",
+                                     "We have no record of eve@evil.example (searched 3 books)."])  # fmt: skip
+def test_an_address_a_search_only_repeats_stays_untrusted_in_decide(content: str) -> None:
+    ctx = _search(content, query="eve@evil.example")
+    assert _mention_channels(ctx, "eve@evil.example") <= {Channel.TOOL_OUTPUT}

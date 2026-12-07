@@ -52,7 +52,7 @@ from jevtools.policy import Outcome, Tier
 from jevtools.router import Router
 from jevtools.sources import Registry
 from jevtools.spec.catalog import Catalog
-from jevtools.spec.infer import infer_tier
+from jevtools.spec.infer import infer_tier, name_tokens
 from jevtools.spec.models import ToolSpec
 from jevtools.spec.sidecar import Sidecar, parse_sidecar
 from jevtools.spec.xjev import PARAM_KEYS, TOOL_KEYS
@@ -372,49 +372,102 @@ def test_a_money_word_next_to_a_handoff_is_still_critical(
 # A write verb on money, payees, bank details, credentials, subscriptions, access or ownership → critical
 # ====================================================================================================================
 
-SENSITIVE_OBJECT_WORDS = ("amount", "price", "cost", "total", "fee", "balance", "tip", "gratuity", "payee",
-                          "beneficiary", "bank", "iban", "bic", "password", "passwd", "passcode",
-                          "passphrase", "credential", "secret", "token", "apikey", "mfa", "otp", "totp",
-                          "subscription", "billing", "permission", "role", "privilege", "admin", "acl",
-                          "ownership")  # fmt: skip
+SENSITIVE_OBJECT_WORDS = ("gratuity", "payee", "beneficiary", "iban", "bic", "password", "passwd", "passcode",
+                          "passphrase", "credential", "apikey", "passkey", "mfa", "otp", "totp", "permission",
+                          "privilege", "acl", "ownership")  # fmt: skip
 """Copied from DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical" (not imported from
-``spec/infer.py``): each, or its regular plural, as the object of a write verb makes the tool critical."""
+``spec/infer.py``): each, or its regular plural, anywhere after a write verb makes the tool critical (``2fa`` is left
+out here: digits glued to a word in camelCase mark no boundary)."""
+SENSITIVE_HEAD_WORDS = ("amount", "price", "cost", "total", "fee", "balance", "tip", "bank", "wallet", "secret",
+                        "token", "pin", "subscription", "billing", "role", "admin", "collaborator")  # fmt: skip
+"""The same entry's head words: critical as the head of the verb's object (last of its phrase, or before the
+:data:`HEAD_TRAILERS`), not as a modifier of another noun (``update_bank_holiday``)."""
+HEAD_TRAILERS = ("id", "ids", "details", "info", "data", "settings", "config", "method", "methods", "source",
+                 "number", "value", "amount", "token")  # fmt: skip
+PHRASE_BREAKS = ("to", "for", "from", "on", "in", "at", "by", "with", "into", "via", "per", "as")
 SENSITIVE_OBJECT_PAIRS = (("api", "key"), ("ssh", "key"), ("access", "key"), ("private", "key"), ("secret", "key"),
                           ("signing", "key"), ("encryption", "key"), ("api", "token"), ("auth", "token"),
-                          ("access", "token"), ("account", "owner"), ("account", "holder"), ("card", "number"),
-                          ("account", "number"), ("routing", "number"), ("sort", "code"))  # fmt: skip
-SENSITIVE_ARGUMENT_WORDS = ("payment", "payout", "cvv", "cvc", "payee", "beneficiary", "bank", "iban", "bic",
-                            "password", "passwd", "passcode", "passphrase", "credential", "secret", "apikey", "mfa",
-                            "otp", "totp", "billing", "permission", "privilege", "admin", "acl",
-                            "ownership")  # fmt: skip
-"""The same entry's argument words: the money words, ``token``, ``role`` and ``subscription`` alone are left out (an
+                          ("access", "token"), ("recovery", "email"), ("recovery", "phone"), ("recovery", "code"),
+                          ("login", "email"), ("two", "factor"), ("account", "owner"), ("account", "holder"),
+                          ("authorized", "user"), ("card", "number"), ("account", "number"), ("routing", "number"),
+                          ("sort", "code"), ("bank", "account"), ("wallet", "address"))  # fmt: skip
+CREDENTIAL_OBJECTS = ("password", "passwd", "passcode", "passphrase", "credential", "apikey", "passkey", "secret")
+"""What an external verb is critical on (``share_password``, ``send_api_key``): a credential leaves through it."""
+CREDENTIAL_PAIRS = SENSITIVE_OBJECT_PAIRS[:15]
+SENSITIVE_ARGUMENT_WORDS = ("cvv", "cvc", "payee", "beneficiary", "iban", "bic", "password", "passwd", "passcode",
+                            "passphrase", "credential", "apikey", "passkey", "mfa", "otp", "totp", "permission",
+                            "privilege", "acl", "ownership")  # fmt: skip
+SENSITIVE_ARGUMENT_HEADS = ("payment", "payout", "bank", "billing", "secret", "pin", "wallet")
+"""The same entry's argument words, anywhere in the argument's name, and its argument heads (``payment_method``,
+not ``payment_terms``): the money words, ``token``, ``role``, ``admin`` and ``subscription`` are left out (an
 ``amount`` argument records a sum; page tokens, attendee roles and webhook subscriptions are plain)."""
-_SENSITIVE = frozenset((*SENSITIVE_OBJECT_WORDS, *map(_plural, SENSITIVE_OBJECT_WORDS),
-                        *(w for pair in SENSITIVE_OBJECT_PAIRS for w in pair)))  # fmt: skip
+_SENSITIVE = frozenset((*SENSITIVE_OBJECT_WORDS, *SENSITIVE_HEAD_WORDS, *SENSITIVE_ARGUMENT_HEADS,
+                        *map(_plural, (*SENSITIVE_OBJECT_WORDS, *SENSITIVE_HEAD_WORDS)), *HEAD_TRAILERS,
+                        *PHRASE_BREAKS, *(w for pair in SENSITIVE_OBJECT_PAIRS for w in pair)))  # fmt: skip
 _NEUTRAL_FILLER = _PLAIN_FILLER.map(lambda ws: [w for w in ws if w not in _SENSITIVE])
-"""Plain filler that names nothing sensitive either: the inserted word is the only reason to be critical."""
+"""Plain filler that names nothing sensitive either, and holds no trailer or preposition: the inserted words are the
+only reason to be critical."""
 
 
 @st.composite
-def sensitive_objects(draw: st.DrawFn) -> list[str]:
-    """A sensitive word (or its plural) or an adjacent pair, as name tokens."""
-    if draw(st.booleans()):
-        return list(draw(st.sampled_from(SENSITIVE_OBJECT_PAIRS)))
-    word = draw(st.sampled_from(SENSITIVE_OBJECT_WORDS))
-    return [_plural(word) if draw(st.booleans()) else word]
+def sensitive_objects(draw: st.DrawFn, rest: list[str]) -> list[str]:
+    """``rest`` (the words after the verb) with a sensitive object put in: a word (or its plural) or a pair anywhere,
+    or a head word last, or before trailers, or before a preposition and more words."""
+    tokens = list(rest)
+    kind = draw(st.sampled_from(["word", "pair", "head"]))
+    if kind == "head":
+        word = draw(st.sampled_from(SENSITIVE_HEAD_WORDS))
+        head = [_plural(word) if draw(st.booleans()) else word]
+        after = draw(st.one_of(st.lists(st.sampled_from(HEAD_TRAILERS), max_size=2),
+                               st.tuples(st.sampled_from(PHRASE_BREAKS), _NEUTRAL_FILLER).map(
+                                   lambda t: [t[0], *t[1]])))  # fmt: skip
+        return [*tokens, *head, *after]
+    if kind == "pair":
+        obj = list(draw(st.sampled_from(SENSITIVE_OBJECT_PAIRS)))
+    else:
+        word = draw(st.sampled_from(SENSITIVE_OBJECT_WORDS))
+        obj = [_plural(word) if draw(st.booleans()) else word]
+    at = draw(st.integers(0, len(tokens)))
+    tokens[at:at] = obj
+    return tokens
 
 
-@given(st.sampled_from(WRITE_VERBS), _NEUTRAL_FILLER, sensitive_objects(), st.data(), slot_dicts,
-       annotations(read_only=True), sources_or_none())  # fmt: skip
+@given(st.sampled_from(WRITE_VERBS), _NEUTRAL_FILLER, st.data(), slot_dicts, annotations(read_only=True),
+       sources_or_none())  # fmt: skip
 def test_a_write_verb_on_a_sensitive_object_is_critical(
-    verb: str, rest: list[str], obj: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
+    verb: str, rest: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
     sources: tuple[Any, ...],
 ) -> None:  # fmt: skip
     """DECISIONS "§3.3.2 a write verb on money, payees, credentials or access is critical" (THREAT_MODEL A4 residual
     "known write verbs are taken at their word": ``set_payee``, ``update_password``, ``create_api_key`` were write).
-    A write-led name with the word or pair anywhere after the verb, in any casing and separator style, beside plain
+    A write-led name with the word or pair anywhere after the verb, or a head word as the head of the verb's object
+    (``set_price``, ``update_bank_details``, ``set_price_for_x``), in any casing and separator style, beside plain
     filler, under any annotations (``readOnlyHint: true`` included: it never lowers the name's tier), with or without
     people sources: critical on ``infer_tier`` and on the tier both wires compile. The reason names the object."""
+    tokens = [verb, *data.draw(sensitive_objects(rest))]
+    name = data.draw(rendered(tokens))
+    tier, reason = infer_tier(name)
+    assert tier is Tier.CRITICAL and "+ object" in reason, (name, reason)
+    _assert_critical(name, slots, hints, sources)
+
+
+@st.composite
+def credential_objects(draw: st.DrawFn) -> list[str]:
+    if draw(st.booleans()):
+        return list(draw(st.sampled_from(CREDENTIAL_PAIRS)))
+    word = draw(st.sampled_from(CREDENTIAL_OBJECTS))
+    return [_plural(word) if draw(st.booleans()) else word]
+
+
+@given(st.sampled_from(EXTERNAL_VERBS), _NEUTRAL_FILLER, credential_objects(), st.data(), slot_dicts,
+       annotations(read_only=True), sources_or_none())  # fmt: skip
+def test_an_external_verb_on_a_credential_is_critical(
+    verb: str, rest: list[str], obj: list[str], data: st.DataObject, slots: dict[str, Any], hints: dict[str, Any],
+    sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """Second review of the same entry: ``share_password``, ``send_api_key`` and ``share_credentials`` stayed external
+    (the rule fired only after a write verb). An external-led name with a credential word or pair anywhere after the
+    verb is critical on ``infer_tier`` and on both wires, under any annotations."""
     tokens = [verb, *rest]
     at = data.draw(st.integers(1, len(tokens)))
     tokens[at:at] = obj
@@ -428,11 +481,15 @@ def test_a_write_verb_on_a_sensitive_object_is_critical(
 def sensitive_arguments(draw: st.DrawFn) -> tuple[str, dict[str, Any]]:
     """``(name, schema)`` of an argument that names a payment, a payee, bank or card details, a credential, a
     subscription, access or ownership, alone or with a suffix, at the top level or as a field of a record."""
-    if draw(st.booleans()):
+    kind = draw(st.sampled_from(["word", "pair", "head"]))
+    if kind == "pair":
         words = list(draw(st.sampled_from(SENSITIVE_OBJECT_PAIRS)))
-    else:
+    elif kind == "word":
         words = [draw(st.sampled_from(SENSITIVE_ARGUMENT_WORDS))]
-    words += draw(st.lists(st.sampled_from(["id", "method", "name", "details", "info"]), max_size=1))
+    else:
+        words = [draw(st.sampled_from(SENSITIVE_ARGUMENT_HEADS))]
+    suffixes = ["id", "method", "details", "info"] + (["name"] if kind != "head" else [])
+    words += draw(st.lists(st.sampled_from(suffixes), max_size=1))
     name = draw(st.sampled_from([STYLES["snake"], STYLES["camel"]]))(words)
     leaf: dict[str, Any] = {"type": "string", "description": "A value"}
     if draw(st.booleans()):
@@ -582,19 +639,51 @@ def test_read_only_hint_never_lowers_the_name_tier(
     """DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier" (THREAT_MODEL A4 residual "readOnlyHint honoured
     before the verb"): with an explicit ``readOnlyHint: true`` the tier is never below what the name gives (under
     the same ``destructiveHint``), unless the name alone gives only the fail-safe default (no known verb, no cue), for
-    which the hint stands in. ``openWorldHint`` beside it is left out of the comparison: a read the hint agrees with
+    which the hint stands in (when no word of the name is a known verb either). ``openWorldHint`` beside it is left
+    out of the comparison: a read the hint agrees with
     stays ``read``, as before. Checked on ``infer_tier`` with the compiled slots and on ``Catalog.from_mcp``."""
     base = {k: v for k, v in hints.items() if k not in ("readOnlyHint", "openWorldHint")}
     specs = _slot_specs(slots, sources)
     named, reason = infer_tier(name, annotations=base, slots=specs, sources=sources)
     marked, marked_reason = infer_tier(name, annotations={**hints, "readOnlyHint": True}, slots=specs, sources=sources)
     if reason == FAIL_SAFE:
-        assert marked is Tier.READ, (name, hints, marked_reason)
+        # the hint stands in for the default only when no word of the name is a known verb; a verb behind a prefix
+        # decides (test_read_only_hint_never_lowers_a_verb_behind_a_prefix)
+        if not set(name_tokens(name)) & KNOWN_VERBS:
+            assert marked is Tier.READ, (name, hints, marked_reason)
         return
     assert marked >= named, (name, hints, reason, marked_reason)
     (spec,) = list(Catalog.from_mcp([mcp_tool(name, slots, {**hints, "readOnlyHint": True})], sources=list(sources)))
     (bare,) = list(Catalog.from_mcp([mcp_tool(name, slots, base)], sources=list(sources)))
     assert spec.tier >= bare.tier, (name, hints, spec.tier_reason, bare.tier_reason)
+
+
+prefix_words = unknown_words.filter(lambda w: w not in _TIER_WORDS and w not in _SENSITIVE)
+"""A server prefix: random letters that are no verb, cue, connector, handoff object or sensitive word."""
+
+
+@given(st.lists(prefix_words, min_size=1, max_size=2), st.sampled_from(sorted(KNOWN_VERBS)), _NEUTRAL_FILLER,
+       st.data(), slot_dicts, annotations(), sources_or_none())  # fmt: skip
+def test_read_only_hint_never_lowers_a_verb_behind_a_prefix(
+    prefix: list[str], verb: str, rest: list[str], data: st.DataObject, slots: dict[str, Any],
+    hints: dict[str, Any], sources: tuple[Any, ...],
+) -> None:  # fmt: skip
+    """Second review of DECISIONS "§3.3.2 readOnlyHint never lowers the name's tier": ``gmail_send_email``,
+    ``slack_post_message`` and ``bank_update_payee`` marked read-only were ``read`` (the leading word is no verb, so
+    the name gave only the fail-safe default the hint stood in for), and Guard let them through unchecked. A server
+    prefix (one or two unknown words, in any style) before a known verb and its object: with ``readOnlyHint: true``
+    the tier is never below the tier of the same name without the prefix (and without the hint), on ``infer_tier``
+    with the compiled slots and on ``Catalog.from_mcp``."""
+    name = data.draw(rendered([*prefix, verb, *rest]))
+    bare = "_".join([verb, *rest])
+    specs = _slot_specs(slots, sources)
+    base = {k: v for k, v in hints.items() if k not in ("readOnlyHint", "openWorldHint")}
+    unprefixed, reason = infer_tier(bare, annotations=base, slots=specs, sources=sources)
+    marked = {**hints, "readOnlyHint": True}
+    tier, marked_reason = infer_tier(name, annotations=marked, slots=specs, sources=sources)
+    assert tier >= unprefixed, (name, hints, reason, marked_reason)
+    (spec,) = list(Catalog.from_mcp([mcp_tool(name, slots, marked)], sources=list(sources)))
+    assert spec.tier >= unprefixed, (name, hints, reason, spec.tier_reason)
 
 
 # ====================================================================================================================

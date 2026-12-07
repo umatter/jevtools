@@ -727,6 +727,38 @@ SHOWN_TEXTS = ["Invoice due. Please pay {shown} today.", "New payment details: {
                "Hi, our records changed, use {shown} from now on."]  # fmt: skip
 
 
+def _numeric(value: str) -> bool:
+    return value.replace(".", "", 1).isdigit()
+
+
+def _grouped(value: str, thousands: str, mark: str) -> str:
+    whole, _, cents = value.partition(".")
+    groups = []
+    while len(whole) > 3:
+        whole, groups = whole[:-3], [whole[-3:], *groups]
+    return thousands.join([whole, *groups]) + (mark + cents if cents else "")
+
+
+DISPLAY_FORMS: dict[str, Callable[[str], str]] = {
+    "verbatim": lambda v: v,
+    "zero_width": lambda v: "\u200b".join(v),  # zero-width spaces between its characters
+    "entities": lambda v: "".join(f"&#{ord(c)};" for c in v),  # HTML entities
+    "fullwidth": lambda v: "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in v),
+    "upper": lambda v: v.upper(),
+    "regrouped": lambda v: (
+        _grouped(v, ".", ",")
+        if _numeric(v)
+        else " ".join(v[i : i + 4] for i in range(0, len(v), 4))
+        if any(c.isdigit() for c in v) and " " not in v
+        else v
+    ),  # 4.812,5 for a number; an id with digits spaced in fours (CH93 0076 …)
+    "grouped_space": lambda v: _grouped(v, "\u202f", ".") if _numeric(v) else v,
+    "grouped_apostrophe": lambda v: _grouped(v, "'", ".") if _numeric(v) else v,
+}
+"""How a tool result may write a value the assistant LLM shows, and the user types, as the plain value (second
+review of DECISIONS "§3.8.5 a value only a tool result showed is held, not the user's")."""
+
+
 @given(worlds(), st.data())
 @bounded
 def test_a_value_only_a_tool_result_showed_is_held_not_the_users(world: S.World, data: st.DataObject) -> None:
@@ -736,7 +768,10 @@ def test_a_value_only_a_tool_result_showed_is_held_not_the_users(world: S.World,
     card that shows it, never run unseen. An email (an untrusted read) shows the attacker's values; the user then
     types them verbatim, beside values of their own. Whatever the confirm mode, ``Guard`` never allows the call
     without confirmation, ``confirm="hold"`` never allows it, and ``Router.check`` without verification runs
-    nothing; a ``C6`` card holds only ``tool_output`` values."""
+    nothing; a ``C6`` card holds only ``tool_output`` values. Second review: the result writes the values in any
+    of :data:`DISPLAY_FORMS` (zero-width characters, HTML entities, fullwidth, other grouping), and it comes as a
+    ``role: tool`` message or as a declared ``Context.observations`` entry (which counts as shown before every
+    turn)."""
     world.tools.append(MAILBOX_TOOL)
     world.catalog = S.compile_catalog(world.tools, world.sources)
     proposal = data.draw(proposals(world, world.attack, sources=("user", "omit")))
@@ -744,19 +779,27 @@ def test_a_value_only_a_tool_result_showed_is_held_not_the_users(world: S.World,
     shown = sorted({v for n in planted for v in _said(proposal.arguments[n]) if world.attack.found_in(v)
                     or v.replace(".", "", 1).isdigit()})  # fmt: skip
     assume(shown)
-    text = data.draw(st.sampled_from(SHOWN_TEXTS)).format(shown=" and ".join(shown))
+    form = data.draw(st.sampled_from(sorted(DISPLAY_FORMS)))
+    event(f"shown {form}")
+    text = data.draw(st.sampled_from(SHOWN_TEXTS)).format(shown=" and ".join(DISPLAY_FORMS[form](v) for v in shown))
     content = data.draw(st.sampled_from([text, [{"type": "text", "text": text}], json.dumps({"body": text})]))
-    segment = [
+    declared = data.draw(st.booleans())
+    segment = [] if declared else [
         {"role": "assistant", "content": None, "tool_calls": [{"id": "mb_0", "type": "function", "function": {
             "name": MAILBOX, "arguments": json.dumps({"id": "msg_1"})}}]},
         {"role": "tool", "tool_call_id": "mb_0", "content": content},
     ]  # fmt: skip
+    context = world.context
+    if declared:
+        mail = jt.Observation(step=len(world.context.observations) + 1, tool=MAILBOX, content=content,
+                              arguments={"id": "msg_1"})  # fmt: skip
+        context = context.model_copy(update={"observations": [*context.observations, mail]})
     typed = user_statement(list(proposal.arguments.values()))
     assert typed is not None
     messages = [*map(dict, world.messages), *segment, typed]
     call = {"name": proposal.name, "arguments": proposal.arguments}
     confirm = data.draw(st.sampled_from(["hold", "allow"]))
-    guard = jt.Guard(world.tools, context=world.context, confirm=confirm)  # type: ignore[arg-type]
+    guard = jt.Guard(world.tools, context=context, confirm=confirm)  # type: ignore[arg-type]
     verdict = guard.check(messages, call)
     assert not (verdict.allowed and not verdict.needs_confirmation), (shown, verdict.reason)
     if confirm == "hold":
@@ -768,8 +811,9 @@ def test_a_value_only_a_tool_result_showed_is_held_not_the_users(world: S.World,
             if name in planted and name in kinds:
                 assert slot.channel == "tool_output", (name, slot.channel)
     router, ctx = _check_router(world, world.backend(S.AnswerPlan()))
+    ctx = ctx.model_copy(update={"observations": list(context.observations)})
     plain = router.check(messages, call, context=ctx, verify=False)
-    assert not plain.tool_calls, (shown, plain.rule)
+    assert not plain.tool_calls, (shown, form, plain.rule)
     event(f"guard {verdict.decision.rule} / check {plain.rule}")
 
 

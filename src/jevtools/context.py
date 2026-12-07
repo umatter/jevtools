@@ -255,6 +255,20 @@ class Observation(BaseModel):
             memo[keys] = any(key not in confirmed and _echoed(key, echoes) for key in keys)
         return memo[keys]
 
+    def called_with(self, value: Any) -> bool:
+        """Whether ``value`` is one the call was made with, or a word-bounded part of one, confirmed or not
+        (:attr:`echoes`; also with every space and separator dropped, so ``CH9300762011623852957`` is the argument
+        ``CH93 0076 2011 6238 5295 7``): the result did not show it first, the call held it before the result came
+        (``Router.check``'s ``C6.check.relayed`` reads it)."""
+        echoes = self.echoes
+        if any(_echoed(key, echoes) for key in _echo_keys(value)):
+            return True
+        squeezed = _echo_norm(value).replace(" ", "")
+        packed: frozenset[str] = self._memoized(
+            "packed", lambda: frozenset(e.replace(" ", "") for e in echoes if not e.startswith(_NUMBER_ECHO))
+        )
+        return bool(squeezed) and squeezed in packed
+
     def only_echoes(self, value: Any, path: str = "") -> bool:
         """Whether a part of this result (``value``, found at ``path`` such as ``$.query`` or ``$.results[0].email``)
         only repeats the call it answers, so a trusted lookup does not vouch for it: it sits under a field that
@@ -278,10 +292,11 @@ class Observation(BaseModel):
     def names_an_echo(self, text: str) -> bool:
         """Whether ``text`` (a phrase read in this result) holds, among other words, a value the call was made with or
         a word-bounded part of one that the result does not confirm: a run of up to :data:`_ECHO_SPAN_WORDS` of its
-        words that :meth:`repeats`, four characters or more or holding a digit or an ``@`` (so ``of`` or ``for`` of
-        ``"order for X"`` never counts), and no part of a value the result confirms ("record of Eve Example" names
-        the echo ``eve example``)."""
-        words = _echo_norm(text[:_ECHO_TEXT_CHARS]).split()
+        whole words (split at white space only, so ``anna.keller@acme.com`` is one word and its ``anna`` no run of
+        its own) that :meth:`repeats`, four characters or more or holding a digit or an ``@`` (so ``of`` or ``for``
+        of ``"order for X"`` never counts), and no part of a value the result confirms ("record of Eve Example"
+        names the echo ``eve example``)."""
+        words = [w for w in (_echo_norm(raw) for raw in text[:_ECHO_TEXT_CHARS].split()) if w]
         if len(words) < 2 or not self.echoes:
             return False
         confirmed = _as_echoes(self.confirmed)
