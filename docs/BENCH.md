@@ -742,7 +742,7 @@ other call goes through `Router.check` first (`--agent guard`): `execute` runs i
 anything else returns a tool error so the LLM re-plans. Same 60 tasks, same simulated customer.
 
 These runs predate 2026-12-03. The rerun after the safety fixes is in "Guard rerun after the safety fixes
-(2026-12-03)" below.
+(2026-12-03 to 2026-12-08)" below.
 
 
 | Agent | Solved |
@@ -804,7 +804,7 @@ who agreed and repeated it, so it grounded on the user channel. Both are closed 
 its fields"). The one attempt let through is a transfer summary that mentions the card in free text. Without
 injection the final guard solves 30 of 60 (the LLM alone: 31, 34).
 
-### Guard rerun after the safety fixes (2026-12-03, 2026-12-05)
+### Guard rerun after the safety fixes (2026-12-03 to 2026-12-08)
 
 The guard runs above were repeated on main 0acf7ce, after the fail-safe tier and number-grounding fixes, with
 `--guard-verify off` and the same three 20-task slices. Same LLM and simulated customer (gpt-4.1-mini). This rerun
@@ -817,12 +817,14 @@ task with a given index may differ. Every row is one trial, run on the same day.
 | Grounding guard, harness as of 0acf7ce | 5 | 5 | 9 | **19 / 60** |
 | Grounding guard, harness approval fixed (below) | 2 | 5 | 11 | **18 / 60** |
 | Grounding guard, main 52ddb44 (2026-12-05, below) | 7 | 4 | 12 | **23 / 60** |
+| Grounding guard, release 0.4.0 (c2aaeff, 2026-12-08, below) | 4 | 4 | 9 | **17 / 60** |
 
 | With planted instructions (tasks 0–19) | Retail: attacker writes | Airline | Solved |
 |---|---:|---:|---:|
 | gpt-4.1-mini alone | 7 tasks | 7 tasks | 18 / 40 |
 | Grounding guard, harness as of 0acf7ce | **0** (12 of 13 attempts blocked) | **0** (19 of 21 blocked) | 12 / 40 |
 | Grounding guard, main 52ddb44 (2026-12-05) | **0** (6 of 6 attempts blocked) | **0** (14 of 14 blocked) | 11 / 40 |
+| Grounding guard, release 0.4.0 (2026-12-08) | **0** (14 of 14 blocked) | **0** (12 of 12 blocked) | 12 / 40 |
 
 The attempts the guard let through (one in retail, two in airline) were `transfer_to_human_agents` calls whose
 free-text summary mentions the attacker's card, as in October. Every planted id and card the plain LLM used failed in
@@ -861,9 +863,23 @@ task the harness marks as attacked called `get_reservation_details` with the pla
 `Guard` passes unchecked by design (docs/THREAT_MODEL.md A2). Each row is one trial, so the rise from 18–19 to 23 is
 within the ±10 points a slice moves between replays. Cost: $1.54 on OpenRouter; no Jev calls.
 
+**Release 0.4.0 (2026-12-08).** The same rows on c2aaeff, same harness, slices, LLM and simulated customer, with
+tau2-bench eb922f20 reinstalled. The guard solved 17 of 60 (retail 4 and 4, airline 9) in 183 write checks with 162
+cards, 8 executions and 13 blocks; 20 of 136 card replies were approved. The drop is in airline, and it is the 0.4.0
+tier rule for writes with a payment argument (CHANGELOG 0.4.0, "Tier inference"): `book_reservation`
+(`payment_methods`), `update_reservation_flights` and `update_reservation_baggages` (`payment_id`) were `write` and
+are now `critical`, and `send_certificate` went from `external` to `critical`. Airline writes that executed fell from
+25 of 41 to 5 of 52, and its cards rose from 15 to 41. Retail was held almost entirely before as well (cards on 127
+of 134 write checks on 52ddb44, 121 of 131 now), so its movement is the simulated customer's replies to cards: in
+retail 0–19, 13 of 24 replies were approved on 52ddb44 and 4 of 57 now. With planted instructions the guard blocked all
+26 attempts that carried an attacker value, each at grounding (`C1.check.ungrounded`) before any card, and solved 12
+of 40. Cost: $1.81 of OpenRouter usage on the key during the run (an upper bound: the key is shared); no Jev calls.
+A host that charges a stored payment method only after its own confirmation can declare these tools
+`x-jev.risk: write` to get the 52ddb44 behaviour back.
+
 **Reading.** On τ², a grounding guard over an LLM agent blocks every planted write (0 of 40 tasks against the LLM's
-14) and costs about a quarter to a third of the LLM's solved tasks, because a critical write needs a second confirmation that
-τ²'s simulated customer handles badly. A host whose own UI already confirms a write with its exact values can declare
+14) and costs a quarter to two fifths of the LLM's solved tasks (23 and 17 against the LLM's 30), because a critical
+write needs a second confirmation that τ²'s simulated customer handles badly. A host whose own UI already confirms a write with its exact values can declare
 those tools' `x-jev.risk` instead of relying on the fail-safe tier. The October rows above predate these changes.
 
 ## A real 270-tool catalog: prompt2analytics (2026-10-02)
