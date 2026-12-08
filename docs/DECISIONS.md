@@ -450,9 +450,27 @@ behaviour and records it here. Format: `§section: issue → decision`.
   as written, since the marker there would tell the proposer which value is the secret (§3.5.1). The records hide
   every profile secret: `build_trace` scrubs the outcome's bottleneck string with the full redactor (a declared slot
   name holds none, so no other trace changes), `to_doc(redacted=True)` and `__repr_args__` scrub it with the hidden
-  secrets, and `repr`/`str`/`explain` show it scrubbed. The plain `to_doc()` is the requester's side and only hides
-  the unguessable ones. `Guard`'s own C4 refusal reason (`Verdict.reason`, which the proposer reads) names the
+  secrets, and `repr`/`str`/`explain` show it scrubbed. The plain `to_doc()` was the requester's side and hid only
+  the unguessable ones (reversed below: "the plain document of a card or a refusal is a record"). `Guard`'s own C4 refusal reason (`Verdict.reason`, which the proposer reads) names the
   undeclared paths through `Redactor.requester` too. A C4/C5 trace has no policy input and is not replayed.
+- §3.5.1 / §14 the plain document of a card or a refusal is a record (review of op/integrate-r1): the rule above
+  kept a guessable key as written in the plain `to_doc()`'s bottleneck, calling that document the requester's side,
+  but the same document built `call` from `ToolCall.redacted()` (every profile secret the marker) for any outcome
+  other than execute, and `slots` from the record view, so `{"4321": 1}` came back as `{"‹secret›": 1}` beside
+  `"slot": "4321"`, and a confirm for `deploy 4321 done` showed that text in its prompt and `deploy ‹secret› done` in
+  `call` and `slots` (`deploy 4322 done` came back as written everywhere): one document told its reader which value
+  is the PIN (older than the rule; `pydantic_ai.JevPromptRequired.doc` is this document). The call and slots of that
+  document are records (`tests/property/test_secrets.py` holds them to it), so showing them as the requester sees
+  them would put a guessable secret in a record → the plain document of an outcome other than execute is a record
+  throughout: its prompt and bottleneck hide what the records hide (`Decision._hidden`, as `to_doc(redacted=True)`
+  does), so no part of it shows a guessable secret as written beside the marker. This reverses the rule above's
+  "the plain `to_doc()` is the requester's side": what the requester sees is the `Decision.bottleneck` and
+  `Decision.prompt` fields themselves (built with `Redactor.requester`), the message text, `x_jev` and `Guard`'s
+  reason, and none of those carries the call. An execute's plain document is unchanged (the executable call). No
+  golden case holds a profile secret, so no fixture moves. The property
+  `test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret` compares the `bottleneck` field (it read
+  the plain document's), and both its record modes now check the plain document's prompt and bottleneck. Test:
+  `tests/unit/test_secret_redaction.py::test_the_plain_document_of_a_card_or_refusal_is_a_record_and_no_oracle`.
 - §9.1 typed errors (2026-12-08): resume, check and lookup refusals raise `JevtoolsError` subclasses that keep the
   builtin they replace as their one other base, so existing `except` clauses still catch them:
   `UnknownPendingError`, `PendingSpentError`, `PendingClaimedError` (`KeyError`s, under `PendingError`),
@@ -5046,7 +5064,16 @@ are unchanged.
   effect (a backend's propagating error such as a cassette miss, a filler, an escalator, a cancellation while
   `aresume` awaits Jev) left the flow suspended until garbage collection, its verdict in place to label the next
   answer and the answered card put back afterwards → `Router._drive`/`_adrive` close the flow in a `finally`, as
-  `Agent._drive` does, so the rollback runs at once, inside the resume's claim.
+  `Agent._drive` does, so the rollback runs at once, inside the resume's claim. Amended (review of op/integrate-r1):
+  the verdict was written after the store but before the commit, so a commit that raised (a shared pending store's
+  read or write failing in `_remember`, `sqlite3.OperationalError: database is locked`) put the card back with its
+  verdict already in the log, and the retry labelled the card a second time (`['edited', 'accepted']`) → the verdict
+  is written last, once the resumed decision is stored and committed, and dropped from `_verdicts` only once written;
+  the rollback puts the card back only while its verdict is unwritten (and its id not spent). A feedback log that
+  raises therefore leaves a committed decision unreturned (the card it raised live, the answered one spent, so a
+  retry of the answered id names the live card); its verdict is unwritten, so a card that is still live is labelled
+  once by its next answer. Test: `tests/unit/test_router.py::
+  test_a_commit_failure_on_a_resume_writes_no_verdict_and_keeps_the_card`.
 - `TraceStore` (`put`, the §9.1 name) and `ReadableTraceStore` (`get`) are runtime-checkable protocols in
   `jevtools.trace_store`; a duck store with only `put` keeps working. `DirectoryTraceStore` is the reference store:
   `<root>/<YYYY-MM-DD, UTC>/<trace_id>.<first 12 hex of sha256>.json` holding exactly `trace.to_json()`, written to
@@ -5057,7 +5084,13 @@ are unchanged.
   must see both. `prune(older_than)` removes whole day directories. Amended (review of op/integrate): a record the
   store could not read (mode 000, an I/O error) raised its `OSError` out of `records`, `get` and `card_chain`, so
   `jevtools explain|verify --store` stopped at it and listed no other record → it is a problem naming the file and the
-  error's type (`… is not readable (PermissionError)`), never its content, as a symlinked one is.
+  error's type (`… is not readable (PermissionError)`), never its content, as a symlinked one is. Amended (review of
+  op/integrate-r1): the same held for a day directory (`lstat`/`listdir` unguarded), so one unreadable day hid the
+  id's records in every other day → a day directory the store cannot read is a problem naming it and the error's type
+  (`<root>/<day> is not readable (PermissionError)`), and one pruned between listing the root and reading it
+  (`FileNotFoundError`) is skipped, as a record removed meanwhile is. Tests: `tests/unit/test_trace_store.py::
+  test_directory_store_reports_an_unreadable_day_directory_as_a_problem`,
+  `::test_directory_store_reports_a_day_directory_pruned_meanwhile_as_gone`.
 
 ### §7.2.4 the proxy stores every decision's trace before it answers
 
@@ -5128,3 +5161,11 @@ are unchanged.
   oldest record of the identical ones that verify; without a key `--trusted-store` is required, and the run checks
   consistency only, saying so. A click whose card cannot be established (missing, looping, differing records) exits
   1; there is no flag to pass it anyway.
+- §3.9 a card raised again is one card (review of op/integrate-r1): `card_identity` left out `created_at` and
+  `signature` only, but a card raised again (the client resends the request whose answer it lost) gets the same ids
+  from the same answers while the router times each Jev call anew, so the two stored records differed in
+  `rounds[].calls[].latency_ms`, `card_chain` reported "records that differ" and `verify --store` failed a valid
+  click → each call's transport measurements (`trace_store.CALL_MEASUREMENTS`: `latency_ms`, `retries`), which no id
+  or hash covers, are left out of the identity too. Anything else that differs (a note, a binding, the outcome, a
+  request or response hash) still splits the records. Test: `tests/unit/test_cli.py::
+  test_verify_from_the_store_holds_a_re_raised_card_measured_at_another_latency_to_one_card`.

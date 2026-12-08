@@ -88,13 +88,23 @@ def trace_digest(trace: Trace) -> str:
     return "sha256:" + hashlib.sha256(trace.to_json()).hexdigest()
 
 
+CALL_MEASUREMENTS = ("latency_ms", "retries")
+"""The fields of a round's call record that measure the transport, not the decision: no id or hash covers them, and a
+card raised again from the same answers measures them anew (:func:`card_identity`)."""
+
+
 def card_identity(trace: Trace) -> str:
-    """The trace's canonical document without ``created_at`` and ``signature``: a card raised again (the same request
-    sent again) is stored a second time under its id with another ``created_at`` (and so another signature), and is
-    the same card."""
+    """The trace's canonical document without ``created_at``, ``signature`` and each call's measurements
+    (:data:`CALL_MEASUREMENTS`): a card raised again (the same request sent again) gets the same ids from the same
+    answers and is stored a second time under its id with another ``created_at`` (and so another signature) and its
+    calls timed again, and is the same card (DECISIONS "§3.9 a card raised again is one card")."""
     doc = trace.to_doc()
     doc.pop("created_at", None)
     doc.pop("signature", None)
+    for round_doc in doc.get("rounds") or ():
+        for call in round_doc.get("calls") or ():
+            for field in CALL_MEASUREMENTS:
+                call.pop(field, None)
     return canonical_str(doc)
 
 
@@ -242,7 +252,8 @@ class DirectoryTraceStore:
         """``(readable records, problems)`` under ``trace_id``, records oldest first (``created_at``, then digest).
         A record that is a symlink, not a regular file, does not parse, holds another trace id or whose name does
         not match its content is a problem naming the file, not an exception, so a planted file cannot hide the
-        legitimate record but still fails a verification. A missing root is ``([], [])``. Creates nothing."""
+        legitimate record but still fails a verification; so is a day directory the store cannot read (one pruned
+        meanwhile is skipped). A missing root is ``([], [])``. Creates nothing."""
         trace_id = _check_trace_id(trace_id)
         found: list[StoredTrace] = []
         problems: list[str] = []
@@ -254,11 +265,19 @@ class DirectoryTraceStore:
             if not _DAY.fullmatch(day):
                 continue
             directory = self.root / day
-            info = os.lstat(directory)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                problems.append(f"{directory} is not a directory (a symlink?)")
+            try:
+                info = os.lstat(directory)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    problems.append(f"{directory} is not a directory (a symlink?)")
+                    continue
+                names = sorted(os.listdir(directory))
+            except FileNotFoundError:
+                continue  # pruned meanwhile
+            except OSError as exc:
+                # one day the store cannot read does not hide the records of the others (the error's type named)
+                problems.append(f"{directory} is not readable ({type(exc).__name__})")
                 continue
-            for name in sorted(os.listdir(directory)):
+            for name in names:
                 if name.startswith("."):
                     continue  # a temporary file of a write in progress (or one that failed)
                 match = _RECORD.fullmatch(name)
@@ -413,6 +432,7 @@ def card_chain(
 
 
 __all__ = [
+    "CALL_MEASUREMENTS",
     "TRACE_ID",
     "CardChain",
     "DirectoryTraceStore",

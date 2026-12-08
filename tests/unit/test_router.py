@@ -1202,6 +1202,59 @@ def test_a_trace_store_failure_on_a_resume_writes_no_verdict_and_keeps_the_card(
     assert [row.label for row in log.records()] == ["accepted"] and r._cards == {} and r._verdicts == {}
 
 
+def test_a_commit_failure_on_a_resume_writes_no_verdict_and_keeps_the_card(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    """Review of op/integrate-r1: the verdict was written after the resumed decision was stored but before it was
+    committed, and a commit that raised (the shared pending store's read failing in ``_remember``) put the card back
+    with its verdict already in the log, so the retry labelled the one card a second time (``['edited',
+    'accepted']``). The verdict is written once the decision is committed: a resume that raises writes none and keeps
+    the card, and the retry labels it once."""
+    from jevtools.adapters.pending import InMemoryPendingStore
+    from jevtools.feedback import FeedbackLog
+
+    class FlakyShared(InMemoryPendingStore):
+        fail = False
+
+        def get(self, key: str) -> Any:
+            if self.fail:
+                self.fail = False  # one failed read
+                raise OSError("pending store down")
+            return super().get(key)
+
+    class ArmingStore:  # the put succeeds; the pending store's next read fails
+        def __init__(self, shared: FlakyShared) -> None:
+            self.shared, self.arm = shared, False
+
+        def put(self, trace: Trace) -> None:
+            if self.arm:
+                self.shared.fail = True
+
+    def script(request: DecisionRequest) -> Mapping[str, Any]:
+        answers: dict[str, Any] = dict(R2_SCRIPT)
+        if "reply" in request.questions:
+            labels = list(request.questions["reply"].criteria)  # type: ignore[union-attr]
+            answers["reply"] = {labels[0]: 0.9, "OTHER": 0.05, "CANCEL": 0.05}  # Jev reads the reply as Send
+        return answers
+
+    shared = FlakyShared()
+    store = ArmingStore(shared)
+    log = FeedbackLog(tmp_path / "f.jsonl")
+    r, _ = router(scenario_catalog, script, trace_store=store, feedback=log, pending_store=shared,
+                  test_double_cap=True)  # fmt: skip
+    card = r.decide(R2_MESSAGES)
+    assert card.outcome is Outcome.CONFIRM and list(r._cards) == [card.pending_id]
+    store.arm = True
+    with pytest.raises(OSError, match="pending store down"):
+        # the card comes back (a test double needs a click): _commit -> _remember -> revive's read raises
+        r.resume(card.pending_id or "", reply="yes please go ahead and send it now")
+    store.arm = False
+    assert log.records() == [] and list(r._cards) == [card.pending_id] and r._verdicts == {}
+    done = r.resume(card.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE
+    assert [row.label for row in log.records()] == ["accepted"] and r._cards == {} and r._verdicts == {}
+
+
 class _RaisingBackend:
     """A backend whose every call raises a propagating ``JevtoolsError`` (as a cassette miss does), or, with
     ``hang``, never answers (an ``aresume`` a timeout cancels)."""

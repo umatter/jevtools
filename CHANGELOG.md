@@ -30,8 +30,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   it answers", "§7.2.4 the decision log").
 - `jevtools explain <trace id> --store DIR` and `jevtools verify <trace id> --store DIR (--key-env VAR |
   --trusted-store)`: read a stored trace by id; `verify` also checks the card a click answered (DECISIONS "§3.9 the
-  CLI reads traces from a store"). A record the store cannot read is reported as a `FAIL   store` line naming the
-  file; the other records are still listed.
+  CLI reads traces from a store"). A record, or a day directory, the store cannot read is reported as a `FAIL   store`
+  line naming it; the other records are still listed. A card raised again (the same request sent again) is one card
+  even though its Jev calls were timed anew (DECISIONS "§3.9 a card raised again is one card").
 - `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
 
 ### Changed
@@ -51,9 +52,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   claiming it spent, stay spent. Before, the card was already live and the store's own exception escaped. `jevtools
   serve` answers it 503 `trace_store_unavailable`, never forwarded (DECISIONS "§3.9 / §9.1 the trace store is stored
   inside the flow, before the card").
-- The verdict on a confirm card is written to the feedback log once the resumed decision is stored, not when the
-  resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a filler or
-  a cancellation raises during it (the router closes the flow, as the agent loop does).
+- The verdict on a confirm card is written to the feedback log once the resumed decision is stored and committed, not
+  when the resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a
+  filler, a cancellation or the shared pending store raises during it (the router closes the flow, as the agent loop
+  does), so the next answer labels the card once.
 
 ### Security
 
@@ -72,6 +74,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   requester a guessable profile secret as written, so the secret reached logs and error trackers. The message names
   the outcome and rule; `.text` still holds the prompt.
 - A decision whose trace the configured store cannot record is never answered, executed or forwarded.
+- The plain `Decision.to_doc()` of a card or a refusal (what `JevPromptRequired.doc` returns) showed `‹secret›` in
+  its `call` and `slots` for a guessable profile secret (a PIN) the proposer wrote, while its prompt and bottleneck
+  showed it as written, so the document told its reader which value is the secret. That document is now a record
+  throughout: its prompt and bottleneck show `‹secret›` too, as `to_doc(redacted=True)` does. What the requester sees
+  (the `prompt` and `bottleneck` fields, the message text, `x_jev`) is unchanged; an execute's document is unchanged.
 - The decision log's line shows a check refusal's bottleneck as the other records do, with every profile secret as
   `‹secret›`, rather than as the requester's view keeps it (a guessable secret as written); it no longer relies on
   the line's scrub to hide it.

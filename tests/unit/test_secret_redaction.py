@@ -1234,15 +1234,53 @@ def test_a_secret_argument_key_is_no_clear_bottleneck() -> None:
              **record_texts(d)}  # fmt: skip
     assert {where: _leaks(text) for where, text in texts.items() if _leaks(text)} == {}
     assert d.trace.outcome["bottleneck"] == SECRET_MARKER
-    # a guessable profile secret as the key: the requester's side shows what it wrote, the records the marker
+    # a guessable profile secret as the key: the requester's side shows what it wrote, the records (the plain
+    # document of a refusal among them) the marker
     guessed = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done", PIN: 1}})
-    assert guessed.rule == RULE_CHECK_UNDECLARED and guessed.to_doc()["bottleneck"]["slot"] == PIN
+    assert guessed.rule == RULE_CHECK_UNDECLARED and guessed.bottleneck is not None and guessed.bottleneck.slot == PIN
+    assert guessed.to_doc()["bottleneck"]["slot"] == SECRET_MARKER
     assert guessed.to_doc(redacted=True)["bottleneck"]["slot"] == SECRET_MARKER
     records = {"trace": _trace_text(guessed), "cli.explain": explain(guessed.trace), **record_texts(guessed)}
     assert {where: _leaks(text) for where, text in records.items() if _leaks(text)} == {}
     plain = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done", "colour": 1}})
     assert plain.bottleneck is not None and plain.bottleneck.slot == "colour"
     assert plain.trace.outcome["bottleneck"] == "colour" and "bottleneck=colour" in str(plain)
+
+
+def test_the_plain_document_of_a_card_or_refusal_is_a_record_and_no_oracle() -> None:
+    """Review of the bottleneck rule (DECISIONS "§3.5.1 / §14 the plain document of a card or a refusal is a
+    record"): the plain ``to_doc()`` kept a check refusal's guessable key as written in its bottleneck while its
+    ``call`` showed the marker for that key, and a confirm's prompt showed ``deploy 4321 done`` while its ``call`` and
+    ``slots`` showed ``deploy ‹secret› done`` (``deploy 4322 done`` came back as written everywhere). So one document
+    told its reader which value is the PIN. Its call and slots are records (no secret in them), so the plain document
+    of an outcome other than execute is a record throughout: no part of it shows the guessable PIN as written. The
+    requester's side (the ``bottleneck`` and ``prompt`` fields, the message text) still shows what it wrote."""
+    router, _ = _router(NOTE, script={"post_note.authorized": 0.97})
+    request = "Post a note that the deploy is done"
+
+    def check(arguments: dict[str, Any]) -> Decision:
+        return router.check(request, {"name": "post_note", "arguments": arguments})
+
+    keyed = check({"text": "deploy done", PIN: 1})
+    doc = keyed.to_doc()
+    assert keyed.bottleneck is not None and keyed.bottleneck.slot == PIN  # the requester's side: as written
+    assert doc["bottleneck"]["slot"] == SECRET_MARKER and doc["call"]["arguments"] == {"text": "deploy done",
+                                                                                         SECRET_MARKER: 1}  # fmt: skip
+    assert PIN not in canonical_str(doc)
+    colour = check({"text": "deploy done", "colour": 1}).to_doc()
+    assert colour["bottleneck"]["slot"] == "colour" and colour["call"]["arguments"]["colour"] == 1
+    valued = check({"text": "deploy 4321 done"})
+    assert valued.outcome is Outcome.CONFIRM and valued.prompt is not None
+    assert "deploy 4321 done" in valued.prompt.text and "deploy 4321 done" in valued.to_openai_message()["content"]
+    doc = valued.to_doc()
+    assert PIN not in canonical_str(doc) and "deploy ‹secret› done" in doc["prompt"]["text"]
+    assert doc["call"]["arguments"] == {"text": "deploy ‹secret› done"}
+    other = check({"text": "deploy 4322 done"}).to_doc()
+    assert "deploy 4322 done" in other["prompt"]["text"] and other["call"]["arguments"] == {"text": "deploy 4322 done"}
+    for d in (keyed, valued):
+        records = {"trace": _trace_text(d), "cli.explain": explain(d.trace), "to_doc": canonical_str(d.to_doc()),
+                   **record_texts(d)}  # fmt: skip
+        assert {where: _leaks(text) for where, text in records.items() if _leaks(text)} == {}
 
 
 def test_a_guards_undeclared_refusal_names_no_secret_key() -> None:

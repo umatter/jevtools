@@ -98,7 +98,8 @@ class JevPromptRequired(AgentRunError):
 
     @property
     def doc(self) -> dict[str, Any]:
-        """The native decision document."""
+        """The native decision document: a record, whose prompt shows every profile secret as the marker (DECISIONS
+        "§3.5.1 / §14 the plain document of a card or a refusal is a record"); :attr:`text` is what the user sees."""
         return self.decision.to_doc()
 
 

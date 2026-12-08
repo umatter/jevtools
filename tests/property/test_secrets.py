@@ -134,15 +134,16 @@ def _record_texts(d: Decision, *, requester: bool = True) -> dict[str, str]:
     """Every record of a decision, canonical: what must never hold a secret. The native document's ``call`` is the
     executable call only on an execute; the redacted document (what the adapters embed in message metadata) holds no
     secret at all. With ``requester`` (a secret slot's value, hidden whatever it is), also what the requester sees:
-    the native document's card, ``x_jev`` and the message text, which show a guessable profile secret the requester
-    may have written as it is (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"); without it the native
-    document's prompt and bottleneck (a check refusal's argument key, as the requester wrote it) are left out.
+    ``x_jev`` and the message text, which show a guessable profile secret the requester may have written as it is
+    (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"). The native document of an outcome other than
+    execute is a record throughout, its prompt and bottleneck included (DECISIONS "§3.5.1 / §14 the plain document of
+    a card or a refusal is a record"), so it is checked in both modes.
     :func:`tests.support.record_texts` adds ``str``, ``explain()`` (with and without the trace), the field view rich
     and devtools show and ``repr`` of the pending handle."""
     doc = d.to_doc()
     message = d.to_openai_message()
     executable = ("call", "tool_calls") if d.outcome is Outcome.EXECUTE else ("tool_calls",)
-    seen = (*executable, "prompt", "bottleneck") if not requester else executable
+    seen = executable
     texts = {
         "trace": canonical_str(d.trace.to_doc()),
         "native document (but the executable call)": canonical_str({k: v for k, v in doc.items() if k not in seen}),
@@ -642,7 +643,8 @@ def _requester_view(d: Decision) -> dict[str, Any]:
     message = d.to_openai_message()
     x_jev = {k: v for k, v in message["x_jev"].items() if k not in ("trace_id", "pending_id", "idempotency_key")}
     return {"outcome": d.outcome, "rule": d.rule, "prompt": d.prompt.model_dump() if d.prompt else None,
-            "content": message.get("content"), "x_jev": x_jev, "bottleneck": d.to_doc()["bottleneck"],
+            "content": message.get("content"), "x_jev": x_jev,
+            "bottleneck": d.bottleneck.model_dump() if d.bottleneck is not None else None,
             "calls": [(c.name, c.arguments) for c in d.tool_calls]}  # fmt: skip
 
 

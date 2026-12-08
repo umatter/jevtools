@@ -219,6 +219,59 @@ def test_directory_store_reports_an_unreadable_record_as_a_problem(tmp_path: Pat
         planted.chmod(0o600)
 
 
+@POSIX
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a mode-000 directory")
+def test_directory_store_reports_an_unreadable_day_directory_as_a_problem(tmp_path: Path, traces: Any) -> None:
+    """Review of op/integrate-r1: the unreadable-record fix covered record files only. ``records`` still listed each
+    day directory unguarded, so one the store cannot read (mode 000, an I/O error) made ``records``, ``get``,
+    ``card_chain`` and ``jevtools explain|verify --store`` raise ``PermissionError`` and list none of the id's records
+    in the other days. It is a problem naming the directory now, and the other records are still listed."""
+    import io
+
+    from jevtools.cli import main
+
+    _, card, click = traces
+    root = tmp_path / "t"
+    store = DirectoryTraceStore(root)
+    store.put(card)
+    store.put(card.model_copy(update={"created_at": card.created_at - timedelta(days=1)}))
+    older, newer = sorted(root.iterdir())
+    os.chmod(older, 0)
+    try:
+        found, problems = store.records(card.trace_id)
+        assert [Path(r.location).parent for r in found] == [newer]
+        assert problems == [f"{older} is not readable (PermissionError)"]
+        with pytest.raises(ValueError, match="not readable"):
+            store.get(card.trace_id)
+        assert card_chain(store, click, key=None).problems == [f"{older} is not readable (PermissionError)"]
+        out, err = io.StringIO(), io.StringIO()
+        assert main(["explain", card.trace_id, "--store", str(root)], out=out, err=err) == 1
+        assert f"FAIL   store   {older} is not readable" in out.getvalue() and "RECORD sha256:" in out.getvalue()
+        assert "PermissionError: [Errno" not in out.getvalue() + err.getvalue()
+    finally:
+        os.chmod(older, 0o700)
+
+
+def test_directory_store_reports_a_day_directory_pruned_meanwhile_as_gone(
+    tmp_path: Path, traces: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A day directory pruned between listing the root and reading it (``FileNotFoundError``) holds no record any
+    more: it is skipped, as a record file removed meanwhile is, and the other records are listed."""
+    _, card, _ = traces
+    root = tmp_path / "t"
+    store = DirectoryTraceStore(root)
+    store.put(card)
+    listdir = os.listdir
+
+    def pruned(path: Any) -> list[str]:
+        names = listdir(path)
+        return [*names, "2000-01-01"] if Path(path) == root else names
+
+    monkeypatch.setattr(os, "listdir", pruned)
+    found, problems = store.records(card.trace_id)
+    assert len(found) == 1 and problems == []
+
+
 def test_directory_store_put_refuses_an_existing_file_with_other_bytes(tmp_path: Path, traces: Any) -> None:
     _, card, _ = traces
     store = DirectoryTraceStore(tmp_path / "t")

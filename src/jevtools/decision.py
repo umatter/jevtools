@@ -527,9 +527,15 @@ class Decision(BaseModel):
         ``redacted`` (what the adapters embed in message metadata, which checkpointers and tracing tools persist; the
         executable copy travels in the message's own tool calls) ``tool_calls`` and ``call`` hold the marker too, and
         so do the prompt and the bottleneck wherever a profile secret the records hide stands in them (:meth:`hide`;
-        a check refusal's bottleneck is an argument key the proposer wrote)."""
+        a check refusal's bottleneck is an argument key the proposer wrote). The document of any other outcome than
+        execute is a record without ``redacted`` too: its prompt and bottleneck hide what its ``call`` and ``slots``
+        hide, so no part of it shows a guessable secret as written beside the marker that hides it elsewhere (which
+        would tell a reader that the value is the secret). What the requester sees is the prompt and bottleneck
+        fields themselves, the message text and ``x_jev`` (DECISIONS "§3.5.1 / §14 the plain document of a card or a
+        refusal is a record")."""
         executable = self.outcome is Outcome.EXECUTE and not redacted
         call = self.call if self.call is None or executable else self.call.redacted()
+        hide = self._hidden if not executable else frozenset()
         return {
             "spec": self.spec,
             "decision_id": self.decision_id,
@@ -539,13 +545,13 @@ class Decision(BaseModel):
             "call": call.to_doc(with_ids=False) if call is not None else None,
             "tool_calls": [(c.redacted() if redacted else c).to_doc() for c in self.tool_calls],
             "confidence": self.confidence.to_doc() if self.confidence is not None else None,
-            "bottleneck": (scrub(jsonable(self.bottleneck), self._hidden) if redacted else jsonable(self.bottleneck))
+            "bottleneck": (scrub(jsonable(self.bottleneck), hide) if hide else jsonable(self.bottleneck))
             if self.bottleneck is not None
             else None,
             "slots": {name: report.to_doc() for name, report in self.slots.items()},
             "gates": {name: _r(p) for name, p in self.gates.items()},
             "flags": list(self.flags),
-            "prompt": (scrub(jsonable(self.prompt), self._hidden, doc=True) if redacted else jsonable(self.prompt))
+            "prompt": (scrub(jsonable(self.prompt), hide, doc=True) if hide else jsonable(self.prompt))
             if self.prompt is not None
             else None,
             "pending_id": self.pending_id,

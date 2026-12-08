@@ -572,6 +572,42 @@ def test_verify_from_the_store_follows_a_clicks_card_chain(tmp_path: Path, monke
     assert out.strip().endswith(f"VERIFIED {done.trace_id}")
 
 
+def test_verify_from_the_store_holds_a_re_raised_card_measured_at_another_latency_to_one_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review of op/integrate-r1: ``card_identity`` dropped only ``created_at`` and ``signature``, but a card raised
+    again (the client resends the request whose answer it lost) gets the same ids from the same answers while its
+    calls' measured ``latency_ms`` differs, so the store kept two records that ``card_chain`` called different and
+    ``verify --store`` failed a legitimate click. The calls' latencies and retry counts (transport measurements no id
+    or hash covers) are left out of the card's identity."""
+    import time
+
+    from jevtools.trace_store import DirectoryTraceStore, card_chain
+
+    root = tmp_path / "traces"
+    monkeypatch.setenv("TRACE_KEY", STORE_KEY)
+    store = DirectoryTraceStore(root)
+    router, _ = scenario_router(scripts.R2, trace_store=store, trace_key=STORE_KEY)
+    decide, delays = router.backend.decide, iter([0.0, 0.03] * 10)
+
+    def slow(request: Any, *args: Any, **kw: Any) -> Any:
+        time.sleep(next(delays))
+        return decide(request, *args, **kw)
+
+    router.backend.decide = slow  # type: ignore[method-assign]
+    messages = scenario_messages(scripts.R2_REQUEST, history=True)
+    first, again = router.decide(messages), router.decide(messages)
+    assert first.pending_id == again.pending_id and first.trace_id == again.trace_id
+    latencies = sorted(c.latency_ms for t in store.get(first.trace_id) for r in t.rounds for c in r.calls)
+    assert len(latencies) == 2 and latencies[0] != latencies[1]  # two records, measured apart
+    done = router.resume(again.pending_id or "", selection="ok")
+    assert card_chain(store, done.trace, key=STORE_KEY).problems == []
+    code, out, err = run("verify", done.trace_id, "--store", str(root), "--key-env", "TRACE_KEY",
+                         "--catalog", str(CATALOG), "--sources", str(SOURCES))  # fmt: skip
+    assert code == 0, out + err
+    assert "FAIL" not in out and out.strip().endswith(f"VERIFIED {done.trace_id}")
+
+
 def test_verify_from_the_store_fails_a_click_whose_card_was_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

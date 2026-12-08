@@ -1155,8 +1155,9 @@ the history the Escalator, the text LLM and `fallback_llm` get, nor the value of
 history call to a tool the catalog lacks), and no profile secret of three characters or more appears as a whole token
 in any outward text: the user's and assistant's turns, tool results, history calls, labels, cards, requests, records
 and the context hash show `‹secret›` (DECISIONS "§3.5.1 / §14 secrets in every outward text"); nothing the
-requester sees (the outcome and its rule, a card, a menu, `x_jev`, `Router.check`'s verdict) tells whether a value it
-wrote equals a profile secret a requester could guess, and a write-side call whose value outside a secret slot holds
+requester sees (the outcome and its rule, a card, a menu, `x_jev`, `Router.check`'s verdict; the plain native document
+of a card or a refusal is a record, not that view: DECISIONS "§3.5.1 / §14 the plain document of a card or a refusal
+is a record") tells whether a value it wrote equals a profile secret a requester could guess, and a write-side call whose value outside a secret slot holds
 a secret beyond guessing is shown on a card before it runs (DECISIONS "§3.5.1 / §14 the requester sees no hidden
 value"); for a secret slot's value,
 the trace, `Decision.slots`, the native

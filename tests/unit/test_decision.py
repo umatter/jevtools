@@ -292,7 +292,10 @@ def test_decision_repr_scrubs_the_bottleneck() -> None:
     for text in (repr(hidden), str(hidden), repr(list(hidden.__rich_repr__())), hidden.explain()):
         assert "7351" not in text and "‹secret›" in text, text
     assert hidden.to_doc(redacted=True)["bottleneck"] == {"slot": "‹secret›", "shape": "undeclared"}
-    assert hidden.to_doc()["bottleneck"] == {"slot": "7351", "shape": "undeclared"}  # the requester's side
+    # the plain document of a refusal is a record too (DECISIONS "§3.5.1 / §14 the plain document of a card or a
+    # refusal is a record"); the requester's side is the field itself
+    assert hidden.to_doc()["bottleneck"] == {"slot": "‹secret›", "shape": "undeclared"}
+    assert hidden.bottleneck is not None and hidden.bottleneck.slot == "7351"
 
 
 def test_tool_call_str_is_unchanged() -> None:

@@ -500,8 +500,8 @@ class Router:
         """Confirm cards awaiting the user's verdict, by pending id (only with ``feedback``)."""
         self._verdicts: dict[str, tuple[Decision, Label]] = {}
         """The verdict on a confirm card being resumed, by its pending id: written to :attr:`feedback` once the
-        resumed decision is stored, before it is committed (:meth:`_log_verdict`); a resume that raises writes none
-        and keeps the card."""
+        resumed decision is stored and committed (:meth:`_log_verdict`), and dropped once written; a resume that
+        raises before writes none and keeps the card, one whose verdict is written does not put the card back."""
         self._sources_ok: set[frozenset[str]] = set()
         """Source-name sets the catalog's declared sources were checked against (:meth:`_checked`)."""
 
@@ -1617,10 +1617,11 @@ class Router:
         try:
             decision = yield from self._resumed(handle, live, selection, reply, ctx)
         except BaseException:
-            # nothing of a resume that raised (a trace store that failed among them) is committed: the card keeps
-            # its verdict for the next answer
-            self._verdicts.pop(handle.pending_id, None)
-            if card is not None:
+            # a resume that raised (a trace store or a commit that failed among them) wrote no verdict: the card keeps
+            # it for the next answer. One whose verdict is written already (the feedback log is written last, so
+            # nothing of the resume raises after it) is not put back, or the next answer would label it twice
+            unwritten = self._verdicts.pop(handle.pending_id, None) is not None
+            if card is not None and unwritten and handle.pending_id not in self._spent:
                 self._cards.setdefault(handle.pending_id, card)
             raise
         self._log_verdict(handle.pending_id)
@@ -1853,8 +1854,8 @@ class Router:
                 raise TraceStoreError(cause_type=put.cause, trace_id=decision.trace_id,
                                       decision_id=decision.decision_id, outcome=decision.outcome.value,
                                       rule=decision.rule) from None  # fmt: skip
-        self._log_verdict(s.resumed_from)
         self._commit(built)
+        self._log_verdict(s.resumed_from)  # last: a commit that raises leaves the verdict for the next answer
         return decision
 
     def _build(
@@ -2034,11 +2035,13 @@ class Router:
 
     def _log_verdict(self, pending_id: str | None) -> None:
         """Log the verdict on a confirm card being resumed (:attr:`_verdicts`): its option's action (a free-text reply
-        that is not an option counts as an edit). Once per answer: the first decision of the resume that is stored
-        writes it."""
-        verdict = self._verdicts.pop(pending_id, None) if pending_id is not None else None
+        that is not an option counts as an edit). Once per answer: the first decision of the resume that is stored and
+        committed writes it, and it is dropped once written."""
+        verdict = self._verdicts.get(pending_id) if pending_id is not None else None
         if verdict is not None and self.feedback is not None:
-            self.feedback.add(*verdict)
+            self.feedback.add(*verdict)  # a feedback log that raises wrote nothing: the verdict stays for the retry
+        if pending_id is not None:
+            self._verdicts.pop(pending_id, None)
 
     def _confidence(self, td: ToolDecode | None, comp: Composition | None) -> Confidence | None:
         if td is None or comp is None or comp.C is None:
