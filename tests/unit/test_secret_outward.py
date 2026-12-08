@@ -36,6 +36,7 @@ from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
 from jevtools.trace import Trace, verify
 from jevtools.wire import DecisionRequest
+from tests.support import record_texts
 
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 PIN = "7351"
@@ -75,7 +76,7 @@ def _records(d: Decision) -> str:
     """Every record of a decision: the trace, the redacted native document (what adapters embed in message
     metadata), the feedback row and ``repr``. What the requester sees (the card, ``x_jev``) is :func:`_seen`'s."""
     doc = d.to_doc(redacted=True)
-    texts = [canonical_str(d.trace.to_doc()), canonical_str(doc), repr(d)]
+    texts = [canonical_str(d.trace.to_doc()), canonical_str(doc), repr(d), *record_texts(d).values()]
     record = FeedbackRecord.of(d, "accepted")
     if record is not None:
         texts.append(record.model_dump_json())

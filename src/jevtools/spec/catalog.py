@@ -17,7 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ValidationError
 
 from jevtools.canonical import sha256_of
-from jevtools.errors import CatalogError, ConstraintError
+from jevtools.errors import CatalogError, ConstraintError, UnknownToolError, unknown_name
 from jevtools.policy import Tier
 from jevtools.qid import tool_ids
 from jevtools.spec.constraints import Constraint, parse
@@ -604,11 +604,13 @@ class Catalog:
         return self.get(name)
 
     def get(self, name: str) -> ToolSpec:
-        """The tool named ``name`` (``KeyError`` if absent)."""
+        """The tool named ``name`` (:class:`~jevtools.errors.UnknownToolError`, a ``KeyError``, if absent: its
+        message gives the name's length and the closest catalog name, never the name itself)."""
         try:
             return self._by_name[name]
         except KeyError:
-            raise KeyError(f"unknown tool {name!r}") from None
+            message, suggestion = unknown_name("unknown tool", name, self._by_name)
+            raise UnknownToolError(message, suggestion=suggestion) from None
 
     def by_id(self, tool_id: str) -> ToolSpec:
         """The tool whose sanitized id is ``tool_id``."""

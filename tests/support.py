@@ -22,7 +22,7 @@ def load_fixture(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-__all__ = ["FIXTURES", "SCENARIO_NOW", "SCENARIO_SOURCES", "load_fixture"]
+__all__ = ["FIXTURES", "SCENARIO_NOW", "SCENARIO_SOURCES", "load_fixture", "record_texts"]
 
 
 def fixed_gate_policy() -> Any:
@@ -31,3 +31,22 @@ def fixed_gate_policy() -> Any:
 
     policy = Policy()
     return policy.model_copy(update={"tool": policy.tool.model_copy(update={"regate_escalation": False})})
+
+
+def record_texts(d: Any) -> dict[str, str]:
+    """Every record of a decision, by name: the trace document, ``to_doc(redacted=True)``, ``repr``, ``str``, the
+    field view rich and devtools show (``repr(list(d.__rich_repr__()))``: every field, so the prompt, the handoff
+    text and the pending handle stay in the leak tests although ``repr`` is one line), ``explain()``, ``explain()``
+    of the decision without its trace, and ``repr`` of the pending handle."""
+    from jevtools.canonical import canonical_str
+
+    return {
+        "trace": canonical_str(d.trace.to_doc()) if d.trace is not None else "",
+        "redacted_doc": canonical_str(d.to_doc(redacted=True)),
+        "repr": repr(d),
+        "str": str(d),
+        "rich_repr": repr(list(d.__rich_repr__())),
+        "explain": d.explain(),
+        "explain_without_trace": d.model_copy(update={"trace": None}).explain(),
+        "pending": repr(d.pending),
+    }

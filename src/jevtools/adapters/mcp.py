@@ -20,16 +20,18 @@ from typing import Any
 
 from jevtools.canonical import jsonable
 from jevtools.decision import Decision, ToolCall
+from jevtools.errors import NotExecutableError
 from jevtools.loop import IDEMPOTENCY_META_KEY, LoopObservation, ingest_observation, mcp_is_error
 from jevtools.sources.toolsource import result_data
 
 
 def _call(decision: Decision, index: int) -> ToolCall:
     if not decision.tool_calls:
-        raise ValueError(
+        raise NotExecutableError(
             f"decision {decision.decision_id} has no tool call to execute (outcome {decision.outcome.value}, rule "
-            f"{decision.rule}); only an executed decision may reach the MCP server"
-        )
+            f"{decision.rule}); only an executed decision may reach the MCP server",
+            decision_id=decision.decision_id, outcome=decision.outcome.value, rule=decision.rule,
+        )  # fmt: skip
     return decision.tool_calls[index]
 
 

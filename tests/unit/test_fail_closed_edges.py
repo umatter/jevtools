@@ -11,10 +11,27 @@ from typing import Any
 
 import pytest
 
+from jevtools.adapters._router import ContextOverrideError
 from jevtools.backends.cassette import CassetteMiss
 from jevtools.backends.errors import BackendError, BackendFault
 from jevtools.backends.scripted import ScriptedBackend
-from jevtools.errors import JevtoolsError
+from jevtools.errors import (
+    AsyncContextError,
+    ConfigError,
+    InvalidCallError,
+    InvalidSelectionError,
+    JevtoolsError,
+    NotExecutableError,
+    PendingClaimedError,
+    PendingScopeError,
+    PendingSpentError,
+    ToolChoiceError,
+    UnknownPendingError,
+    UnknownToolError,
+    UsageError,
+)
+from jevtools.fallback import FallbackError
+from jevtools.loop import MissingExecutor
 from jevtools.policy import RULE_FAIL_CLOSED, Outcome
 from jevtools.validate import Limits
 from jevtools.wire import ChoiceAnswer, DecisionRequest, DecisionResponse, NoulAnswer, Usage
@@ -66,6 +83,44 @@ def test_the_r1_script_executes_without_a_fault() -> None:
                                  TypeError("NoneType"), ConnectionError("reset"), ZeroDivisionError()])  # fmt: skip
 @pytest.mark.parametrize("use_async", [False, True])
 def test_an_exception_the_backend_raises_fails_closed_and_is_recorded(exc: Exception, use_async: bool) -> None:
+    backend = Raising(exc)
+    router = demo_router(backend)
+    d = asyncio.run(router.adecide(scripts.R1_REQUEST)) if use_async else router.decide(scripts.R1_REQUEST)
+    assert backend.raised >= 1
+    assert (d.outcome, d.rule, d.tool_calls) == (Outcome.ABSTAIN, RULE_FAIL_CLOSED, [])
+    (error,) = _errors(d)
+    assert type(exc).__name__ in error and "backend raised" in error
+
+
+TYPED_REPLACEMENTS = [
+    ConfigError("a trace key must not be empty"),
+    UsageError("resume() needs a selection or a reply"),
+    UnknownToolError("unknown tool (a name of 4 characters)"),
+    InvalidCallError("not a tool call"),
+    ToolChoiceError("tool_choice names an unknown tool (a name of 4 characters)"),
+    NotExecutableError("decision dec_1 has no tool call to execute"),
+    AsyncContextError("provider 'p' is async"),
+    UnknownPendingError("unknown pending id (a 8-character id)"),
+    PendingSpentError("pending 'pnd_1' was answered", pending_id="pnd_1"),
+    PendingClaimedError("pending 'pnd_1' is being resumed", pending_id="pnd_1"),
+    InvalidSelectionError("a selection of 4 characters is not an option of pnd_1", pending_id="pnd_1"),
+    PendingScopeError("pnd_1 was raised under another requester scope", pending_id="pnd_1"),
+    MissingExecutor("send_email"),
+    FallbackError("no API key: set OPENAI_API_KEY"),
+    ContextOverrideError(["user"], []),
+]
+"""The typed errors that replaced a builtin raise (and every ``PendingError``): ``propagates_from_backend`` is off."""
+
+
+@pytest.mark.parametrize("exc", TYPED_REPLACEMENTS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_backend_raising_a_typed_error_that_replaced_a_builtin_still_fails_closed(
+    exc: Exception, use_async: bool
+) -> None:
+    """DECISIONS "§8.4 a typed error raised inside a backend": the builtins these classes replaced became a fault and
+    failed the round closed; the typed classes are ``JevtoolsError`` subclasses, which propagate only when their class
+    says so, and these do not: P0, recorded, no tool call."""
+    assert isinstance(exc, JevtoolsError) and not type(exc).propagates_from_backend
     backend = Raising(exc)
     router = demo_router(backend)
     d = asyncio.run(router.adecide(scripts.R1_REQUEST)) if use_async else router.decide(scripts.R1_REQUEST)

@@ -28,6 +28,8 @@ from jevtools.canonical import canonical_json, jsonable, round4, sha256_of
 from jevtools.confidence import Composition, IsotonicCalibrator, compose, prior_of
 from jevtools.context import Context, Mode
 from jevtools.decision import DecisionIds, ToolCall, idempotency_key
+from jevtools.errors import ConfigError
+from jevtools.explain import explain_trace
 from jevtools.kinds.base import ResolveContext, SlotResult, context_sha256
 from jevtools.policy import (
     HIDDEN_VALUE_FLAG,
@@ -172,16 +174,22 @@ class Trace(BaseModel):
         """Load a stored trace document."""
         return cls.model_validate(dict(doc))
 
+    def explain(self, policy: Policy | None = None) -> str:
+        """Human-readable account of this trace: what ``jevtools explain`` prints (``policy``: the one the trace
+        names, for its thresholds; :func:`jevtools.explain.explain_trace`)."""
+        return explain_trace(self, policy)
+
 
 SIGNATURE_PREFIX = "hmac-sha256:"
 """The scheme of a trace signature (:func:`sign_trace`)."""
 
 
 def trace_key_bytes(key: bytes | str) -> bytes:
-    """A trace key as bytes (a ``str`` as its UTF-8 encoding); an empty key is refused (:class:`ValueError`)."""
+    """A trace key as bytes (a ``str`` as its UTF-8 encoding); an empty key is refused
+    (:class:`~jevtools.errors.ConfigError`, a ``ValueError``)."""
     raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
     if not raw:
-        raise ValueError("a trace key must not be empty")
+        raise ConfigError("a trace key must not be empty")
     return raw
 
 
@@ -356,6 +364,14 @@ def build_trace(
     bindings = {}
     if td is not None:
         bindings = {n: redacted_binding(binding_doc(r, ballot), redactor, td.tool, n) for n, r in td.slots.items()}
+    outcome = outcome_doc(result, unstated, relayed=relayed,
+                          card_rounds=None if card_rounds is None else len(card_rounds),
+                          gate_rounds=gate_rounds)  # fmt: skip
+    if isinstance(outcome["bottleneck"], str):
+        # a check refusal's bottleneck is an argument path the proposer wrote (C4: a key the tool does not declare),
+        # where a profile secret may stand: the record hides every one (DECISIONS "§9.1 / §14 a check refusal's
+        # bottleneck"); a declared slot name holds none, so every other trace is unchanged
+        outcome["bottleneck"] = redactor.scrub(outcome["bottleneck"])
     return Trace(
         trace_id=ids.trace_id, decision_id=ids.decision_id,
         policy={"version": policy.version, "sha256": policy.sha256}, catalog_sha256=catalog.sha256,
@@ -365,8 +381,7 @@ def build_trace(
         bindings=bindings,
         gates=dict(td.gates) if td is not None else {}, factors=dict(td.factors.items) if td is not None else {},
         composition=composition_doc(comp), flags=list(flags),
-        outcome=outcome_doc(result, unstated, relayed=relayed,
-                            card_rounds=None if card_rounds is None else len(card_rounds), gate_rounds=gate_rounds),
+        outcome=outcome,
         call=_redacted_call(call, redactor).to_doc(with_ids=False) if call is not None else None,
         idempotency_key=call.idempotency_key if executed and call is not None else None,
         resumed_from=resumed_from,

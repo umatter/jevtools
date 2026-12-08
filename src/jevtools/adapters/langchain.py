@@ -51,6 +51,7 @@ from jevtools.adapters._router import as_output_tool, merge_context, router_for
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn, decide_turn
 from jevtools.context import Context
 from jevtools.decision import Decision
+from jevtools.errors import ConfigError, ToolChoiceError, unknown_name
 from jevtools.policy import Outcome
 from jevtools.router import Router
 
@@ -124,7 +125,9 @@ def tool_choice_to_openai(tool_choice: Any, tools: Sequence[Mapping[str, Any]] =
     if isinstance(tool_choice, str):
         names = {t.get("function", {}).get("name") for t in tools}
         if names and tool_choice not in names:
-            raise ValueError(f"tool_choice {tool_choice!r} is not a bound tool")
+            message, suggestion = unknown_name("tool_choice is not a bound tool", tool_choice,
+                                               [n for n in names if isinstance(n, str)])  # fmt: skip
+            raise ToolChoiceError(message, suggestion=suggestion)
         return {"type": "function", "function": {"name": tool_choice}}
     if isinstance(tool_choice, Mapping) and tool_choice.get("type") == "tool" and "name" in tool_choice:
         return {"type": "function", "function": {"name": tool_choice["name"]}}
@@ -425,7 +428,7 @@ class GuardedToolNode:
         from jevtools.guard import Guard
 
         if guard is not None and trusted_tools is not None:
-            raise ValueError("pass trusted_tools to your Guard, not to GuardedToolNode")
+            raise ConfigError("pass trusted_tools to your Guard, not to GuardedToolNode")
         self.tools = {t.name: t for t in tools}
         self.guard = guard if guard is not None else Guard(list(tools), trusted_tools=trusted_tools)
         self.interrupt = interrupt

@@ -51,6 +51,8 @@ from typing import Any, TextIO
 
 from jevtools._compat import load_toml
 from jevtools.errors import CatalogError, JevtoolsError
+from jevtools.explain import explain_trace as explain
+from jevtools.explain import trace_of
 from jevtools.linting import K_DILUTION, OVERLAP_WARN, describe_slot, jaccard, verb_problem
 from jevtools.linting import lint as lint_report
 from jevtools.policy import Policy, Tier
@@ -142,15 +144,13 @@ def load_context(path: str | Path) -> Any:
 
 
 def load_trace(path: str | Path) -> Any:
-    """A :class:`~jevtools.trace.Trace` from a trace document (or a document with a ``trace`` key)."""
-    from jevtools.trace import Trace
-
+    """A :class:`~jevtools.trace.Trace` from a trace document (or a document with a ``trace`` key): read with
+    :func:`jevtools.explain.trace_of`, so the CLI and ``Trace``/``Decision.explain`` accept the same shapes."""
     data = _load_data(path)
-    if isinstance(data, Mapping) and "trace" in data and "trace_id" not in data:
-        data = data["trace"]
-    if not isinstance(data, Mapping):
-        raise JevtoolsError(f"{path}: expected a trace object, got {type(data).__name__}")
-    return Trace.from_doc(data)
+    inner = data["trace"] if isinstance(data, Mapping) and "trace" in data and "trace_id" not in data else data
+    if not isinstance(inner, Mapping):
+        raise JevtoolsError(f"{path}: expected a trace object, got {type(inner).__name__}")
+    return trace_of(data)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -189,146 +189,6 @@ def _cmd_lint(args: argparse.Namespace, out: TextIO) -> int:
 # --------------------------------------------------------------------------------------------------------------------
 # explain
 # --------------------------------------------------------------------------------------------------------------------
-
-RULE_TEXT: dict[str, str] = {
-    "P0": "a Jev call failed after retries and isolation: fail closed",
-    "P1": "the tool Choice says no tool is needed",
-    "P2": "the tool Choice says no listed tool can do this",
-    "P3": "suspected injection or a channel violation: refuse",
-    "P4": "the request does not authorize the action",
-    "P5": "the tool choice is ambiguous",
-    "P6": "the chosen tool could not be speculated (a required value is missing)",
-    "P7": "a slot's shape needs attention (missing, out of pool, uncovered text, uncertain flag)",
-    "P8": "the bindings are inconsistent (presence, order, joint, constraints or schema)",
-    "P9": "the call confidence was compared with the tier thresholds",
-    "P10": "the loop is done",
-}
-
-
-def _p(x: Any) -> str:
-    return "—" if x is None else f"{float(x):.4f}".rstrip("0").rstrip(".") if isinstance(x, (int, float)) else str(x)
-
-
-def _value(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-
-
-def explain(trace: Any, policy: Policy | None = None) -> str:
-    """A human-readable explanation of a trace: outcome and rule, tool distribution, bindings with provenance,
-    gates, factors, the composition and the thresholds it was compared with."""
-    lines: list[str] = []
-    out = lines.append
-    outcome = trace.outcome
-    out(f"Decision {trace.decision_id}  (trace {trace.trace_id}, {trace.spec})")
-    created = trace.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if trace.created_at else "?"
-    out(f"Created {created}  policy {trace.policy.get('version')}  catalog {trace.catalog_sha256[:19]}…")
-    rule = str(outcome.get("rule", ""))
-    prefix = rule.split(".", 1)[0]
-    out("")
-    out(f"Outcome: {outcome.get('value')}  —  rule {rule}")
-    if prefix in RULE_TEXT:
-        out(f"  {RULE_TEXT[prefix]}")
-    details = [f"{k} {outcome[k]}" for k in ("bottleneck", "shape", "reason") if outcome.get(k)]
-    if outcome.get("caps"):
-        details.append("caps " + ", ".join(outcome["caps"]))
-    if details:
-        out("  " + ", ".join(details))
-    if trace.resumed_from:
-        out(f"  resumed from {trace.resumed_from}")
-    tool = trace.tool
-    if tool:
-        alternatives = ", ".join(f"{k} {_p(v)}" for k, v in sorted(tool.get("alternatives", {}).items(),
-                                                                     key=lambda kv: -kv[1]))  # fmt: skip
-        out("")
-        out(f"Tool: {tool['chosen']}  p={_p(tool.get('p'))}" + (f"  (alternatives: {alternatives})" if alternatives
-                                                                 else ""))  # fmt: skip
-        if tool.get("call_map") and tool["call_map"] != tool["chosen"]:
-            out(f"  call MAP disagrees: {tool['call_map']}")
-    if trace.call:
-        args = ", ".join(
-            f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in (trace.call.get("arguments") or {}).items()
-        )
-        out(f"Call: {trace.call.get('name')}({args})")
-    if trace.idempotency_key:
-        out(f"  idempotency key {trace.idempotency_key}")
-    if trace.bindings:
-        out("")
-        out("Bindings:")
-        for name, b in trace.bindings.items():
-            shown = b.get("label") or (_value(b.get("value")) if b.get("value") is not None else b.get("bottom"))
-            out(f"  {name} = {shown}  p={_p(b.get('p'))}  channel={b.get('channel')}  shape={b.get('shape')}")
-            origin = [f"qid {b['qid']}" if b.get("qid") else "", f"family {b['family']}" if b.get("family") else "",
-                      f"normalizer {b['normalizer']}" if b.get("normalizer") else ""]  # fmt: skip
-            prov = b.get("prov") or {}
-            mention = prov.get("mention") if isinstance(prov, Mapping) else None
-            if isinstance(mention, Mapping) and mention.get("text"):
-                origin.append(f'from "{mention["text"]}"')
-            if isinstance(prov, Mapping) and prov.get("extractor"):
-                origin.append(f"extractor {prov['extractor']}")
-            if isinstance(prov, Mapping) and prov.get("source"):
-                origin.append(f"source {prov['source']}")
-            origin = [o for o in origin if o]
-            if origin:
-                out("      " + "; ".join(origin))
-            if b.get("alternatives"):
-                out("      alternatives: " + ", ".join(f"{a.get('label')} {_p(a.get('p'))}" for a in b["alternatives"]))
-            sentinels = {k: v for k, v in (b.get("sentinels") or {}).items() if v}
-            if sentinels:
-                out("      sentinels: " + ", ".join(f"{k} {_p(v)}" for k, v in sentinels.items()))
-            if b.get("flags"):
-                out("      flags: " + ", ".join(b["flags"]))
-    if trace.gates:
-        out("")
-        out("Gates: " + ", ".join(f"{k} {_p(v)}" for k, v in trace.gates.items()))
-    if trace.factors:
-        out("Factors: " + " · ".join(f"{k} {_p(v)}" for k, v in trace.factors.items()))
-    comp = trace.composition
-    if comp:
-        out("")
-        out(f"Composition: tier {comp.get('tier')} uses {comp.get('rule')} → C = {_p(comp.get('C'))}"
-            + (f" (calibrated by {comp['calibrator']})" if comp.get("calibrator") else ""))  # fmt: skip
-        out(f"  W {_p(comp.get('W'))}, PI {_p(comp.get('PI'))}, L {_p(comp.get('L'))}, J {_p(comp.get('J'))}")
-        thresholds = _thresholds(trace, policy, comp.get("tier"))
-        if thresholds:
-            out("  " + thresholds)
-    if trace.flags:
-        out("Flags: " + ", ".join(trace.flags))
-    if trace.rounds:
-        calls = sum(len(r.calls) for r in trace.rounds)
-        tokens = sum(int(c.usage.get("input_tokens") or 0) for r in trace.rounds for c in r.calls)
-        costs = [c.usage.get("cost") for r in trace.rounds for c in r.calls if c.usage.get("cost") is not None]
-        errors = [c.error for r in trace.rounds for c in r.calls if c.error]
-        out("")
-        out(f"Rounds: {len(trace.rounds)} ({calls} Jev call(s), {tokens} input tokens"
-            + (f", cost ${sum(costs):.6f}" if costs else "") + ")")  # fmt: skip
-        for r in trace.rounds:
-            models = sorted({c.model_answered or c.model_requested for c in r.calls})
-            out(f"  round {r.round} [{r.mode}{', merged' if r.merged else ''}]: {len(r.calls)} call(s) "
-                f"{', '.join(models)}")  # fmt: skip
-        for error in errors:
-            out(f"  error: {error}")
-    else:
-        out("")
-        out("Rounds: 0 (no Jev call)")
-    if trace.notes:
-        out("Notes:")
-        for note in trace.notes:
-            out(f"  - {note}")
-    return "\n".join(lines)
-
-
-def _thresholds(trace: Any, policy: Policy | None, tier: str | None) -> str:
-    if tier is None:
-        return ""
-    policy = policy or Policy()
-    if policy.version != trace.policy.get("version"):
-        return f"thresholds: policy {trace.policy.get('version')} not given (pass --policy)"
-    execute = policy.execute_at(tier)
-    confirm = policy.tier(tier).confirm
-    return (
-        f"thresholds ({tier}): execute ≥ {_p(execute) if execute is not None else 'never'}, "
-        f"confirm ≥ {_p(confirm) if confirm is not None else 'none'}, hysteresis {_p(policy.hysteresis)}"
-    )
 
 
 def _cmd_explain(args: argparse.Namespace, out: TextIO) -> int:

@@ -27,6 +27,7 @@ from jevtools.redact import SECRET_MARKER
 from jevtools.router import Router
 from jevtools.templates import CLICK_REQUIRED
 from jevtools.trace import Trace, verify
+from tests.support import record_texts
 from tests.unit.test_critical_click import _forge_execute
 from tests.unit.test_secret_redaction import (
     ANSWERS,
@@ -64,7 +65,8 @@ def _records(d: Decision) -> str:
     """Every record of a card: what must hold the marker, never a value."""
     assert d.trace is not None
     return " ".join([canonical_str(d.trace.to_doc()), canonical_str(d.to_doc()), canonical_str(d.to_openai_message()),
-                     d.prompt.text if d.prompt is not None else "", repr(d), repr(d.pending)])  # fmt: skip
+                     d.prompt.text if d.prompt is not None else "", repr(d), repr(d.pending),
+                     *record_texts(d).values()])  # fmt: skip
 
 
 def _checks(report: Any) -> dict[str, bool | None]:

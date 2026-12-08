@@ -42,6 +42,7 @@ from jevtools.candidates import Channel, value_key
 from jevtools.canonical import canonical_str, jsonable, sha256_hex, sha256_of
 from jevtools.context import Context, Message, Observation, Turn, parse_messages
 from jevtools.decision import Decision, Pending, ToolCall
+from jevtools.errors import AsyncContextError, JevtoolsError
 from jevtools.extract.base import SourceText
 from jevtools.extract.catalogs import currencies
 from jevtools.extract.money import SYMBOLS as MONEY_SYMBOLS
@@ -668,8 +669,10 @@ def accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
     return parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
 
 
-class MissingExecutor(LookupError):
+class MissingExecutor(JevtoolsError, LookupError):
     """No executor is registered for a tool (reported as an error observation, never a guess)."""
+
+    propagates_from_backend = False
 
 
 # ====================================================================================================================
@@ -951,8 +954,9 @@ class Agent:
                 except RuntimeError:
                     pass
                 else:  # blocking here would stall the loop that holds the claim
-                    raise RuntimeError("this pending or call is being resumed by a coroutine of the running event "
-                                       "loop; use Agent.aresume()/aexecute() inside an event loop")  # fmt: skip
+                    raise AsyncContextError("this pending or call is being resumed by a coroutine of the running "
+                                            "event loop; use Agent.aresume()/aexecute() inside an event "
+                                            "loop")  # fmt: skip
             effect.claim.result()
             return None
         if isinstance(effect, _Decide):

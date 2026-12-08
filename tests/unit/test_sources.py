@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from jevtools.candidates import Candidate, Channel
+from jevtools.errors import AsyncContextError
 from jevtools.extract import run_extractors
 from jevtools.sources import BM25, FileIndex, Provider, Registry, SourceQuery, date_attr, fuzzy_matches, trigram
 from jevtools.sources.base import item_noun
@@ -146,8 +147,9 @@ def test_provider_sync_and_async() -> None:
     assert [c.value for c in asyncio.run(provider.acandidates(SourceQuery()))] == ["u3"]
 
     async def inside_loop() -> None:
-        with pytest.raises(RuntimeError, match="acandidates"):
+        with pytest.raises(RuntimeError, match="acandidates") as raised:
             provider.candidates(SourceQuery())
+        assert isinstance(raised.value, AsyncContextError)
 
     asyncio.run(inside_loop())
 

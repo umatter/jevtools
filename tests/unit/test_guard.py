@@ -126,8 +126,13 @@ def test_read_tools_are_not_trusted_unless_named() -> None:
 
 
 def test_trusted_tools_must_name_catalog_tools() -> None:
-    with pytest.raises(ValueError, match="get_order_detail"):
+    with pytest.raises(ValueError, match="get_order_detail") as raised:
         jt.Guard(TOOLS, trusted_tools=["get_order_detail"])  # a typo would silently trust nothing
+    assert isinstance(raised.value, jt.ConfigError)
+    with pytest.raises(jt.ConfigError, match="needs a Jev backend"):
+        jt.Guard(TOOLS, verify=True)
+    with pytest.raises(jt.ConfigError, match="'hold' or 'allow'"):
+        jt.Guard(TOOLS, confirm="maybe")  # type: ignore[arg-type]
 
 
 FAILED_RESULTS = [

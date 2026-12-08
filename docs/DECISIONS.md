@@ -89,6 +89,30 @@ behaviour and records it here. Format: `§section: issue → decision`.
   Sphinx-style docstring parameter descriptions become schema descriptions.
 - §9: TOML on Python 3.10 needs `tomli` (a conditional dependency since the final merge, see the last section);
   `Policy.from_toml(path)` reads a file and `Policy.from_toml_text(text)` parses content.
+- §3.10 Decision repr (2026-12-08): pydantic's full repr ran to about 33 KB for one clarify (it embeds the whole
+  trace and the pending handle) → `Decision.__repr__` and `__str__` are one line: `repr` is
+  `Decision(outcome=…, rule=…, call=…, C=…, bottleneck=…, decision_id=…, pending_id=…)` (the bottleneck and pending
+  id only when set; no trace id, which shares the digest), `str` the log line
+  `execute P9.read.execute get_weather(city='Zurich', unit='fahrenheit') C=0.92 [dec_…]`. The call shows its record
+  arguments (`ToolCall.redacted_arguments`, every hidden profile secret scrubbed before formatting) clipped to
+  `CALL_TEXT_MAX` (120) characters after it. `__repr_args__` is unchanged but for the bottleneck, so rich and
+  devtools still show every field, redacted; `ToolCall` and `Pending` keep their reprs. Leak tests read every record
+  through `tests/support.record_texts`, field view included.
+- §3.10 / §14 explain is a record (2026-12-08): `Decision.explain(policy=None)` renders the trace's account
+  (`jevtools explain`), or without a trace the same sections from the decision's own fields, then the prompt (its
+  kind, text and option ids), the pending id with its expiry and the handoff text's length. It reads only redacted
+  sources (the trace, redacted at build; `Decision.slots`, outward at build; the call's record arguments) and scrubs
+  each value fragment it takes from the decision (prompt, call, slot values, bottleneck) with the hidden profile
+  secrets, never the computed numbers or ids, so a usage count equal to a hidden PIN is printed. It never prints the
+  handoff text, option texts, the pending handle's options or state, or executable arguments. It never raises on a
+  decision: an unreadable trace is explained without (the header says so).
+- §3.10 / §14 a decision without its record view (2026-12-08): `model_validate(model_dump())` (a JSON queue,
+  LangGraph state) drops `Decision._hidden` and `ToolCall._shown`, private attributes, so a rebuilt decision's call
+  printed a guessable profile secret the original hid → `Decision._hidden_known` (set by `hide()`, which the router
+  always calls; never serialized, no protocol change); without it `repr`, `str` and `explain` show the call from the
+  trace (redacted at build) or as `name(N argument(s) not shown)`, the bottleneck only from the trace, and no prompt
+  text. `model_copy` and pickle keep the record view. `to_doc(redacted=True)` on a rebuilt decision has the same hole;
+  open (it needs a persisted record view).
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -413,6 +437,42 @@ behaviour and records it here. Format: `§section: issue → decision`.
   the host that holds the key can still sign what it likes, and the key's custody is the operator's. Tests:
   `tests/unit/test_trace_signing.py`; property `tests/property/test_bind.py::
   test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
+- §9.1 / §14 a check refusal's bottleneck (2026-12-08): `C4.check.undeclared`'s bottleneck is an argument key the
+  proposer wrote, and the trace's outcome was copied raw, so an injected proposer that used the profile's API key as
+  a key got it into the trace, `to_doc(redacted=True)`, `repr` and `jevtools explain` (C4 runs before the C5 secret
+  check; C5's bottleneck is an argument name too, so reordering would not help) → `Router._check_flow` builds the
+  bottleneck (and the C4 note) with `Redactor.requester`: a secret beyond guessing is the marker, a guessable one stays
+  as written, since the marker there would tell the proposer which value is the secret (§3.5.1). The records hide
+  every profile secret: `build_trace` scrubs the outcome's bottleneck string with the full redactor (a declared slot
+  name holds none, so no other trace changes), `to_doc(redacted=True)` and `__repr_args__` scrub it with the hidden
+  secrets, and `repr`/`str`/`explain` show it scrubbed. The plain `to_doc()` is the requester's side and only hides
+  the unguessable ones. `Guard`'s own C4 refusal reason (`Verdict.reason`, which the proposer reads) names the
+  undeclared paths through `Redactor.requester` too. A C4/C5 trace has no policy input and is not replayed.
+- §9.1 typed errors (2026-12-08): resume, check and lookup refusals raise `JevtoolsError` subclasses that keep the
+  builtin they replace as their one other base, so existing `except` clauses still catch them:
+  `UnknownPendingError`, `PendingSpentError`, `PendingClaimedError` (`KeyError`s, under `PendingError`),
+  `InvalidSelectionError` (a `PendingError` and a `ValueError`), `PendingScopeError` (re-parented under
+  `PendingError`, still a `PermissionError`), `UnknownToolError` (`KeyError`), `InvalidCallError`, `ToolChoiceError`,
+  `NotExecutableError` (`UsageError`, a `ValueError`), `ConfigError` (`ValueError`; `ServeConfigError` is one) and
+  `AsyncContextError` (`RuntimeError`). `str()` of the `KeyError` ones is the bare message, without `KeyError`'s quotes.
+  `MissingExecutor`, `FallbackError` and `ContextOverrideError` are `JevtoolsError`s too. A missing Jev key stays a
+  `BackendConfigError` (a `BackendError`): `except ConfigError` does not catch it. Raises inside pydantic validators
+  reach the caller as `ValidationError` whatever their class and were left alone, as were the backends' own raises.
+- §9.1 / §14 error messages are records (2026-12-08): `Router.check`'s error named the proposed call with its
+  arguments and name, and `Catalog.get`, `tool_choice` parsing (core, LangChain, Anthropic), unknown pending ids and
+  invalid selections echoed a name or text the caller wrote, so a profile secret an injected proposer put there reached
+  logs → no message or attribute repeats such text: a name not in the catalog is given by its length and a `difflib`
+  suggestion from the catalog's own names (`errors.unknown_name`; the `suggestion` attribute), an unknown pending id by
+  its length, a selection by its length with the card's own option ids (`InvalidSelectionError.options`). The old
+  message stays the prefix wherever a caller may match it (`unknown tool`, `unknown pending id`, `was answered`,
+  `being resumed`, `is not an option`, `is not a bound tool`).
+- §8.4 a typed error raised inside a backend (2026-12-08): `Router._failed` let every `JevtoolsError` a backend raised
+  propagate, so retyping a builtin raise as a `JevtoolsError` would have undone "§8.4 a backend that raises or returns
+  garbage" for it → `JevtoolsError.propagates_from_backend` (a class flag, default `True`: a cassette miss and a golden
+  mismatch still propagate); the classes that replace a builtin raise, and every `PendingError`, set it `False`, so a
+  custom backend that hits one fails the round closed (P0) as the builtin did. `ServeConfigError` keeps `True` (it
+  propagated before). A backend raising `PendingScopeError` used to propagate it into `decide_turn`'s documented-miss
+  fallback (a fresh decide over the whole conversation); it is a P0 decision now, which `decide_turn` returns.
 
 ## Kinds, extractors, sources (extract, sources, kinds/*)
 
@@ -789,6 +849,14 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   (`default_store(router)`); `openai.complete` without a router uses one module-level store (each call builds a
   fresh router, so a reply is safely re-compiled by `Router.resume`, which the core already does for a pending
   without live state).
+- §7.2.4 SharedCards.claim refusals (2026-12-08): `KeyError` → `PendingClaimedError` (being resumed; `sibling` when
+  another card of the call is) and `PendingSpentError`. The store refuses a spent id before the resuming router can
+  check the scope of a str id it never held (`_refuse_scope` returns early for an unknown id), and its message named
+  the live card that replaced it, which may be another requester's → `SharedCards.claim` names no live card;
+  `Router._claimed` re-raises with the live card's id in the message only when `_refuse_scope` checked the spent
+  card's handle (a `Pending` was passed, or the id is in `router.pendings`). The live id is not an attribute (no
+  `replaced_by`): it is no authorization, and a host must not resume it on its own. The claim-before-scope order
+  itself (a foreign str id can briefly hold a `resuming` mark) is left to the pending-store work.
 
 ### OpenAI (`adapters/openai.py`)
 
@@ -887,6 +955,15 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   prints the headline §11.2 metrics, writes the report with `--out`, and marks simulator/scripted runs as never
   evidence about Jev. `tune <report.json>` runs `jevtools.eval.tune` (`--alpha tier=x`, `--method cp|crc`,
   `--calibrate` or `--held-out`) and writes `policy.toml` (+ calibrators). `fixtures --update` (§9) is not built.
+- §3.9 / §7.5 explain (2026-12-08): `cli.explain` moved to `jevtools.explain.explain_trace` (`cli.explain` stays
+  an alias) so `Trace.explain()` and `Decision.explain()` share one renderer; `explain.py` is a leaf module (stdlib,
+  `policy`, `redact`, `canonical`), so `decision.py` and `trace.py` both import it. `cli.load_trace` and
+  `explain_trace` accept the same shapes through `trace_of` (a trace, a trace document, or a document with a `trace`
+  key and no `trace_id`). For P-rule traces the text is byte-identical; check rules `C1`–`C6` get an explanatory line
+  too. `Decision.explain` with a trace and the policy it names prints exactly `jevtools explain --policy`; without a
+  matching policy the thresholds line is the decision's own record (`thresholds (tier, as decided): …`, no
+  hysteresis, which the record does not carry); without a trace the recorded thresholds always, and a given policy's
+  only as an unchecked second line (a decision records no policy version to check it against).
 
 ## Evaluation harness and proxy (`eval/*`, `serve/*`)
 

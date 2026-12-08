@@ -228,6 +228,21 @@ def test_from_any_mixes_sources(scenario_tools: list[dict[str, Any]]) -> None:
         Catalog.from_any([42])
 
 
+def test_get_of_an_unknown_tool_raises_unknown_tool_error(scenario_tools: list[dict[str, Any]]) -> None:
+    """The name looked up may be a proposer's text (a secret an injected one wrote): the error gives its length and
+    the closest catalog name, never the name (DECISIONS "§9.1 / §14 error messages are records")."""
+    from jevtools.errors import UnknownToolError
+
+    catalog = Catalog.from_any(scenario_tools)
+    with pytest.raises(UnknownToolError) as raised:
+        catalog.get("sk-live-SUPERSECRET-123")
+    assert str(raised.value) == "unknown tool (a name of 23 characters)" and raised.value.suggestion is None
+    assert "SUPERSECRET" not in repr(raised.value) and isinstance(raised.value, KeyError)
+    with pytest.raises(UnknownToolError, match="did you mean 'send_email'") as close:
+        catalog["send_emial"]
+    assert close.value.suggestion == "send_email"
+
+
 async def test_afrom_mcp_session() -> None:
     class Session:
         async def list_tools(self) -> dict[str, Any]:
