@@ -17,7 +17,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `ToolChoiceError`, `NotExecutableError`, `UsageError`, `ConfigError`, `AsyncContextError`. Each keeps the builtin it
   replaces, so existing `except` clauses still catch it. `MissingExecutor`, `FallbackError` and
   `ContextOverrideError` are `JevtoolsError`s too. Backend configuration errors stay `BackendError`s; `ConfigError`
-  does not catch them.
+  does not catch them. `TraceStoreError` (below) is one of the family, a `RuntimeError`, exported as
+  `jt.TraceStoreError`; raised by a backend instead of the router's own store, it fails the round closed (P0).
 - `jevtools serve` keeps records: `[serve.traces] path` stores every decision's trace before the answer leaves, one
   JSON file per decision under a directory per UTC day (`jevtools.trace_store.DirectoryTraceStore`: atomic writes,
   owner-only files, symlinks refused), signed with the key `[serve] trace_key_env` names. `[serve.log] decisions`
@@ -62,6 +63,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jevtools serve` refuses to start when the trace key equals the id key, the feedback key or a bearer token, or
   either is a prefix of the other.
 - A decision whose trace the configured store cannot record is never answered, executed or forwarded.
+- The decision log's line shows a check refusal's bottleneck as the other records do, with every profile secret as
+  `‹secret›`, rather than as the requester's view keeps it (a guessable secret as written); it no longer relies on
+  the line's scrub to hide it.
 
 ## [0.4.0] - 2026-12-07
 

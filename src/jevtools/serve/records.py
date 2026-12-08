@@ -42,6 +42,7 @@ from typing import Any, Literal
 from jevtools.canonical import jsonable
 from jevtools.decision import Decision
 from jevtools.errors import TraceStoreError
+from jevtools.explain import readable_trace
 from jevtools.redact import Redactor, scrub
 from jevtools.trace import Trace
 from jevtools.trace_store import TraceStore
@@ -366,7 +367,7 @@ def _check_log_file(path: Path) -> None:
 
 def endpoint_of(decision: Decision) -> str:
     """``decide`` (not resumed), ``click`` (resumed, no rounds of its own) or ``resume`` (resumed with rounds)."""
-    trace = decision.trace
+    trace = readable_trace(decision.trace)
     if trace is None or trace.resumed_from is None:
         return "decide"
     return "click" if not trace.rounds else "resume"
@@ -399,8 +400,14 @@ def decision_record(
     """A line's ``decision``: ids, outcome, rule, tool, tier, confidence record, bottleneck, caps, flags, each slot's
     ``p``/``stakes``/``channel``, rounds, usage, own Jev latency, policy version, catalog hash, and whether the
     trace was stored and signed. No value, alternative, prompt, content, pending option, idempotency key or call id.
-    ``scrub``: the request's client-string scrub (catalog names come from the request)."""
-    trace = decision.trace
+    ``scrub``: the request's client-string scrub (catalog names come from the request).
+
+    The bottleneck slot is the record view's, as ``repr`` and ``to_doc(redacted=True)`` show it: a check refusal's
+    slot is an argument key the proposer wrote, and the requester's view keeps a guessable profile secret there as
+    written (no oracle), so the line does not rely on ``scrub`` alone to hide it. A decision rebuilt from a dump (its
+    trace a document) has its trace read with :func:`~jevtools.explain.readable_trace` (DECISIONS "§7.2.4 the
+    decision log takes the record view")."""
+    trace = readable_trace(decision.trace)
 
     def text(raw: Any, limit: int = MAX_TEXT) -> str | None:
         return scrub(raw)[:limit] if isinstance(raw, str) and scrub is not None else None
@@ -408,6 +415,7 @@ def decision_record(
     tool = decision.call.name if decision.call is not None else (trace.tool or {}).get("chosen") if trace else None
     confidence = decision.confidence
     bottleneck = decision.bottleneck
+    bottleneck_slot = decision._record_bottleneck()  # every profile secret the decision hides is the marker
     slots = {}
     if scrub is not None:
         slots = {text(name) or "": {"p": round(report.p, 4), "stakes": report.stakes, "channel": report.channel}
@@ -419,7 +427,7 @@ def decision_record(
         "outcome": decision.outcome.value, "rule": decision.rule, "tool": text(tool),
         "tier": confidence.tier if confidence is not None else None,
         "confidence": confidence.to_doc() if confidence is not None else None,
-        "bottleneck": {"slot": text(bottleneck.slot), "shape": bottleneck.shape} if bottleneck is not None else None,
+        "bottleneck": {"slot": text(bottleneck_slot), "shape": bottleneck.shape} if bottleneck is not None else None,
         "caps": _codes(caps, scrub), "flags": _codes(list(decision.flags), scrub), "slots": slots,
         "rounds": decision.rounds, "usage": jsonable(decision.usage), "jev_latency_ms": own_jev_latency_ms(trace),
         "policy": (trace.policy or {}).get("version") if trace is not None else None,

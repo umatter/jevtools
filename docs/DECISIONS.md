@@ -473,6 +473,18 @@ behaviour and records it here. Format: `§section: issue → decision`.
   custom backend that hits one fails the round closed (P0) as the builtin did. `ServeConfigError` keeps `True` (it
   propagated before). A backend raising `PendingScopeError` used to propagate it into `decide_turn`'s documented-miss
   fallback (a fresh decide over the whole conversation); it is a P0 decision now, which `decide_turn` returns.
+- §9.1 `TraceStoreError` among the typed errors (2026-12-08, merge of the explain and the trace-store pieces): the
+  two pieces were written apart, and `TraceStoreError` came in as a bare `JevtoolsError`, so it propagated out of a
+  backend and was neither exported from `jevtools` nor in the typed-error tests → it is a `JevtoolsError` and a
+  `RuntimeError` (what a failing store raised before was its own exception, usually an `OSError`: there is no one
+  builtin it replaces, and a runtime failure of the host's infrastructure is neither the caller's mistake nor a
+  missing key). It is not a `ValueError`, `KeyError`, `LookupError` or `PermissionError`, so no handler written for a
+  usage or resume refusal (`decide_turn`'s `PendingScopeError` fallback, a resume's `except KeyError`, a 400 mapping
+  of `ValueError`) reads a lost decision as the caller's fault. `propagates_from_backend` is `False`: only the
+  router's own store raises it truthfully (from the `_Store` effect, outside any backend call); a backend raising one
+  is a fault, and letting it propagate would report a store failure, with ids the router never made, for a round
+  whose own trace the store never got. That round fails closed (P0) and its trace is stored. `jt.TraceStoreError` is
+  exported. Tests: `tests/unit/test_errors.py`, `tests/unit/test_records_interplay.py`.
 
 ## Kinds, extractors, sources (extract, sources, kinds/*)
 
@@ -5067,6 +5079,23 @@ are unchanged.
   thread from a bounded queue (10,000 lines; a dropped line is counted in `/healthz` `decision_log_dropped`); a
   callable sink, and the logger, run where the request ends, on the event loop. A sink that fails never changes an
   answer and is warned about at most once a minute, by exception type.
+
+### §7.2.4 the decision log takes the record view
+
+- (merge of the explain and the trace-store pieces, 2026-12-08) The decision record took `decision.bottleneck.slot`,
+  the requester's view: a check refusal's slot is an argument key the proposer wrote, and that view keeps a guessable
+  profile secret there as written ("§9.1 / §14 a check refusal's bottleneck"). The proxy's scrub hid it,
+  but only because the scrub was built from the same profile → the record takes the record view
+  (`Decision._record_bottleneck`, what `repr`, `str` and `to_doc(redacted=True)` show: every profile secret the
+  decision hides is the marker, and for a decision rebuilt from a dump the trace's own, redacted when it was built),
+  and the scrub runs on top. A decision rebuilt with `model_validate(model_dump())` holds its trace as a document; the
+  record read it as a `Trace` and raised, and now reads it with `explain.readable_trace`. A trace read back from a
+  store (`DirectoryTraceStore.get`, `jevtools explain --store`) explains exactly as the decision's own trace does, and
+  `Decision.explain(policy)` opens with it under the policy that decided. `tests.support.record_texts` adds the
+  decision record, built with a scrub that knows no profile secret, so every leak test of a decision's records
+  (`test_secret_redaction`, `test_critical_click_secrets`, `test_secret_outward`, the property test of
+  `test_secrets.py`) covers the log line too. Tests: `tests/unit/test_records_interplay.py`,
+  `tests/serve/test_records_interplay.py`.
 
 ### §3.9 the CLI reads traces from a store
 

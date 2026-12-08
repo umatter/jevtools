@@ -1161,7 +1161,8 @@ a secret beyond guessing is shown on a card before it runs (DECISIONS "§3.5.1 /
 value"); for a secret slot's value,
 the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
-a stored Ballot, a feedback row, a loop observation, a progress line, `repr`, `str` and `explain()` hold `‹secret›`,
+a stored Ballot, a feedback row, a loop observation, a progress line, `repr`, `str`, `explain()` and the
+decision log's record of the decision (whatever scrub it is given) hold `‹secret›`,
 and no exception's message repeats a tool name, selection or pending id the caller wrote that is unknown; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that

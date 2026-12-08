@@ -31,6 +31,7 @@ from jevtools.errors import (
     PendingScopeError,
     PendingSpentError,
     ToolChoiceError,
+    TraceStoreError,
     UnknownPendingError,
     UnknownToolError,
     UsageError,
@@ -64,12 +65,13 @@ BUILTIN: dict[type[BaseException], type[BaseException] | None] = {
     ContextOverrideError: ValueError,
     MissingExecutor: LookupError,
     FallbackError: RuntimeError,
+    TraceStoreError: RuntimeError,
 }
 """Each typed class and the one builtin it keeps (``None``: a new family with none)."""
 
 NEW = ["ConfigError", "UsageError", "UnknownToolError", "InvalidCallError", "ToolChoiceError", "NotExecutableError",
        "AsyncContextError", "PendingError", "UnknownPendingError", "PendingSpentError", "PendingClaimedError",
-       "InvalidSelectionError"]  # fmt: skip
+       "InvalidSelectionError", "TraceStoreError"]  # fmt: skip
 
 
 def _builtins_of(cls: type[BaseException]) -> set[type[BaseException]]:
@@ -125,6 +127,13 @@ def test_typed_errors_pickle_with_their_attributes() -> None:
         PendingScopeError("pnd_1 was raised under another requester scope", pending_id="pnd_1"),
         ConfigError("a trace key must not be empty"),
         AsyncContextError("inside an event loop"),
+        TraceStoreError(
+            cause_type="OSError",
+            trace_id="tr_0123abcd",
+            decision_id="dec_0123abcd",
+            outcome="execute",
+            rule="P9.read.execute",
+        ),  # fmt: skip
     ]
     for exc in samples:
         back = pickle.loads(pickle.dumps(exc))

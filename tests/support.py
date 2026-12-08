@@ -37,10 +37,16 @@ def record_texts(d: Any) -> dict[str, str]:
     """Every record of a decision, by name: the trace document, ``to_doc(redacted=True)``, ``repr``, ``str``, the
     field view rich and devtools show (``repr(list(d.__rich_repr__()))``: every field, so the prompt, the handoff
     text and the pending handle stay in the leak tests although ``repr`` is one line), ``explain()``, ``explain()``
-    of the decision without its trace, and ``repr`` of the pending handle."""
+    of the decision without its trace, ``repr`` of the pending handle, and the decision log's record of it
+    (``jevtools serve``'s line) built with a scrub that knows no profile secret: the line must hold none on its own,
+    whatever scrub the proxy hands it."""
     from jevtools.canonical import canonical_str
+    from jevtools.redact import Redactor
+    from jevtools.serve.records import DecisionLog, decision_record
 
+    blind = DecisionLog("off").scrubber(Redactor.of((), None))
     return {
+        "decision_log": canonical_str(decision_record(d, stored={}, store=True, scrub=blind)),
         "trace": canonical_str(d.trace.to_doc()) if d.trace is not None else "",
         "redacted_doc": canonical_str(d.to_doc(redacted=True)),
         "repr": repr(d),
