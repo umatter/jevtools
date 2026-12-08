@@ -520,8 +520,9 @@ and signed with the key `[serve] trace_key_env` names, which must be a key of it
 --store traces --key-env VAR` checks a stored decision, and for a click the card it answered. `[serve.log] decisions`
 writes one JSON line per chat completion request and per refused request (`logger`, the default, at INFO on
 `jevtools.serve.decisions`; `stderr`, `stdout`, `off` or a file path): ids, principal, outcome, rule, confidence,
-latencies and failures, never an argument value, a message, a token or a profile secret. Every answer carries an
-`x-request-id` that names its line.
+latencies and failures, never an argument value, a message, a token or a profile secret. The answer to a chat
+completion request or a refused request carries an `x-request-id` that names its line; other answers carry one too,
+with no line behind it.
 
 **R (ellmer).** Point ellmer at the proxy and register tools as usual. The snippet follows SPEC §7.3. It was **not
 run here**, because the build environment has no R. The proxy speaks Chat Completions only, so if your ellmer's

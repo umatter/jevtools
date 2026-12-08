@@ -111,7 +111,8 @@ def _check_trace_id(trace_id: object) -> str:
 
 def _read_regular(path: Path) -> bytes | None:
     """The bytes of the regular file ``path`` (``None`` when it does not exist), opened without following a symlink.
-    :class:`TraceStoreUnsafe` when it is a symlink or not a regular file."""
+    :class:`TraceStoreUnsafe` when it is a symlink, not a regular file or not readable (the error's type named, so a
+    reader reports the file rather than stopping at it)."""
     try:
         fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | _BINARY)
     except FileNotFoundError:
@@ -119,7 +120,7 @@ def _read_regular(path: Path) -> bytes | None:
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK) or path.is_symlink():
             raise TraceStoreUnsafe(f"{path} is a symlink") from None
-        raise
+        raise TraceStoreUnsafe(f"{path} is not readable ({type(exc).__name__})") from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise TraceStoreUnsafe(f"{path} is not a regular file")
@@ -130,6 +131,8 @@ def _read_regular(path: Path) -> bytes | None:
                 break
             chunks.append(chunk)
         return b"".join(chunks)
+    except OSError as exc:
+        raise TraceStoreUnsafe(f"{path} is not readable ({type(exc).__name__})") from None
     finally:
         os.close(fd)
 

@@ -24,19 +24,22 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   owner-only files, symlinks refused), signed with the key `[serve] trace_key_env` names. `[serve.log] decisions`
   writes one JSON line per chat completion request and per front-door refusal (`logger` by default, or `stderr`,
   `stdout`, `off`, a file): ids, principal, outcome, rule, confidence, latencies and failures, never an argument
-  value, a message, a token or a profile secret. Every answer carries an `x-request-id` naming its line; `/healthz`
-  reports the store, its signing and dropped lines (DECISIONS "§7.2.4 the proxy stores every decision's trace before
+  value, a message, a token or a profile secret. The answer to a chat completion request or a refused request carries
+  an `x-request-id` naming its line (other answers carry one with no line behind it); `/healthz` reports the store,
+  its signing and dropped lines (DECISIONS "§7.2.4 the proxy stores every decision's trace before
   it answers", "§7.2.4 the decision log").
 - `jevtools explain <trace id> --store DIR` and `jevtools verify <trace id> --store DIR (--key-env VAR |
   --trusted-store)`: read a stored trace by id; `verify` also checks the card a click answered (DECISIONS "§3.9 the
-  CLI reads traces from a store").
+  CLI reads traces from a store"). A record the store cannot read is reported as a `FAIL   store` line naming the
+  file; the other records are still listed.
 - `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
 
 ### Changed
 
 - `repr()` and `str()` of a `Decision` are one line (outcome, rule, call, C, ids) instead of pydantic's full dump
   (about 33 KB for one clarify). rich and devtools still show every field, redacted. A decision rebuilt with
-  `model_validate(model_dump())` prints its call from the trace or as an argument count.
+  `model_validate(model_dump())` prints its call from the trace or as an argument count; its rich and devtools
+  field view does too, with no prompt or handoff text and only the ids of its pending handle.
 - `str()` of the pending and tool lookup errors is the message, without `KeyError`'s quotes; error messages no longer
   repeat a tool name, a selection or a pending id the caller passed that is unknown.
 - `jevtools serve` and `jevtools probe` report a fallback start-up error (`FallbackError`) in one line.
@@ -44,11 +47,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   closed (P0) instead of propagating; `decide_turn` returns that decision instead of deciding afresh.
 - `Router(trace_store=)` is called inside the decision, before its card is remembered: a store that raises makes the
   call raise `TraceStoreError` (the store's exception type only, never its text) and commits nothing, so no card of
-  an unreturned decision can be resumed and no sibling card is spent. Before, the card was already live and the
-  store's own exception escaped. `jevtools serve` answers it 503 `trace_store_unavailable`, never forwarded
-  (DECISIONS "§3.9 / §9.1 the trace store is stored inside the flow, before the card").
+  an unreturned decision can be resumed. A card being answered stays live; the other cards of its call, which
+  claiming it spent, stay spent. Before, the card was already live and the store's own exception escaped. `jevtools
+  serve` answers it 503 `trace_store_unavailable`, never forwarded (DECISIONS "§3.9 / §9.1 the trace store is stored
+  inside the flow, before the card").
 - The verdict on a confirm card is written to the feedback log once the resumed decision is stored, not when the
-  resume starts: a resume that raises labels nothing and keeps the card.
+  resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a filler or
+  a cancellation raises during it (the router closes the flow, as the agent loop does).
 
 ### Security
 
@@ -61,7 +66,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - A resume of a spent pending id from another worker sharing the pending store named the live card that replaced it,
   which could be another requester's. It now does so only after checking the handle's scope.
 - `jevtools serve` refuses to start when the trace key equals the id key, the feedback key or a bearer token, or
-  either is a prefix of the other.
+  either is a prefix of the other. As in 0.4.0, the feedback key is loaded (and an unset one refused) only when
+  `feedback_log` is set.
+- The Pydantic AI adapter's `JevPromptRequired` put the prompt text in its exception message, and the prompt shows the
+  requester a guessable profile secret as written, so the secret reached logs and error trackers. The message names
+  the outcome and rule; `.text` still holds the prompt.
 - A decision whose trace the configured store cannot record is never answered, executed or forwarded.
 - The decision log's line shows a check refusal's bottleneck as the other records do, with every profile secret as
   `‹secret›`, rather than as the requester's view keeps it (a guessable secret as written); it no longer relies on

@@ -24,7 +24,7 @@ from pydantic import (
 
 from jevtools._version import SPEC_VERSION
 from jevtools.canonical import canonical_json, canonical_str, jsonable, round4, sha256_hex, short_id
-from jevtools.explain import _p, explain_decision, readable_trace
+from jevtools.explain import NOT_SHOWN, _p, explain_decision, readable_trace
 from jevtools.policy import Outcome
 from jevtools.redact import SECRET_MARKER, redact_value, scrub
 
@@ -401,13 +401,41 @@ class Decision(BaseModel):
 
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
         """The field view rich and devtools show is a record (logs keep it): the prompt, the handoff text and the
-        bottleneck with every hidden secret the marker."""
+        bottleneck with every hidden secret the marker. Without the record view (:attr:`_hidden_known`: a decision
+        rebuilt from a dump has lost the hidden secrets and its calls' ``shown`` arguments) it fails closed as ``repr``
+        does (DECISIONS "§3.10 / §14 a decision without its record view")."""
+        if not self._hidden_known:
+            yield from self._blind_repr_args()
+            return
         for key, value in super().__repr_args__():
             if key in ("prompt", "content") and self._hidden and value is not None:
                 value = value.model_copy(update=scrub(value.model_dump(), self._hidden, doc=True)) \
                     if key == "prompt" else scrub(value, self._hidden)  # fmt: skip
             elif key == "bottleneck" and self._hidden and value is not None:
                 value = value.model_copy(update={"slot": scrub(value.slot, self._hidden)})
+            yield key, value
+
+    def _blind_repr_args(self) -> Iterator[tuple[str | None, Any]]:
+        """The field view without the record view: each call as :meth:`_record_call` shows it (an emitted call other
+        than ``call`` as its name and argument count), no prompt or option text, no handoff text, the bottleneck slot
+        only from the trace, and of the pending handle only its id and option ids."""
+        for key, value in super().__repr_args__():
+            if key == "call" and value is not None:
+                value = self._record_call(None)
+            elif key == "tool_calls":
+                call_id = self.call.id if self.call is not None else None
+                value = [self._record_call(None) if c.id == call_id else f"{c.name}({len(c.arguments)} argument(s) "
+                         "not shown)" for c in self.tool_calls]  # fmt: skip
+            elif key == "prompt" and value is not None:
+                value = value.model_copy(update={"text": NOT_SHOWN, "options": [
+                    o.model_copy(update={"text": NOT_SHOWN}) for o in value.options]})  # fmt: skip
+            elif key == "content" and value is not None:
+                value = NOT_SHOWN
+            elif key == "bottleneck" and value is not None:
+                value = value.model_copy(update={"slot": self._record_bottleneck() or NOT_SHOWN})
+            elif key == "pending" and value is not None:
+                value = (f"Pending(pending_id={value.pending_id!r}, options={sorted(value.options)!r}, "
+                         "call and values not shown)")  # fmt: skip
             yield key, value
 
     def _record_call(self, limit: int | None = CALL_TEXT_MAX) -> str | None:

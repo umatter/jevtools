@@ -51,6 +51,13 @@ def _created(text: str) -> str:
     return re.sub(r"^Created [0-9TZ:-]+  ", "Created <created>  ", text, count=1, flags=re.MULTILINE)
 
 
+def _ids(text: str) -> str:
+    """The text with its hash-derived ids (decision, trace, idempotency key) masked. They hash the rounds' bodies,
+    whose float sums Python 3.12 changed (CLAUDE.md "Golden fixtures depend on the Python version"): R1's differ
+    between 3.11 and 3.12, and ``tests/golden`` pins them already."""
+    return re.sub(r"\b(dec|tr|idem)_[0-9a-f]{16}\b", r"\1_<id>", text)
+
+
 def test_cli_explain_is_the_shared_renderer() -> None:
     assert cli.explain is explain_module.explain_trace
     assert cli.explain is explain_trace
@@ -58,13 +65,15 @@ def test_cli_explain_is_the_shared_renderer() -> None:
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_explain_trace_of_a_p_rule_trace_is_unchanged(name: str) -> None:
-    """Byte for byte what ``cli.explain`` printed before the move (the stored texts were captured from it): without a
-    policy, and with one of another version (the line naming the policy to give)."""
+    """Byte for byte what ``cli.explain`` printed before the move (the stored texts were captured from it, on Python
+    3.12), but for the creation time and the hash-derived ids: without a policy, and with one of another version (the
+    line naming the policy to give). Review of op/integrate: R1 compared its ids too and failed on 3.10 and 3.11."""
     d = _decide(name)
-    assert _created(explain_trace(d.trace)) + "\n" == (EXPLAIN / f"{name}.txt").read_text(encoding="utf-8")
+    expected = (EXPLAIN / f"{name}.txt").read_text(encoding="utf-8")
+    assert _ids(_created(explain_trace(d.trace))) + "\n" == _ids(expected)
     other = Policy().model_copy(update={"version": "other-1"})
     expected = (EXPLAIN / f"{name}.other.txt").read_text(encoding="utf-8")
-    assert _created(explain_trace(d.trace, other)) + "\n" == expected
+    assert _ids(_created(explain_trace(d.trace, other))) + "\n" == _ids(expected)
 
 
 def test_trace_explain_is_what_the_cli_prints() -> None:

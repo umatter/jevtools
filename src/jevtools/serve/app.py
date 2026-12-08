@@ -533,8 +533,14 @@ class ServeState:
         self.id_key = config.serve.load_id_key()  # None: a per-process key (each worker's ids of secrets differ)
         self.trace_key = config.serve.load_trace_key()
         """The key every stored trace is signed with (``[serve] trace_key_env``; ``None``: traces are unsigned)."""
-        feedback_key = config.serve.load_feedback_key()
-        distinct_trace_key(self.trace_key, {"id key": self.id_key, "feedback key": feedback_key},
+        # the feedback key is loaded (and an unset or short one refused) only for a feedback log, as in 0.4.0; without
+        # one, a trace key is still compared with the key the variable holds, if it holds one
+        feedback_key = config.serve.load_feedback_key() if config.feedback_log else None
+        unused: str | None = None
+        if not config.feedback_log and self.trace_key:
+            with contextlib.suppress(ServeConfigError):
+                unused = config.serve.load_feedback_key()
+        distinct_trace_key(self.trace_key, {"id key": self.id_key, "feedback key": feedback_key or unused},
                            [token for _, token in loaded])  # fmt: skip
         inner = trace_store if trace_store is not None else config.build_trace_store()
         if isinstance(inner, DirectoryTraceStore):

@@ -146,3 +146,34 @@ def test_live_marker_selects_a_live_suite_per_backend() -> None:
     for backend in ("typesafe", "openrouter_systemone", "openrouter_decisions"):
         assert any(f"test_conformance_probe[{backend}]" in line for line in collected), backend
     assert "tests/live" in readme() and "tests/live" in (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the proxy's request ids
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_the_request_id_claims_name_a_line_only_where_one_is_written() -> None:
+    """Review of op/integrate: README and CHANGELOG said every answer's ``x-request-id`` names its decision-log line,
+    but ``/v1/models`` and ``/healthz`` answer with one and write no line (only a chat completion request and a refused
+    request do, DECISIONS "§7.2.4 the decision log"). A sentence that ties the header to a line must say which answers
+    it covers."""
+    pytest.importorskip("starlette")
+    from starlette.testclient import TestClient
+
+    from jevtools.backends.scripted import ScriptedBackend
+    from jevtools.serve import create_app
+    from jevtools.serve.config import ServeConfig
+
+    lines: list[str] = []
+    app = create_app(ServeConfig(), backend=ScriptedBackend({}), decision_log=lines.append)
+    with TestClient(app, base_url="http://localhost") as client:
+        answer = client.get("/v1/models")
+    assert answer.headers["x-request-id"].startswith("req_") and lines == []  # an id, no line
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## [", 2)[1]  # [Unreleased]
+    for name, text in (("README.md", readme()), ("CHANGELOG.md [Unreleased]", changelog)):
+        flat = " ".join(text.split())
+        claims = [s for s in re.split(r"(?<=[.;])\s+", flat) if "x-request-id" in s and re.search(r"nam\w+ its line", s)]
+        assert claims, name
+        for sentence in claims:
+            assert "chat completion" in sentence and not re.search(r"\bEvery answer\b", sentence), (name, sentence)

@@ -112,7 +112,12 @@ behaviour and records it here. Format: `§section: issue → decision`.
   always calls; never serialized, no protocol change); without it `repr`, `str` and `explain` show the call from the
   trace (redacted at build) or as `name(N argument(s) not shown)`, the bottleneck only from the trace, and no prompt
   text. `model_copy` and pickle keep the record view. `to_doc(redacted=True)` on a rebuilt decision has the same hole;
-  open (it needs a persisted record view).
+  open (it needs a persisted record view). Amended (review of op/integrate): the field view rich and devtools show
+  (`__repr_args__`) gated every scrub on `_hidden` and so printed the rebuilt call, `tool_calls`, the prompt and the
+  pending handle as written → without the record view it shows each call as `repr` does (an emitted call other than
+  `call` as `name(N argument(s) not shown)`), the prompt's kind and option ids with no text, no handoff text, the
+  bottleneck slot only from the trace, and of the pending handle only its id and option ids. `repr` of the rebuilt
+  `Pending` itself has the same hole as `to_doc(redacted=True)`; open.
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -465,7 +470,10 @@ behaviour and records it here. Format: `§section: issue → decision`.
   suggestion from the catalog's own names (`errors.unknown_name`; the `suggestion` attribute), an unknown pending id by
   its length, a selection by its length with the card's own option ids (`InvalidSelectionError.options`). The old
   message stays the prefix wherever a caller may match it (`unknown tool`, `unknown pending id`, `was answered`,
-  `being resumed`, `is not an option`, `is not a bound tool`).
+  `being resumed`, `is not an option`, `is not a bound tool`). Amended (review of op/integrate): the Pydantic AI
+  adapter's `JevPromptRequired` (an `AgentRunError`, not a `JevtoolsError`, but a record all the same) put the card
+  text in its message, and the card is the requester view, which shows a guessable profile secret as written → the
+  message names the outcome and rule only and points at `.text`, which still holds the prompt for the host.
 - §8.4 a typed error raised inside a backend (2026-12-08): `Router._failed` let every `JevtoolsError` a backend raised
   propagate, so retyping a builtin raise as a `JevtoolsError` would have undone "§8.4 a backend that raises or returns
   garbage" for it → `JevtoolsError.propagates_from_backend` (a class flag, default `True`: a cassette miss and a golden
@@ -5025,12 +5033,20 @@ are unchanged.
   a warning with the type alone. Nothing of the decision is committed. A resume claim is released as for any other
   exception; what claiming a card did in a shared pending store (the call's mark rewritten to the answered card)
   stands, as it does for any exception out of a resume, and the adapters' own `PendingStore` handling of a resumed
-  card is unchanged. The answered card stays live and answerable.
+  card is unchanged. The answered card stays live and answerable. So does the in-process spend of the answered card's
+  siblings (the other live cards of its call), which the claim makes before the flow runs: they stay spent by the
+  answered card, which remains the call's one live card (review of op/integrate; the docs had said no sibling is
+  spent).
 - The verdict on a confirm card (`feedback`) was written when a resume started, so a resume that then raised (a
   trace store that failed, a selection that is no option, a fault in jevtools' code) had labelled the card and
   dropped it → the verdict is written once the resumed decision is stored, before it is committed; a resume that
   raises writes none and keeps the card, so the next answer labels it once. Found by
   `tests/property/test_fail_closed.py::test_a_failing_trace_store_returns_no_decision_and_commits_no_card`.
+  Amended (review of op/integrate): the rollback ran only for an exception thrown into the flow; one raised by an
+  effect (a backend's propagating error such as a cassette miss, a filler, an escalator, a cancellation while
+  `aresume` awaits Jev) left the flow suspended until garbage collection, its verdict in place to label the next
+  answer and the answered card put back afterwards → `Router._drive`/`_adrive` close the flow in a `finally`, as
+  `Agent._drive` does, so the rollback runs at once, inside the resume's claim.
 - `TraceStore` (`put`, the §9.1 name) and `ReadableTraceStore` (`get`) are runtime-checkable protocols in
   `jevtools.trace_store`; a duck store with only `put` keeps working. `DirectoryTraceStore` is the reference store:
   `<root>/<YYYY-MM-DD, UTC>/<trace_id>.<first 12 hex of sha256>.json` holding exactly `trace.to_json()`, written to
@@ -5038,7 +5054,10 @@ are unchanged.
   `0700`, opened with `O_NOFOLLOW`/`O_EXCL`; it refuses a root that is a symlink, not a directory, owned by another
   user or writable by group or others, and reports (never follows) a symlinked or unreadable record. `get` returns
   every record under an id, oldest first: a click retried after a lost answer stores the same id twice, and a reader
-  must see both. `prune(older_than)` removes whole day directories.
+  must see both. `prune(older_than)` removes whole day directories. Amended (review of op/integrate): a record the
+  store could not read (mode 000, an I/O error) raised its `OSError` out of `records`, `get` and `card_chain`, so
+  `jevtools explain|verify --store` stopped at it and listed no other record → it is a problem naming the file and the
+  error's type (`… is not readable (PermissionError)`), never its content, as a symlinked one is.
 
 ### §7.2.4 the proxy stores every decision's trace before it answers
 
@@ -5049,7 +5068,10 @@ are unchanged.
   proxy refuses to start when it is equal to the id key, the feedback key or any bearer token, or either is a prefix
   of the other, so a holder of one secret never holds the signing key. Relations between the other keys (the id key
   against a token, say) are not checked here. Without a key the proxy warns at startup that traces are stored
-  unsigned.
+  unsigned. The feedback key is loaded, and an unset or short one refused, only when `feedback_log` is set, as in
+  0.4.0; without a feedback log a trace key is compared with the variable's key only if it holds one (review of
+  op/integrate: loading it unconditionally refused to start a config naming `feedback_key_env` without a log or the
+  variable, the sample config's shape).
 - A store that fails answers 503 `server_error`, `trace_store_unavailable` ("the decision could not be recorded;
   nothing was executed"), never forwarded to `fallback_llm`: forwarding would answer the turn with no record of the
   decision. A `tools = "all"` fallback call whose `Router.check` cannot be stored is listed in

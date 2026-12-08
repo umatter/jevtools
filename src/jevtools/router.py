@@ -954,21 +954,29 @@ class Router:
 
     def _drive(self, flow: Flow) -> Decision:
         value: Any = None
-        while True:
-            try:
-                effect = flow.send(value)
-            except StopIteration as stop:
-                return stop.value  # type: ignore[no-any-return]
-            value = self._perform(effect)
+        try:
+            while True:
+                try:
+                    effect = flow.send(value)
+                except StopIteration as stop:
+                    return stop.value  # type: ignore[no-any-return]
+                value = self._perform(effect)
+        finally:
+            # an effect that raised (a backend's propagating error, a filler, a cancellation): roll the flow back now
+            # (a resume keeps its card and leaves no verdict), inside the caller's claim, not at garbage collection
+            flow.close()
 
     async def _adrive(self, flow: Flow) -> Decision:
         value: Any = None
-        while True:
-            try:
-                effect = flow.send(value)
-            except StopIteration as stop:
-                return stop.value  # type: ignore[no-any-return]
-            value = await self._aperform(effect)
+        try:
+            while True:
+                try:
+                    effect = flow.send(value)
+                except StopIteration as stop:
+                    return stop.value  # type: ignore[no-any-return]
+                value = await self._aperform(effect)
+        finally:
+            flow.close()
 
     def _perform(self, effect: Effect) -> Any:
         if isinstance(effect, _Store):

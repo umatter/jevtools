@@ -1259,7 +1259,8 @@ before the card", "§7.2.4 the proxy stores every decision's trace before it ans
 With a trace store configured, a decision is returned only after its trace was stored. A store that fails raises
 `TraceStoreError` without the store's text and commits nothing of the decision: no card remembered, none spent in a
 shared pending store, no feedback card kept or verdict written, the resume claim released; a card answered when it
-failed stays live and answerable (I5, I11). In `jevtools serve` such a decision is a 503 `trace_store_unavailable`,
+failed stays live and answerable (I5, I11). What claiming that card did before the flow ran stands: the other live
+cards of its call stay spent by it, so it remains the call's one live card. In `jevtools serve` such a decision is a 503 `trace_store_unavailable`,
 never forwarded and never executed, and a `tools = "all"` fallback call whose check cannot be stored is not relayed;
 every answer that carries a decision's trace id, and every decision a request's log line names, has its trace in
 the store, signed with the trace key. The decision log writes exactly one line per chat completion request (and per

@@ -8,6 +8,7 @@ handle hold the real value. Scripted answers are illustrative [I]; they drive th
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1299,6 +1300,61 @@ def test_a_rebuilt_decision_fails_closed_in_its_records() -> None:
     assert PIN not in carded.explain()
     copied = d.model_copy(update={"trace": None})  # model_copy keeps the record view
     assert PIN not in str(copied) and f"close_ticket(ticket='{SECRET_MARKER}')" in str(copied)
+
+
+_TICKET_PARAMS = {"type": "object", "required": ["ticket"],
+                  "properties": {"ticket": {"type": "string", "description": "Ticket number"}}}  # fmt: skip
+_CLOSE_TICKET = {"type": "function", "function": {"name": "close_ticket", "description": "Close a support ticket.",
+                 "x-jev": {"risk": "write", "confirm": "always"}, "parameters": _TICKET_PARAMS}}  # fmt: skip
+_CLOSE_TICKET_SCRIPT = {"tool": {"close_ticket": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01},
+                        "close_ticket.authorized": 0.97,
+                        "close_ticket.ticket": {SECRET_MARKER: 0.97, PIN: 0.97}}  # fmt: skip
+
+
+@pytest.mark.parametrize("confirm", ["always", None])
+def test_the_field_view_of_a_rebuilt_decision_fails_closed(confirm: str | None) -> None:
+    """Review of op/integrate: ``__repr_args__`` (rich's and devtools' field view, a record) gated every scrub on
+    ``_hidden``, which a decision rebuilt from a dump has lost, and the rebuilt call has lost ``ToolCall._shown``:
+    the field view of a rebuilt card printed a guessable profile secret in the call, the prompt and the pending handle
+    (and of a rebuilt execute, in ``tool_calls``). Without the record view it now shows the call as ``repr`` does,
+    no prompt or handoff text, and of the pending handle only its id and option ids."""
+    tool = copy.deepcopy(_CLOSE_TICKET)
+    if confirm is None:
+        del tool["function"]["x-jev"]["confirm"]
+    router, _ = _router(tool, script=_CLOSE_TICKET_SCRIPT)
+    d = router.decide(f"Close ticket {PIN} please")
+    assert d.outcome is (Outcome.CONFIRM if confirm else Outcome.EXECUTE)
+    assert PIN not in repr(list(d.__rich_repr__()))
+    rebuilt = Decision.model_validate(d.model_dump())
+    rebuilt = rebuilt.model_copy(update={"content": f"Ticket {PIN} closed"})
+    for view in (rebuilt, rebuilt.model_copy(update={"trace": None})):
+        texts = {"repr": repr(view), "str": str(view), "explain": view.explain(),
+                 "rich_repr": repr(list(view.__rich_repr__())), "repr_str": view.__repr_str__(", ")}  # fmt: skip
+        assert {where: text for where, text in texts.items() if PIN in text} == {}
+    if confirm:
+        fields = dict(rebuilt.__repr_args__())
+        assert rebuilt.pending is not None and rebuilt.pending.call is not None  # the handle itself still resumes
+        options = sorted(rebuilt.pending.options)
+        assert fields["pending"] == (f"Pending(pending_id={rebuilt.pending_id!r}, options={options!r}, "
+                                     "call and values not shown)")  # fmt: skip
+    assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": PIN}  # the dump still executes
+
+
+def test_pydantic_ai_prompt_required_message_holds_no_card_text() -> None:
+    """Review of op/integrate: ``JevPromptRequired`` put the card text (the requester view, which shows a guessable
+    profile secret as written) into its exception message, which logging and error trackers keep (DECISIONS "§9.1 /
+    §14 error messages are records"). The message now names the outcome and rule only; ``.text`` keeps the card for
+    the host to show."""
+    pytest.importorskip("pydantic_ai")
+    from jevtools.adapters.pydantic_ai import JevPromptRequired
+
+    router, _ = _router(_CLOSE_TICKET, script=_CLOSE_TICKET_SCRIPT)
+    d = router.decide(f"Close ticket {PIN} please")
+    assert d.prompt is not None and PIN in d.prompt.text
+    exc = JevPromptRequired(d, d.prompt.text, [])
+    assert PIN not in str(exc) and PIN not in repr(exc) and PIN not in repr(exc.args)
+    assert exc.text == d.prompt.text and exc.decision is d
+    assert "P9.write.confirm_always" in str(exc)
 
 
 def test_check_of_an_unknown_tool_names_neither_the_tool_nor_the_arguments() -> None:

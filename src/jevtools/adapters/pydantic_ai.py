@@ -78,11 +78,15 @@ response when text output is expected)."""
 class JevPromptRequired(AgentRunError):
     """The decision needs the user (a confirm card, a clarify menu) or elected no output (abstain, done), but the
     agent's output type allows no text. ``text`` is the prompt; ``messages`` is the history plus the prompt as a
-    model response: ``agent.run(reply, message_history=exc.messages)`` resumes it (a click costs no Jev call)."""
+    model response: ``agent.run(reply, message_history=exc.messages)`` resumes it (a click costs no Jev call).
+
+    The message names the outcome and rule only: it is a record (logs and error trackers keep it), and the prompt is
+    the requester's view, which shows a guessable profile secret as written (DECISIONS "§9.1 / §14 error messages are
+    records")."""
 
     def __init__(self, decision: Decision, text: str, messages: list[ModelMessage]) -> None:
         super().__init__(f"jevtools {decision.outcome.value} ({decision.rule}) needs the user, but the output type "
-                         f"allows no text: {text}")  # fmt: skip
+                         "allows no text; the prompt is on .text")  # fmt: skip
         self.decision = decision
         self.text = text
         self.messages = messages

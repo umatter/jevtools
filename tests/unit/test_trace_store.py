@@ -186,6 +186,39 @@ def test_directory_store_reports_a_symlinked_or_unparsable_or_misnamed_record_as
         store.get(card.trace_id)
 
 
+@POSIX
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_directory_store_reports_an_unreadable_record_as_a_problem(tmp_path: Path, traces: Any) -> None:
+    """Review of op/integrate: ``_read_regular`` re-raised every ``OSError`` but a symlink's, so one record file the
+    store cannot read (mode 000) made ``records``, ``get`` and ``jevtools explain|verify --store`` raise
+    ``PermissionError``, hiding every other record, though DECISIONS says the store reports an unreadable record. It is
+    a problem naming the file now (never its content), and the legitimate record is still listed."""
+    import io
+
+    from jevtools.cli import main
+
+    _, card, click = traces
+    root = tmp_path / "t"
+    store = DirectoryTraceStore(root)
+    store.put(card)
+    [path] = files(root)
+    planted = path.parent / f"{card.trace_id}.{'c' * 12}.json"
+    planted.write_bytes(click.to_json())
+    planted.chmod(0)
+    try:
+        found, problems = store.records(card.trace_id)
+        assert [r.location for r in found] == [str(path)]
+        assert problems == [f"{planted} is not readable (PermissionError)"]
+        with pytest.raises(ValueError, match="not readable"):
+            store.get(card.trace_id)
+        out, err = io.StringIO(), io.StringIO()
+        assert main(["explain", card.trace_id, "--store", str(root)], out=out, err=err) == 1
+        assert f"FAIL   store   {planted} is not readable" in out.getvalue() and "RECORD sha256:" in out.getvalue()
+        assert "PermissionError: [Errno" not in out.getvalue() + err.getvalue()
+    finally:
+        planted.chmod(0o600)
+
+
 def test_directory_store_put_refuses_an_existing_file_with_other_bytes(tmp_path: Path, traces: Any) -> None:
     _, card, _ = traces
     store = DirectoryTraceStore(tmp_path / "t")

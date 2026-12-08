@@ -250,6 +250,27 @@ def test_a_trace_key_equal_to_the_id_key_feedback_key_or_a_token_refuses_to_star
     assert key not in str(caught.value) and other_key not in str(caught.value)
 
 
+@pytest.mark.parametrize("trace_key", [False, True])
+def test_an_unused_feedback_key_env_does_not_refuse_to_start(monkeypatch: pytest.MonkeyPatch, trace_key: bool) -> None:
+    """Review of op/integrate: ``ServeState`` loaded the feedback key whether or not ``feedback_log`` was set (so the
+    trace key could be compared with it), and a config naming ``feedback_key_env`` without a feedback log and without
+    the variable (the sample config in ``serve/config.py``) no longer started. The key is loaded, and checked, only
+    for a feedback log; without one, a trace key is still compared with whatever the variable holds."""
+    monkeypatch.delenv("JT_FEEDBACK_KEY", raising=False)
+    serve: dict[str, Any] = {"feedback_key_env": "JT_FEEDBACK_KEY"}
+    if trace_key:
+        monkeypatch.setenv("JT_TRACE_KEY", TRACE_KEY)
+        serve["trace_key_env"] = "JT_TRACE_KEY"
+    config = scenario_config(serve=serve)
+    assert config.feedback_log is None
+    app = create_app(config, backend=ScriptedBackend({}), tokens={})
+    assert app.state.jevtools.feedback is None
+    if trace_key:
+        monkeypatch.setenv("JT_FEEDBACK_KEY", TRACE_KEY)
+        with pytest.raises(ServeConfigError, match="trace key must be a key of its own"):
+            create_app(config, backend=ScriptedBackend({}), tokens={})
+
+
 def test_a_distinct_trace_key_starts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JT_TRACE_KEY", TRACE_KEY)
     monkeypatch.setenv("JT_ID_KEY", "id-key-0123456789abcdef-other")
