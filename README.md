@@ -495,7 +495,8 @@ what jevtools cannot serve (tools that do not compile, Jev failure, a decision i
 error is its own is never forwarded: whatever the front door or the limits above reject, request sources that do not
 build, a tool naming an unregistered `x-jev.source` or binding a withheld profile field (400 `jevtools_bad_tool`), and
 a context the operator does not allow (400 `jevtools_context_not_allowed`) or that is invalid (400
-`jevtools_bad_context`); SPEC §7.2.4 lists every code.
+`jevtools_bad_context`), and a decision whose trace the configured store could not record (503
+`trace_store_unavailable`); SPEC §7.2.4 lists every code.
 By default only read-tier tools are forwarded to the fallback LLM, and a call it returns to any other tool is dropped
 (`tools = "all"` opts in to forwarding write and critical tools, and relays a call to one only when `Router.check`
 executes it). A returned read call that carries a profile secret beyond guessing the user did not type is refused
@@ -512,6 +513,15 @@ answer's `x_jev` names the
 never executes a non-read call: it sends a confirm card, and only the user's click (or a short reply such as "yes"
 that names an option) runs the call shown on it. `jevtools serve --dev` (or `dev = true`) lifts that cap for
 development.
+
+**Records.** `[serve.traces] path = "traces"` keeps every decision's trace, one JSON file per decision under a
+directory per UTC day, written before the answer leaves (a decision whose trace cannot be written is not answered),
+and signed with the key `[serve] trace_key_env` names, which must be a key of its own. `jevtools verify <trace id>
+--store traces --key-env VAR` checks a stored decision, and for a click the card it answered. `[serve.log] decisions`
+writes one JSON line per chat completion request and per refused request (`logger`, the default, at INFO on
+`jevtools.serve.decisions`; `stderr`, `stdout`, `off` or a file path): ids, principal, outcome, rule, confidence,
+latencies and failures, never an argument value, a message, a token or a profile secret. Every answer carries an
+`x-request-id` that names its line.
 
 **R (ellmer).** Point ellmer at the proxy and register tools as usual. The snippet follows SPEC §7.3. It was **not
 run here**, because the build environment has no R. The proxy speaks Chat Completions only, so if your ellmer's

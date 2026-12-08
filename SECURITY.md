@@ -204,3 +204,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   client's verdict: a principal can raise and accept critical cards at scale. Check the per-principal counts `tune`
   prints, and keep only principals you trust with `--principal`. Rows are signed one by one: whoever can write the
   file can delete rows or truncate it without the key, so keep the log append-only and writable by the proxy alone.
+- `jevtools serve`'s trace store (`[serve.traces]`) holds every decision's trace, and a trace holds the conversation
+  as Jev saw it (profile secrets as `‹secret›`, everything else as sent): keep the directory as private as the
+  conversations, on a file system only the proxy writes. Records are signed only when `[serve] trace_key_env` names
+  a key; an unsigned store is evidence only for an auditor who trusts the directory, so `jevtools verify --store`
+  wants `--key-env` or an explicit `--trusted-store`. A signature does not stop deletion: whoever can write the
+  directory can remove a click's record together with the card it answered, which is detected only against the
+  decision log's `trace_id` of that request. The decision log holds no argument value, message, token or profile
+  secret, but it names principals, tools, rules and timings: treat it as operational data.

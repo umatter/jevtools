@@ -94,6 +94,7 @@ from jevtools.errors import (
     PendingClaimedError,
     PendingScopeError,
     PendingSpentError,
+    TraceStoreError,
     UnknownPendingError,
     UsageError,
     unknown_name,
@@ -103,7 +104,7 @@ from jevtools.extract.locales import get_locale
 from jevtools.extract.numbers import extract as extract_numbers
 from jevtools.extract.tokens import tokenize
 from jevtools.fallback import Escalator, FillCandidate, Filler, FillRequest, ObservationPreview, ProposedCall, TextLLM
-from jevtools.feedback import FeedbackLog, label_of
+from jevtools.feedback import FeedbackLog, Label, label_of
 from jevtools.kinds.base import ResolveContext, SlotResult, context_digests, get_resolver, resolve_default
 from jevtools.kinds.derived import SECRET_DISPLAY
 from jevtools.kinds.ref import RefResolver
@@ -169,6 +170,7 @@ from jevtools.spec.constraints import ConstraintContext
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.spec.schema import fit_schema, validate
 from jevtools.trace import RoundRecord, StoreBodies, Trace, build_trace, call_record, sign_trace, trace_key_bytes
+from jevtools.trace_store import TraceStore
 from jevtools.validate import Limits, cached_limits
 from jevtools.wire import Answer, DecisionRequest, DecisionResponse, NoulAnswer
 
@@ -220,7 +222,22 @@ class _Text:
     messages: list[dict[str, Any]]
 
 
-Effect = _Ask | _Fill | _Escalate | _Text
+@dataclass(frozen=True)
+class _Store:
+    """Record the decision's trace in :attr:`Router.trace_store` (answered with a :class:`_Put`)."""
+
+    trace: Trace
+
+
+@dataclass(frozen=True)
+class _Put:
+    """What a :class:`_Store` effect did: the store's digest, or the class name of what it raised (``cause``)."""
+
+    digest: str | None
+    cause: str | None
+
+
+Effect = _Ask | _Fill | _Escalate | _Text | _Store
 Flow = Generator[Effect, Any, Decision]
 
 
@@ -349,6 +366,18 @@ class _Live:
     tool: str | None
 
 
+@dataclass(frozen=True)
+class _Built:
+    """A decision assembled but not yet committed (:meth:`Router._assemble`, :meth:`Router._commit`)."""
+
+    session: _Session
+    state: _State | None
+    result: PolicyResult
+    pending: Pending | None
+    decision: Decision
+    tool: str | None
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Router
 # --------------------------------------------------------------------------------------------------------------------
@@ -392,6 +421,14 @@ class Router:
     of its own (32 random bytes, kept as a secret, never the ``id_key``), shared by the processes whose traces one
     audit verifies. Without it traces are unsigned and byte-identical to those of earlier versions.
 
+    ``trace_store`` (a :class:`~jevtools.trace_store.TraceStore`, e.g. a
+    :class:`~jevtools.trace_store.DirectoryTraceStore`) records every decision the router returns, its signed,
+    redacted trace, before the decision's card is remembered and before any card is spent. ``adecide``/``aresume``
+    await the store's ``aput`` when it defines one (else ``put`` runs on the event loop). A store that raises fails
+    the decision closed: :class:`~jevtools.errors.TraceStoreError` (the store's own exception is not chained;
+    ``cause_type`` names it), no decision, and nothing committed: no card remembered, none spent, no feedback card
+    kept (DECISIONS "§3.9 / §9.1 the trace store is stored inside the flow, before the card").
+
     ``pending_store`` (a :class:`~jevtools.adapters.pending.PendingStore`, shared with the other workers and with
     restarts, and one ``id_key`` with them) holds what the router otherwise keeps in memory only: the ids it spent
     (a kept handle of an answered card is refused by every router sharing the store), the resume it is running for a
@@ -412,7 +449,7 @@ class Router:
         escalator: Escalator | None = None,
         text_llm: TextLLM | None = None,
         limits: Limits | None = None,
-        trace_store: Any = None,
+        trace_store: TraceStore | None = None,
         estimator: TokenEstimator | None = None,
         calibrators: Mapping[str, IsotonicCalibrator] | None = None,
         revalidate: Revalidator | None = None,
@@ -461,6 +498,10 @@ class Router:
         self._claims = threading.Lock()
         self._cards: dict[str, Decision] = {}
         """Confirm cards awaiting the user's verdict, by pending id (only with ``feedback``)."""
+        self._verdicts: dict[str, tuple[Decision, Label]] = {}
+        """The verdict on a confirm card being resumed, by its pending id: written to :attr:`feedback` once the
+        resumed decision is stored, before it is committed (:meth:`_log_verdict`); a resume that raises writes none
+        and keeps the card."""
         self._sources_ok: set[frozenset[str]] = set()
         """Source-name sets the catalog's declared sources were checked against (:meth:`_checked`)."""
 
@@ -917,7 +958,7 @@ class Router:
             try:
                 effect = flow.send(value)
             except StopIteration as stop:
-                return self._stored(stop.value)
+                return stop.value  # type: ignore[no-any-return]
             value = self._perform(effect)
 
     async def _adrive(self, flow: Flow) -> Decision:
@@ -926,10 +967,16 @@ class Router:
             try:
                 effect = flow.send(value)
             except StopIteration as stop:
-                return self._stored(stop.value)
+                return stop.value  # type: ignore[no-any-return]
             value = await self._aperform(effect)
 
     def _perform(self, effect: Effect) -> Any:
+        if isinstance(effect, _Store):
+            assert self.trace_store is not None
+            try:
+                return _Put(self.trace_store.put(effect.trace), None)
+            except Exception as exc:  # noqa: BLE001 - a failed put fails the decision closed (_finish)
+                return _Put(None, type(exc).__name__)
         if isinstance(effect, _Ask):
             if len(effect.requests) == 1:
                 return [self._call(effect.requests[0])]
@@ -945,6 +992,17 @@ class Router:
         return self.text_llm.complete(effect.messages)
 
     async def _aperform(self, effect: Effect) -> Any:
+        if isinstance(effect, _Store):
+            store = self.trace_store
+            assert store is not None
+            aput = getattr(store, "aput", None)
+            try:
+                if callable(aput):
+                    return _Put(await aput(effect.trace), None)
+                # a put-only store is called on the loop, as before (a thread-bound store keeps working)
+                return _Put(store.put(effect.trace), None)
+            except Exception as exc:  # noqa: BLE001 - as in _perform
+                return _Put(None, type(exc).__name__)
         if isinstance(effect, _Ask):
             return list(await asyncio.gather(*(self._acall(r) for r in effect.requests)))
         if isinstance(effect, _Fill):
@@ -990,11 +1048,6 @@ class Router:
         _log.warning("jevtools: the backend %s raised %s; the round fails closed (P0)", self.backend_name,
                      type(exc).__name__, exc_info=exc)  # fmt: skip
         return BackendFault.of(exc)
-
-    def _stored(self, decision: Decision) -> Decision:
-        if self.trace_store is not None and decision.trace is not None:
-            self.trace_store.put(decision.trace)
-        return decision
 
     # -- the round loop -----------------------------------------------------------------------------------------
 
@@ -1549,7 +1602,26 @@ class Router:
         ctx = self._checked(base.with_messages(messages))
         if selection is None and reply is not None:
             selection = parse_short_reply(reply, handle.state.get("options", []))
-        self._log_card(handle, selection)
+        card = self._cards.pop(handle.pending_id, None)
+        if card is not None and self.feedback is not None:
+            action = handle.options.get(selection) if selection is not None else None
+            self._verdicts[handle.pending_id] = (card, label_of(action.action if action is not None else None))
+        try:
+            decision = yield from self._resumed(handle, live, selection, reply, ctx)
+        except BaseException:
+            # nothing of a resume that raised (a trace store that failed among them) is committed: the card keeps
+            # its verdict for the next answer
+            self._verdicts.pop(handle.pending_id, None)
+            if card is not None:
+                self._cards.setdefault(handle.pending_id, card)
+            raise
+        self._log_verdict(handle.pending_id)
+        return decision
+
+    def _resumed(
+        self, handle: Pending, live: _Live | None, selection: str | None, reply: str | None, ctx: Context
+    ) -> Flow:
+        """The resume of :meth:`_resume_flow` past its checks: a recompile, a click or a resume round."""
         loop = bool(handle.state.get("loop"))
         checked = bool(handle.state.get("checked")) or (live is not None and live.session.checked)
         tool = handle.state.get("tool")
@@ -1762,7 +1834,20 @@ class Router:
             s.usage.llm_calls += 1
             if isinstance(content, str):
                 content, _ = self._restored(s, content)  # it read the outward view; the requester sees the reply
-        return self._build(s, state, result, inp, content=content, proposed=proposed)
+        built = self._assemble(s, state, result, inp, content=content, proposed=proposed)
+        decision = built.decision
+        if self.trace_store is not None and decision.trace is not None:
+            # stored before anything is committed: a failed put leaves the router as if the turn had not been decided
+            put = yield _Store(decision.trace)
+            if put.cause is not None:
+                _log.warning("jevtools: the trace store failed (%s); decision %s not returned", put.cause,
+                             decision.decision_id)  # fmt: skip
+                raise TraceStoreError(cause_type=put.cause, trace_id=decision.trace_id,
+                                      decision_id=decision.decision_id, outcome=decision.outcome.value,
+                                      rule=decision.rule) from None  # fmt: skip
+        self._log_verdict(s.resumed_from)
+        self._commit(built)
+        return decision
 
     def _build(
         self,
@@ -1774,6 +1859,23 @@ class Router:
         content: str | None = None,
         proposed: ProposedCall | None = None,
     ) -> Decision:
+        """:meth:`_assemble` then :meth:`_commit`, nothing stored: the escalation's preliminary decision, which is
+        handed to the Escalator and never returned."""
+        built = self._assemble(s, state, result, inp, content=content, proposed=proposed)
+        self._commit(built)
+        return built.decision
+
+    def _assemble(
+        self,
+        s: _Session,
+        state: _State | None,
+        result: PolicyResult,
+        inp: PolicyInput | None,
+        *,
+        content: str | None = None,
+        proposed: ProposedCall | None = None,
+    ) -> _Built:
+        """The decision, its ids, pending handle and signed trace, with no effect on the router's state."""
         decoded = state.decoded if state is not None else None
         td = decoded.decision if decoded is not None else None
         target: tuple[ToolSpec | str, str, Any] | None = None  # (tool, name, arguments) of the call it carries
@@ -1822,9 +1924,15 @@ class Router:
             flags=_flags(td, inp), prompt=prompt, pending=pending, rounds=_asked(s.rounds), usage=s.usage.to_model(),
             content=content, trace=trace,
         ).hide(redactor.secrets)  # fmt: skip
+        return _Built(s, state, result, pending, decision, td.tool.name if td else None)
+
+    def _commit(self, built: _Built) -> None:
+        """What a returned decision commits to the router's state: its card remembered (spending the cards it
+        replaces), the feedback card kept, the answered card spent."""
+        s, state, result, pending, decision = built.session, built.state, built.result, built.pending, built.decision
         if pending is not None and state is not None:
-            self._remember(pending, _Live(session=s, state=state, tool=td.tool.name if td else None))
-            if self.feedback is not None and result.outcome is Outcome.CONFIRM and call is not None:
+            self._remember(pending, _Live(session=s, state=state, tool=built.tool))
+            if self.feedback is not None and result.outcome is Outcome.CONFIRM and decision.call is not None:
                 self._cards[pending.pending_id] = decision
         came_back = s.resumed_from is not None and pending is not None and pending.call is not None \
             and self._call_of.get(s.resumed_from, ("",))[1:] == _call_key(pending.call)  # fmt: skip
@@ -1835,7 +1943,6 @@ class Router:
             # another reply's card for the same answered one (and any card it came back as) is spent too; so is a card
             # a reply read as neither ok nor cancel brought back for the same call (``came_back``)
             self._spend(s.resumed_from, decision.pending_id or "")
-        return decision
 
     def _spend(self, pending_id: str, replaced_by: str) -> None:
         """Forget ``pending_id``, and every card it came back as before (the chain in :attr:`_spent`), and refuse a
@@ -1917,14 +2024,13 @@ class Router:
         self._live.pop(pending_id, None)
         self._cards.pop(pending_id, None)
 
-    def _log_card(self, handle: Pending, selection: str | None) -> None:
-        """Log the verdict on a confirm card being resumed: its option's action (a free-text reply that is not an
-        option counts as an edit)."""
-        card = self._cards.pop(handle.pending_id, None)
-        if card is None or self.feedback is None:
-            return
-        action = handle.options.get(selection) if selection is not None else None
-        self.feedback.add(card, label_of(action.action if action is not None else None))
+    def _log_verdict(self, pending_id: str | None) -> None:
+        """Log the verdict on a confirm card being resumed (:attr:`_verdicts`): its option's action (a free-text reply
+        that is not an option counts as an edit). Once per answer: the first decision of the resume that is stored
+        writes it."""
+        verdict = self._verdicts.pop(pending_id, None) if pending_id is not None else None
+        if verdict is not None and self.feedback is not None:
+            self.feedback.add(*verdict)
 
     def _confidence(self, td: ToolDecode | None, comp: Composition | None) -> Confidence | None:
         if td is None or comp is None or comp.C is None:

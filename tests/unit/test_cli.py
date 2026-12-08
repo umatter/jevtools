@@ -4,6 +4,7 @@ Traces are produced offline by scripted backends: nothing here is evidence about
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sys
@@ -507,3 +508,177 @@ def test_explain_and_verify_reject_a_non_object_trace_cleanly(tmp_path: Path, do
 
     with pytest.raises(JevtoolsError, match="expected a context object"):
         load_context(path)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# verify / explain --store (DECISIONS "§3.9 the CLI reads traces from a store")
+# --------------------------------------------------------------------------------------------------------------------
+
+STORE_KEY = "trace-key-for-the-cli-0123456789"
+
+
+def _stored_click(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, signed: bool = True) -> tuple[Any, Any, Path]:
+    """An R2 card and the ``ok`` click on it, both stored in ``tmp_path / "traces"`` (signed under ``TRACE_KEY``)."""
+    from jevtools.trace_store import DirectoryTraceStore
+
+    root = tmp_path / "traces"
+    monkeypatch.setenv("TRACE_KEY", STORE_KEY)
+    kw: dict[str, Any] = {"trace_key": STORE_KEY} if signed else {}
+    router, _ = scenario_router(scripts.R2, trace_store=DirectoryTraceStore(root), **kw)
+    card = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
+    done = router.resume(card.pending_id or "", selection="ok")
+    return card, done, root
+
+
+def _card_files(root: Path, trace_id: str) -> list[Path]:
+    return sorted(root.glob(f"*/{trace_id}.*.json"))
+
+
+def test_verify_reads_a_trace_by_id_from_the_store(tmp_path: Path) -> None:
+    from jevtools.trace_store import DirectoryTraceStore
+
+    root = tmp_path / "traces"
+    router, _ = weather_router(trace_store=DirectoryTraceStore(root))
+    decision = router.decide(WEATHER_REQUEST)
+    catalog = _write(tmp_path / "tools.json", [WEATHER_TOOL, SEARCH_TOOL])
+    code, out, err = run("verify", decision.trace_id, "--store", str(root), "--trusted-store", "--catalog", catalog)
+    assert code == 0, out + err
+    [path] = _card_files(root, decision.trace_id)
+    assert "RECORD sha256:" in out and str(path) in out and "OK    redecode" in out
+    assert "NOTE   consistency only (--trusted-store): signatures not checked" in out
+    assert out.strip().endswith(f"VERIFIED {decision.trace_id}")
+
+
+def test_verify_store_needs_key_env_or_trusted_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACE_KEY", STORE_KEY)
+    trace_id = "tr_0123456789abcdef"
+    code, out, err = run("verify", trace_id, "--store", str(tmp_path))
+    assert code == 2 and "--store needs --key-env VAR" in err and "--trusted-store" in err and out == ""
+    code, _, err = run("verify", trace_id, "--store", str(tmp_path), "--key-env", "TRACE_KEY", "--trusted-store")
+    assert code == 2 and "--store needs" in err
+    code, _, err = run("verify", str(tmp_path / "t.json"), "--trusted-store")
+    assert code == 2 and "--trusted-store only applies with --store" in err
+
+
+def test_verify_from_the_store_follows_a_clicks_card_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    card, done, root = _stored_click(tmp_path, monkeypatch)
+    [card_file] = _card_files(root, card.trace_id)
+    digest = "sha256:" + hashlib.sha256(card_file.read_bytes()).hexdigest()
+    code, out, err = run("verify", done.trace_id, "--store", str(root), "--key-env", "TRACE_KEY",
+                         "--catalog", str(CATALOG), "--sources", str(SOURCES))  # fmt: skip
+    assert code == 0, out + err
+    assert f"CARD   {card.trace_id}  {digest}" in out and "OK    signature" in out
+    assert "unverifiable without its card's trace" not in out and "FAIL" not in out
+    assert out.strip().endswith(f"VERIFIED {done.trace_id}")
+
+
+def test_verify_from_the_store_fails_a_click_whose_card_was_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card, done, root = _stored_click(tmp_path, monkeypatch)
+    for path in _card_files(root, card.trace_id):
+        path.unlink()
+    code, out, _ = run("verify", done.trace_id, "--store", str(root), "--key-env", "TRACE_KEY",
+                       "--catalog", str(CATALOG), "--sources", str(SOURCES))  # fmt: skip
+    assert code == 1 and f"FAIL   card-chain   card {card.trace_id} is not in the store" in out
+    assert f"FAILED {done.trace_id}" in out
+
+
+def test_verify_from_the_store_fails_on_a_planted_sibling_card_without_a_key_and_ignores_it_with_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A planted record under the card's id that differs from the card: without a key the card cannot be told from
+    it (the click fails); with the key the planted record fails its signature and is set aside, the click is held to
+    the genuine card, and the planted record is reported (the store was written to: the run still fails)."""
+    from jevtools.trace import Trace
+    from jevtools.trace_store import DirectoryTraceStore
+
+    card, done, root = _stored_click(tmp_path, monkeypatch)
+    [genuine] = _card_files(root, card.trace_id)
+    planted = Trace.from_doc({**card.trace.to_doc(), "notes": ["planted"], "signature": None})
+    planted_digest = DirectoryTraceStore(root).put(planted)
+    args = ("--catalog", str(CATALOG), "--sources", str(SOURCES))
+    code, out, _ = run("verify", done.trace_id, "--store", str(root), "--trusted-store", *args)
+    assert code == 1 and f"FAIL   card-chain   card {card.trace_id} has 2 records that differ" in out
+    assert "CARD " not in out
+    code, out, _ = run("verify", done.trace_id, "--store", str(root), "--key-env", "TRACE_KEY", *args)
+    genuine_digest = "sha256:" + hashlib.sha256(genuine.read_bytes()).hexdigest()
+    assert f"CARD   {card.trace_id}  {genuine_digest}" in out and "differ" not in out
+    assert f"FAIL   card-chain   card {card.trace_id} record {planted_digest} fails its signature" in out
+    assert "OK    signature" in out and code == 1
+
+
+def test_verify_from_the_store_verifies_a_click_on_a_card_raised_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from jevtools.trace import sign_trace
+    from jevtools.trace_store import DirectoryTraceStore
+
+    card, done, root = _stored_click(tmp_path, monkeypatch)
+    again = card.trace.model_copy(update={"created_at": card.trace.created_at + timedelta(minutes=3),
+                                          "signature": None})  # fmt: skip
+    again.signature = sign_trace(again, STORE_KEY)
+    DirectoryTraceStore(root).put(again)
+    assert len(_card_files(root, card.trace_id)) == 2
+    code, out, err = run("verify", done.trace_id, "--store", str(root), "--key-env", "TRACE_KEY",
+                         "--catalog", str(CATALOG), "--sources", str(SOURCES))  # fmt: skip
+    assert code == 0, out + err
+    assert out.count("CARD   ") == 1 and "FAIL" not in out
+
+
+def test_verify_from_the_store_with_key_env_fails_an_unsigned_or_tampered_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jevtools.trace import Trace
+    from jevtools.trace_store import DirectoryTraceStore
+
+    card, _, root = _stored_click(tmp_path / "unsigned", monkeypatch, signed=False)
+    code, out, _ = run("verify", card.trace_id, "--store", str(root), "--key-env", "TRACE_KEY")
+    assert code == 1 and "FAIL  signature" in out and "not signed" in out
+    card, _, root = _stored_click(tmp_path / "signed", monkeypatch)
+    doc = card.trace.to_doc()
+    doc["notes"] = [*doc["notes"], "edited"]
+    DirectoryTraceStore(root).put(Trace.from_doc(doc))  # kept the old signature: a second, tampered record
+    code, out, _ = run("verify", card.trace_id, "--store", str(root), "--key-env", "TRACE_KEY")
+    assert code == 1 and out.count("RECORD ") == 2 and "not this key's over this document" in out
+
+
+def test_verify_from_the_store_reports_an_unknown_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, root = _stored_click(tmp_path, monkeypatch)
+    code, out, err = run("verify", "tr_" + "0" * 16, "--store", str(root), "--key-env", "TRACE_KEY")
+    assert code == 1 and f"tr_{'0' * 16} is not in {root}" in err and out == ""
+
+
+def test_verify_from_the_store_refuses_a_malformed_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACE_KEY", STORE_KEY)
+    code, out, err = run("verify", "../../etc/passwd", "--store", str(tmp_path / "none"), "--key-env", "TRACE_KEY")
+    assert code == 1 and "reads a trace id" in err and out == ""
+    assert not (tmp_path / "none").exists()
+
+
+def test_verify_from_the_store_verifies_every_record_of_an_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta
+
+    from jevtools.trace import sign_trace
+    from jevtools.trace_store import DirectoryTraceStore
+
+    card, _, root = _stored_click(tmp_path, monkeypatch)
+    again = card.trace.model_copy(update={"created_at": card.trace.created_at + timedelta(minutes=1),
+                                          "signature": None})  # fmt: skip
+    again.signature = sign_trace(again, STORE_KEY)
+    DirectoryTraceStore(root).put(again)
+    code, out, err = run("verify", card.trace_id, "--store", str(root), "--key-env", "TRACE_KEY",
+                         "--catalog", str(CATALOG), "--sources", str(SOURCES))  # fmt: skip
+    assert code == 0, out + err
+    assert out.count("RECORD ") == 2 and out.count(f"VERIFIED {card.trace_id}") == 2
+
+
+def test_explain_reads_a_trace_by_id_from_the_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    card, _, root = _stored_click(tmp_path, monkeypatch)
+    code, out, _ = run("explain", card.trace_id, "--store", str(root))
+    assert code == 0 and "RECORD sha256:" in out and "NOTE   not verified (jevtools verify)" in out
+    assert f"Decision {card.decision_id}" in out and "Outcome: confirm" in out
+    code, _, err = run("explain", "tr_" + "1" * 16, "--store", str(root))
+    assert code == 1 and "is not in" in err

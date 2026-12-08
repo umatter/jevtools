@@ -50,7 +50,7 @@ from jevtools.backends.errors import (
 from jevtools.canonical import jsonable
 from jevtools.context import Context
 from jevtools.decision import Decision
-from jevtools.errors import BallotError, CatalogError, ConstraintError
+from jevtools.errors import BallotError, CatalogError, ConstraintError, TraceStoreError
 from jevtools.policy import RULE_FAIL_CLOSED
 from jevtools.router import Router
 
@@ -449,11 +449,15 @@ def error_response(exc: BaseException) -> ErrorResponse:
     Jev 5xx/timeout after retries           503     ``jev_unavailable``
     malformed Jev response                  502     ``jev_protocol_error``
     the backend object raised (a fault)     503     ``jev_unavailable`` (the exception's text is not echoed)
+    the trace store failed to record it     503     ``trace_store_unavailable`` (``server_error``; nothing executed)
     anything else                           500     ``jevtools_internal``
     ======================================  ======  =============================================
     """
     if isinstance(exc, (CatalogError, ConstraintError, BallotError)):
         return api_error(400, "invalid_request_error", "jevtools_bad_tool", str(exc))
+    if isinstance(exc, TraceStoreError):
+        return api_error(503, "server_error", "trace_store_unavailable",
+                         "the decision could not be recorded; nothing was executed")  # fmt: skip
     if isinstance(exc, (JevAuthError, BackendConfigError)):
         text = "no Jev API key configured" if isinstance(exc, BackendConfigError) else ""
         return api_error(502, "upstream_error", "jev_auth", text or f"Jev rejected the credentials (HTTP {exc.status})")

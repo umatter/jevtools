@@ -18,6 +18,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   replaces, so existing `except` clauses still catch it. `MissingExecutor`, `FallbackError` and
   `ContextOverrideError` are `JevtoolsError`s too. Backend configuration errors stay `BackendError`s; `ConfigError`
   does not catch them.
+- `jevtools serve` keeps records: `[serve.traces] path` stores every decision's trace before the answer leaves, one
+  JSON file per decision under a directory per UTC day (`jevtools.trace_store.DirectoryTraceStore`: atomic writes,
+  owner-only files, symlinks refused), signed with the key `[serve] trace_key_env` names. `[serve.log] decisions`
+  writes one JSON line per chat completion request and per front-door refusal (`logger` by default, or `stderr`,
+  `stdout`, `off`, a file): ids, principal, outcome, rule, confidence, latencies and failures, never an argument
+  value, a message, a token or a profile secret. Every answer carries an `x-request-id` naming its line; `/healthz`
+  reports the store, its signing and dropped lines (DECISIONS "§7.2.4 the proxy stores every decision's trace before
+  it answers", "§7.2.4 the decision log").
+- `jevtools explain <trace id> --store DIR` and `jevtools verify <trace id> --store DIR (--key-env VAR |
+  --trusted-store)`: read a stored trace by id; `verify` also checks the card a click answered (DECISIONS "§3.9 the
+  CLI reads traces from a store").
+- `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
 
 ### Changed
 
@@ -29,6 +41,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `jevtools serve` and `jevtools probe` report a fallback start-up error (`FallbackError`) in one line.
 - A backend that raises `PendingScopeError` (or another typed error that replaced a builtin raise) fails the round
   closed (P0) instead of propagating; `decide_turn` returns that decision instead of deciding afresh.
+- `Router(trace_store=)` is called inside the decision, before its card is remembered: a store that raises makes the
+  call raise `TraceStoreError` (the store's exception type only, never its text) and commits nothing, so no card of
+  an unreturned decision can be resumed and no sibling card is spent. Before, the card was already live and the
+  store's own exception escaped. `jevtools serve` answers it 503 `trace_store_unavailable`, never forwarded
+  (DECISIONS "§3.9 / §9.1 the trace store is stored inside the flow, before the card").
+- The verdict on a confirm card is written to the feedback log once the resumed decision is stored, not when the
+  resume starts: a resume that raises labels nothing and keeps the card.
 
 ### Security
 
@@ -40,6 +59,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   so is `Guard`'s refusal reason for it.
 - A resume of a spent pending id from another worker sharing the pending store named the live card that replaced it,
   which could be another requester's. It now does so only after checking the handle's scope.
+- `jevtools serve` refuses to start when the trace key equals the id key, the feedback key or a bearer token, or
+  either is a prefix of the other.
+- A decision whose trace the configured store cannot record is never answered, executed or forwarded.
 
 ## [0.4.0] - 2026-12-07
 
