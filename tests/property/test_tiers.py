@@ -100,6 +100,11 @@ FILLER = ("invoice", "order", "account", "customer", "report", "ticket", "note",
 """Words in no list of §3.3.2 (``order`` and ``invoice`` are explicitly not cues, DECISIONS)."""
 ALL_WORDS = (*KNOWN_VERBS, *CUES, *HANDOFF_OBJECTS, *CONNECTORS, *FILLER)
 
+JOINED_READS = ("filter", "rank", "sort", "summarize", "summarise", "parse", "count", "extract", "render", "compare",
+                "aggregate", "validate", "translate", "highlight", "analyze", "analyse")  # fmt: skip
+"""Words the table does not know that only read or reshape what was read: right after a read verb's connector they
+keep the compound a read (DECISIONS "§3.3.2 joined reads": ``fetch_and_summarize_page``)."""
+
 FAIL_SAFE = "fail-safe default (declare x-jev.risk)"
 
 # ====================================================================================================================
@@ -143,6 +148,8 @@ def rendered(draw: st.DrawFn, tokens: Sequence[str]) -> str:
 unknown_words = st.text(alphabet=string.ascii_lowercase, min_size=2, max_size=12).filter(lambda w: w not in KNOWN_VERBS)
 """A word jevtools does not know (random letters; never a §3.3.2 verb). At least two letters: a one-letter word
 glued in camelCase (``addATransfer``) reads as an acronym ``AT``, a boundary the name does not mark."""
+unknown_joined = unknown_words.filter(lambda w: w not in JOINED_READS)
+"""An unknown word that is none of :data:`JOINED_READS`, which keep a joined read a read by design."""
 
 
 def word_lists(min_size: int = 0, max_size: int = 4) -> SearchStrategy[list[str]]:
@@ -292,7 +299,7 @@ def test_a_read_verb_does_not_exempt_a_cue_after_a_connector(
     _assert_critical(name, slots, hints, sources)
 
 
-@given(st.sampled_from(READ_VERBS), st.sampled_from(CONNECTORS), unknown_words, word_lists(max_size=3), st.data(),
+@given(st.sampled_from(READ_VERBS), st.sampled_from(CONNECTORS), unknown_joined, word_lists(max_size=3), st.data(),
        slot_dicts, annotations(), sources_or_none())  # fmt: skip
 def test_a_read_verb_joined_to_an_unknown_verb_is_never_read(
     lead: str, connector: str, joined: str, tail: list[str], data: st.DataObject, slots: dict[str, Any],
@@ -302,7 +309,8 @@ def test_a_read_verb_joined_to_an_unknown_verb_is_never_read(
     ``fetch_and_reset_password``, ``find_and_replace`` were ``read`` (only a known verb after the connector counted),
     so ``Guard`` passed them unchecked. A word right after the read verb's connector is a verb (the read verb has no
     object yet); one jevtools does not know leaves the compound at the fail-safe default, never ``read`` unless a
-    ``readOnlyHint: true`` (left out here) or an ``x-jev.risk`` says so."""
+    ``readOnlyHint: true`` (left out here) or an ``x-jev.risk`` says so. A word of ``JOINED_READS`` is not drawn: it
+    keeps the compound a read (``get_and_extract``; the explore run of 2026-12-08 drew it as an unknown word)."""
     name = data.draw(rendered([lead, connector, joined, *tail]))
     tier, reason = infer_tier(name, annotations=hints)
     assert tier is not Tier.READ, (name, hints, reason)
