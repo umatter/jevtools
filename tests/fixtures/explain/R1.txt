@@ -1,0 +1,26 @@
+Decision dec_a7edd2980edef814  (trace tr_a7edd2980edef814, jevtools/0.1)
+Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
+
+Outcome: execute  —  rule P9.read.execute
+  the call confidence was compared with the tier thresholds
+
+Tool: get_weather  p=0.98  (alternatives: search_web 0.01)
+Call: get_weather(city="Zurich", unit="fahrenheit")
+  idempotency key idem_f628af4fe6b72836
+
+Bindings:
+  city = Zurich  p=0.97  channel=user  shape=ok
+      qid get_weather.city; family slot; normalizer span@1; from "Zurich"; extractor place
+      sentinels: NOT_STATED 0.02, NONE_OF_THESE 0.03
+  unit = fahrenheit  p=0.97  channel=author  shape=ok
+      qid get_weather.unit; family slot; normalizer enum@1; source enum
+      alternatives: celsius 0.02
+      sentinels: NOT_STATED 0.01, NONE_OF_THESE 0.01
+Factors: tool 0.98 · city 0.97 · unit 0.97
+
+Composition: tier read uses W → C = 0.97
+  W 0.97, PI 0.9221, L 0.92, J —
+  thresholds (read): execute ≥ 0.6, confirm ≥ none, hysteresis 0.03
+
+Rounds: 1 (1 Jev call(s), 612 input tokens)
+  round 1 [turn]: 1 call(s) ~typesafe/jev-latest

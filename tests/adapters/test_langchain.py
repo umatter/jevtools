@@ -92,8 +92,11 @@ def test_tool_choice_mapping() -> None:
     assert "tool" not in backend.requests[0].questions
     assert tool_choice_to_openai("any") == "required" and tool_choice_to_openai(None) == "auto"
     assert tool_choice_to_openai(False) == "none"
-    with pytest.raises(ValueError, match="not a bound tool"):
+    with pytest.raises(ValueError, match="not a bound tool") as raised:
         tool_choice_to_openai("nope", [{"type": "function", "function": {"name": "get_weather"}}])
+    assert type(raised.value).__name__ == "ToolChoiceError" and "nope" not in str(raised.value)
+    with pytest.raises(ValueError, match="did you mean 'get_weather'"):
+        tool_choice_to_openai("get_wether", [{"type": "function", "function": {"name": "get_weather"}}])
 
 
 def test_per_call_context_through_configurable() -> None:

@@ -443,6 +443,26 @@ def test_serve_without_a_key_fails_cleanly_before_announcing_a_url(monkeypatch: 
     assert err.startswith("jevtools serve: BackendConfigError: no Jev backend configured") and "Traceback" not in err
 
 
+def test_serve_reports_a_fallback_error_in_one_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``FallbackError`` (a fallback LLM that cannot start: no API key) is a ``JevtoolsError`` now: ``jevtools serve``
+    prints it in one line and exits 1 instead of a traceback; so does a ``ConfigError`` from an endpoint without a
+    model (``jevtools serve: <message>``, no class name)."""
+    from jevtools.errors import ConfigError
+    from jevtools.fallback import FallbackError
+
+    for exc in (FallbackError("no API key: set OPENAI_API_KEY"), ConfigError("this endpoint needs a `model`")):
+        line = f"jevtools serve: {exc}"
+        fake = types.ModuleType("jevtools.serve")
+
+        def fail(exc: Exception = exc, **kw: Any) -> None:
+            raise exc
+
+        fake.run = fail  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jevtools.serve", fake)
+        code, out, err = run("serve")
+        assert code == 1 and out == "" and err == line + "\n", err
+
+
 def test_serve_reports_a_missing_module(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "jevtools.serve", None)
     code, _, err = run("serve")

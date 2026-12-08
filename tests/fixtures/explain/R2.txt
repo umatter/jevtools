@@ -1,0 +1,34 @@
+Decision dec_fd982e81e859f7c9  (trace tr_fd982e81e859f7c9, jevtools/0.1)
+Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
+
+Outcome: confirm  —  rule P9.external.confirm_band
+  the call confidence was compared with the tier thresholds
+
+Tool: send_email  p=0.96  (alternatives: get_weather 0.01, search_web 0.01)
+Call: send_email(to="anna.keller@acme.com", subject="Running 10 minutes late", body="Hi Anna,\n\nI'll be 10 minutes late.\n\nBest,\nSam")
+
+Bindings:
+  to = Anna Keller <anna.keller@acme.com>  p=0.86  channel=registry  shape=ok
+      qid send_email.to; family slot; normalizer ref@1; from "Anna"; source contacts
+      alternatives: Anna Rossi <anna.rossi@gmail.com> 0.07, Annabel Frey <annabel.frey@muster.ch> 0.03
+      sentinels: NOT_STATED 0.01, NONE_OF_THESE 0.03
+  subject = Running 10 minutes late  p=0.93  channel=author  shape=ok
+      qid send_email.subject.accept.0; family accept; normalizer text.title@1; source email.subject
+  body = Hi Anna,
+
+I'll be 10 minutes late.
+
+Best,
+Sam  p=0.91  channel=author  shape=ok
+      qid send_email.body.accept.0; family accept; normalizer text.template@1; source email.body
+      alternatives: I'll be 10 minutes late. 0.88
+
+Gates: authorized 0.95, present.to 0.97, verify.to 0.95
+Factors: tool 0.96 · authorized 0.95 · to 0.86 · body 0.91
+
+Composition: tier external uses PI → C = 0.7137
+  W 0.86, PI 0.7137, L 0.68, J —
+  thresholds (external): execute ≥ 0.8, confirm ≥ 0.5, hysteresis 0.03
+
+Rounds: 1 (1 Jev call(s), 1956 input tokens)
+  round 1 [turn]: 1 call(s) ~typesafe/jev-latest

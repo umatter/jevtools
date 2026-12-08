@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from jevtools.canonical import canonical_str, jsonable
 from jevtools.context import Observation, Turn
+from jevtools.errors import JevtoolsError
 from jevtools.spec.catalog import strip_xjev
 from jevtools.spec.schema import is_valid
 
@@ -157,8 +158,10 @@ FILL_FORMAT = (
 )
 
 
-class FallbackError(RuntimeError):
+class FallbackError(JevtoolsError, RuntimeError):
     """An LLM fallback call failed (HTTP status, transport or a malformed response)."""
+
+    propagates_from_backend = False
 
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)

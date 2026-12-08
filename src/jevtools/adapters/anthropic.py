@@ -22,6 +22,7 @@ from jevtools.adapters.pending import PendingStore, decide_turn, default_store
 from jevtools.canonical import canonical_str, jsonable
 from jevtools.context import Context
 from jevtools.decision import Decision
+from jevtools.errors import ToolChoiceError
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog, SidecarLike
 
@@ -101,7 +102,8 @@ def tool_choice_to_openai(choice: Mapping[str, Any] | None) -> Any:
         return {"type": "function", "function": {"name": choice["name"]}}
     if kind in ("auto", "none"):
         return kind
-    raise ValueError(f"unknown Anthropic tool_choice {choice!r}")
+    shown = f"a {len(kind)}-character type" if isinstance(kind, str) else f"a {type(kind).__name__} value"
+    raise ToolChoiceError(f"unknown Anthropic tool_choice type ({shown})")
 
 
 # --------------------------------------------------------------------------------------------------------------------

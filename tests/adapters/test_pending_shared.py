@@ -30,6 +30,7 @@ from jevtools.adapters.pending import (
 )
 from jevtools.decision import Decision, Pending
 from jevtools.demo.scenario import demo_router
+from jevtools.errors import PendingScopeError, PendingSpentError
 from jevtools.router import Router
 from tests.adapters.support import cards
 from tests.scenario import scripts
@@ -249,6 +250,62 @@ def test_two_workers_resuming_one_card_at_once_refuse_the_second() -> None:
         release.set()
         first.join(timeout=5)
     assert len(results) == 1 and results[0].rule == "P9.critical.click_required"
+
+
+def test_a_spent_id_from_another_worker_names_no_live_card() -> None:
+    """Requester A's card is answered on worker A (a free-text "yes" brings it back under a new id). Worker B, handed
+    A's spent id as a str, cannot check its scope (it never held the handle): the refusal must not name the live card,
+    which may be another requester's (DECISIONS "§7.2.4 SharedCards.claim refusals"). A, resuming the handle it
+    holds and whose scope it checked, is told which card replaced it."""
+    store = InMemoryPendingStore()
+    a, b = worker(store), worker(store)
+    d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    back = a.resume(d.pending_id or "", reply="sure, go ahead")
+    assert back.rule == "P9.critical.click_required" and back.pending_id
+    with pytest.raises(PendingSpentError, match="was answered") as raised:
+        b.resume(d.pending_id or "", selection="ok")
+    assert back.pending_id not in str(raised.value) and back.pending_id not in repr(vars(raised.value))
+    assert raised.value.pending_id == d.pending_id and isinstance(raised.value, KeyError)
+    assert d.pending is not None
+    with pytest.raises(PendingSpentError) as own:
+        a.resume(d.pending, selection="ok")
+    assert back.pending_id in str(own.value)
+    assert not hasattr(own.value, "replaced_by")  # the live id is not an attribute a host could resume on
+
+
+class _ScopeRaising(LiveLike):
+    """R3's backend that, once armed, raises :class:`PendingScopeError` itself (a custom backend's bug)."""
+
+    armed = False
+    raised = 0
+
+    def decide(self, request: Any) -> Any:
+        if self.armed:
+            self.raised += 1
+            raise PendingScopeError("a backend's own refusal", pending_id="pnd_x")
+        return super().decide(request)
+
+
+def test_decide_turn_with_a_backend_raising_pending_scope_error_fails_closed() -> None:
+    """``decide_turn`` reads a ``PendingScopeError`` from ``resume`` as the documented miss and decides afresh over
+    the whole conversation. Raised by the backend, it used to propagate out of the resume into that fallback; it is a
+    backend fault now (DECISIONS "§8.4 a typed error raised inside a backend"): the resume fails closed, P0, and no
+    fresh decide runs."""
+    from jevtools.policy import RULE_FAIL_CLOSED
+
+    backend = _ScopeRaising(reading(READ_AS_OK), model=MODEL)
+    router = demo_router(backend, id_key=ID_KEY)
+    store = InMemoryPendingStore()
+    first = decide_turn(router, REQUEST, store=store)
+    assert first.outcome.value == "confirm" and first.pending is not None
+    backend.armed = True
+    assert first.prompt is not None  # a free-text reply: a resume round that asks the backend
+    reply = [*REQUEST, {"role": "assistant", "content": first.prompt.text},
+             {"role": "user", "content": "sure, go ahead"}]  # fmt: skip
+    d = decide_turn(router, reply, store=store)
+    assert (d.rule, d.tool_calls) == (RULE_FAIL_CLOSED, [])
+    assert d.trace is not None and d.trace.resumed_from == first.pending_id  # the resume, not a fresh decide
+    assert backend.raised == 1
 
 
 # --------------------------------------------------------------------------------------------------------------------

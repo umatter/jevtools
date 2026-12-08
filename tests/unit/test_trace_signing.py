@@ -130,9 +130,12 @@ def test_the_cards_of_a_click_must_be_signed_too() -> None:
 
 
 def test_an_empty_key_is_refused() -> None:
-    with pytest.raises(ValueError, match="empty"):
+    from jevtools.errors import ConfigError
+
+    with pytest.raises(ValueError, match="empty") as raised:
         _router(trace_key=b"")
-    with pytest.raises(ValueError, match="empty"):
+    assert isinstance(raised.value, ConfigError)
+    with pytest.raises(ConfigError, match="empty"):
         verify(_router().decide(scripts.R1_REQUEST).trace, key="")
 
 

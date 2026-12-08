@@ -99,6 +99,16 @@ def test_readme_calls_c_calibrated_only_after_a_calibrator_is_fitted() -> None:
     assert "jevtools tune --calibrate" in text and "confidence.calibrated == False" in text
 
 
+def test_readme_print_decision_line_matches_the_quickstart() -> None:
+    """README "Traces" shows ``print(d)``'s one line; it must be what ``str`` of the quickstart's decision prints (the
+    id's digest aside)."""
+    line = next(line for line in readme().splitlines() if line.startswith("print(d) "))
+    shown = line.split("#", 1)[1].strip()
+    assert shown.endswith("[dec_…]"), shown
+    pattern = re.escape(shown.removesuffix("[dec_…]")) + r"\[dec_[0-9a-f]{16}\]"
+    assert re.fullmatch(pattern, str(_quickstart())), (shown, str(_quickstart()))
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # the probe's request count
 # --------------------------------------------------------------------------------------------------------------------

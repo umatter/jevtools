@@ -87,7 +87,17 @@ from jevtools.decode import (
     with_decision,
     with_tool,
 )
-from jevtools.errors import JevtoolsError, PendingScopeError
+from jevtools.errors import (
+    InvalidCallError,
+    InvalidSelectionError,
+    JevtoolsError,
+    PendingClaimedError,
+    PendingScopeError,
+    PendingSpentError,
+    UnknownPendingError,
+    UsageError,
+    unknown_name,
+)
 from jevtools.extract.base import Mention, Mentions, SourceText, run_extractors, trusted_leaf
 from jevtools.extract.locales import get_locale
 from jevtools.extract.numbers import extract as extract_numbers
@@ -571,10 +581,18 @@ class Router:
         A number counts as grounded when the user's turns state it (digits, separators, magnitudes, number words) or a
         trusted lookup returns it. An amount or a small count that neither states is the proposer's own (channel
         ``generated``, never ``user``): a read may still run, but a write, external or critical call carrying one is
-        at most confirmed (rule ``C3.check.unstated``, bottleneck: the argument)."""
+        at most confirmed (rule ``C3.check.unstated``, bottleneck: the argument).
+
+        Something that is no call of a catalog tool raises :class:`~jevtools.errors.InvalidCallError` (a
+        ``ValueError``). Its message names neither the proposed arguments nor the name (an injected proposer may put
+        a profile secret in either, and exception messages reach logs): only the name's length and the closest
+        catalog name."""
         proposed = ProposedCall.coerce(call)
-        if proposed is None or proposed.name not in self.catalog:
-            raise ValueError(f"not a call of a known tool: {call!r}")
+        if proposed is None:
+            raise InvalidCallError("not a tool call")
+        if proposed.name not in self.catalog:
+            message, suggestion = unknown_name("not a call of a known tool", proposed.name, self.catalog.names)
+            raise InvalidCallError(message, suggestion=suggestion)
         named: ToolChoice = {"type": "function", "function": {"name": proposed.name}}
         session = _Session(ctx=self._checked(self.context_for(messages, context)), mode=mode, tool_choice=named)
         return self._drive(self._check_flow(session, proposed, verify=verify))
@@ -583,11 +601,18 @@ class Router:
         tool = self.catalog.get(proposed.name)
         s.checked = True
         _, undeclared = undeclared_arguments(tool, proposed.arguments)
+        # a refusal's bottleneck is an argument path the proposer wrote, which the outcome (the requester's side)
+        # carries: a profile secret beyond guessing standing in it is the marker there, a guessable one is not (it
+        # would tell the proposer which value it wrote is the secret); the records scrub every profile secret
+        # (DECISIONS "§9.1 / §14 a check refusal's bottleneck")
+        view = self._redactor(s.ctx)
         if undeclared:
             # nothing grounds an argument the tool does not declare, and an executor may still pass it on
-            s.notes.append(f"check: arguments {tool.name} does not declare: {', '.join(undeclared)}")
-            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_UNDECLARED, bottleneck=undeclared[0],
-                                   shape="undeclared", reason="undeclared")  # fmt: skip
+            s.notes.append(f"check: arguments {tool.name} does not declare: "
+                           f"{', '.join(str(view.requester(p)) for p in undeclared)}")  # fmt: skip
+            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_UNDECLARED,
+                                   bottleneck=str(view.requester(undeclared[0])), shape="undeclared",
+                                   reason="undeclared")  # fmt: skip
             return (yield from self._finish(s, None, refused, None, proposed=proposed))
         copied = _secret_copies(tool, proposed.arguments, s.ctx, self.catalog)
         if copied:
@@ -596,8 +621,9 @@ class Router:
             # would be redacted and the trace, x_jev and explain would keep the secret in clear
             s.notes.append(f"check: a secret value of the profile in an argument that is not secret: "
                            f"{', '.join(copied)}")  # fmt: skip
-            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_SECRET, bottleneck=copied[0],
-                                   shape="secret", reason="secret")  # fmt: skip
+            refused = PolicyResult(outcome=Outcome.REFUSE, rule=RULE_CHECK_SECRET,
+                                   bottleneck=str(view.requester(copied[0])), shape="secret",
+                                   reason="secret")  # fmt: skip
             return (yield from self._finish(s, None, refused, None))
         plan = self._compile(s, tool_choice=s.tool_choice, extra_candidates=self._drafted(proposed))
         state = _State(plan=plan, ballot=plan.ballot, answers={}, pools=dict(plan.pools))
@@ -772,10 +798,15 @@ class Router:
         """Resume a confirm/clarify: ``selection`` is a click on an option id; ``reply`` is free text (a reply that
         equals an option number, an option text, ``yes``/``ok``/``send`` or ``cancel`` counts as a click). A resume
         claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
-        ``aresume``) raises ``KeyError`` (:meth:`_claimed`); so does one in another router sharing
-        :attr:`pending_store`. ``scope``: the one the card was raised under (:meth:`decide`); a handle raised under
-        another scope is refused (:class:`~jevtools.errors.PendingScopeError`) before anything is claimed or spent, in
-        any router that resumes it (:meth:`_refuse_scope`)."""
+        ``aresume``) raises :class:`~jevtools.errors.PendingClaimedError` (:meth:`_claimed`); so does one in another
+        router sharing :attr:`pending_store`. An id this router does not hold raises
+        :class:`~jevtools.errors.UnknownPendingError`, a spent card :class:`~jevtools.errors.PendingSpentError` (all
+        three are ``KeyError`` subclasses), a click on no option of the card
+        :class:`~jevtools.errors.InvalidSelectionError` and a resume with neither a selection nor a reply
+        :class:`~jevtools.errors.UsageError` (both ``ValueError`` subclasses). ``scope``: the one the card was raised
+        under (:meth:`decide`); a handle raised under another scope is refused
+        (:class:`~jevtools.errors.PendingScopeError`) before anything is claimed or spent, in any router that resumes
+        it (:meth:`_refuse_scope`)."""
         with _scoped(scope):
             self._refuse_scope(pending, context)
             with self._claimed(pending, context):
@@ -809,25 +840,30 @@ class Router:
         :meth:`_claimed`, so a refused resume claims nothing and spends no other card of the call."""
         handle = pending if isinstance(pending, Pending) else self.pendings.get(str(pending))
         if handle is None:
-            return  # unknown: _resume_flow raises KeyError
+            return  # unknown: _resume_flow raises UnknownPendingError
         live = self._live.get(handle.pending_id)
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
             raise PendingScopeError(f"{handle.pending_id} was raised for a different requester (user profile or "
-                                    "sources); resume it with that requester's context")  # fmt: skip
+                                    "sources); resume it with that requester's context",
+                                    pending_id=handle.pending_id)  # fmt: skip
         scope = _SCOPE.get()
         if (live is not None and live.session.scope != scope) or handle.state.get("scope") != self._scope_tag(scope):
             raise PendingScopeError(f"{handle.pending_id} was raised under another requester scope; resume it under "
-                                    "that scope")  # fmt: skip
+                                    "that scope", pending_id=handle.pending_id)  # fmt: skip
 
     @contextmanager
     def _claimed(self, pending: Pending | str, context: Context | None = None) -> Iterator[None]:
         """Hold ``pending``'s id while a resume runs. Two replies to one card resumed at once each awaited Jev and
         brought the card back under its own id; both stayed live, and a click on each ran the call twice under two
-        idempotency keys. The second resume is refused instead (``KeyError``), before it asks anything; once the
-        first has finished, a card it brought back has spent the id (:attr:`_spent`). Claiming a card spends every
-        other live card of the same call, and a resume of one is refused while another card of its call is being
-        resumed (:attr:`_call_of`). With a :attr:`pending_store`, the claim, the spent ids and the call's cards are
-        the store's, so this holds across every router sharing it (:class:`~jevtools.marks.SharedCards`)."""
+        idempotency keys. The second resume is refused instead (:class:`~jevtools.errors.PendingClaimedError`, a
+        ``KeyError``), before it asks anything; once the first has finished, a card it brought back has spent the id
+        (:attr:`_spent`). Claiming a card spends every other live card of the same call, and a resume of one is
+        refused while another card of its call is being resumed (:attr:`_call_of`). With a :attr:`pending_store`,
+        the claim, the spent ids and the call's cards are the store's, so this holds across every router sharing it
+        (:class:`~jevtools.marks.SharedCards`). A spent id the store refuses
+        (:class:`~jevtools.errors.PendingSpentError`) names the live card that replaced it only when
+        :meth:`_refuse_scope` checked the scope of the spent card's handle: a str id another worker raised may be
+        another requester's (DECISIONS "§7.2.4 SharedCards.claim refusals")."""
         pending_id = pending.pending_id if isinstance(pending, Pending) else str(pending)
         call = self._call_of.get(pending_id)
         if call is None and self._shared is not None and isinstance(pending, Pending) and pending.call is not None:
@@ -837,12 +873,25 @@ class Router:
         token: str | None = None
         with self._claims:
             if pending_id in self._resuming:
-                raise KeyError(f"pending {pending_id!r} is being resumed; resume the decision that resume returns")
+                raise PendingClaimedError(f"pending {pending_id!r} is being resumed; resume the decision that resume "
+                                          "returns", pending_id=pending_id)  # fmt: skip
             if call is not None and any(self._call_of.get(other) == call for other in self._resuming):
-                raise KeyError(f"another card of the call {pending_id!r} shows is being resumed")
+                raise PendingClaimedError(f"another card of the call {pending_id!r} shows is being resumed",
+                                          pending_id=pending_id, sibling=True)  # fmt: skip
             siblings: list[str] = []
             if self._shared is not None:
-                token, siblings = self._shared.claim(pending_id, call)  # KeyError: spent or resumed elsewhere
+                try:
+                    token, siblings = self._shared.claim(pending_id, call)  # spent or resumed elsewhere: refused
+                except PendingSpentError:
+                    checked = isinstance(pending, Pending) or pending_id in self.pendings  # _refuse_scope checked it
+                    live = self._shared.spent(pending_id) if checked else None
+                    if live is None:
+                        raise
+                    raise PendingSpentError(
+                        f"pending {pending_id!r} was answered, or another card of its call was: "
+                        f"the call's card is {live!r}",
+                        pending_id=pending_id,
+                    ) from None
             self._resuming.add(pending_id)
             if call is not None:
                 # one call has one live card: answering this one spends every other card of the call (a card a reply
@@ -930,10 +979,13 @@ class Router:
         alike) as a :class:`BackendFault`, logged with its traceback, so the round fails closed (P0) and the trace
         records it. A :class:`~jevtools.errors.JevtoolsError` that is no backend error (a replay cassette's miss) is
         jevtools' own loud signal and propagates, as does every ``BaseException`` (``KeyboardInterrupt``, a
-        cancelled task). Exceptions raised by jevtools' own code outside the backend call are not caught."""
+        cancelled task), but only when its class sets ``propagates_from_backend``: the typed errors that replace a
+        builtin raise, and every :class:`~jevtools.errors.PendingError`, fail the round closed like the builtin did
+        (DECISIONS "§8.4 a typed error raised inside a backend"). Exceptions raised by jevtools' own code outside the
+        backend call are not caught."""
         if isinstance(exc, BackendError):
             return exc
-        if isinstance(exc, JevtoolsError):
+        if isinstance(exc, JevtoolsError) and type(exc).propagates_from_backend:
             raise exc
         _log.warning("jevtools: the backend %s raised %s; the round fails closed (P0)", self.backend_name,
                      type(exc).__name__, exc_info=exc)  # fmt: skip
@@ -1454,12 +1506,15 @@ class Router:
         try:
             return self.pendings[pending]
         except KeyError:
-            raise KeyError(f"unknown pending id {pending!r}") from None
+            # the id is the caller's text: its length only (exception messages are records)
+            size = f"a {len(pending)}-character id" if isinstance(pending, str) else f"a {type(pending).__name__}"
+            raise UnknownPendingError(f"unknown pending id ({size})") from None
 
     def spent_by(self, pending_id: str) -> str | None:
         """The id of the card that replaced ``pending_id`` when it was spent (a reply brought it back, it was raised
         again, or another card of its call was answered), by this router or one sharing its :attr:`pending_store`;
-        ``None`` when it was not. :meth:`resume` refuses a spent id or handle (``KeyError``).
+        ``None`` when it was not. :meth:`resume` refuses a spent id or handle
+        (:class:`~jevtools.errors.PendingSpentError`, a ``KeyError``).
 
         With a :attr:`pending_store`, the store's word comes first: every spend and revival this router makes is
         written there too, so a mark there is never older than this router's own record. A card another router raised
@@ -1483,8 +1538,9 @@ class Router:
             # the kept handle of a card a reply brought back, or of a card of a call another card of which was
             # answered: its own id is refused, and so is the object (a click or a reply on it would raise a second
             # live card, and two clicks would run the call twice)
-            raise KeyError(f"pending {handle.pending_id!r} was answered, or another card of its call was: the call's "
-                           f"card is {spent!r}")  # fmt: skip
+            # (the handle's scope was checked just above: the live card is this requester's to be shown)
+            raise PendingSpentError(f"pending {handle.pending_id!r} was answered, or another card of its call was: "
+                                    f"the call's card is {spent!r}", pending_id=handle.pending_id)  # fmt: skip
         messages = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
         live = self._live.get(handle.pending_id)  # its requester and scope: checked by _refuse_scope
         # Without an explicit context, a live handle resumes in the context of the decision that raised it (never
@@ -1509,7 +1565,7 @@ class Router:
             assert live is not None
             return (yield from self._click(handle, live, selection, ctx))
         if reply is None:
-            raise ValueError("resume() needs a selection or a reply")
+            raise UsageError("resume() needs a selection or a reply")
         s = _Session(ctx=_with_reply(ctx, handle, reply), mode="resume", tool_choice="auto",
                      resumed_from=handle.pending_id, loop=loop, checked=checked, check_reply=checked)  # fmt: skip
         extra = self._reply_candidates(handle, reply)
@@ -1526,7 +1582,12 @@ class Router:
         try:
             action = handle.options[selection]
         except KeyError:
-            raise ValueError(f"{selection!r} is not an option of {handle.pending_id}") from None
+            # the selection is the caller's text: its length only (exception messages are records)
+            options = tuple(handle.options)
+            size = f"a selection of {len(selection)} characters" if isinstance(selection, str) else "a selection"
+            raise InvalidSelectionError(f"{size} is not an option of {handle.pending_id} (options: "
+                                        f"{', '.join(options)})", pending_id=handle.pending_id,
+                                        options=options) from None  # fmt: skip
         s = replace(live.session, ctx=ctx, rounds=[], usage=_Usage(), notes=[], resumed_from=handle.pending_id,
                     bindings=dict(live.session.bindings), confirmed_call=None, confirmed_by_reply=False,
                     card_rounds=None, gate_rounds=None)  # fmt: skip

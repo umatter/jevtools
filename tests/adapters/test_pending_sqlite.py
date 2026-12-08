@@ -136,12 +136,13 @@ def _turn(messages: list[dict[str, Any]], wait: bool = False) -> dict[str, Any]:
 
 
 def _resume(pending_json: str, **kwargs: Any) -> dict[str, Any]:
-    """``Router.resume`` of a kept handle on this worker."""
+    """``Router.resume`` of a kept handle on this worker (``as_id``: of its id, as a str, instead)."""
     router = _W["router"]
+    pending = Pending.model_validate_json(pending_json)
     try:
-        d = router.resume(Pending.model_validate_json(pending_json), **kwargs)
+        d = router.resume(pending.pending_id if kwargs.pop("as_id", False) else pending, **kwargs)
     except KeyError as exc:
-        return {"refused": str(exc), "executed": []}
+        return {"refused": str(exc), "error": type(exc).__name__, "executed": []}
     return {"rule": d.rule, "pending_id": d.pending_id, "executed": [c.idempotency_key for c in d.tool_calls]}
 
 
@@ -240,6 +241,23 @@ def test_a_kept_handle_answered_in_the_other_process_is_refused(workers: tuple[A
         assert "was answered" in refused.get("refused", ""), refused
     done = a.submit(_resume, came_back["pending"], selection="ok").result()
     assert len(done["executed"]) == 1
+
+
+def test_a_claim_refused_by_another_router_is_typed(workers: tuple[Any, Any, Path]) -> None:
+    """The refusal of the other process's spent mark is a :class:`~jevtools.errors.PendingSpentError` (a
+    ``KeyError``). For a kept handle, whose scope the resuming router checked, it names the card that replaced it; for
+    a bare id the router never held, it does not (DECISIONS "§7.2.4 SharedCards.claim refusals")."""
+    from tests.scenario import scripts
+
+    a, b, _ = workers
+    d = a.submit(_turn, [{"role": "user", "content": scripts.R3_REQUEST}]).result()
+    came_back = a.submit(_turn, _shown(d["text"], "sure, go ahead")).result()
+    assert came_back["rule"] == "P9.critical.click_required" and came_back["pending_id"]
+    handle = b.submit(_resume, d["pending"], selection="ok").result()
+    assert handle["error"] == "PendingSpentError" and came_back["pending_id"] in handle["refused"], handle
+    bare = b.submit(_resume, d["pending"], selection="ok", as_id=True).result()
+    assert bare["error"] == "PendingSpentError" and "was answered" in bare["refused"], bare
+    assert came_back["pending_id"] not in bare["refused"]
 
 
 def test_another_processs_flood_of_cards_never_evicts_a_young_mark(tmp_path: Path) -> None:

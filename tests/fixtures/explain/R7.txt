@@ -1,0 +1,11 @@
+Decision dec_8586e19ffafdf099  (trace tr_8586e19ffafdf099, jevtools/0.1)
+Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
+
+Outcome: abstain  —  rule P1.tool.no_tool
+  the tool Choice says no tool is needed
+  reason no_tool
+
+Tool: NO_TOOL  p=0.96  (alternatives: search_web 0.02, get_weather 0.01, UNSUPPORTED 0.01)
+
+Rounds: 1 (1 Jev call(s), 564 input tokens)
+  round 1 [turn]: 1 call(s) ~typesafe/jev-latest

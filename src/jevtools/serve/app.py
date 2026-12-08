@@ -110,7 +110,7 @@ from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import Context, parse_messages
 from jevtools.decision import Decision
-from jevtools.errors import CatalogError
+from jevtools.errors import CatalogError, ConfigError
 from jevtools.fallback import Escalator, Filler, TextLLM
 from jevtools.feedback import FeedbackLog, FeedbackRecord, Label
 from jevtools.kinds.base import secret_user_fields
@@ -219,7 +219,7 @@ class BearerAuth:
     def __init__(self, tokens: Iterable[tuple[str, str]]) -> None:
         self._entries = [(name, hashlib.sha256(token.encode("utf-8")).digest()) for name, token in tokens]
         if not self._entries:
-            raise ValueError("BearerAuth needs at least one token")
+            raise ConfigError("BearerAuth needs at least one token")
 
     @property
     def principals(self) -> list[str]:

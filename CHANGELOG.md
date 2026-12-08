@@ -7,6 +7,40 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `Decision.explain()` and `Trace.explain()`: the account `jevtools explain` prints, now in code (`jevtools.explain`).
+  A decision without a trace is explained from its own fields. Like `repr`, it hides every secret a record hides.
+  Checked calls (`C1`–`C6`) get a line saying what the rule means.
+- Typed exceptions under `jt.JevtoolsError`: `UnknownPendingError`, `PendingSpentError`, `PendingClaimedError`,
+  `InvalidSelectionError` (all `PendingError`, as `PendingScopeError` is now), `UnknownToolError`, `InvalidCallError`,
+  `ToolChoiceError`, `NotExecutableError`, `UsageError`, `ConfigError`, `AsyncContextError`. Each keeps the builtin it
+  replaces, so existing `except` clauses still catch it. `MissingExecutor`, `FallbackError` and
+  `ContextOverrideError` are `JevtoolsError`s too. Backend configuration errors stay `BackendError`s; `ConfigError`
+  does not catch them.
+
+### Changed
+
+- `repr()` and `str()` of a `Decision` are one line (outcome, rule, call, C, ids) instead of pydantic's full dump
+  (about 33 KB for one clarify). rich and devtools still show every field, redacted. A decision rebuilt with
+  `model_validate(model_dump())` prints its call from the trace or as an argument count.
+- `str()` of the pending and tool lookup errors is the message, without `KeyError`'s quotes; error messages no longer
+  repeat a tool name, a selection or a pending id the caller passed that is unknown.
+- `jevtools serve` and `jevtools probe` report a fallback start-up error (`FallbackError`) in one line.
+- A backend that raises `PendingScopeError` (or another typed error that replaced a builtin raise) fails the round
+  closed (P0) instead of propagating; `decide_turn` returns that decision instead of deciding afresh.
+
+### Security
+
+- `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
+  that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
+  and the closest catalog name.
+- A call refused for an undeclared argument (`C4.check.undeclared`) recorded that argument's key raw as its
+  bottleneck, so a profile secret used as a key reached the trace and the redacted document. It is redacted now, and
+  so is `Guard`'s refusal reason for it.
+- A resume of a spent pending id from another worker sharing the pending store named the live card that replaced it,
+  which could be another requester's. It now does so only after checking the handle's scope.
+
 ## [0.4.0] - 2026-12-07
 
 ### Security

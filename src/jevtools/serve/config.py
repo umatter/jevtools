@@ -94,7 +94,7 @@ from jevtools.backends.base import Backend
 from jevtools.backends.errors import BackendConfigError
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import HOST_FIELDS, OVERRIDE_FIELDS, SETTING_FIELDS, Context
-from jevtools.errors import JevtoolsError
+from jevtools.errors import ConfigError
 from jevtools.fallback import (
     API_KEY_ENV,
     DEFAULT_BASE_URL,
@@ -188,7 +188,7 @@ class EndpointConfig(_Model):
     def client_kwargs(self, **extra: Any) -> dict[str, Any]:
         """Keyword arguments of :class:`~jevtools.fallback.OpenAICompatibleClient` subclasses."""
         if not self.model:
-            raise ValueError("this endpoint needs a `model`")
+            raise ConfigError("this endpoint needs a `model`")
         return {"base_url": self.base_url, "api_key": self.api_key, "api_key_env": self.api_key_env,
                 "timeout": self.timeout, "headers": self.headers or None, **self.options, **extra}  # fmt: skip
 
@@ -232,9 +232,12 @@ LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 _PRINCIPAL = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
 
 
-class ServeConfigError(JevtoolsError, ValueError):
+class ServeConfigError(ConfigError):
     """The proxy refuses to start: malformed or missing bearer tokens, or a non-loopback bind without them. Messages
-    name the variable and the entry, never a token."""
+    name the variable and the entry, never a token. Raised inside a backend it propagates, as it did before
+    :class:`~jevtools.errors.ConfigError` existed."""
+
+    propagates_from_backend = True
 
 
 def parse_tokens(text: str, *, source: str = DEFAULT_TOKENS_ENV) -> list[tuple[str, str]]:

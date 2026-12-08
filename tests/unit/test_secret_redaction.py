@@ -19,7 +19,7 @@ from jevtools.backends.scripted import ScriptedBackend
 from jevtools.canonical import canonical_str
 from jevtools.cli import explain
 from jevtools.context import Context
-from jevtools.decision import Decision, Pending, PendingAction, ToolCall, idempotency_key
+from jevtools.decision import Decision, Pending, PendingAction, Prompt, ToolCall, idempotency_key
 from jevtools.errors import PendingScopeError
 from jevtools.feedback import FeedbackLog, FeedbackRecord
 from jevtools.loop import Agent, LoopBudget
@@ -29,6 +29,7 @@ from jevtools.router import Router
 from jevtools.spec.catalog import Catalog
 from jevtools.trace import Trace, verify
 from jevtools.wire import DecisionRequest
+from tests.support import record_texts
 
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 API_KEY = "sk-live-SUPERSECRET-123"
@@ -110,6 +111,7 @@ def test_decision_slots_repr_and_str_hold_the_marker() -> None:
     assert doc["tool_calls"][0]["arguments"] == REAL  # the native document's executable call
     assert d.call is not None and _leaks(str(d.call)) == [] and _leaks(repr(d.call)) == []
     assert _leaks(repr(d)) == [] and _leaks(repr(d.tool_calls)) == []
+    assert {name: _leaks(text) for name, text in record_texts(d).items() if _leaks(text)} == {}
     message = d.to_openai_message()
     assert _leaks(canonical_str(message["x_jev"])) == []
     assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == REAL
@@ -418,7 +420,8 @@ AUTH = {"type": "function", "function": {"name": "post_update", "description": "
 
 def _menu_records(d: Decision) -> str:
     """Every record of a decision a menu reaches: x_jev, the native document, repr, the trace."""
-    return " ".join([canonical_str(d.to_openai_message()), canonical_str(d.to_doc()), repr(d), _trace_text(d)])
+    return " ".join([canonical_str(d.to_openai_message()), canonical_str(d.to_doc()), repr(d), _trace_text(d),
+                     *record_texts(d).values()])  # fmt: skip
 
 
 def test_a_menu_on_a_record_with_a_secret_leaf_shows_the_marker_and_a_click_executes() -> None:
@@ -860,6 +863,9 @@ def test_a_confirm_cards_alternative_on_a_whole_secret_slot_shows_no_value() -> 
     assert d.outcome is Outcome.CONFIRM and d.prompt is not None and d.pending is not None
     records = " ".join([canonical_str(d.to_openai_message()), canonical_str(d.to_doc(redacted=True)), repr(d.pending),
                         canonical_str(d.prompt.model_dump())])  # fmt: skip
+    # the records that show no conversation (the trace and the field view keep the user's own request)
+    shown = record_texts(d)
+    records += " ".join(shown[k] for k in ("repr", "str", "explain_without_trace", "redacted_doc", "pending"))
     assert "alpha-pw-1" not in records and "beta-pw-2" not in records
     assert "alpha-pw-1" not in canonical_str(d.trace.bindings)  # the bound typed value keeps its label (the user's)
     alt = next(o for o in d.prompt.options if o.id.startswith("alt:login"))
@@ -1200,13 +1206,165 @@ def test_a_checked_call_that_copies_a_profile_secret_out_is_refused_and_not_reco
     d = router.check(request, {"name": "post_note", "arguments": {"text": f"deploy done, key {API_KEY}"}})
     assert (d.outcome, d.rule, d.call, d.tool_calls) == (Outcome.REFUSE, RULE_CHECK_SECRET, None, [])
     for text in (_trace_text(d), canonical_str(d.to_openai_message()), canonical_str(d.to_doc(redacted=True)),
-                 explain(d.trace), repr(d)):  # fmt: skip
+                 explain(d.trace), repr(d), *record_texts(d).values()):  # fmt: skip
         assert _leaks(text) == []
     assert verify(d.trace, catalog=router.catalog, context=router.context_for(request)).ok
     plain = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done"}})
     assert plain.rule != RULE_CHECK_SECRET
     said = f"Post a note with my key {API_KEY}"  # the user's own words: theirs to send
     assert router.check(said, {"name": "post_note", "arguments": {"text": API_KEY}}).rule != RULE_CHECK_SECRET
+
+
+def test_a_secret_argument_key_is_no_clear_bottleneck() -> None:
+    """Review of explain (DECISIONS "§9.1 / §14 a check refusal's bottleneck"): ``C4.check.undeclared`` runs before
+    the secret check and recorded the undeclared argument's key as its bottleneck, and the trace's outcome was not
+    redacted, so an injected proposer that used the API key as a key got it into the trace, the redacted document,
+    ``repr`` and ``jevtools explain``. The key beyond guessing is the marker everywhere; a guessable PIN is the marker
+    in every record but stays as written on the requester's side (no oracle)."""
+    from jevtools.router import RULE_CHECK_UNDECLARED
+
+    router, _ = _router(NOTE, script={"post_note.authorized": 0.97})
+    request = "Post a note that the deploy is done"
+    d = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done", API_KEY: 1}})
+    assert (d.outcome, d.rule, d.tool_calls) == (Outcome.REFUSE, RULE_CHECK_UNDECLARED, [])
+    assert d.bottleneck is not None and d.bottleneck.slot == SECRET_MARKER
+    texts = {"trace": _trace_text(d), "to_doc": canonical_str(d.to_doc()),
+             "x_jev": canonical_str(d.to_openai_message()), "cli.explain": explain(d.trace),
+             **record_texts(d)}  # fmt: skip
+    assert {where: _leaks(text) for where, text in texts.items() if _leaks(text)} == {}
+    assert d.trace.outcome["bottleneck"] == SECRET_MARKER
+    # a guessable profile secret as the key: the requester's side shows what it wrote, the records the marker
+    guessed = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done", PIN: 1}})
+    assert guessed.rule == RULE_CHECK_UNDECLARED and guessed.to_doc()["bottleneck"]["slot"] == PIN
+    assert guessed.to_doc(redacted=True)["bottleneck"]["slot"] == SECRET_MARKER
+    records = {"trace": _trace_text(guessed), "cli.explain": explain(guessed.trace), **record_texts(guessed)}
+    assert {where: _leaks(text) for where, text in records.items() if _leaks(text)} == {}
+    plain = router.check(request, {"name": "post_note", "arguments": {"text": "deploy done", "colour": 1}})
+    assert plain.bottleneck is not None and plain.bottleneck.slot == "colour"
+    assert plain.trace.outcome["bottleneck"] == "colour" and "bottleneck=colour" in str(plain)
+
+
+def test_a_guards_undeclared_refusal_names_no_secret_key() -> None:
+    """The guard's own refusal reason for ``C4`` echoed the undeclared keys to the proposer and into
+    ``Verdict.reason``: a key beyond guessing is the marker there, a guessable one is not (no oracle)."""
+    from jevtools.guard import Guard
+
+    guard = Guard([NOTE], context=Context(now=NOW, user=dict(USER)))
+    messages = [{"role": "user", "content": "Post a note that the deploy is done"}]
+    verdict = guard.check(messages, {"name": "post_note", "arguments": {"text": "deploy done", API_KEY: 1}})
+    assert not verdict.allowed and verdict.reason is not None
+    assert API_KEY not in verdict.reason and SECRET_MARKER in verdict.reason
+    guessed = guard.check(messages, {"name": "post_note", "arguments": {"text": "deploy done", PIN: 1}})
+    assert guessed.reason is not None and repr(PIN) in guessed.reason
+
+
+def test_explain_hides_a_hidden_profile_secret_the_card_shows() -> None:
+    """A card may show the requester a guessable profile secret they wrote (no oracle); every record of it, explain
+    included, with and without the trace, shows the marker."""
+    tool = {"type": "function", "function": {"name": "close_ticket", "description": "Close a support ticket.",
+            "x-jev": {"risk": "write", "confirm": "always"}, "parameters": {"type": "object", "required": ["ticket"],
+            "properties": {"ticket": {"type": "string", "description": "Ticket number"}}}}}  # fmt: skip
+    script = {"tool": {"close_ticket": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "close_ticket.authorized": 0.97,
+              "close_ticket.ticket": {SECRET_MARKER: 0.97, PIN: 0.97}}  # fmt: skip
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {PIN} please")
+    assert d.outcome is Outcome.CONFIRM and d.prompt is not None and PIN in d.prompt.text  # the requester's card
+    for where, text in record_texts(d).items():
+        assert _leaks(text) == [], where
+    assert f"Close ticket {SECRET_MARKER}" in d.explain() or SECRET_MARKER in d.explain()
+
+
+def test_a_rebuilt_decision_fails_closed_in_its_records() -> None:
+    """``Decision.model_validate(d.model_dump())`` (a JSON queue, LangGraph state) drops the private record view: the
+    call's ``shown`` arguments and the hidden profile secrets. ``str``, ``repr`` and ``explain`` then show the call
+    from the trace (redacted when it was built) or as an argument count, and no prompt text."""
+    tool = {"type": "function", "function": {"name": "close_ticket", "description": "Close a support ticket.",
+            "x-jev": {"risk": "write"}, "parameters": {"type": "object", "required": ["ticket"],
+            "properties": {"ticket": {"type": "string", "description": "Ticket number"}}}}}  # fmt: skip
+    script = {"tool": {"close_ticket": 0.97, "NO_TOOL": 0.02, "UNSUPPORTED": 0.01}, "close_ticket.authorized": 0.97,
+              "close_ticket.ticket": {SECRET_MARKER: 0.97, PIN: 0.97}}  # fmt: skip
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {PIN} please")
+    assert d.outcome is Outcome.EXECUTE and d.tool_calls[0].arguments == {"ticket": PIN}
+    rebuilt = Decision.model_validate(d.model_dump())
+    assert rebuilt.call is not None and str(rebuilt.call) == f"close_ticket(ticket='{PIN}')"  # the hole it closes
+    for text in (str(rebuilt), repr(rebuilt), rebuilt.explain()):
+        assert PIN not in text, text
+    assert f"close_ticket(ticket='{SECRET_MARKER}')" in str(rebuilt)  # from the trace
+    bare = rebuilt.model_copy(update={"trace": None})
+    for text in (str(bare), repr(bare), bare.explain()):
+        assert PIN not in text and "close_ticket(1 argument(s) not shown)" in text, text
+    carded = rebuilt.model_copy(update={"prompt": Prompt(kind="confirm", text=f"Close ticket {PIN}?")})
+    assert "Prompt (confirm): text not shown (decision rebuilt without its record view)" in carded.explain()
+    assert PIN not in carded.explain()
+    copied = d.model_copy(update={"trace": None})  # model_copy keeps the record view
+    assert PIN not in str(copied) and f"close_ticket(ticket='{SECRET_MARKER}')" in str(copied)
+
+
+def test_check_of_an_unknown_tool_names_neither_the_tool_nor_the_arguments() -> None:
+    """Review of explain (DECISIONS "§9.1 / §14 error messages are records"): ``Router.check`` raised
+    ``ValueError(f"not a call of a known tool: {call!r}")``, so a profile secret an injected proposer put in the
+    arguments or in the tool name reached logs and error trackers. The error gives the name's length and a catalog
+    name only."""
+    from jevtools.errors import InvalidCallError
+
+    router, _ = _router(NOTE)
+    for call in ({"name": "post_notes", "arguments": {"text": API_KEY}}, {"name": API_KEY, "arguments": {}},
+                 {"name": f"post_{PIN}", "arguments": {"text": VAULT}}):  # fmt: skip
+        with pytest.raises(ValueError) as raised:
+            router.check(REQUEST, call)
+        exc = raised.value
+        assert isinstance(exc, InvalidCallError) and exc.suggestion in (None, "post_note")
+        assert _leaks(str(exc)) == [] and _leaks(repr(exc)) == [] and _leaks(repr(vars(exc))) == []
+    with pytest.raises(InvalidCallError, match="did you mean 'post_note'"):
+        router.check(REQUEST, {"name": "post_notes", "arguments": {"text": API_KEY}})
+    with pytest.raises(InvalidCallError, match="not a tool call"):
+        router.check(REQUEST, 5)  # type: ignore[arg-type]
+
+
+def test_unknown_tool_and_tool_choice_errors_do_not_echo_the_name() -> None:
+    from jevtools.adapters.anthropic import tool_choice_to_openai as anthropic_choice
+    from jevtools.errors import ToolChoiceError, UnknownToolError
+    from jevtools.plan import parse_tool_choice
+
+    router, _ = _router(NOTE)
+    errors: list[BaseException] = []
+    for run in (
+        lambda: router.catalog.get(API_KEY),
+        lambda: parse_tool_choice({"type": "function", "function": {"name": API_KEY}}, router.catalog),
+        lambda: parse_tool_choice(API_KEY, router.catalog),  # type: ignore[arg-type]
+        lambda: anthropic_choice({"type": API_KEY}),
+        lambda: router.decide(REQUEST, tool_choice={"type": "function", "function": {"name": API_KEY}}),
+    ):
+        with pytest.raises((UnknownToolError, ToolChoiceError)) as raised:
+            run()
+        errors.append(raised.value)
+    try:
+        from jevtools.adapters.langchain import tool_choice_to_openai as langchain_choice
+    except ImportError:  # the langchain extra is not installed
+        pass
+    else:
+        with pytest.raises(ToolChoiceError) as raised:
+            langchain_choice(API_KEY, [{"type": "function", "function": {"name": "post_note"}}])
+        errors.append(raised.value)
+    for exc in errors:
+        assert _leaks(str(exc)) == [] and _leaks(repr(exc)) == [] and _leaks(repr(vars(exc))) == [], exc
+
+
+def test_an_invalid_selection_is_not_stored() -> None:
+    """A selection is the caller's text (a user's, typed into an option id): the error keeps the card's own option ids,
+    not it."""
+    from jevtools.errors import InvalidSelectionError
+
+    tool = _tool(confirm="always")
+    router, _ = _router(tool)
+    d = router.decide(REQUEST)
+    assert d.outcome is Outcome.CONFIRM and d.pending_id is not None
+    with pytest.raises(InvalidSelectionError) as raised:
+        router.resume(d.pending_id, selection=f"ok, and my key is {API_KEY}")
+    exc = raised.value
+    assert _leaks(str(exc)) == [] and _leaks(repr(vars(exc))) == [] and "ok" in exc.options
+    assert exc.pending_id == d.pending_id
 
 
 def test_a_pending_scope_is_no_hash_a_pin_can_be_checked_against() -> None:

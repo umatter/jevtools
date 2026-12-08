@@ -1153,7 +1153,8 @@ a secret beyond guessing is shown on a card before it runs (DECISIONS "§3.5.1 /
 value"); for a secret slot's value,
 the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
-a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
+a stored Ballot, a feedback row, a loop observation, a progress line, `repr`, `str` and `explain()` hold `‹secret›`,
+and no exception's message repeats a tool name, selection or pending id the caller wrote that is unknown; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
 requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
@@ -1174,6 +1175,14 @@ it carry the real values.
 `tests/property/test_secrets.py::test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret`,
 `tests/unit/test_secret_redaction.py::test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret`,
 `tests/unit/test_secret_redaction.py::test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click`,
+`tests/unit/test_secret_redaction.py::test_a_secret_argument_key_is_no_clear_bottleneck`,
+`tests/unit/test_secret_redaction.py::test_a_guards_undeclared_refusal_names_no_secret_key`,
+`tests/unit/test_secret_redaction.py::test_explain_hides_a_hidden_profile_secret_the_card_shows`,
+`tests/unit/test_secret_redaction.py::test_a_rebuilt_decision_fails_closed_in_its_records`,
+`tests/unit/test_secret_redaction.py::test_check_of_an_unknown_tool_names_neither_the_tool_nor_the_arguments`,
+`tests/unit/test_secret_redaction.py::test_unknown_tool_and_tool_choice_errors_do_not_echo_the_name`,
+`tests/unit/test_secret_redaction.py::test_an_invalid_selection_is_not_stored`,
+`tests/adapters/test_pending_shared.py::test_a_spent_id_from_another_worker_names_no_live_card`,
 `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
@@ -1485,7 +1494,7 @@ must be listed here, with what is wrong.
   secret to it (A9; DECISIONS "§3.5.1 / §14 secrets in every outward text").
 - **One live card per call needs one shared store and one `id_key`.** Within a `Router`, and across the routers
   sharing a `pending_store` (and an `id_key`, which keys the call links), a second resume of a pending id while one
-  runs is refused (`KeyError`), a card brought back by a reply is spent when the answered card is raised again, and
+  runs is refused (`PendingClaimedError`, a `KeyError`), a card brought back by a reply is spent when the answered card is raised again, and
   answering one card of a call spends every other live card of the same call and requester. The pending stores link
   the cards of a call too (`decide_turn` with the router's `id_key`), so through `jevtools serve` a reply turn sent
   again to another worker leaves two stored cards of the call, and the first "yes" consumes both. Workers that share

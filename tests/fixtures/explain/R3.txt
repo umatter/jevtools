@@ -1,0 +1,37 @@
+Decision dec_0ad719b5ffc42d32  (trace tr_0ad719b5ffc42d32, jevtools/0.1)
+Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
+
+Outcome: confirm  —  rule P9.critical.confirm_band
+  the call confidence was compared with the tier thresholds
+
+Tool: transfer_funds  p=0.98  (alternatives: NO_TOOL 0.01, UNSUPPORTED 0.01)
+Call: transfer_funds(from_account="acc_7731", to_account="acc_2210", amount="250.00", currency="CHF")
+
+Bindings:
+  from_account = Savings · CHF · CH93…2957  p=0.95  channel=registry  shape=ok
+      qid transfer_funds.from_account; family slot; normalizer ref@1; from "savings"; source accounts
+      alternatives: Travel savings · EUR · CH08…4410 0.04
+      sentinels: NONE_OF_THESE 0.01
+  to_account = Checking · CHF · CH56…1180  p=0.97  channel=registry  shape=ok
+      qid transfer_funds.to_account; family slot; normalizer ref@1; from "checking"; source accounts
+      alternatives: Savings · CHF · CH93…2957 0.01
+      sentinels: NONE_OF_THESE 0.02
+  amount = 250.00  p=0.99  channel=user  shape=ok
+      qid transfer_funds.amount; family slot; normalizer money@1; from "250 CHF"; extractor money/en
+      sentinels: NONE_OF_THESE 0.01
+  currency = CHF  p=0.97  channel=author  shape=ok
+      qid transfer_funds.currency; family slot; source iso4217
+      alternatives: EUR 0.01
+      sentinels: NOT_STATED 0.02, NONE_OF_THESE 0.02
+      flags: implied
+
+Gates: authorized 0.98, present.from_account 0.97, present.to_account 0.98, verify.from_account 0.95, verify.to_account 0.96
+Factors: tool 0.98 · authorized 0.98 · from_account 0.95 · to_account 0.97 · amount 0.99 · currency 0.97
+
+Composition: tier critical uses MIN_L_J → C = 0.84
+  W 0.95, PI 0.8499, L 0.84, J 0.92
+  thresholds (critical): execute ≥ never, confirm ≥ 0.8, hysteresis 0.03
+Flags: implied
+
+Rounds: 1 (1 Jev call(s), 3177 input tokens)
+  round 1 [turn]: 1 call(s) ~typesafe/jev-latest

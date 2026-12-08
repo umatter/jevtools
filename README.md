@@ -329,6 +329,12 @@ click: a longer reply that Jev reads as its `ok` brings the same card back (`P9.
 choose "Confirm" or reply "yes" (`[tiers.critical] reply_confirms = true` lets such a reply confirm). Before any
 delayed call executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
 
+A resume that cannot run raises a `jt.PendingError`: `UnknownPendingError` (no such card here),
+`PendingSpentError` (the card was answered; its message names the card that replaced it only when that card is
+yours to see, and it is never a card to resume on your own) or `PendingClaimedError` (another resume holds it).
+These are `KeyError`s. `PendingScopeError` (another requester) is a `PermissionError`, and a click on no option of the
+card raises `InvalidSelectionError`, a `ValueError`.
+
 ## Integration
 
 **OpenAI Chat Completions.** `jt.openai.complete` takes OpenAI `messages` and `tools` and returns a
@@ -650,7 +656,12 @@ d = router.decide(request)
 report = jt.verify(d.trace, catalog=router.catalog, context=router.context_for(request))
 print(report.ok)   # True: hashes, ballot_rebuild, redecode, values, channels, composition, policy
 open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain trace.json
+print(d)              # execute P9.read.execute get_weather(city='Zurich', unit='fahrenheit') C=0.92 [dec_…]
+print(d.explain())    # outcome and rule, tool distribution, bindings with provenance, factors, thresholds, rounds
 ```
+
+`repr` and `str` of a decision are one line, and `d.explain()` (or `d.trace.explain()`) is what `jevtools explain`
+prints. All three are records: every secret the trace hides is `‹secret›` there too.
 
 The hashes show that a trace agrees with itself, not who wrote it. To make traces evidence, sign them:
 `jt.Router(tools, trace_key=key)` adds an HMAC `signature` to every trace, and `jt.verify(trace, key=key)` (or

@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict
 
 from jevtools.canonical import canonical_json
 from jevtools.confidence import Composition, prior_of
+from jevtools.errors import ConfigError, UsageError
 from jevtools.policy import Policy, Tier
 from jevtools.policy import _clears as clears
 
@@ -109,7 +110,7 @@ class FeedbackRecord(BaseModel):
     def of(cls, decision: Decision, label: Label, *, at: datetime | None = None) -> FeedbackRecord | None:
         """The record of a decision with a call and a confidence record (``None`` otherwise: nothing to label)."""
         if label not in LABELS:
-            raise ValueError(f"unknown feedback label {label!r}; expected one of {LABELS}")
+            raise UsageError(f"unknown feedback label {label!r}; expected one of {LABELS}")
         conf, call = decision.confidence, decision.call
         if conf is None or call is None:
             return None
@@ -148,7 +149,7 @@ def label_of(action: str | None) -> Label:
 def _key_bytes(key: bytes | str) -> bytes:
     raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
     if not raw:
-        raise ValueError("a feedback key must not be empty")
+        raise ConfigError("a feedback key must not be empty")
     return raw
 
 
