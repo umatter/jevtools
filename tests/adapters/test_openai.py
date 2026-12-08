@@ -26,7 +26,7 @@ from jevtools.backends.errors import (
     JevUnavailable,
     JevValidationError,
 )
-from jevtools.errors import BallotError, CatalogError
+from jevtools.errors import BallotError, CatalogError, TraceStoreError
 from jevtools.router import Router
 from jevtools.wire import DecisionRequest, DecisionResponse
 from tests.adapters.support import (
@@ -484,6 +484,17 @@ async def test_acomplete_matches_pending_prompts() -> None:
         (JevUnavailable("HTTP 503", status=503), 503, "jev_unavailable"),
         (JevUnavailable("timeout"), 503, "jev_unavailable"),
         (JevProtocolError("missing answer"), 502, "jev_protocol_error"),
+        (
+            TraceStoreError(
+                cause_type="OSError",
+                trace_id="tr_0123456789abcdef",
+                decision_id="dec_0123456789abcdef",
+                outcome="execute",
+                rule="P7.write.execute",
+            ),
+            503,
+            "trace_store_unavailable",
+        ),
         (RuntimeError("boom"), 500, "jevtools_internal"),
     ],
 )

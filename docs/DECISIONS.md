@@ -4915,3 +4915,88 @@ none adds a mechanism. Scripted answers only [I].
   a word the window cuts is dropped.
 - Tests: `tests/serve/test_fallback_outward.py` pinned that an unrestored call passes through byte for byte (an
   ASCII-escaped marker kept its escapes); it asserts the re-encoded form now.
+
+## Operability: decision log and trace store (2026-12-08)
+
+What an operator of `jevtools serve` needs to answer "what did it decide, for whom, and can I prove it": every
+decision's trace stored before the answer leaves, one log line per request, and the CLI reading both. No golden case
+configures a store, so no fixture moves; `Trace.to_doc`/`to_json`, `Decision.to_doc`, `x_jev`, qids and templates
+are unchanged.
+
+### §3.9 / §9.1 the trace store is stored inside the flow, before the card
+
+- §9.1 `Router(trace_store=)` was called by the drivers after the flow had remembered the decision's card and spent
+  the answered one, so a failing `put` left an undelivered card resumable in process (and a sibling of its call
+  spent in a shared pending store); its exception escaped as itself, a traceback quoting the store's text, and in
+  `adecide` it ran on the event loop → `_finish` yields a `_Store` effect between `_assemble` (the decision and its
+  card built) and `_commit` (the card remembered, its siblings spent, the feedback card kept, the answered card
+  spent). The sync driver calls `put`; the async driver awaits `aput` when the store defines it, else calls `put` on
+  the loop as before. A failed put raises `TraceStoreError` from inside the flow, `from None`, carrying the exception
+  type (`cause_type`), the trace and decision ids, the outcome and the rule, never the store's text; it is logged as
+  a warning with the type alone. Nothing of the decision is committed. A resume claim is released as for any other
+  exception; what claiming a card did in a shared pending store (the call's mark rewritten to the answered card)
+  stands, as it does for any exception out of a resume, and the adapters' own `PendingStore` handling of a resumed
+  card is unchanged. The answered card stays live and answerable.
+- The verdict on a confirm card (`feedback`) was written when a resume started, so a resume that then raised (a
+  trace store that failed, a selection that is no option, a fault in jevtools' code) had labelled the card and
+  dropped it → the verdict is written once the resumed decision is stored, before it is committed; a resume that
+  raises writes none and keeps the card, so the next answer labels it once. Found by
+  `tests/property/test_fail_closed.py::test_a_failing_trace_store_returns_no_decision_and_commits_no_card`.
+- `TraceStore` (`put`, the §9.1 name) and `ReadableTraceStore` (`get`) are runtime-checkable protocols in
+  `jevtools.trace_store`; a duck store with only `put` keeps working. `DirectoryTraceStore` is the reference store:
+  `<root>/<YYYY-MM-DD, UTC>/<trace_id>.<first 12 hex of sha256>.json` holding exactly `trace.to_json()`, written to
+  a temporary file and renamed into place (optionally fsynced, the directory too), files `0600` and directories
+  `0700`, opened with `O_NOFOLLOW`/`O_EXCL`; it refuses a root that is a symlink, not a directory, owned by another
+  user or writable by group or others, and reports (never follows) a symlinked or unreadable record. `get` returns
+  every record under an id, oldest first: a click retried after a lost answer stores the same id twice, and a reader
+  must see both. `prune(older_than)` removes whole day directories.
+
+### §7.2.4 the proxy stores every decision's trace before it answers
+
+- §7.2.4 named no record of what the proxy decided beyond the answer itself → `[serve.traces] path` (relative to the
+  configuration file; `fsync = true` by default) stores every decision's trace, `Router.check` decisions of fallback
+  calls included, through the router's `_Store` effect, so no answer leaves without its record. Traces are signed
+  with the key `[serve] trace_key_env` names (at least 16 characters). The trace key must be a key of its own: the
+  proxy refuses to start when it is equal to the id key, the feedback key or any bearer token, or either is a prefix
+  of the other, so a holder of one secret never holds the signing key. Relations between the other keys (the id key
+  against a token, say) are not checked here. Without a key the proxy warns at startup that traces are stored
+  unsigned.
+- A store that fails answers 503 `server_error`, `trace_store_unavailable` ("the decision could not be recorded;
+  nothing was executed"), never forwarded to `fallback_llm`: forwarding would answer the turn with no record of the
+  decision. A `tools = "all"` fallback call whose `Router.check` cannot be stored is listed in
+  `x_jev.checked_calls` with outcome `error` and not relayed. `/healthz` (authenticated) reports `traces` and
+  `traces_signed`.
+
+### §7.2.4 the decision log
+
+- §7.2.4 had no log an operator could count or alert on → one JSON line (`v = 1`) per chat completion request,
+  marked by the route (`chat`, from a closed vocabulary), never the path, and one per front-door refusal on any
+  path: `ts`, `event` (`decision`, `fallback`, `error`, `refused`), `request_id` (also sent as `x-request-id` on
+  every answer), the client's `X-Request-ID` (kept when printable and short), `principal` (the token's name; `none`
+  logs null; a `tag` mode is left for later), `auth` (`missing`, `malformed`, `invalid`), `route`, `method`,
+  `status`, `code`, `latency_ms`, `stream`, `model`, `backend`, `test_double`, the decision record (ids, endpoint
+  `decide`/`click`/`resume`, outcome, rule, tool, tier, confidence, bottleneck, caps, flags, per-slot `p`, stakes and
+  channel, rounds, usage, Jev latency, policy version, catalog hash, and whether its trace was stored and signed),
+  backend failures by type and status, the fallback's reason, counts and checks, and an error's type.
+- A line holds no argument value and nothing computed from one: not the idempotency key (`sha256(trace_id ‖ name ‖
+  arguments)`, whose other inputs are in the line, so a reader could confirm a guessed payee or amount), not a call
+  id, not the trace's digest; no message text, token, profile secret, raw path or `Host`. The client strings it
+  keeps (`model`, `X-Request-ID`, a tool name) are scrubbed of every token and profile secret (the configured
+  profile's and the request's) and then capped at 128 characters, so a cut never leaves a secret's prefix; strings
+  that arrive before the request's redactor exists are logged null.
+- `[serve.log] decisions` is `logger` (the default: INFO on `jevtools.serve.decisions`, silent under default
+  logging), `stderr`, `stdout`, `off` or a file path (appended with `O_APPEND`, created `0600`, a symlink, a file of
+  another owner or one readable by group or others refused at startup). Streams and files are written by one writer
+  thread from a bounded queue (10,000 lines; a dropped line is counted in `/healthz` `decision_log_dropped`); a
+  callable sink, and the logger, run where the request ends, on the event loop. A sink that fails never changes an
+  answer and is warned about at most once a minute, by exception type.
+
+### §3.9 the CLI reads traces from a store
+
+- `jevtools explain` and `verify` took a trace file only → both take a trace id with `--store DIR` and read every
+  record under it. `verify` follows a click to the card it answered (`tr_` of the click's `resumed_from`) and on
+  through the cards that card answered (`jevtools.trace_store.card_chain`, at most `MAX_CARD_CHAIN`). With
+  `--key-env VAR` a record that fails its signature is reported and fails the run (exit 1), and the card used is the
+  oldest record of the identical ones that verify; without a key `--trusted-store` is required, and the run checks
+  consistency only, saying so. A click whose card cannot be established (missing, looping, differing records) exits
+  1; there is no flag to pass it anyway.

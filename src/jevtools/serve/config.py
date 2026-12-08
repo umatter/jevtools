@@ -60,6 +60,15 @@ allowed_hosts = ["proxy.internal"]   # Host headers accepted besides localhost, 
 insecure_no_auth = false         # true: allow a non-loopback bind without tokens (never on a shared network)
 id_key_env = "JEVTOOLS_SERVE_ID_KEY"   # holds the id key of decisions with a secret (the same on every worker)
 feedback_key_env = "JEVTOOLS_FEEDBACK_KEY"   # signs feedback_log rows (jevtools tune --feedback --key-env)
+trace_key_env = "JEVTOOLS_TRACE_KEY"   # signs stored traces: its own key (not the id or feedback key, no token)
+
+[serve.log]                      # one JSON line per chat completion request (and per refusal)
+decisions = "logger"             # logger (INFO on jevtools.serve.decisions) | stderr | stdout | off | a file path
+principal = "name"               # name: the token's name | none
+
+[serve.traces]                   # off unless set; traces hold conversation text: keep the directory private
+path = "traces"                  # traces/<YYYY-MM-DD>/<trace_id>.<sha12>.json (DirectoryTraceStore)
+fsync = true
 
 [serve.auth]                     # bearer tokens; never written here: the TOML names the variable that holds them
 tokens_env = "JEVTOOLS_SERVE_TOKENS"   # "alice:<token>,bob:<token>" or {"alice": "<token>", "bob": ["<t1>", "<t2>"]}
@@ -114,6 +123,7 @@ from jevtools.sources.specs import (
     load_object,
     request_sources,
 )
+from jevtools.trace_store import DirectoryTraceStore
 
 CONTEXT_DEFAULTS = SETTING_FIELDS
 """Context fields ``[context]`` may set for every request."""
@@ -332,8 +342,46 @@ class LimitsConfig(_Model):
     """uvicorn's ``limit_concurrency``: open connections and tasks before uvicorn answers 503."""
 
 
+DECISION_SINKS = ("logger", "stderr", "stdout", "off")
+"""``[serve.log] decisions`` values that name a sink rather than a file (a file literally named so is ``./off``)."""
+
+
+class LogConfig(_Model):
+    """``[serve.log]``: the decision log, one JSON line per ``/v1/chat/completions`` request and per front-door
+    refusal (:mod:`jevtools.serve.records`; DECISIONS "§7.2.4 the decision log"). No line holds an argument value or
+    a hash of one, message text, a token or a profile secret."""
+
+    decisions: str = "logger"
+    """``logger`` (INFO on the ``jevtools.serve.decisions`` logger, which Python's default configuration drops),
+    ``stderr``, ``stdout``, ``off``, or a file path (relative to ``jevtools.toml``), appended owner-only; an existing
+    file must be a regular file of this user with no group or other permission bits, or the proxy refuses to start."""
+    principal: Literal["name", "none"] = "name"
+    """``name``: the bearer token's name (operator-assigned, never the token); ``none``: always null."""
+
+    @field_validator("decisions")
+    @classmethod
+    def _decisions(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("[serve.log] decisions: logger | stderr | stdout | off | a file path")
+        return value
+
+
+class TracesConfig(_Model):
+    """``[serve.traces]``: the trace store (:class:`~jevtools.trace_store.DirectoryTraceStore`). Unset ``path``: no
+    store. Set: every decision the proxy answers is stored before the answer, signed under ``[serve]
+    trace_key_env`` when set; a decision whose trace cannot be stored is not answered (503
+    ``trace_store_unavailable``; DECISIONS "§7.2.4 the proxy stores every decision's trace before it answers")."""
+
+    path: str | None = None
+    """The store's root (relative to ``jevtools.toml``), made mode 0700 if missing; refused at startup when it is a
+    symlink, another user's or writable by group or others. It holds conversation text: keep it private."""
+    fsync: bool = True
+    """Make each stored trace durable before the answer (``fsync`` the file and its directory)."""
+
+
 class FrontDoorConfig(_Model):
-    """``[serve]``: who may reach the proxy (Host allow-list, bearer tokens) and how much one request may cost."""
+    """``[serve]``: who may reach the proxy (Host allow-list, bearer tokens) and how much one request may cost, and
+    what it records (``[serve.log]``, ``[serve.traces]``, ``trace_key_env``)."""
 
     allowed_hosts: list[str] = Field(default_factory=list)
     """Host header names accepted besides :data:`LOOPBACK_HOSTS` and the bind host (any port; IPv6 with or without
@@ -353,8 +401,16 @@ class FrontDoorConfig(_Model):
     signed by the host"); never the key itself. ``jevtools tune --feedback LOG --key-env <the same variable>``
     certifies only from rows it signed. Unset: rows are unsigned, and ``jevtools tune`` certifies nothing from them
     without ``--trusted-log``. Set: at least :data:`MIN_TOKEN_LENGTH` characters, or the proxy refuses to start."""
+    trace_key_env: str | None = None
+    """The environment variable holding the key every stored trace is signed with (``Router(trace_key=...)``,
+    DECISIONS "§3.9 signed traces"); never the key itself. ``jevtools verify <trace id> --store DIR --key-env <the
+    same variable>`` checks them. It must be a key of its own: equal to, or a prefix of (or prefixed by), the id key,
+    the feedback key or a bearer token, the proxy refuses to start. Set: at least :data:`MIN_TOKEN_LENGTH`
+    characters, or the proxy refuses to start."""
     auth: AuthConfig = Field(default_factory=AuthConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    log: LogConfig = Field(default_factory=LogConfig)
+    traces: TracesConfig = Field(default_factory=TracesConfig)
 
     def load_id_key(self, env: Mapping[str, str] | None = None) -> str | None:
         """The id key from ``id_key_env`` (``env``, default ``os.environ``); ``None`` when ``id_key_env`` is unset.
@@ -377,6 +433,36 @@ class FrontDoorConfig(_Model):
             raise ServeConfigError(f"[serve] feedback_key_env = {self.feedback_key_env!r}, but that variable does not "
                                    f"hold a key of at least {MIN_TOKEN_LENGTH} characters")  # fmt: skip
         return key
+
+    def load_trace_key(self, env: Mapping[str, str] | None = None) -> str | None:
+        """The trace key from ``trace_key_env`` (``env``, default ``os.environ``); ``None`` when it is unset. Raises
+        :class:`ServeConfigError`, which never quotes the key, when the variable is unset or too short."""
+        if not self.trace_key_env:
+            return None
+        key = (os.environ if env is None else env).get(self.trace_key_env, "").strip()
+        if len(key) < MIN_TOKEN_LENGTH:
+            raise ServeConfigError(f"[serve] trace_key_env = {self.trace_key_env!r}, but that variable does not hold "
+                                   f"a key of at least {MIN_TOKEN_LENGTH} characters")  # fmt: skip
+        return key
+
+
+def distinct_trace_key(trace_key: str | None, others: Mapping[str, str | None], tokens: Sequence[str]) -> None:
+    """Refuse (:class:`ServeConfigError`, quoting no value) a trace key equal to, a prefix of or prefixed by another
+    key (``others``: name → key) or a bearer token: a client holding a token equal to the trace key could sign traces
+    the operator's audit then trusts."""
+    if not trace_key:
+        return
+
+    def related(a: str, b: str) -> bool:
+        return a.startswith(b) or b.startswith(a)
+
+    for name, other in others.items():
+        if other and related(trace_key, other):
+            raise ServeConfigError(f"[serve] trace_key_env: the trace key must be a key of its own, not related to the "
+                                   f"{name} (equal, or one a prefix of the other)")  # fmt: skip
+    if any(related(trace_key, token) for token in tokens):
+        raise ServeConfigError("[serve] trace_key_env: the trace key must be a key of its own, not related to a bearer "
+                               "token (equal, or one a prefix of the other)")  # fmt: skip
 
 
 def host_name(value: str | None) -> str:
@@ -551,6 +637,17 @@ class ServeConfig(_Model):
         """The configured feedback log, if any (``key``: the rows' signing key, :class:`FeedbackLog`)."""
         return FeedbackLog(self.resolve(self.feedback_log), key=key) if self.feedback_log else None
 
+    def build_trace_store(self) -> DirectoryTraceStore | None:
+        """The ``[serve.traces]`` store (``None`` when ``path`` is unset). Touches nothing: the proxy checks it at
+        startup (:meth:`~jevtools.trace_store.DirectoryTraceStore.check`)."""
+        traces = self.serve.traces
+        return DirectoryTraceStore(self.resolve(traces.path), fsync=traces.fsync) if traces.path else None
+
+    def decision_sink(self) -> str | Path:
+        """``[serve.log] decisions``: a sink name (:data:`DECISION_SINKS`), or the log file's path."""
+        value = self.serve.log.decisions.strip()
+        return value if value in DECISION_SINKS else self.resolve(value)
+
     def build_escalator(self) -> OpenAICompatibleEscalator | None:
         """The escalation endpoint (``None`` when not configured)."""
         return self._endpoint(self.escalator, OpenAICompatibleEscalator)  # type: ignore[no-any-return]
@@ -558,6 +655,7 @@ class ServeConfig(_Model):
 
 __all__ = [
     "CONTEXT_DEFAULTS",
+    "DECISION_SINKS",
     "DEFAULT_REQUEST_OVERRIDES",
     "DEFAULT_TOKENS_ENV",
     "KEY_GUESSES",
@@ -569,12 +667,15 @@ __all__ = [
     "FallbackConfig",
     "FrontDoorConfig",
     "LimitsConfig",
+    "LogConfig",
     "ServeConfig",
     "ServeConfigError",
     "SourceConfig",
     "SourceType",
+    "TracesConfig",
     "build_source",
     "build_sources",
+    "distinct_trace_key",
     "guess_key",
     "host_name",
     "is_loopback_host",

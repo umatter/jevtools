@@ -3,9 +3,10 @@
 .. code-block:: text
 
     jevtools lint <catalog.json> [--sidecar jevtools.json] [--sources sources.toml] [--filler] [--strict]
-    jevtools explain <trace.json> [--policy policy.toml]
-    jevtools verify <trace.json> [--catalog catalog.json] [--sidecar …] [--sources …] [--context ctx.json]
-                                 [--policy policy.toml] [--card card_trace.json] [--calibrators …] [--key-env VAR]
+    jevtools explain <trace.json | trace id> [--store DIR] [--policy policy.toml]
+    jevtools verify <trace.json | trace id> [--store DIR [--key-env VAR | --trusted-store]] [--catalog catalog.json]
+                    [--sidecar …] [--sources …] [--context ctx.json] [--policy policy.toml] [--card card_trace.json]
+                    [--calibrators …] [--key-env VAR]
     jevtools probe [--backend auto] [--allow-offline] [--path limits.json] [--no-write] [--no-smoke]
     jevtools serve [--config jevtools.toml] [--host 127.0.0.1] [--port 8787] [--dev] [--insecure-no-auth]
     jevtools eval <dataset.jsonl> [--backend auto] [--allow-offline] [--policy …] [--calibrators …] [--replays N]
@@ -20,12 +21,15 @@
                        [--controls] [--out F]
 
 ``lint`` prints one line per tool and per slot (``name  description  stakes  STATUS  note``) plus the description
-overlap check, and exits 1 when any check is an ERROR (``--strict``: also WARN/WEAK). ``explain`` renders a trace
-for humans (bindings, factors, composition, the rule that fired). ``verify`` re-checks a trace with the model out of
-the loop (``jt.verify``). ``eval`` runs a labelled dataset (§11.2) and ``tune`` writes a tuned ``policy.toml``
-(§11.3). ``fixtures`` regenerates (``--update``) or checks the golden conformance fixtures of §10.2; it runs from a
-repository checkout (the case definitions live in ``tests/golden/cases.py``). ``probe``, ``serve``, ``eval``,
-``tune`` and ``fixtures`` import their modules lazily.
+overlap check, and exits 1 when any check is an ERROR (``--strict``: also WARN/WEAK). ``explain`` renders a trace for
+humans (bindings, factors, composition, the rule that fired). ``verify`` re-checks a trace with the model out of the
+loop (``jt.verify``); with ``--store DIR`` both read a trace by id from a
+:class:`~jevtools.trace_store.DirectoryTraceStore` (``jevtools serve``'s ``[serve.traces]``), every record under the id,
+and ``verify`` follows a click's card chain, failing when the card cannot be established; ``verify --store`` needs
+``--key-env`` (the store's trace key) or ``--trusted-store`` (a store you audited). ``eval`` runs a labelled dataset
+(§11.2) and ``tune`` writes a tuned ``policy.toml`` (§11.3). ``fixtures`` regenerates (``--update``) or checks the
+golden conformance fixtures of §10.2; it runs from a repository checkout (the case definitions live in
+``tests/golden/cases.py``). ``probe``, ``serve``, ``eval``, ``tune`` and ``fixtures`` import their modules lazily.
 
 Catalog files: an OpenAI tools list, an MCP ``tools/list`` result (``{"tools": [...]}``, optionally inside a
 JSON-RPC ``result``) or a list of MCP tools. Source files (JSON, TOML or YAML): ``{"sources": [...]}``, a list, or
@@ -331,10 +335,38 @@ def _thresholds(trace: Any, policy: Policy | None, tier: str | None) -> str:
     )
 
 
-def _cmd_explain(args: argparse.Namespace, out: TextIO) -> int:
+def _cmd_explain(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     policy = Policy.from_toml(args.policy) if args.policy else None
-    print(explain(load_trace(args.trace), policy), file=out)
-    return 0
+    if not args.store:
+        print(explain(load_trace(args.trace), policy), file=out)
+        return 0
+    found = _stored(args, "explain", out, err)
+    if found is None:
+        return 1
+    records, problems = found
+    for record in records:
+        print(f"RECORD {record.sha256}  {record.location}", file=out)
+        print("NOTE   not verified (jevtools verify)", file=out)
+        print(explain(record.trace, policy), file=out)
+    return 1 if problems else 0
+
+
+def _stored(args: argparse.Namespace, command: str, out: TextIO, err: TextIO) -> tuple[list[Any], list[str]] | None:
+    """The records under the trace id ``args.trace`` in ``args.store`` and the store's problems with them (each
+    printed as ``FAIL   store   …``); ``None`` (after saying why) when the id is malformed or nothing is stored."""
+    from jevtools.trace_store import TRACE_ID, DirectoryTraceStore
+
+    if not TRACE_ID.fullmatch(args.trace):
+        print(f"jevtools {command}: --store reads a trace id (tr_ and 8-64 lowercase hex), not {args.trace[:80]!r}",
+              file=err)  # fmt: skip
+        return None
+    records, problems = DirectoryTraceStore(args.store).records(args.trace)
+    for problem in problems:
+        print(f"FAIL   store   {problem}", file=out)
+    if not records and not problems:
+        print(f"jevtools {command}: {args.trace} is not in {args.store}", file=err)
+        return None
+    return records, problems
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -342,10 +374,16 @@ def _cmd_explain(args: argparse.Namespace, out: TextIO) -> int:
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def _cmd_verify(args: argparse.Namespace, out: TextIO) -> int:
+def _cmd_verify(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     from jevtools.trace import verify
 
-    trace = load_trace(args.trace)
+    if args.trusted_store and not args.store:
+        print("jevtools verify: --trusted-store only applies with --store", file=err)
+        return 2
+    if args.store and (bool(args.key_env) == bool(args.trusted_store)):
+        print("jevtools verify: --store needs --key-env VAR (the proxy's [serve] trace_key_env) or --trusted-store (a "
+              "store you audited)", file=err)  # fmt: skip
+        return 2
     context = load_context(args.context) if args.context else None
     sources: list[Any] = list(context.sources.values()) if context is not None else []
     if args.sources:
@@ -359,14 +397,50 @@ def _cmd_verify(args: argparse.Namespace, out: TextIO) -> int:
 
         calibrators = load_calibrators(args.calibrators)
     key = _env_key(args.key_env) if args.key_env else None
-    report = verify(trace, catalog=catalog, context=context, policy=policy, card=card, calibrators=calibrators,
-                    key=key)  # fmt: skip
+    if not args.store:
+        trace = load_trace(args.trace)
+        report = verify(trace, catalog=catalog, context=context, policy=policy, card=card, calibrators=calibrators,
+                        key=key)  # fmt: skip
+        return 0 if _print_report(trace.trace_id, report, out) else 1
+    from jevtools.trace_store import DirectoryTraceStore, card_chain
+
+    found = _stored(args, "verify", out, err)
+    if found is None:
+        return 1
+    records, problems = found
+    failed = bool(problems)
+    store = DirectoryTraceStore(args.store)
+    for record in records:
+        print(f"RECORD {record.sha256}  {record.location}", file=out)
+        cards: Any = card
+        chain_failed = False
+        if card is None:
+            chain = card_chain(store, record.trace, key=key)
+            for used in chain.used:
+                print(f"CARD   {used.trace.trace_id}  {used.sha256}", file=out)
+            for problem in chain.problems:
+                print(f"FAIL   card-chain   {problem}", file=out)
+            chain_failed = bool(chain.problems)
+            cards = chain.cards or None
+        report = verify(record.trace, catalog=catalog, context=context, policy=policy, card=cards,
+                        calibrators=calibrators, key=key)  # fmt: skip
+        if args.trusted_store and report.ok and not chain_failed:
+            print("NOTE   consistency only (--trusted-store): signatures not checked", file=out)
+        ok = _print_report(record.trace.trace_id, report, out, extra=1 if chain_failed else 0)
+        failed = failed or not ok
+    return 1 if failed else 0
+
+
+def _print_report(trace_id: str, report: Any, out: TextIO, *, extra: int = 0) -> bool:
+    """Print a verify report's check lines and its verdict; whether it passed (``extra``: failures found besides
+    the report's own, such as a card chain that could not be established)."""
     for check in report.checks:
         status = "SKIP" if check.ok is None else "OK" if check.ok else "FAIL"
         print(f"{status:<5} {check.name:<15} {check.detail}".rstrip(), file=out)
-    failures = len(report.failures)
-    print(f"VERIFIED {trace.trace_id}" if report.ok else f"FAILED {trace.trace_id}: {failures} check(s)", file=out)
-    return 0 if report.ok else 1
+    failures = len(report.failures) + extra
+    ok = failures == 0
+    print(f"VERIFIED {trace_id}" if ok else f"FAILED {trace_id}: {failures} check(s)", file=out)
+    return ok
 
 
 def _env_key(name: str) -> bytes:
@@ -684,11 +758,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", action="store_true", help="exit 1 on warnings and weak slots too")
 
     p = sub.add_parser("explain", help="explain a decision trace")
-    p.add_argument("trace", help="trace JSON")
+    p.add_argument("trace", help="trace JSON (with --store: a trace id)")
+    p.add_argument("--store", metavar="DIR", help="read every record of the trace id from this trace store "
+                                                  "([serve.traces] path)")  # fmt: skip
     p.add_argument("--policy", help="policy.toml of the trace (for thresholds)")
 
     p = sub.add_parser("verify", help="re-check a trace with the model out of the loop (§3.9)")
-    p.add_argument("trace", help="trace JSON")
+    p.add_argument("trace", help="trace JSON (with --store: a trace id)")
+    p.add_argument("--store", metavar="DIR",
+                   help="read every record of the trace id from this trace store ([serve.traces] path), and the cards "
+                        "a click answered; needs --key-env or --trusted-store")  # fmt: skip
+    p.add_argument(
+        "--trusted-store",
+        action="store_true",
+        help="with --store and no key: check the records for consistency only (a store you audited)",
+    )
     p.add_argument(
         "--catalog", help="the catalog the decision used (enables re-decoding; required for an execute to pass)"
     )
@@ -1084,9 +1168,9 @@ def main(argv: Sequence[str] | None = None, *, out: TextIO | None = None, err: T
         if args.command == "lint":
             return _cmd_lint(args, out)
         if args.command == "explain":
-            return _cmd_explain(args, out)
+            return _cmd_explain(args, out, err)
         if args.command == "verify":
-            return _cmd_verify(args, out)
+            return _cmd_verify(args, out, err)
         if args.command == "probe":
             return _cmd_probe(args, out, err)
         if args.command == "eval":

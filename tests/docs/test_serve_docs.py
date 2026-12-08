@@ -83,6 +83,13 @@ WITHHELD = {**SCENARIO_CONTEXT, "user": {"name": "Sam Muster", "home_city": "Zur
 ``get_weather.city`` reads it with ``default_from``)."""
 
 # (case, config fields, create_app keywords, base_url, request body, expected status, expected code, past the tools)
+class FailingStore:
+    """A trace store that cannot record anything."""
+
+    def put(self, trace: Any) -> None:
+        raise OSError("the trace store is down")
+
+
 NEVER_FORWARDED: list[tuple[str, dict[str, Any], dict[str, Any], str, Any, int, str, bool]] = [
     ("host", {}, {}, "http://evil.example", body(), 400, "invalid_host", False),
     ("token", {}, {"tokens": {"alice": "alice-token-0123456789abcdef"}}, "http://localhost", body(), 401, "invalid_api_key", False),
@@ -99,6 +106,8 @@ NEVER_FORWARDED: list[tuple[str, dict[str, Any], dict[str, Any], str, Any, int, 
     ("bad-context", {}, {}, "http://localhost", body(jevtools={"context": {"bogus": 1}}), 400, "jevtools_bad_context",
      True),
     ("withheld-profile-field", {"context": WITHHELD}, {}, "http://localhost", body(), 400, "jevtools_bad_tool", True),
+    ("trace-store", {}, {"trace_store": FailingStore()}, "http://localhost", body(), 503, "trace_store_unavailable",
+     True),
 ]
 
 

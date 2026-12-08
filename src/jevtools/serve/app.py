@@ -66,10 +66,18 @@ GET  /healthz
   ``jevtools serve --dev``), a test double never executes a non-read call: the router shows it as a confirm card
   (rule ``P9.<tier>.test_double``), and only the user's click (an option, or a short reply naming one) executes
   the call shown on it; free text the test double reads as a confirmation brings back a card.
+- **Records**: with ``[serve.traces]`` every decision's trace (each ``Router.check`` of a fallback call too) is
+  stored before the answer leaves, signed with the key ``[serve] trace_key_env`` names (a key of its own: refused at
+  startup when the id key, the feedback key or a token equals it or either is a prefix of the other); a store that
+  fails answers 503
+  ``trace_store_unavailable``, never forwarded, and drops a fallback call it could not check. Every chat completion
+  request and every front-door refusal writes one decision-log line (``[serve.log]``,
+  :mod:`jevtools.serve.records`), named by the ``x-request-id`` every answer carries.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -77,6 +85,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
@@ -110,7 +119,7 @@ from jevtools.canonical import jsonable, sha256_of
 from jevtools.confidence import IsotonicCalibrator
 from jevtools.context import Context, parse_messages
 from jevtools.decision import Decision
-from jevtools.errors import CatalogError
+from jevtools.errors import CatalogError, TraceStoreError
 from jevtools.fallback import Escalator, Filler, TextLLM
 from jevtools.feedback import FeedbackLog, FeedbackRecord, Label
 from jevtools.kinds.base import secret_user_fields
@@ -123,6 +132,7 @@ from jevtools.serve.config import (
     LimitsConfig,
     ServeConfig,
     ServeConfigError,
+    distinct_trace_key,
     host_name,
     is_loopback_host,
     parse_tokens,
@@ -140,8 +150,22 @@ from jevtools.serve.fallback import (
     single_calls,
     tiered_tools,
 )
+from jevtools.serve.records import (
+    _ENTRY,
+    REQUEST_ID_HEADER,
+    DecisionLog,
+    LogEntry,
+    ServedTraceStore,
+    Sink,
+    backend_failure,
+    check_record,
+    current_entry,
+    decision_record,
+    failed_record,
+)
 from jevtools.spec.catalog import XJEV, unregistered_note
 from jevtools.spec.models import source_spec_name
+from jevtools.trace_store import DirectoryTraceStore, TraceStore, TraceStoreUnsafe
 
 FALLBACK = "fallback"
 """``x_jev.outcome`` of an answer produced by ``fallback_llm``."""
@@ -279,23 +303,67 @@ class FrontDoor:
     (DNS rebinding: a page on an attacker's name that resolves to 127.0.0.1 still sends its own name as Host); with
     tokens configured, every path except :data:`OPEN_PATHS` needs a valid bearer token (else 401
     ``invalid_api_key``, the same answer for a missing and a wrong token). The token's name goes into the scope under
-    :data:`PRINCIPAL_SCOPE_KEY`."""
+    :data:`PRINCIPAL_SCOPE_KEY`.
 
-    def __init__(self, app: ASGIApp, *, hosts: frozenset[str] | None, auth: BearerAuth | None) -> None:
+    With a ``log`` (:class:`~jevtools.serve.records.DecisionLog`), every HTTP response carries ``x-request-id``, and
+    each chat completion request (the route handler marks it) and each refusal here writes one line. An exception out
+    of the app before a response started is answered here (500 ``jevtools_internal``, with ``x-request-id``), logged
+    and re-raised to the server."""
+
+    def __init__(self, app: ASGIApp, *, hosts: frozenset[str] | None, auth: BearerAuth | None,
+                 log: DecisionLog | None = None) -> None:  # fmt: skip
         self.app = app
         self.hosts = hosts
         self.auth = auth
+        self.log = log
         self._refused_logged = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if self.log is None:
+            await self._serve(scope, receive, send, None)
+            return
+        log = self.log
+        entry = log.start(scope)
+        token = _ENTRY.set(entry)
+        started = False
+        header = (REQUEST_ID_HEADER.encode("latin-1"), entry.request_id.encode("latin-1"))
+
+        async def sending(message: Any) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+                entry.status = int(message.get("status") or 0) or None
+                message = {**message, "headers": [*message.get("headers", []), header]}
+            await send(message)
+
+        try:
+            await self._serve(scope, receive, sending, entry)
+        except Exception as exc:
+            entry.error = {"type": type(exc).__name__}
+            entry.event = "error"
+            if not started:
+                await _error_json(api_error(500, "server_error", "jevtools_internal", "internal error"))(
+                    scope, receive, sending)  # fmt: skip
+            raise
+        finally:
+            _ENTRY.reset(token)
+            entry.finished = time.monotonic()
+            if entry.status is None:
+                entry.status = 500
+            if entry.chat or entry.event == "refused":
+                log.emit(entry)
+
+    async def _serve(self, scope: Scope, receive: Receive, send: Send, entry: LogEntry | None) -> None:
         headers = Headers(scope=scope)
         if self.hosts is not None:
             host = headers.getlist("host")
             if len(host) != 1 or host_name(host[0]) not in self.hosts:
                 self._log_refused(host)
+                if entry is not None:
+                    entry.event = "refused"
                 err = api_error(400, "invalid_request_error", "invalid_host", "the Host header is not allowed")
                 await _error_json(err)(scope, receive, send)
                 return
@@ -304,12 +372,17 @@ class FrontDoor:
             authorization = headers.getlist("authorization")
             principal = self.auth.principal(authorization[0]) if len(authorization) == 1 else None
             if principal is None and scope.get("path") not in OPEN_PATHS:
+                if entry is not None:
+                    entry.event = "refused"
+                    entry.auth = _auth_failure(authorization)
                 # No word may follow "bearer" in this text: api_error's redaction masks it as a credential.
                 err = api_error(401, "invalid_request_error", "invalid_api_key",
                                 "a valid token is required in the Authorization header (scheme Bearer)",
                                 {"WWW-Authenticate": "Bearer"})  # fmt: skip
                 await _error_json(err)(scope, receive, send)
                 return
+        if entry is not None and self.log is not None:
+            entry.principal = self.log.label(principal)
         scope[PRINCIPAL_SCOPE_KEY] = principal
         await self.app(scope, receive, send)
 
@@ -323,6 +396,17 @@ class FrontDoor:
         logging.getLogger("jevtools.serve").warning(
             "jevtools serve: refused Host %s (400 invalid_host; logged once): accepted are %s; list the names clients "
             "use in [serve] allowed_hosts", shown, ", ".join(sorted(self.hosts or ())))  # fmt: skip
+
+
+def _auth_failure(authorization: Sequence[str]) -> str:
+    """Why a token was refused, as a line says it: ``missing`` (no header), ``malformed`` (several headers or another
+    scheme than Bearer) or ``invalid``. Never the token, its length or a prefix."""
+    if not authorization:
+        return "missing"
+    scheme, _, token = authorization[0].strip().partition(" ")
+    if len(authorization) > 1 or scheme.lower() != "bearer" or not token.strip():
+        return "malformed"
+    return "invalid"
 
 
 async def read_capped(chunks: AsyncIterable[bytes], limit: int, *, declared: str | None) -> bytes | None:
@@ -413,6 +497,9 @@ def _over_limit(body: Mapping[str, Any], extras: Mapping[str, Any], limits: Limi
 
 
 def _error_json(err: ErrorResponse) -> JSONResponse:
+    entry = current_entry()
+    if entry is not None:
+        entry.code = err.code
     return JSONResponse(err.body, status_code=err.status, headers=err.headers or None)
 
 
@@ -436,12 +523,31 @@ class ServeState:
         fallback_transport: httpx.AsyncBaseTransport | None = None,
         dev: bool | None = None,
         tokens: Iterable[tuple[str, str]] | None = None,
+        trace_store: TraceStore | None = None,
+        decision_log: Sink | None = None,
     ) -> None:
         self.config = config
         self.dev = config.dev if dev is None else dev
         loaded = list(tokens) if tokens is not None else config.serve.auth.load_tokens()
         self.auth = BearerAuth(loaded) if loaded else None
         self.id_key = config.serve.load_id_key()  # None: a per-process key (each worker's ids of secrets differ)
+        self.trace_key = config.serve.load_trace_key()
+        """The key every stored trace is signed with (``[serve] trace_key_env``; ``None``: traces are unsigned)."""
+        feedback_key = config.serve.load_feedback_key()
+        distinct_trace_key(self.trace_key, {"id key": self.id_key, "feedback key": feedback_key},
+                           [token for _, token in loaded])  # fmt: skip
+        inner = trace_store if trace_store is not None else config.build_trace_store()
+        if isinstance(inner, DirectoryTraceStore):
+            try:
+                for warning in inner.check(create=True):
+                    logging.getLogger("jevtools.serve").warning("jevtools serve: [serve.traces] %s", warning)
+            except TraceStoreUnsafe as exc:
+                raise ServeConfigError(f"[serve.traces] path: {exc}") from None
+        self.traces: ServedTraceStore | None = ServedTraceStore(inner) if inner is not None else None
+        """The trace store every decision is recorded in before it is answered (``None``: none configured)."""
+        self.log = DecisionLog(decision_log if decision_log is not None else config.decision_sink(),
+                               principal=config.serve.log.principal, tokens=[t for _, t in loaded])  # fmt: skip
+        """The decision log (``[serve.log]``; :mod:`jevtools.serve.records`)."""
         self.gate = Gate(config.serve.limits.max_concurrency)
         self.backend = CapturingBackend(backend if backend is not None else config.build_backend())
         self.policy = policy if policy is not None else config.build_policy()
@@ -451,7 +557,7 @@ class ServeState:
         self.text_llm = text_llm if text_llm is not None else config.build_text_llm()
         self.filler = filler if filler is not None else config.build_filler()
         self.escalator = escalator if escalator is not None else config.build_escalator()
-        self.feedback = ServedFeedbackLog(config.resolve(config.feedback_log), key=config.serve.load_feedback_key()) \
+        self.feedback = ServedFeedbackLog(config.resolve(config.feedback_log), key=feedback_key) \
             if config.feedback_log else None  # fmt: skip
         self.fallback_transport = fallback_transport
         self.sources = config.build_sources()
@@ -475,7 +581,8 @@ class ServeState:
         router = Router([], backend=self.backend, policy=self.policy, context=self.config.build_context(sources),
                         filler=self.filler, escalator=self.escalator, text_llm=self.text_llm,
                         calibrators=self.calibrators, feedback=self.feedback,
-                        test_double_cap=not self.dev, id_key=self.id_key, pending_store=self.store)  # fmt: skip
+                        test_double_cap=not self.dev, id_key=self.id_key, pending_store=self.store,
+                        trace_store=self.traces, trace_key=self.trace_key)  # fmt: skip
         with self._lock:
             router = self._routers.setdefault(key, router)
             while len(self._routers) > max(1, self.config.max_routers):
@@ -523,6 +630,10 @@ class ServeState:
         )
         tools = [ft for ft, _ in tiered]
         reads = {ft["function"]["name"] for ft, tier in tiered if tier is Tier.READ}
+        entry = current_entry()
+        logged = entry.fallback if entry is not None else None
+        if logged is not None:
+            logged["tools_forwarded"] = len(tools)
         payload = fallback_payload(body, model=cfg.model, tools=tools, max_tokens=cfg.max_tokens, options=cfg.options,
                                    max_tokens_param=cfg.max_tokens_param,
                                    redact=redact.outward_arguments if redact is not None else None,
@@ -556,12 +667,22 @@ class ServeState:
         # (C5.check.secret, as Router.check refuses it in a write): the restore above may have put it back into an
         # argument the model chose (a URL the client fetches)
         verdicts = _secret_read_verdicts(answer, reads, redact, body.get("messages"))
+        if logged is not None:
+            # refused read calls (C5.check.secret): no decision was made, so no ids
+            logged["checks"] += [check_record(v["name"] if router is not None and v["name"] in router.catalog else None,
+                                              v, None, {}, entry.scrub if entry is not None else None,
+                                              store=self.traces is not None) for v in verdicts.values()]  # fmt: skip
         unread = [(i, j, call) for i, j, call in relayed_calls(answer) if call["function"]["name"] not in reads]
         for i, j, call in unread:
             verdicts[(i, j)] = await self._judged(call, body, router, context)
         if verdicts:
             answer = checked_answer(answer, verdicts)
-        return single_calls(answer, reads, parallel=body.get("parallel_tool_calls") is True)
+        relayed = single_calls(answer, reads, parallel=body.get("parallel_tool_calls") is True)
+        if logged is not None:
+            messages = [choice.get("message") or {} for choice in relayed.get("choices") or []]
+            logged["calls"] = sum(len(m.get("tool_calls") or []) for m in messages)
+            logged["dropped_calls"] = sum(len((m.get("x_jev") or {}).get("dropped_calls") or []) for m in messages)
+        return relayed
 
     async def _judged(self, call: Mapping[str, Any], body: Mapping[str, Any], router: Router | None,
                       context: Context | None) -> dict[str, Any]:  # fmt: skip
@@ -571,25 +692,44 @@ class ServeState:
         call. A call ``router`` cannot check (no compiled router, a tool its catalog lacks, arguments that are no
         JSON object) has outcome ``unchecked``; a check that raises, ``error``. Nothing here forwards or executes."""
         name = call["function"]["name"]
-        if router is None or name not in router.catalog:
-            return {"name": name, "outcome": "unchecked", "rule": None}
+        entry = current_entry()
+        known = router is not None and name in router.catalog
+
+        def logged(
+            verdict: dict[str, Any], decision: Decision | None = None, *, failed: bool = False
+        ) -> dict[str, Any]:
+            # the decision log's own record of the check (the verdict itself is what x_jev.checked_calls lists)
+            if entry is not None and entry.fallback is not None:
+                entry.fallback["checks"].append(check_record(name if known else None, verdict, decision, entry.stored,
+                                                             entry.scrub, store=self.traces is not None,
+                                                             failed=failed))  # fmt: skip
+            return verdict
+
+        if router is None or not known:
+            return logged({"name": name, "outcome": "unchecked", "rule": None})
         try:
             arguments = json.loads(call["function"]["arguments"])
         except (ValueError, RecursionError):
             arguments = None
         if not isinstance(arguments, dict):
-            return {"name": name, "outcome": "unchecked", "rule": None}
+            return logged({"name": name, "outcome": "unchecked", "rule": None})
         proposed = {"name": name, "arguments": arguments}
         try:
             decision = await anyio.to_thread.run_sync(
                 functools.partial(router.check, body["messages"], proposed, context=context)
             )
+        except TraceStoreError as exc:  # the check's trace was not stored: nothing relayed, no traceback
+            logging.getLogger("jevtools.serve").warning(
+                "jevtools serve: checking a fallback call failed: the trace store failed (%s)", exc.cause_type
+            )
+            return logged({"name": name, "outcome": "error", "rule": None}, failed=True)
         except Exception:  # noqa: BLE001 - a check that fails relays nothing
             logging.getLogger("jevtools.serve").warning("jevtools serve: checking a fallback call to %r failed", name,
                                                         exc_info=True)  # fmt: skip
-            return {"name": name, "outcome": "error", "rule": None}
+            return logged({"name": name, "outcome": "error", "rule": None})
         executes = decision.outcome is Outcome.EXECUTE and bool(decision.tool_calls)
-        return {"name": name, "outcome": "execute" if executes else decision.outcome.value, "rule": decision.rule}
+        verdict = {"name": name, "outcome": "execute" if executes else decision.outcome.value, "rule": decision.rule}
+        return logged(verdict, decision)
 
 
 def _user_said(messages: Any) -> str:
@@ -745,6 +885,11 @@ async def _degrade(state: ServeState, body: Mapping[str, Any], err: ErrorRespons
     forwarded in (the request's catalog and the requester's profile secrets, never sent in clear: the history's tool
     calls redacted, every profile secret in any message the marker)."""
     if state.config.fallback_llm is not None:
+        entry = current_entry()
+        if entry is not None:
+            entry.event = "fallback"
+            entry.backend, entry.test_double = FALLBACK_BACKEND, False
+            entry.fallback = {"reason": reason, "tools_forwarded": 0, "calls": 0, "dropped_calls": 0, "checks": []}
         try:
             doc = await state.forward(body, reason=reason, base=base, redact=redact, router=router, context=context)
         except FallbackError as exc:
@@ -775,6 +920,9 @@ def _state(request: Request) -> ServeState:
 
 async def chat_completions(request: Request) -> Response:
     """``POST /v1/chat/completions``."""
+    entry = current_entry()
+    if entry is not None:
+        entry.chat = True  # one line per chat completion request, whatever path or root_path reached this route
     state = _state(request)
     media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media != "application/json":
@@ -791,6 +939,10 @@ async def chat_completions(request: Request) -> Response:
         body = json.loads(raw)
     except (ValueError, RecursionError):  # RecursionError: nesting deeper than the parser's recursion limit
         return _error_json(api_error(400, "invalid_request_error", "invalid_json", "the request body is not JSON"))
+    if entry is not None and isinstance(body, dict):
+        entry.stream = bool(body.get("stream"))
+        entry.raw_model = body.get("model") if isinstance(body.get("model"), str) else None
+        entry.backend, entry.test_double = state.backend.name, state.backend.test_double
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return _error_json(api_error(400, "invalid_request_error", "missing_messages", "`messages` must be a "
                                   "non-empty list"))  # fmt: skip
@@ -843,6 +995,10 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         return _error_json(api_error(400, "invalid_request_error", "jevtools_bad_context", str(exc)))
     profile = ctx or base.context
     redact = Redactor.of(base.catalog, profile)  # what a forwarded history shows (fallback_llm)
+    entry = current_entry()
+    configured = Redactor.of(base.catalog, base.context)  # the operator's own profile secrets are never logged either
+    if entry is not None:
+        entry.scrub = state.log.scrubber(redact, configured)  # client strings are logged from here on, scrubbed, capped
     tools = body.get("tools") or None
     try:
         # the request's tools compile in a worker thread (inside the gate): a slow catalog never stalls the loop
@@ -863,6 +1019,8 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
             err = api_error(400, "invalid_request_error", "jevtools_bad_tool", f"{type(exc).__name__}: {exc}")
         return await _degrade(state, body, err, reason="bad_tool", stream=stream, base=base, redact=redact)
     redact = Redactor.of(router.catalog, profile)
+    if entry is not None:
+        entry.scrub = state.log.scrubber(redact, Redactor.of(router.catalog, base.context))
     withheld = _withheld_profile_reads(router, override, state.config.request_user_fields)
     if withheld is not None:
         # Never forwarded either: the message is the request's fault, and a fallback would hide it.
@@ -885,6 +1043,13 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
             parallel_tool_calls=bool(body.get("parallel_tool_calls")), store=state.store,
             pending_id=extras.get("pending_id"), scope=pending_scope(router, ctx, principal=principal),
         )  # fmt: skip
+    except TraceStoreError as exc:
+        # The decision's trace could not be stored: not answered, never forwarded, nothing executed (DECISIONS
+        # "§7.2.4 the proxy stores every decision's trace before it answers"); the router logged the cause's type.
+        if entry is not None:
+            entry.event = "error"
+            entry.decision = failed_record(exc)
+        return _error_json(error_response(exc))
     except CatalogError as exc:
         # A source a tool reads is not registered (Router.check_sources). Never forwarded: the fallback LLM cannot
         # honour the declared source, and its tool call would come back unchecked where jevtools made none.
@@ -896,10 +1061,18 @@ async def _complete(state: ServeState, body: dict[str, Any], extras: Mapping[str
         # or returns garbage").
         logging.getLogger("jevtools.serve").warning("jevtools serve: the decision raised %s", type(exc).__name__,
                                                     exc_info=True)  # fmt: skip
+        if entry is not None:
+            entry.event = "error"
+            entry.error = {"type": type(exc).__name__}
         return _error_json(error_response(exc))
     finally:
         _CAPTURED.reset(token)
         _PRINCIPAL.reset(who)
+        if entry is not None:
+            entry.backend_failures = [backend_failure(e) for e in captured]
+    if entry is not None:
+        entry.decision = decision_record(decision, stored=entry.stored, store=state.traces is not None,
+                                         scrub=entry.scrub)  # fmt: skip
     if state.wants_escalation(decision):
         failure: ErrorResponse | None = None
         if decision.rule == RULE_FAIL_CLOSED:
@@ -1067,7 +1240,9 @@ async def healthz(request: Request) -> Response:
     return JSONResponse({"status": "ok", "version": __version__, "spec": SPEC_VERSION, "backend": state.backend.name,
                          "model": state.backend.model, "test_double": state.backend.test_double, "dev": state.dev,
                          "policy": state.policy.version, "fallback": state.config.fallback_llm is not None,
-                         "auth": state.auth is not None})  # fmt: skip
+                         "auth": state.auth is not None, "traces": state.traces is not None,
+                         "traces_signed": state.traces is not None and state.trace_key is not None,
+                         "decision_log": state.log.kind, "decision_log_dropped": state.log.dropped})  # fmt: skip
 
 
 def create_app(
@@ -1084,6 +1259,8 @@ def create_app(
     dev: bool | None = None,
     tokens: Mapping[str, str | Sequence[str]] | Iterable[tuple[str, str]] | None = None,
     bind_host: str | None = None,
+    trace_store: TraceStore | None = None,
+    decision_log: Sink | None = None,
 ) -> Starlette:
     """The proxy as a Starlette ASGI app.
 
@@ -1091,7 +1268,9 @@ def create_app(
     the configuration would build (tests pass a ``ScriptedBackend``; ``fallback_transport`` replaces the network of
     ``fallback_llm`` calls, e.g. an ``httpx.MockTransport``; ``dev`` the configuration's ``dev``; ``tokens`` the
     bearer tokens of ``[serve.auth]``, as ``{name: token | [tokens]}`` or ``(name, token)`` pairs, empty for none).
-    ``bind_host`` is added to the Host allow-list (:func:`run` passes the host it binds).
+    ``bind_host`` is added to the Host allow-list (:func:`run` passes the host it binds). ``trace_store`` replaces
+    ``[serve.traces]`` (any :class:`~jevtools.trace_store.TraceStore`; a put-only one will do) and ``decision_log``
+    the ``[serve.log]`` sink (a callable given each line's document).
 
     Served by your own uvicorn or gunicorn (several workers sharing a ``store``), the app gets none of :func:`run`'s
     startup checks: list the Host names clients use in ``[serve] allowed_hosts`` (or pass ``bind_host``), since
@@ -1107,13 +1286,22 @@ def create_app(
         pairs = parse_tokens(json.dumps(grouped), source="tokens") if grouped else []
     state = ServeState(cfg, backend=backend, policy=policy, store=store, calibrators=calibrators, text_llm=text_llm,
                        filler=filler, escalator=escalator, fallback_transport=fallback_transport, dev=dev,
-                       tokens=pairs)  # fmt: skip
-    app = Starlette(routes=[
+                       tokens=pairs, trace_store=trace_store, decision_log=decision_log)  # fmt: skip
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await anyio.to_thread.run_sync(state.log.close)
+
+    app = Starlette(lifespan=lifespan, routes=[
         Route("/v1/chat/completions", chat_completions, methods=["POST"]),
         Route("/v1/models", models, methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
     ], middleware=[
-        Middleware(FrontDoor, hosts=allowed_hosts(cfg.serve.allowed_hosts, bind_host), auth=state.auth),
+        Middleware(FrontDoor, hosts=allowed_hosts(cfg.serve.allowed_hosts, bind_host), auth=state.auth,
+                   log=state.log),
     ])  # fmt: skip
     app.state.jevtools = state
     return app
@@ -1185,6 +1373,10 @@ def run(
         logging.getLogger("jevtools.serve").warning(
             "jevtools serve: [fallback_llm] tools = \"all\": write and critical tools are forwarded to the fallback "
             "LLM; its calls to them are relayed only when Router.check executes them, never unchecked")  # fmt: skip
+    if state.traces is not None and state.trace_key is None:
+        logging.getLogger("jevtools.serve").warning(
+            "jevtools serve: traces are stored unsigned ([serve.traces] without [serve] trace_key_env): whoever can "
+            "write the store can rewrite a trace undetected")  # fmt: skip
     if on_ready is not None:
         on_ready()
     uvicorn.run(app, host=host, port=port, **uvicorn_options)
