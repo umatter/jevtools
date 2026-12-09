@@ -190,6 +190,51 @@ class TraceStoreError(JevtoolsError, RuntimeError):
         return (_trace_store_error, (self.cause_type, self.trace_id, self.decision_id, self.outcome, self.rule))
 
 
+class RunStoreError(JevtoolsError, RuntimeError):
+    """An agent run store (``Agent(runs=...)``, :mod:`jevtools.runs`) failed, or cannot keep a run (it does not
+    round-trip, a tombstone holds its key). Never leads to an execution: the loop escalates ``loop.store_error`` and
+    :meth:`Agent.execute <jevtools.loop.Agent.execute>` raises it (DECISIONS "§6.5 paused runs across processes").
+
+    A ``RuntimeError``, as :class:`TraceStoreError` is: a store's own failure, not the caller's mistake, so no handler
+    written for a usage or resume refusal reads it as one. The message names a row key, a check or a part of a run,
+    never a value the run holds (user text, tool output). ``propagates_from_backend`` is False: raised inside a
+    backend it is a fault and the round fails closed (P0)."""
+
+    propagates_from_backend = False
+
+
+class RunRecordError(RunStoreError):
+    """A run store row does not verify (another key, changed or moved bytes, another format, a decode invariant), or
+    a handle given to resume differs from the one sealed with the run. ``row_key`` and ``check`` name the row and the
+    failed check; the message repeats them and nothing of the row's content. A resume refuses such a row and claims
+    nothing; an execution row that does not verify is in doubt, never absent."""
+
+    def __init__(self, message: str, *, row_key: str | None = None, check: str | None = None) -> None:
+        super().__init__(message)
+        self.row_key = row_key
+        self.check = check
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_run_record_error, (str(self.args[0]) if self.args else "", self.row_key, self.check))
+
+
+class ExecutionInDoubt(RunStoreError):
+    """:meth:`Agent.execute <jevtools.loop.Agent.execute>`: the idempotency key is running elsewhere, was interrupted
+    while its executor ran, or its ledger row does not verify, so it may have run. It is never executed again
+    automatically; the host resolves it (DECISIONS "§6.5 idempotency across processes")."""
+
+
+class RunAdmissionError(PendingScopeError):
+    """A run another Agent paused was refused for another policy or catalog, or for host settings wider than the
+    pausing Agent's (a ``trusted_tools`` entry it lacked, a ``secret_fields`` entry it had and the resumer lacks).
+    Another scope or requester stays a plain :class:`PendingScopeError`. Nothing is claimed: the run stays paused for
+    its own requester."""
+
+
+def _run_record_error(message: str, row_key: str | None, check: str | None) -> RunRecordError:
+    return RunRecordError(message, row_key=row_key, check=check)
+
+
 def _trace_store_error(cause_type: str, trace_id: str, decision_id: str, outcome: str, rule: str) -> TraceStoreError:
     return TraceStoreError(cause_type=cause_type, trace_id=trace_id, decision_id=decision_id, outcome=outcome,
                            rule=rule)  # fmt: skip
@@ -213,6 +258,7 @@ __all__ = [
     "CatalogError",
     "ConfigError",
     "ConstraintError",
+    "ExecutionInDoubt",
     "InvalidCallError",
     "InvalidSelectionError",
     "JevtoolsError",
@@ -221,6 +267,9 @@ __all__ = [
     "PendingError",
     "PendingScopeError",
     "PendingSpentError",
+    "RunAdmissionError",
+    "RunRecordError",
+    "RunStoreError",
     "ToolChoiceError",
     "TraceStoreError",
     "UnknownPendingError",

@@ -69,7 +69,9 @@ src/jevtools/
   errors.py              JevtoolsError, CatalogError, BallotError, ConstraintError; the typed families that keep the
                          builtin they replace (PendingError and its KeyErrors, UsageError, ConfigError,
                          UnknownToolError, AsyncContextError); TraceStoreError (a RuntimeError: the store failed, no
-                         decision returned); propagates_from_backend (False for those: P0)
+                         decision returned); RunStoreError, RunRecordError, ExecutionInDoubt (RuntimeErrors: an agent
+                         run store failed, a row does not verify, a key may have run) and RunAdmissionError (a
+                         PendingScopeError); propagates_from_backend (False for those: P0)
   wire.py                Jev wire models: DecisionRequest/Response, Choice/Noul/Score questions and answers, Usage
   canonical.py           canonical JSON, sha256_of, NFC, round4 (§3.1)
   context.py             Context, Turn, Observation, Clock; build_state: the Jev `state` (§3.5.1, §6.2)
