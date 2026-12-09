@@ -31,8 +31,9 @@ import json
 import re
 import secrets
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
@@ -150,17 +151,46 @@ class RunStore(Protocol):
         """The observation of ``key`` when it is done for ``principal``, else ``None`` (running, absent, expired)."""
 
 
+TAKEN_MAX = 10_000
+"""How many claimed ids an :class:`InMemoryRunStore` remembers (the newest; an older one reads as never stored)."""
+
+
+@dataclass(frozen=True)
+class _Taken:
+    """The tombstone of a claimed id in an :class:`InMemoryRunStore`: what admits a later claim (the claimed run
+    without its turns, observations and steps, :func:`_admission_view`; a spent sibling whole, which a release puts
+    back), the claim's token, and the id whose claim spent it (``None``: claimed itself; the claim carries the run)."""
+
+    run: PausedRun
+    token: str
+    spent_by: str | None
+
+
+def _admission_view(run: PausedRun) -> PausedRun:
+    """``run`` as a tombstone keeps it: what ``Agent._admit`` reads (its tags, digests, host settings and handle),
+    without the turns, observations, steps and entities a remembered claim need not hold."""
+    return replace(run, messages=[], observations=[], steps=[], decisions=[], outcomes={}, contents=set(), notes=[],
+                   entity_ids=[], entity_snapshot=[], entities=None, catalog=None)  # fmt: skip
+
+
 class InMemoryRunStore:
     """The default run store: ``durable = False``. Live :class:`~jevtools.loop.PausedRun` objects by pending id (no
-    serialization, expiry or tombstones) and an in-process ledger by principal and key, under one lock. One store per
-    Agent keeps an Agent's behaviour as it was before stores existed. Agents sharing one admit each other's runs fully
-    (``Agent._admit``: scope, requester, policy, catalog, host settings, the sealed handle), and a key running in
-    another Agent is in doubt (not waited on)."""
+    serialization or expiry) and an in-process ledger by principal and key, under one lock. One store per Agent keeps
+    an Agent's behaviour as it was before stores existed. Agents sharing one admit each other's runs fully
+    (``Agent._admit``: requester, scope, policy, catalog, host settings, the sealed handle), and a key running in
+    another Agent is in doubt (not waited on). A claim leaves a tombstone, as a durable store's does, for the claimed
+    id and every paused run showing the same call (``call_tag``): a later claim of one is admitted as the run was and
+    then :class:`RunTaken`, so an Agent whose router still holds the card never rebuilds the run from it and runs its
+    reply again (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again"). The newest
+    ``taken_max`` (:data:`TAKEN_MAX`) claimed ids are remembered; pausing again under a claimed id replaces its
+    tombstone."""
 
     durable = False
 
-    def __init__(self) -> None:
+    def __init__(self, *, taken_max: int = TAKEN_MAX) -> None:
         self._runs: dict[str, PausedRun] = {}
+        self._taken: OrderedDict[str, _Taken] = OrderedDict()
+        self._taken_max = taken_max
         self._ledger: dict[tuple[str, str], tuple[str, str, LoopObservation | None]] = {}
         self._lock = threading.Lock()
 
@@ -175,6 +205,7 @@ class InMemoryRunStore:
 
     def put_run(self, principal: str, run: PausedRun) -> bool:
         with self._lock:
+            self._taken.pop(run.pending_id, None)
             self._runs[run.pending_id] = run
         return True
 
@@ -184,14 +215,36 @@ class InMemoryRunStore:
         with self._lock:
             run = self._runs.get(pending_id)
             if run is None:
-                return None
+                taken = self._taken.get(pending_id)
+                if taken is None:
+                    return None
+                admit(taken.run)  # another requester is refused as for the live run, never told it was claimed
+                return RunTaken(pending_id, taken.spent_by)
             admit(run)  # raises to refuse: the run stays
+            token = secrets.token_hex(16)
             del self._runs[pending_id]
-            return RunClaim(run, secrets.token_hex(16))
+            self._tombstone(pending_id, _Taken(_admission_view(run), token, None))
+            if run.call_tag is not None:
+                for other, sibling in [(i, r) for i, r in self._runs.items() if r.call_tag == run.call_tag]:
+                    del self._runs[other]
+                    self._tombstone(other, _Taken(sibling, token, pending_id))
+            return RunClaim(run, token)
+
+    def _tombstone(self, pending_id: str, taken: _Taken) -> None:
+        self._taken[pending_id] = taken
+        self._taken.move_to_end(pending_id)
+        while len(self._taken) > self._taken_max:
+            self._taken.popitem(last=False)
 
     def release_run(self, principal: str, claim: RunClaim) -> None:
         with self._lock:
-            self._runs.setdefault(claim.run.pending_id, claim.run)
+            held = self._taken.get(claim.run.pending_id)
+            if held is None or held.token != claim.token or held.spent_by is not None:
+                return  # not this claim's (forged, stale, or released already): fail closed
+            for pending_id, taken in list(self._taken.items()):
+                if taken.token == claim.token:
+                    del self._taken[pending_id]
+                    self._runs.setdefault(pending_id, claim.run if taken.spent_by is None else taken.run)
 
     def begin_execution(self, principal: str, key: str, token: str, tool: str) -> ExecutionEntry:
         with self._lock:
@@ -455,15 +508,19 @@ def _decode(where: str, check: str) -> RunRecordError:
     return RunRecordError(message, row_key=where, check=f"decode {check}")
 
 
-def _stored_call(call: ToolCall, base: Context) -> ToolCall:
+def _stored_call(call: ToolCall, base: Context, catalog: Any = None) -> ToolCall:
     """A step's call as a stored run keeps it: :meth:`ToolCall.redacted` when the call has its record view; else (a
     step read back from the store, already stored redacted; a host router's call built by hand) its arguments with its
-    secret paths and every profile secret of ``base`` the marker, as the trace keeps such a call. ``redacted()`` of
-    such a call holds no argument, so a restored run that paused again would store its earlier steps empty
-    (DECISIONS "§6.5 a restored run stored again keeps its steps' arguments")."""
+    secret paths, the catalog's secret slots and every profile secret of ``base`` the marker, as the Agent's
+    observation of the call records it (``Agent._recorded_arguments``). ``redacted()`` of such a call holds no
+    argument, so a restored run that paused again would store its earlier steps empty (DECISIONS "§6.5 a restored run
+    stored again keeps its steps' arguments"); without ``catalog`` a secret slot whose name is no secret name, filled
+    from a nested profile field, stayed in clear (DECISIONS "§6.5 a stored step call hides what its observation
+    hides")."""
     if call._shown_known:
         return call.redacted()
-    return call.model_copy(update={"arguments": Redactor.of(None, base).arguments(call.name, call._path_redacted())})
+    hidden = Redactor.of(catalog, base).arguments(call.name, call._path_redacted())
+    return call.model_copy(update={"arguments": hidden})
 
 
 def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
@@ -485,8 +542,8 @@ def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
         if _OBSERVATION_CLASSES.get(name) is not type(observation):
             raise RunStoreError(f"run {pid} does not round-trip: {part} class")
         observations.append({"class": name, "doc": _dump(observation, part, pid)})
-    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base)}) if s.call is not None else s,
-                   f"step {s.step}", pid) for s in run.steps]  # fmt: skip
+    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base, run.catalog)})
+                   if s.call is not None else s, f"step {s.step}", pid) for s in run.steps]  # fmt: skip
     shown = getattr(pending.call, "_shown", None) if pending.call is not None else None
     body: dict[str, Any] = {
         "state": "paused",

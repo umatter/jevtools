@@ -29,7 +29,9 @@ from jevtools.policy import Outcome
 from jevtools.redact import SECRET_MARKER, redact_value, scrub
 
 if TYPE_CHECKING:
+    from jevtools.context import Context
     from jevtools.policy import Policy
+    from jevtools.spec.models import ToolSpec
 
 PENDING_TTL = timedelta(minutes=15)
 """How long a pending confirm/clarify stays resumable (spec §7.2.4)."""
@@ -513,14 +515,28 @@ class Decision(BaseModel):
         the marker; else they fail closed (DECISIONS "§3.10 / §14 a decision without its record view")."""
         return self._hidden_known and call._shown_known
 
-    def _call_record_arguments(self, call: ToolCall) -> dict[str, Any]:
+    def _call_record_arguments(
+        self, call: ToolCall, catalog: Iterable[ToolSpec] | None = None, context: Context | None = None
+    ) -> dict[str, Any] | None:
         """``call``'s arguments as a record outside the decision keeps them (the MCP adapter's loop observation): its
         :attr:`ToolCall.redacted_arguments` when the call has its view; else, for ``call`` itself (or the emitted call
-        with its id), the trace's (redacted when it was built), else ``{}``."""
+        with its id), the trace's (redacted when it was built); else its arguments with its secret paths, ``catalog``'s
+        secret slots and every profile secret of ``context`` and of this decision's record view the marker, as
+        ``Agent.execute`` records such a call. ``None`` when nothing could hide its profile secrets (a decision without
+        its record view, no trace of the call, no ``context``): ``{}`` would let a lookup that only echoed an
+        LLM-written argument vouch for it (DECISIONS "§6.4 an executed call without its record view keeps its
+        arguments")."""
         if call._shown_known:
             return call.redacted_arguments
         recorded = self._traced_call() if self.call is not None and call.id == self.call.id else None
-        return dict(jsonable(recorded["arguments"])) if recorded is not None else {}
+        if recorded is not None:
+            return dict(jsonable(recorded["arguments"]))
+        if context is None and not self._hidden_known:
+            return None
+        from jevtools.redact import Redactor
+
+        shown = Redactor.of(catalog, context).arguments(call.name, call._path_redacted())
+        return scrub(shown, self._hidden) if self._hidden else shown
 
     def _traced_call(self) -> Mapping[str, Any] | None:
         """The call the trace recorded (``{"name", "arguments"}``, redacted when it was built), or ``None`` without a

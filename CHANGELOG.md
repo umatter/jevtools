@@ -52,7 +52,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
   (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
   paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
-  file is on an encrypted disk; the file is owner-only (DECISIONS "§6.5 the SQLite run store").
+  file is on an encrypted disk; the store creates its file owner-only (a file that already exists keeps its mode, so
+  create it owner-only yourself) (DECISIONS "§6.5 the SQLite run store").
 
 ### Changed
 
@@ -153,8 +154,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   A call without the view `ToolCall.build` gives it now prints `name(N argument(s) not shown)` and redacts to `{}`;
   `to_observation` takes such a call's arguments from the trace. LangGraph's `confirm_node` showed a blank card for a
   rebuilt decision and sent a click as the option id, which could bind a value whose text read like it ("Something
-  else" bound a value `other`); the rebuilt card's `AIMessage` now carries its requester prompt in
-  `additional_kwargs["jev_prompt"]`, so the human sees the card and a click is sent as the option text again.
+  else" bound a value `other`); `confirm_node` now shows the rebuilt card as its requester sees it and sends a click
+  as the option text again.
 - `Agent.execute` of a call rebuilt with `model_validate` or built by hand recorded an observation without
   arguments, so a trusted lookup that only repeated an LLM-written value vouched for it and `Router.check` grounded
   a write to it; the run store's ledger kept that observation. Such a call's observation keeps its arguments, with its
@@ -173,9 +174,32 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   keeps its own entity store when it pauses again", "§6.5 a restored run stored again keeps its steps' arguments").
 - LangGraph's `confirm_node` showed the human a router-built card's record view, `‹secret›` in place of a guessable
   profile secret the human had typed (telling them which value is the secret), and a click on a menu option shown as
-  `‹secret›` never matched, so that option could not be picked. Every card's `AIMessage` now carries the requester's
-  prompt in `additional_kwargs["jev_prompt"]`, which `confirm_node` shows; an option a stripped message shows only as
-  the marker is sent as its id (DECISIONS "§3.5.1 / §14 `confirm_node` shows the requester's card").
+  `‹secret›` never matched, so that option could not be picked. `confirm_node` now shows the card as its requester
+  sees it, which `to_ai_message` keeps in process memory and never in the message (beside the record, the persisted
+  message would itself say which value is the secret); in a process that does not hold it, an option the record
+  hides reads `(not shown)` and a click on it is sent as its id. The Pydantic AI adapter gave hosts only the record
+  view of a menu's options; `jevtools.adapters.pydantic_ai.requester_prompt(response)` and `option_reply(prompt,
+  option_id)` give the requester's card and the text a click sends (DECISIONS "§3.5.1 / §14 `confirm_node` shows the
+  requester's card", "§3.5.1 / §14 the requester's card stays out of the message").
+- A durable run store stored a step call without its record view (a host router's hand-built call) with a secret
+  slot's value in clear when the slot's name is no secret name and its value comes from a nested profile field: the
+  store hid it without the router's catalog, while the observation of the same call hid it. The pausing Agent now
+  hands the store its catalog (`PausedRun.catalog`, never stored) (DECISIONS "§6.5 a stored step call hides what its
+  observation hides").
+- The MCP adapter's `to_observation` still recorded no arguments for a call of a decision rebuilt from a dump whose
+  trace is gone, and for any emitted call other than `decision.call`, so a trusted lookup that only repeated an
+  LLM-written value vouched for it and `Router.check` grounded a write to it. `to_observation` now takes `catalog=`
+  and `context=` and keeps such a call's arguments with every secret hidden; without `context=` it raises
+  `UsageError` rather than record nothing (DECISIONS "§6.4 the MCP observation of a call without its record view
+  keeps its arguments too").
+- Agents sharing one `InMemoryRunStore` could resume one run twice: once Agent two had resumed Agent one's run, one's
+  resume of the same id found no run, rebuilt it from its router's live card and ran the reply's call again (a
+  confirm card's send too), and a stranger holding the handle could do the same after the owner's resume. The store
+  now keeps a tombstone of each claimed id and of the sibling cards of its call, as a durable store does, so a second
+  resume is `PendingSpentError`. A stranger's resume of a run another Agent sharing the store paused raised
+  `PendingScopeError` naming the id, where an id never issued raises `UnknownPendingError`; it now gets the same
+  refusal as an id never issued (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again",
+  "§6.5 a shared in-memory store refuses another requester as an id never issued").
 
 ## [0.4.0] - 2026-12-07
 

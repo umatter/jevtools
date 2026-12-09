@@ -16,13 +16,18 @@ or ``mcp`` objects; only *explicitly present* annotation hints count, §3.3.2) a
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 from jevtools.canonical import jsonable
 from jevtools.decision import Decision, ToolCall
-from jevtools.errors import NotExecutableError
+from jevtools.errors import NotExecutableError, UsageError
 from jevtools.loop import IDEMPOTENCY_META_KEY, LoopObservation, ingest_observation, mcp_is_error
 from jevtools.sources.toolsource import result_data
+
+if TYPE_CHECKING:
+    from jevtools.context import Context
+    from jevtools.spec.models import ToolSpec
 
 
 def _call(decision: Decision, index: int) -> ToolCall:
@@ -65,16 +70,28 @@ def is_error(result: Any) -> bool:
     return mcp_is_error(result)
 
 
-def to_observation(decision: Decision, result: Any, *, step: int, index: int = 0, **kw: Any) -> LoopObservation:
+def to_observation(
+    decision: Decision, result: Any, *, step: int, index: int = 0, catalog: Iterable[ToolSpec] | None = None,
+    context: Context | None = None, **kw: Any,
+) -> LoopObservation:  # fmt: skip
     """The loop observation of an executed call and its ``CallToolResult`` (:func:`jevtools.loop.ingest_observation`:
     ``structuredContent`` first, ``isError`` → status ``error``, typed items and entities for the next pools).
     Keywords (``request`` for the preview ranking, ``emits``, ``output_schema``, ``preview_chars``…) go to
-    ``ingest_observation``."""
+    ``ingest_observation``.
+
+    The observation is a record and keeps the call's arguments, every secret the marker: an echo is detected against
+    them. A call of a decision rebuilt from a dump has lost its view; its arguments come from the trace, and when the
+    trace is gone (or the call is another emitted call than ``decision.call``) from the call itself, hidden with
+    ``catalog`` (the router's) and ``context`` (the profile it decided under). Without ``context`` such a call raises
+    :class:`~jevtools.errors.UsageError`: an observation with no arguments would let a trusted lookup that only
+    echoed an LLM-written value vouch for it (DECISIONS "§6.4 an executed call without its record view keeps its
+    arguments")."""
     call = _call(decision, index)
-    # the observation is a record: a call rebuilt from a dump has lost its view, so its arguments come from the trace
-    # (DECISIONS "§3.10 / §14 a decision without its record view")
-    return ingest_observation(result, call.name, step, arguments=jsonable(decision._call_record_arguments(call)),
-                              call_id=call.id, **kw)  # fmt: skip
+    arguments = decision._call_record_arguments(call, catalog, context)
+    if arguments is None:
+        raise UsageError("to_observation of a call without its record view and its trace needs context= (and the "
+                         "router's catalog=): the profile whose secrets its observation hides")  # fmt: skip
+    return ingest_observation(result, call.name, step, arguments=jsonable(arguments), call_id=call.id, **kw)
 
 
 __all__ = [

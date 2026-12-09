@@ -226,6 +226,34 @@ def test_a_restored_runs_steps_keep_their_arguments_when_it_is_stored_again() ->
     assert [str(c) for c in calls] == ["send_email(2 argument(s) not shown)", "unlock(2 argument(s) not shown)"]
 
 
+def test_a_step_call_without_its_view_hides_a_catalog_declared_secret() -> None:
+    """Review of op2/integrate (round 3): ``_stored_call`` built its redactor without the catalog, so a host router's
+    hand-built step call (no record view) was stored with a secret slot's value in clear when the slot's name is no
+    secret name and its value comes from a nested profile field (``default_from: user.office.door``). The run carries
+    the pausing router's catalog (never stored), and a step call is stored as the Agent's observation of it records
+    it."""
+    from jevtools.redact import SECRET_MARKER
+    from jevtools.spec.catalog import Catalog
+
+    props = {"door": {"type": "string", "description": "Door",
+                      "x-jev": {"kind": "secret", "default_from": "user.office.door"}},
+             "note": {"type": "string", "description": "Note"}}  # fmt: skip
+    tool = {"type": "function", "function": {"name": "unlock", "description": "Unlock a door.",
+            "parameters": {"type": "object", "required": ["door", "note"], "properties": props}}}  # fmt: skip
+    run = _run()
+    run.base = Context(user={"name": "Sam", "office": {"door": "731942"}})
+    run.catalog = Catalog.from_any([tool])
+    hand = ToolCall(name="unlock", arguments={"door": "731942", "note": "door 731942 opened"}, id="c1",
+                    idempotency_key="k1")  # fmt: skip
+    run.steps.append(LoopStep(step=2, outcome="execute", rule="P9", call=hand, executed=True, status="ok"))
+    body = json.loads(json.dumps(run_document(run, principal=PRINCIPAL)))
+    assert "731942" not in json.dumps(body)
+    back = run_from_document(body, "pnd_0001", principal=PRINCIPAL)
+    assert back.steps[-1].call is not None
+    assert back.steps[-1].call.arguments == {"door": SECRET_MARKER, "note": f"door {SECRET_MARKER} opened"}
+    assert back.catalog is None  # never stored
+
+
 def test_a_run_with_its_own_entity_store_is_stored_as_such() -> None:
     """``own_entities`` says whether the run read and wrote its own entity store (a run another Agent paused), so the
     Agent that stores it again resumes it with one even without its live object."""

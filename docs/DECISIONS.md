@@ -142,7 +142,9 @@ behaviour and records it here. Format: `§section: issue → decision`.
   uses; kept by copies; never serialized); without it `str` is `name(N argument(s) not shown)`, `repr` shows
   `arguments={}` and `arguments_not_shown=N`, `redacted_arguments` is `{}` and `redacted()` holds no argument, and a
   decision's records treat such a call as they treat a decision without its record view. `to_observation` takes an
-  emitted call's arguments from the trace (redacted when it was built) when the call has lost its view, else none;
+  emitted call's arguments from the trace (redacted when it was built) when the call has lost its view, else none
+  (amended: "§6.4 the MCP observation of a call without its record view keeps its arguments too": else the call's
+  own, hidden with the host's `context=`, and without it a `UsageError`);
   the trace's own redaction starts from the secret paths for such a call (the redactor hides every profile secret
   anyway). A `ToolCall` built by hand (the constructor, not `build`) has no view either. LangChain: `confirm_node`
   showed the human a blank card (every text `NOT_SHOWN`) for a rebuilt decision and sent a click as the option id,
@@ -153,7 +155,8 @@ behaviour and records it here. Format: `§section: issue → decision`.
   text else from `content`), else a fixed option's fixed text (`other`, `change`, `cancel`, `yes`, `no`), and sends a
   click as that text, as on a router-built card; only an option no part of the message names (a message stripped of
   `additional_kwargs`) is sent as its id. The interrupt of a rebuilt card is then the requester's card; that of a
-  router-built card was left as the record view (amended: "§3.5.1 / §14 `confirm_node` shows the requester's card").
+  router-built card was left as the record view (amended: "§3.5.1 / §14 `confirm_node` shows the requester's card";
+  amended again: "§3.5.1 / §14 the requester's card stays out of the message", which keeps it in process memory).
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -859,9 +862,10 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   records the scope's keyed tag on the paused run and refuses another scope itself, inside the run store's claim, so
   nothing is claimed; a durable run store requires `scope=` on every `run`, `resume` and `execute`, a `UsageError`
   before any effect. A run *another* Agent paused (restored from a durable store, or paused by another Agent sharing
-  an in-memory store) is admitted only for the same scope, requester (a keyed tag of `requester_sha256`), policy and
-  catalog digests, with `trusted_tools` no wider and `secret_fields` no narrower than the pausing context's
-  (`RunAdmissionError`, a `PendingScopeError`), and only with its sealed handle: a `Pending` the host passes must
+  an in-memory store) is admitted only for the same scope (`PendingScopeError`), requester (a keyed tag of `requester_sha256`;
+  `PendingScopeError`, amended: "§6.5 a shared in-memory store refuses another requester as an id never issued"),
+  policy and catalog digests, with `trusted_tools` no wider and `secret_fields` no narrower than the pausing context's
+  (these last `RunAdmissionError`, a `PendingScopeError`), and only with its sealed handle: a `Pending` the host passes must
   equal the stored one field for field (`model_dump(mode="json")`), else `RunRecordError`. It resumes under the
   resumer's context, never the pausing Agent's base.)
 - §6.5 paused runs across processes (2026-12-09; roadmap item 4, piece C, part 1): a paused run lived in
@@ -897,8 +901,12 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   usage, step count and notes continue the paused run; its `decisions` start at the restore; its entity snapshot
   is merged (below); its pending hides the resumer's profile secrets in `repr`. A pause the store refuses (it fails,
   the run does not round-trip, a tombstone holds the id) escalates `loop.store_error` (reason `store`) with no
-  pending. Part 2 (the same day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run
-  store").
+  pending. The run store's errors (`RunStoreError`, `RunRecordError`, `ExecutionInDoubt`, `RunAdmissionError`) are
+  `jevtools.errors` names, not re-exported from `jevtools` as `TraceStoreError` is: they belong to the opt-in run
+  store, whose host imports `jevtools.runs` or a store adapter anyway, none propagates out of a backend call, and
+  `RunAdmissionError` and `ExecutionInDoubt` are caught as the `PendingScopeError` and `RunStoreError` they subclass
+  (recorded in round 3 of the review of op2/integrate; `tests/unit/test_errors.py` cites this entry). Part 2 (the same
+  day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run store").
 - §6.5 idempotency across processes (2026-12-09; amends "§6.5 idempotency is per `Agent`"): the session spans every
   Agent sharing a durable store, per scope (the owner, below). Execution is at-most-once: `Agent._execute` claims the key in the
   store's ledger (`begin_execution`, a random token) before the executor runs and records it done
@@ -906,8 +914,10 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   store keeps the row running) or whose row does not verify is *in doubt* and never executed again automatically:
   the loop escalates `loop.in_doubt` (reason `in_doubt`), `Agent.execute` raises `ExecutionInDoubt`. A store error
   before the call escalates `loop.store_error` (`Agent.execute`: `RunStoreError`); one after it leaves a note and the
-  key in doubt. A key done elsewhere for the same principal is a repeat (`loop.repeat`), and `Agent.execute` replays
-  its observation; `execute(context=, scope=)` names the principal. `InMemoryRunStore`'s ledger forgets an
+  key in doubt. A key done elsewhere for the same owner (the scope) is a repeat (`loop.repeat`), and `Agent.execute`
+  replays its observation; `execute(scope=)` names the owner, and `context=` only the request's profile (amended,
+  review of op2/integrate, round 3: this said `execute(context=, scope=)` named the run principal, which includes the
+  requester; the ledger is keyed by the owner, below). `InMemoryRunStore`'s ledger forgets an
   interrupted key, so with the default store a key may run again after an interruption, as before. The run's
   repeat and no-progress hashes are keyed (`secret_tag(id_key, "run-call" | "run-content", ...)`): an unkeyed hash of
   a call or result holding a secret would let a reader of a stored run check a guess. `Agent.executed` keeps its
@@ -1036,7 +1046,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `KeyError`. The owner's resume and replays are unchanged. Not changed: a resume without a `context` runs as the
   run's own requester (its context, as `Router.resume` without one uses the deciding context), so a host resuming for
   several requesters passes each one's context; a pending the agent holds no run of (another `Agent`, a restarted
-  process) goes to `Router.resume` with its refusals, `PendingScopeError` for a card the router holds for another
+  process) goes to `Router.resume` with its refusals (amended: unless the run store holds or handed over its run, "§6.5
+  a shared in-memory store refuses another requester as an id never issued"), `PendingScopeError` for a card the router holds for another
   requester ("§7.2.4 a str id is checked before it is claimed", residual). Tests:
   `tests/loop/test_resume_scope.py` (four),
   `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
@@ -1061,6 +1072,37 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   the refusal in one place (`Agent._unknown`): the router's message with the default store, the store's miss with a
   durable one (naming the id only when the caller passed a `Pending`). Test:
   `tests/loop/test_resume_scope.py::test_a_durable_agent_refuses_another_requester_as_it_refuses_an_id_never_issued`.
+- §6.5 a shared in-memory store refuses another requester as an id never issued (2026-12-09, review of
+  op2/integrate, round 3): the requester refusal above acts only on an id this Agent recorded an owner for. Agents
+  sharing one `InMemoryRunStore` (documented, and tested) do not record each other's runs, so a stranger's resume on
+  the Agent that did not pause the run reached the store's claim, keyed by pending id alone, and `_admit` raised
+  `PendingScopeError` naming the id (`was paused for a different requester`, or `under another requester scope` when
+  the stranger also passed another scope), where an id never issued raises `UnknownPendingError` (`unknown pending
+  id (a 20-character id)`): a stranger with leaked ids could tell which are live paused runs, against `Agent.resume`'s
+  "one refusal for both". → `_admit` checks the requester of a run another Agent paused first, before its scope, and
+  refuses it with `Agent._unknown` (the router's message, no `pending_id`; a durable store's miss with a durable
+  store). Another scope of the same requester is still `PendingScopeError`, the policy, catalog and host checks still
+  `RunAdmissionError`. The I11 entries and the `Agent.resume` docstring hold for this route too. Tests:
+  `tests/loop/test_run_store.py::test_a_stranger_on_an_agent_sharing_the_in_memory_store_is_refused_as_an_id_never_issued`,
+  `tests/loop/test_run_store.py::test_a_foreign_run_in_a_shared_in_memory_store_is_admitted_fully`.
+- §6.5 a run claimed from a shared in-memory store never resumes again (2026-12-09, review of op2/integrate, round 3):
+  `InMemoryRunStore.claim_run` deleted a claimed run and remembered nothing, so a later claim of the id returned
+  `None`, the answer for an id never stored, and `Agent._resume` took a non-durable `None` for a restarted process
+  and rebuilt the run from `router.pendings` or the handle. With two Agents over two routers sharing the store, after
+  Agent two resumed the run Agent one's router still held the live card: one's resume of the same id ran the reply's
+  call again under a new idempotency key (100 of 100 threaded iterations; a confirm card's send twice, sequentially),
+  and once the owner's resume had taken the run, a stranger's resume on another Agent with the handle was rebuilt
+  under the stranger's context, past admission. On main the second Agent failed (`KeyError`) and the step ran once.
+  → The in-memory store tombstones a claimed id and every paused run of the same `call_tag` (a durable store's
+  sibling rule), keeping what admission reads (`_admission_view`; a spent sibling whole); a later claim of a
+  tombstoned id is admitted as the run was (another requester `UnknownPendingError`, above) and then `RunTaken`, so
+  the Agent raises `PendingSpentError` and never rebuilds the run. `release_run` puts back the run and the siblings
+  of that claim's token only (a forged or stale release changes nothing). The newest `TAKEN_MAX` (10,000) claimed ids
+  are remembered (`InMemoryRunStore(taken_max=)`); an older one reads as never stored again. Pausing again under a
+  claimed id replaces its tombstone, so a default Agent pauses and resumes as before. Tests:
+  `tests/loop/test_run_store.py::test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again`,
+  `tests/loop/test_run_store.py::test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued`,
+  `tests/loop/test_run_store.py::test_the_in_memory_store_tombstones_a_claimed_run_and_its_siblings_and_release_reverts_them`.
 - §6.4 an executed call without its record view keeps its arguments (2026-12-09, review of op2/integrate):
   `Agent._execute` recorded `call.redacted_arguments` in the observation, which is `{}` for a call without its record
   view ("§3.10 / §14 a decision without its record view": rebuilt with `model_validate`, built by hand). A drop-in
@@ -1072,6 +1114,21 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   such a call (`Agent._recorded_arguments`, `Redactor.arguments` of `ToolCall._path_redacted`); a call with its view
   records `redacted_arguments`, as before. Tests: `tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
   `tests/unit/test_secret_redaction.py::test_execute_of_a_call_without_its_view_records_no_profile_secret`.
+- §6.4 the MCP observation of a call without its record view keeps its arguments too (2026-12-09, review of
+  op2/integrate, round 3; amends "§3.10 / §14 a decision without its record view" and the entry above): the entry above
+  fixed `Agent._execute` only. `adapters.mcp.to_observation` took the arguments from
+  `Decision._call_record_arguments`, which returned `{}` for a call of a decision rebuilt from a dump whose trace is
+  gone (`Decision.trace` is optional) and for every emitted call other than `decision.call`; a host that kept the
+  checked lookup as a dump, ran it over MCP and built its observation got no echoes, the echo-only result vouched,
+  and `Router.check` grounded the refund (`C2.check.grounded`, live `C1.check.ungrounded`). → `to_observation` takes
+  `catalog=` and `context=`. Such a call's arguments come from the trace as before; else from the call, with its
+  secret paths, the catalog's secret slots and every profile secret of `context` (and of the decision's record view,
+  when it kept one) the marker, as `Agent.execute` records it. A call nothing could hide the profile secrets of (no
+  record view, no trace of it, no `context`) raises `UsageError` naming `context=`: `{}` launders, the call's
+  arguments in clear would put a profile secret in a record. Tests:
+  `tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`,
+  `tests/unit/test_secret_redaction.py::test_the_mcp_observation_of_a_rebuilt_call_without_its_trace_hides_secrets_with_the_context`,
+  `tests/unit/test_secret_redaction.py::test_the_calls_of_a_rebuilt_decision_print_no_secret`.
 - §6.5 a restored run stored again keeps its steps' arguments (2026-12-09, review of op2/integrate): `run_document`
   stored each step's call as `call.redacted()`, which holds no argument for a call without its record view, and every
   step call read back from the store is one. A restored run that paused again (a second clarify) stored its earlier
@@ -1082,6 +1139,17 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `name(N argument(s) not shown)`. Tests: `tests/unit/test_runs_codec.py::test_a_restored_runs_steps_keep_their_arguments_when_it_is_stored_again`,
   `tests/unit/test_runs_codec.py::test_a_step_call_without_its_view_is_stored_without_a_profile_secret`,
   `tests/loop/test_run_store.py::test_a_restored_run_that_pauses_again_keeps_its_earlier_calls`.
+- §6.5 a stored step call hides what its observation hides (2026-12-09, review of op2/integrate, round 3; amends
+  the entry above): `runs._stored_call` built its redactor without the catalog (`Redactor.of(None, base)`), so a step
+  call without its record view (a host router's hand-built or rebuilt call) was stored with a catalog-declared secret
+  in clear when the slot's name is no secret name and its value comes from a nested profile field (`door` with
+  `default_from: user.office.door`): the sealed row's `run.steps` held the door code, and so did the restored
+  `LoopResult.executed`, while the observation of the same call in the same row hid it (`Agent._recorded_arguments`
+  passes the router's catalog). → The pausing Agent sets `PausedRun.catalog` to its router's catalog (never stored;
+  `None` after a restore until the next pause sets it), and `run_document` hides such a call with it, so a stored step
+  call and its observation hide the same values. Tests:
+  `tests/unit/test_runs_codec.py::test_a_step_call_without_its_view_hides_a_catalog_declared_secret`,
+  `tests/loop/test_run_store.py::test_the_pausing_agent_hands_its_routers_catalog_to_the_store`.
 - §6.4 a foreign run keeps its own entity store when it pauses again (2026-12-09, review of op2/integrate; amends
   "§6.4 a restored run's entities stay in the run"): a run another Agent paused, resumed in Agent two and paused
   there again, is two's run by its token; once two dropped its live object (`LIVE_MAX`), its next resume took the
@@ -1277,6 +1345,28 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   marker (the prompt text from `content`, a fixed option's fixed text, else `NOT_SHOWN`), and such an option is sent
   as its id, which the click grammar matches. The metadata is unchanged. Test:
   `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`.
+  (Amended the same day by the entry below: the requester's card is no longer in the message.)
+- §3.5.1 / §14 the requester's card stays out of the message (2026-12-09, review of op2/integrate, round 3; amends
+  the entry above and "§3.10 / §14 a decision without its record view"): with every card's requester prompt in
+  `additional_kwargs["jev_prompt"]` beside the record in `response_metadata`, the persisted `AIMessage` of the menu
+  of `Close ticket 1180 or 4321` read option `pick:ticket:1` as `4321` in one field and `‹secret›` in the other
+  (the `slots` alternatives too): checkpointers and tracing keep both, so the stored message told its reader which
+  value is the operator's PIN, a reader of a trace that hides run inputs included. Before op2 a menu's message held no
+  option text but the record's. The public `REQUESTER_PROMPT_KEY` also still said it was set only on rebuilt
+  decisions. → `to_ai_message` writes no `additional_kwargs` (as on main) and keeps the requester's card in process
+  memory instead (`jevtools.adapters._requester`, the newest `PROMPTS_MAX` = 4,096 cards by `(decision_id,
+  pending_id)`, used only when its option ids are the record's); `confirm_node` shows it. In a process that does not
+  hold it (another worker, a restart), the card is the record's with every text it hides replaced (the prompt text
+  by `content`, a fixed option by its fixed text, else `NOT_SHOWN`), and a click on such an option is sent as its id,
+  which the resume reads. `REQUESTER_PROMPT_KEY` is gone (it was never released). The same holds for Pydantic AI
+  (pre-existing: its responses carried only the record view of a menu's options, so a host rendering them showed
+  `1180 / ‹secret›` to a user who typed `1180 or 4321`, and a click sent as the text sent the marker):
+  `jevtools.adapters.pydantic_ai.requester_prompt(response)` is the card as its requester sees it, from the same
+  memory, and `option_reply(prompt, option_id)` the text a click sends; the response keeps the record only. Content
+  still holds a card's requester text, as on main. Tests:
+  `tests/unit/test_secret_redaction.py::test_a_persisted_langchain_menu_message_does_not_label_the_secret_the_requester_typed`,
+  `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`,
+  `tests/unit/test_secret_redaction.py::test_pydantic_ai_hosts_render_and_click_the_requesters_menu`.
 
 ### Pydantic AI (`adapters/pydantic_ai.py`)
 
@@ -1287,7 +1377,9 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   this request.", a fixed template, configurable), a finished loop (`done`, or `NO_TOOL` right after a tool result)
   answers with the last tool result (the receipt). A `text_model` receives the request without function tools.
 - Non-tool `RetryPromptPart`s (output-validation feedback) are dropped: framework feedback is not the user's words.
-  `provider_details["jev"]` holds the native decision; its `pending_id` is echoed as `x_jev` on conversion.
+  `provider_details["jev"]` holds the native decision; its `pending_id` is echoed as `x_jev` on conversion. It is a
+  record: a host renders a card from `requester_prompt(response)` ("§3.5.1 / §14 the requester's card stays out of
+  the message").
 
 ### compat (§7.4)
 

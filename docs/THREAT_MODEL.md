@@ -684,8 +684,10 @@ In scope: `scope:principals`, `scope:serve-data`.
     a client's pending id to `Router.resume` tells that client whether this router holds the id; it learns nothing of
     whether another requester's card is spent or being resumed, and places no claim on it (DECISIONS "§7.2.4 a str id
     is checked before it is claimed").
-  - An `Agent` refuses another requester's resume of a run it holds (paused or finished) as an id never issued, but
-    one it does not hold (another `Agent`, a restarted process) goes to `Router.resume`, with the refusals above. A
+  - An `Agent` refuses another requester's resume of a run it holds (paused or finished), or that its run store holds
+    or has handed over (another `Agent` sharing the store paused or resumed it), as an id never issued, but one
+    neither holds (another `Agent` with its own store, a restarted process) goes to `Router.resume`, with the refusals
+    above. A
     resume that passes no context runs as the run's own requester, as `Router.resume` does: a host that resumes for
     several requesters passes each one's context (DECISIONS "§6.5 an Agent resumes a run only for its requester").
   - Workers in several processes get all of the above only from a store that implements
@@ -1205,7 +1207,8 @@ raised it, by any route; another principal's card is never replaced or consumed,
 another requester on a router that does not hold it is refused as an unknown id, before anything is claimed or
 written; an `Agent` refuses another requester's resume of a run it holds the same way, paused or finished, before it
 replays the run's result or takes the paused run, also when that resume waited on the owner's concurrent one, and
-with a durable run store as it refuses an id it holds no run of; a consumed card, and
+with a durable run store as it refuses an id it holds no run of, and an `Agent` sharing an in-memory run store
+refuses another requester's resume of a run another Agent paused, or resumed already, the same way; a consumed card, and
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
@@ -1221,7 +1224,9 @@ exceeds four.
 `tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
 `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
 `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
-`tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`.
+`tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`,
+`tests/loop/test_run_store.py::test_a_stranger_on_an_agent_sharing_the_in_memory_store_is_refused_as_an_id_never_issued`,
+`tests/loop/test_run_store.py::test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
@@ -1365,14 +1370,17 @@ store").** A run read back from a durable run store decides as the run that paus
 entities and handle are equal in type and value, and so is every input of trust (roles, tool names, linkage, status,
 arguments, item channels, entity origins and `pinned`), or the run is not stored at all. A row not sealed by the
 store's key, or sealed under another row key or kind, never resumes and never counts as a key not run (it is in
-doubt). A run resumes at most once across the Agents and processes sharing the store, it and every sibling card of
-its call included; only for its principal (requester and scope), policy and catalog, with `trusted_tools` no wider
+doubt). A run resumes at most once across the Agents and processes sharing the store, the in-memory store as well (a
+claimed id and its siblings leave tombstones, and are never rebuilt from a card a router still holds), it and every
+sibling card of its call included; only for its principal (requester and scope), policy and catalog, with `trusted_tools` no wider
 and `secret_fields` no narrower than when it paused, and only with its sealed handle; a refusal claims nothing, and a
 failure before any executor ran puts the run and its siblings back. A restored entity never lowers the distrust of
 one the resumer holds, a `registry` origin from a tool the resumer does not trust comes in as `tool_output`, and a
 restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read,
 also after it pauses again there and that Agent drops its live object. An observation of an executed call keeps the
-call's arguments (secrets hidden) however the call was built, so an echo of an LLM-written argument never vouches.
+call's arguments (secrets hidden) however the call was built, through `Agent.execute` and the MCP adapter's
+`to_observation` alike (which refuses a call it could not hide the secrets of), so an echo of an LLM-written argument
+never vouches.
 An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
 passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
 observation or finished resume.
@@ -1383,7 +1391,9 @@ observation or finished resume.
 `tests/property/test_run_store.py::test_a_run_resumes_at_most_once_and_only_for_its_principal`,
 `tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
 `tests/loop/test_run_store.py::test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped`,
-`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`; through the SQLite store with
+`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
+`tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`,
+`tests/loop/test_run_store.py::test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again`; through the SQLite store with
 Agents in real processes, `tests/adapters/test_runs_sqlite.py::test_two_processes_resuming_one_run_resume_it_once`
 and `tests/adapters/test_runs_sqlite.py::test_two_processes_executing_one_key_execute_it_once`.
 

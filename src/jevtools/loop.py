@@ -895,6 +895,10 @@ class PausedRun:
     """Read back from a durable store: the run had its own entity store (:attr:`entities`) when it was stored, so it
     resumes with one again, also in the Agent that stored it once that Agent no longer holds its live object
     (DECISIONS "§6.4 a restored run's entities stay in the run")."""
+    catalog: Any = None
+    """The pausing router's catalog (set at the pause, never stored): a durable store hides the secrets of a step call
+    without its record view with it, as the Agent's observation of that call does (DECISIONS "§6.5 a stored step call
+    hides what its observation hides"). ``None``: secret paths and profile secrets only."""
 
     @property
     def pending_id(self) -> str:
@@ -968,7 +972,8 @@ class Agent:
     resume, belong to the requester of the context it ran under (``Context.requester_sha256``). A resume that passes
     another requester's context is refused as an id never issued (:class:`~jevtools.errors.UnknownPendingError`,
     the message the router gives, or with a durable store the store's), before anything is replayed or taken from the
-    paused runs, also when it waited on the owner's concurrent resume.
+    paused runs, also when it waited on the owner's concurrent resume, and also for a run another Agent sharing its run
+    store paused or resumed.
     """
 
     def __init__(
@@ -1317,19 +1322,24 @@ class Agent:
             raise _Held(RULE_STORE, "store", "the run store failed before the call") from None
 
     def _admit(self, run: PausedRun, base: Context, scope: str | None, pending: Pending | str) -> None:
-        """Admit a run read from the store (inside its claim: a raise claims nothing). A run this Agent paused needs
-        its scope only; one another Agent paused (a restored run among them) also its requester, policy and catalog,
-        host settings no wider than the pausing Agent's, and the host's handle, if one is given, equal to the sealed
-        one (DECISIONS "§3.8.5 resume scope in the loop")."""
+        """Admit a run read from the store (inside its claim: a raise claims nothing; also the tombstone of a run the
+        in-memory store handed over before). A run this Agent paused needs its scope only (its requester was checked
+        against :attr:`_owners`); one another Agent paused (a restored run among them) first its requester, refused
+        as an id never issued (:meth:`_unknown`), then its scope, policy and catalog, host settings no wider than the
+        pausing Agent's, and the host's handle, if one is given, equal to the sealed one (DECISIONS "§3.8.5 resume
+        scope in the loop")."""
         pending_id = run.pending_id
+        foreign = run.agent != self._token
+        if foreign and run.requester_tag != self._tag("run-requester", base.requester_sha256):
+            # first, and as an id never issued: this Agent recorded no owner for the id (another Agent sharing the
+            # store paused it), and naming the id would tell a stranger which ids are live (DECISIONS "§6.5 a shared
+            # in-memory store refuses another requester as an id never issued")
+            raise self._unknown(pending, pending_id)
         if run.scope_tag != self._tag("run-scope", scope):
             raise PendingScopeError(f"{pending_id} was paused under another requester scope; resume it under that "
                                     "scope", pending_id=pending_id)  # fmt: skip
-        if run.agent == self._token:
+        if not foreign:
             return
-        if run.requester_tag != self._tag("run-requester", base.requester_sha256):
-            raise PendingScopeError(f"{pending_id} was paused for a different requester (user profile or sources); "
-                                    "resume it with that requester's context", pending_id=pending_id)  # fmt: skip
         if run.policy_sha256 != _digest(self.router, "policy") or run.catalog_sha256 != _digest(self.router, "catalog"):
             raise RunAdmissionError(f"{pending_id} was paused under another policy or tool list",
                                     pending_id=pending_id)  # fmt: skip
@@ -1358,6 +1368,7 @@ class Agent:
         run.requester_tag = secret_tag(self._id_key, "run-requester", run.base.requester_sha256)
         run.host = {"trusted_tools": sorted(run.base.trusted_tools), "secret_fields": sorted(run.base.secret_fields)}
         run.policy_sha256, run.catalog_sha256 = _digest(self.router, "policy"), _digest(self.router, "catalog")
+        run.catalog = getattr(self.router, "catalog", None)
         run.call_tag = call_tag(self._id_key, who.principal, pending.call) if pending.call is not None else None
         entities = self._entities(run)
         run.entity_snapshot = [e for i in run.entity_ids if (e := entities.get(i)) is not None]
