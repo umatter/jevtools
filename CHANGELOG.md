@@ -76,21 +76,35 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   filler, a cancellation or the shared pending store raises during it (the router closes the flow, as the agent loop
   does), so the next answer labels the card once.
 - An `Agent.resume` that raises before anything executed (the router failed, the call was cancelled) keeps its paused
-  run, so the next resume continues it instead of rebuilding a bare run from the handle. `resume()` with neither a
+  run, so the next resume continues it instead of rebuilding a bare run from the handle. When the run store cannot put
+  the run back, the exception the caller receives carries the note saying so (the Agent throws an effect's error into
+  its flow instead of closing it). A run another Agent paused is resumed as a copy, so a failed resume puts the
+  owner's run back unchanged. With a durable store, the pausing Agent resumes a `str` id its router has forgotten (after
+  15 minutes) with the sealed handle; an Agent whose store key or cipher differs from the one a shared store was
+  bound with is told so, not that its `id_key` is wrong. `resume()` with neither a
   selection nor a reply raises `UsageError` in the Agent, before the run is taken.
 
 ### Security
 
-- With a shared run store an idempotency key executes at most once per principal across Agents: the key is claimed
+- With a shared run store an idempotency key executes at most once per scope across Agents: the key is claimed
   in the store before the executor runs, and a key running elsewhere, interrupted, or whose row does not verify is not
   executed again (`loop.in_doubt`, `ExecutionInDoubt`). A row written or changed without the store's key is refused
   (`RunRecordError`) and never relabels a value's channel; a run another Agent paused resumes only with its sealed
   handle, for its own requester, scope, policy and catalog, with host settings no wider, and merges its entities
   without raising any origin. The loop's repeat and no-progress hashes are keyed (DECISIONS "§6.5 idempotency across
   processes", "§6.4 entity store across processes").
-- An Agent replays an executed key's observation only to the principal (requester and `scope=`) that ran it: two
-  principals that reuse one idempotency key each get their own execution and their own result, never the other's
-  (DECISIONS "§6.5 idempotency across processes").
+- An Agent replays an executed key's observation only to the scope (`scope=`) that ran it: two scopes that reuse one
+  idempotency key each get their own execution and their own result, never the other's. The key belongs to the scope
+  alone, so a call run under a per-request context replays to `execute(call)` without it, and a default Agent without
+  a scope dedupes by the key alone, as before (DECISIONS "§6.5 idempotency across processes", "§6.5 a key belongs to
+  its scope, not to one request's profile").
+- An Agent replays a finished resume only under the scope that resumed it; another scope finds no run. A run another
+  Agent paused resumes with an entity store of its own, so its entities never reach the resuming Agent's store and the
+  runs of other users (DECISIONS "§6.5 a finished resume replays only to its scope", "§6.4 a restored run's entities
+  stay in the run").
+- `SqliteRunStore` deletes rows past their deadline (a done key's tool output after `executed_ttl`, a paused run's
+  handle after `ttl`) at every write, with `secure_delete` on; they stayed in the file until `max_entries` was
+  exceeded (DECISIONS "§6.5 the SQLite run store purges at every write").
 - `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
   that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
   and the closest catalog name.

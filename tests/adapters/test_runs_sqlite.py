@@ -380,6 +380,34 @@ def test_the_claim_tombstones_paused_siblings_and_release_reverts_them(tmp_path:
     assert store.claim_run(PRINCIPAL, "pnd_a", _admit_all) == RunTaken("pnd_a", spent_by="pnd_b")
 
 
+def test_editing_the_index_columns_hides_no_sibling(tmp_path: Path) -> None:
+    """Siblings are found over the MAC-bound row keys and their verified bodies, not over the ``principal`` and
+    ``call_tag`` columns, which a writer without the key can change (DECISIONS "§6.5 the SQLite run store", A10)."""
+    store = _store(tmp_path)
+    store.put_run(PRINCIPAL, _run("pnd_a"))
+    store.put_run(PRINCIPAL, _run("pnd_b"))
+    store._db().execute("UPDATE jevtools_runs SET call_tag = 'edited', principal = 'edited' WHERE key = ?",
+                        (run_row_key(PRINCIPAL, "pnd_b"),))  # fmt: skip
+    assert isinstance(store.claim_run(PRINCIPAL, "pnd_a", _admit_all), RunClaim)
+    assert store.rows[run_row_key(PRINCIPAL, "pnd_b")].state == "claimed"
+    assert store.claim_run(PRINCIPAL, "pnd_b", _admit_all) == RunTaken("pnd_b", spent_by="pnd_a")
+
+
+def test_a_stale_release_puts_nothing_back_over_a_later_claim(tmp_path: Path) -> None:
+    """A release matches its own claim's token: releasing a first claim again, after a second claim took the run,
+    leaves the second claim's tombstone, and the run cannot be claimed a third time."""
+    store = _store(tmp_path)
+    store.put_run(PRINCIPAL, _run("pnd_a"))
+    first = store.claim_run(PRINCIPAL, "pnd_a", _admit_all)
+    assert isinstance(first, RunClaim)
+    store.release_run(PRINCIPAL, first)
+    second = store.claim_run(PRINCIPAL, "pnd_a", _admit_all)
+    assert isinstance(second, RunClaim)
+    store.release_run(PRINCIPAL, first)  # stale: its token no longer holds the key
+    assert store.rows[run_row_key(PRINCIPAL, "pnd_a")].state == "claimed"
+    assert isinstance(store.claim_run(PRINCIPAL, "pnd_a", _admit_all), RunTaken)
+
+
 def test_a_sibling_that_does_not_verify_is_not_spent_nor_put_back(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.put_run(PRINCIPAL, _run("pnd_a"))
@@ -489,6 +517,25 @@ def test_in_doubt_lists_running_and_unverifiable_ledger_rows_by_key_only(tmp_pat
     assert all(SECRET_TEXT not in k and "send_email" not in k for k in doubtful)
 
 
+def test_rows_past_their_deadline_are_purged_at_the_next_write(tmp_path: Path) -> None:
+    """A done row (a tool's full output) and a paused run (a handle) past their deadlines leave the file at the next
+    write, below ``max_entries`` too, and their bytes are overwritten (SECURITY.md: done rows hold a tool's output for
+    ``executed_ttl``)."""
+    now = [datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)]
+    store = _store(tmp_path, clock=lambda: now[0])
+    store.begin_execution(PRINCIPAL, "idem_1", "t", "get_weather")
+    store.finish_execution(PRINCIPAL, "idem_1", "t", _observation())
+    store.put_run(PRINCIPAL, _run("pnd_old"))
+    store.begin_execution(PRINCIPAL, "idem_running", "r", "get_weather")
+    store.close()
+    assert SECRET_TEXT.encode() in (tmp_path / "runs.db").read_bytes()
+    now[0] += timedelta(days=30)
+    store.begin_execution(PRINCIPAL, "idem_2", "t2", "get_weather")
+    assert set(store.rows) == {execution_row_key(PRINCIPAL, "idem_running"), execution_row_key(PRINCIPAL, "idem_2")}
+    store.close()
+    assert SECRET_TEXT.encode() not in (tmp_path / "runs.db").read_bytes()
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # eviction
 # --------------------------------------------------------------------------------------------------------------------
@@ -593,6 +640,21 @@ def test_the_agents_durable_paths_hold_over_sqlite(name: str, tmp_path: Path, mo
         asyncio.run(test())
     else:
         test()
+
+
+def test_another_store_key_is_reported_as_such_not_as_another_id_key(tmp_path: Path) -> None:
+    """A binding row that does not verify (another store key or cipher on a shared file) is named as such, with the
+    record error as its cause; another id_key still is."""
+    from tests.scenario.fixtures import scenario_router
+
+    router, _ = scenario_router(loop_tests.weather_script, id_key=loop_tests.ID)
+    Agent(router, {}, runs=SqliteRunStore(tmp_path / "runs.db", key=b"a" * 32, plaintext=True))
+    with pytest.raises(ConfigError, match="store key or cipher") as raised:
+        Agent(router, {}, runs=SqliteRunStore(tmp_path / "runs.db", key=b"b" * 32, plaintext=True))
+    assert "id_key" not in str(raised.value) and isinstance(raised.value.__cause__, RunRecordError)
+    other, _ = scenario_router(loop_tests.weather_script, id_key=b"another-router-id-key-0123456789abcdef")
+    with pytest.raises(ConfigError, match="bound to another id_key"):
+        Agent(other, {}, runs=SqliteRunStore(tmp_path / "runs.db", key=b"a" * 32, plaintext=True))
 
 
 def test_an_evicted_run_is_refused(tmp_path: Path) -> None:

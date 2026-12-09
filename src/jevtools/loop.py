@@ -31,7 +31,7 @@ import secrets
 import threading
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
@@ -887,6 +887,10 @@ class PausedRun:
     """Copies of those entities, taken at the pause."""
     restored: bool = False
     """Read back from a durable store: ``base`` is a placeholder until the resuming Agent admits the run."""
+    entities: EntityStore | None = None
+    """The run's own entity store when another Agent paused it: its snapshot only, never merged into the resuming
+    Agent's store, which the runs of every other principal read (DECISIONS "§6.4 entity store across processes").
+    ``None``: the run reads and writes its Agent's store."""
 
     @property
     def pending_id(self) -> str:
@@ -910,10 +914,13 @@ _Run = PausedRun
 
 @dataclass(frozen=True)
 class _Who:
-    """Who a flow runs for: the ``scope`` passed to the router (when set) and the run store principal."""
+    """Who a flow runs for: the ``scope`` passed to the router (when set), the run store principal (requester and
+    scope: paused runs) and the owner (the scope alone: executed keys and finished resumes,
+    :func:`jevtools.runs.owner_tag`)."""
 
     scope: str | None
     principal: str
+    owner: str
 
 
 class _Held(Exception):
@@ -934,19 +941,22 @@ class Agent:
     ``executors`` is ``{tool name: callable}`` (called with the arguments as keywords), one dispatcher
     ``callable(call: ToolCall)``, or an MCP ``ClientSession``-like object (``call_tool(name, arguments, meta=…)``,
     the idempotency key in ``_meta["jevtools/idempotency_key"]``). ``budget`` defaults to the router policy's loop
-    caps. ``entities`` is the conversation's :class:`EntityStore` (kept across runs). ``revalidate(call, context)``
+    caps. ``entities`` is the conversation's :class:`EntityStore` (kept across runs; a run another Agent paused resumes
+    with its own entity snapshot and never adds to it). ``revalidate(call, context)``
     is an optional host TOCTOU check run before executing a delayed call (the router's own check always runs);
     problems cancel the execution and re-plan in a new step.
 
-    Idempotency is per agent (the "session"): a key that was executed is never executed again, and resuming the
-    same pending twice replays the first result. This also holds for concurrent calls (``asyncio.gather`` of two
-    ``aresume``, two threads calling ``resume``): a pending or a key is claimed before anything runs, and a second
-    caller waits for the first and then replays its result.
+    Idempotency is per agent (the "session") and per scope: a key runs at most once per scope (``scope=``, the user;
+    the profile of one request does not matter), and runs without a scope count as one more scope. A key that ran
+    replays its observation to its scope only; another scope that reuses the key gets its own execution. Resuming the
+    same pending twice under its scope replays the first result. This also holds for concurrent calls
+    (``asyncio.gather`` of two ``aresume``, two threads calling ``resume``): a pending or a key is claimed before
+    anything runs, and a second caller waits for the first and then replays its result.
 
     ``runs`` keeps the runs paused on a confirm/clarify (:class:`jevtools.runs.RunStore`). The default,
     :class:`~jevtools.runs.InMemoryRunStore`, keeps them in this Agent, as before. A durable store (one that other
     processes read) needs ``Router(id_key=...)``, the same in every process, and ``scope=`` on every :meth:`run`,
-    :meth:`resume` and :meth:`execute`; its execution ledger runs an idempotency key at most once per principal
+    :meth:`resume` and :meth:`execute`; its execution ledger runs an idempotency key at most once per scope
     across the Agents sharing it (DECISIONS "§6.5 paused runs across processes", "§6.5 idempotency across
     processes").
     """
@@ -984,7 +994,8 @@ class Agent:
         self._id_key = _key_bytes(getattr(router, "id_key", None) or ID_KEY)
         if getattr(runs, "durable", False):
             self._check_durable(runs)
-        self._results: dict[str, LoopResult] = {}
+        self._results: dict[tuple[str, str], LoopResult] = {}
+        """Finished resumes by ``(owner, pending id)``: replayed to the scope that resumed them only."""
         self._claims: dict[str, Future[None]] = {}
         """In-flight resumes (``resume:<pending id>``) and executions (``key:<idempotency key>``)."""
         self._claims_lock = threading.Lock()
@@ -1040,13 +1051,14 @@ class Agent:
         scope: str | None = None,
     ) -> LoopObservation:  # fmt: skip
         """Execute one call outside a run (drop-in hosts) with the loop's safety: an idempotency key that already
-        ran returns its observation without calling the executor again; read/idempotent tools retry automatically.
-        ``context`` (default: the router's) and ``scope`` name the run store principal the key belongs to; with a
+        ran for ``scope`` (in a run or here, at most once per scope) returns its observation without calling the
+        executor again; read/idempotent tools retry automatically. The key belongs to ``scope`` alone (``context``,
+        default the router's, does not change whose it is); with a
         durable store, a key that is running elsewhere or may have run raises
         :class:`~jevtools.errors.ExecutionInDoubt`, and a store failure before the call
         :class:`~jevtools.errors.RunStoreError` (the executor is not called)."""
         flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
-                             self._who(context, scope).principal)  # fmt: skip
+                             self._who(context, scope).owner)  # fmt: skip
         try:
             return self._drive(flow)[0]
         except _Held as held:
@@ -1058,35 +1070,47 @@ class Agent:
     ) -> LoopObservation:  # fmt: skip
         """Async :meth:`execute`."""
         flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
-                             self._who(context, scope).principal)  # fmt: skip
+                             self._who(context, scope).owner)  # fmt: skip
         try:
             return (await self._adrive(flow))[0]
         except _Held as held:
             raise _held_error(held) from None
 
     def _drive(self, flow: Generator[_Effect, Any, _T]) -> _T:
+        """Run ``flow``, performing its effects. An effect that raises is thrown into the flow at its ``yield``, so the
+        flow's handlers see the error itself (and a note they add reaches the caller), not a ``GeneratorExit``."""
         value: Any = None
+        error: BaseException | None = None
         try:
             while True:
                 try:
-                    effect = flow.send(value)
+                    effect = flow.send(value) if error is None else flow.throw(error)
                 except StopIteration as stop:
                     result: _T = stop.value
                     return result
-                value = self._perform(effect)
+                value, error = None, None
+                try:
+                    value = self._perform(effect)
+                except BaseException as exc:  # noqa: BLE001 - re-raised by the flow
+                    error = exc
         finally:
-            flow.close()  # an effect that raised: release the flow's claims now, not at garbage collection
+            flow.close()  # release the flow's claims now, not at garbage collection
 
     async def _adrive(self, flow: Generator[_Effect, Any, _T]) -> _T:
         value: Any = None
+        error: BaseException | None = None
         try:
             while True:
                 try:
-                    effect = flow.send(value)
+                    effect = flow.send(value) if error is None else flow.throw(error)
                 except StopIteration as stop:
                     result: _T = stop.value
                     return result
-                value = await self._aperform(effect)
+                value, error = None, None
+                try:
+                    value = await self._aperform(effect)
+                except BaseException as exc:  # noqa: BLE001 - re-raised by the flow
+                    error = exc
         finally:
             flow.close()
 
@@ -1211,9 +1235,12 @@ class Agent:
             raise ConfigError("the run store's key must be its own, not the router's id_key or trace_key")
         try:
             runs.bind(secret_tag(self._id_key, "jevtools-run-store-binding"))
-        except RunStoreError:
-            raise ConfigError("this run store is bound to another id_key; every Agent sharing it needs the same "
-                              "Router(id_key=...)") from None  # fmt: skip
+        except RunRecordError as exc:  # the binding row does not verify: another store key or cipher on this store
+            raise ConfigError("this run store's binding row does not verify under this store key or cipher; every "
+                              "Agent sharing a store needs the same store key and cipher") from exc  # fmt: skip
+        except RunStoreError as exc:
+            raise ConfigError("this run store is bound to another id_key, or refused the binding; every Agent "
+                              "sharing it needs the same Router(id_key=...)") from exc  # fmt: skip
 
     def _tag(self, kind: str, value: str | None) -> str | None:
         return None if value is None else secret_tag(self._id_key, kind, value)
@@ -1226,7 +1253,13 @@ class Agent:
 
         base = context or getattr(self.router, "context", None)
         requester = base.requester_sha256 if base is not None else ""
-        return _Who(scope, principal_tag(self._id_key, requester, scope or ""))
+        return _Who(scope, principal_tag(self._id_key, requester, scope or ""), self._owner(scope))
+
+    def _owner(self, scope: str | None) -> str:
+        """Whose an executed key and a finished resume are: the scope alone (:func:`jevtools.runs.owner_tag`)."""
+        from jevtools.runs import owner_tag
+
+        return owner_tag(self._id_key, scope or "")
 
     def _call_tag(self, call: ToolCall) -> str:
         """Keyed tag of ``(tool, arguments)`` for repeat detection (an unkeyed hash of a call with a secret would let
@@ -1246,24 +1279,24 @@ class Agent:
             while len(self._own) > LIVE_MAX:
                 self._own.pop(next(iter(self._own)))
 
-    def _executed_for(self, key: str, principal: str) -> LoopObservation | None:
-        """The observation :attr:`executed` holds for ``key`` when it belongs to ``principal`` (or to no recorded
-        principal: an entry the host put there), else ``None``: another principal that reuses a key gets its own
-        ledger entry and execution, never this one's result (DECISIONS "§6.5 idempotency across processes")."""
+    def _executed_for(self, key: str, owner: str) -> LoopObservation | None:
+        """The observation :attr:`executed` holds for ``key`` when it belongs to ``owner`` (or to no recorded owner:
+        an entry the host put there), else ``None``: another scope that reuses a key gets its own ledger entry and
+        execution, never this one's result (DECISIONS "§6.5 idempotency across processes")."""
         held = self.executed.get(key)
         if held is None:
             return None
-        owner = self._executed_by.get(key)
-        return held if owner is None or owner == principal else None
+        recorded = self._executed_by.get(key)
+        return held if recorded is None or recorded == owner else None
 
-    def _remember(self, key: str, principal: str, observation: LoopObservation) -> None:
+    def _remember(self, key: str, owner: str, observation: LoopObservation) -> None:
         self.executed[key] = observation
-        self._executed_by[key] = principal
+        self._executed_by[key] = owner
 
-    def _done_elsewhere(self, principal: str, key: str) -> bool:
-        """Whether the run store's ledger holds ``key`` as done for ``principal`` (another Agent ran it)."""
+    def _done_elsewhere(self, owner: str, key: str) -> bool:
+        """Whether the run store's ledger holds ``key`` as done for ``owner`` (another Agent ran it)."""
         try:
-            return self.runs.executed(principal, key) is not None
+            return self.runs.executed(owner, key) is not None
         except RunRecordError:
             raise _Held(RULE_IN_DOUBT, "in_doubt", "the key's ledger row does not verify") from None
         except RunStoreError:
@@ -1312,7 +1345,8 @@ class Agent:
         run.host = {"trusted_tools": sorted(run.base.trusted_tools), "secret_fields": sorted(run.base.secret_fields)}
         run.policy_sha256, run.catalog_sha256 = _digest(self.router, "policy"), _digest(self.router, "catalog")
         run.call_tag = call_tag(self._id_key, who.principal, pending.call) if pending.call is not None else None
-        run.entity_snapshot = [e for i in run.entity_ids if (e := self.entities.get(i)) is not None]
+        entities = self._entities(run)
+        run.entity_snapshot = [e for i in run.entity_ids if (e := entities.get(i)) is not None]
         run.restored = False
         self._keep_own(run)
         try:
@@ -1334,9 +1368,13 @@ class Agent:
 
     # -- runs -----------------------------------------------------------------------------------------------------
 
+    def _entities(self, run: _Run) -> EntityStore:
+        """The entity store ``run`` reads and writes: its own (a run another Agent paused), else this Agent's."""
+        return run.entities if run.entities is not None else self.entities
+
     def _context(self, run: _Run) -> Context:
         return run.base.model_copy(update={"messages": list(run.messages), "observations": list(run.observations),
-                                           "entities": self.entities})  # fmt: skip
+                                           "entities": self._entities(run)})  # fmt: skip
 
     def _start(self, messages: str | Sequence[Message | Turn], context: Context | None, scope: str | None) -> _Flow:
         who = self._who(context, scope)
@@ -1363,8 +1401,8 @@ class Agent:
                 break
             yield _Wait(claim)
         try:
-            if pending_id in self._results:
-                replay = self._results[pending_id]
+            replay = self._results.get((self._owner(scope), pending_id))
+            if replay is not None:  # only to the scope that resumed it: another finds no run (below)
                 return replay.model_copy(update={"notes": [*replay.notes, f"replayed resume of {pending_id}"]})
             if selection is None and reply is None:  # before the run store's claim
                 raise UsageError("resume() needs a selection or a reply")
@@ -1409,7 +1447,7 @@ class Agent:
                 raise
             self._account(run, decision)
             result = yield from self._loop(run, who, first=decision)
-            self._results[pending_id] = result
+            self._results[(who.owner, pending_id)] = result
             return result
         finally:
             self._release(name, claim)
@@ -1418,9 +1456,11 @@ class Agent:
         self, taken: RunClaim, own: PausedRun | None, pending: Pending | str, context: Context | None, base: Context
     ) -> tuple[PausedRun, Pending | str]:
         """The run a claim returned, readied to resume, and the handle the router resumes. This Agent's own run keeps
-        its live object (decisions, base); any other run resumes under the resumer's context, with its entity
-        snapshot merged (never raising trust) and the sealed handle (DECISIONS "§6.5 paused runs across
-        processes")."""
+        its live object (decisions, base). Any other run resumes as a copy (the claimed object may be another Agent's
+        live run, which a failed resume puts back unchanged) under the resumer's context, with its own entity store
+        holding its snapshot (never raising trust, never merged into this Agent's store) and the sealed handle. A str
+        id this Agent's router no longer holds (its card expired after 15 minutes; a durable run waits 24 hours) also
+        resumes with the sealed handle (DECISIONS "§6.5 paused runs across processes")."""
         run = taken[0]
         mine = run.agent == self._token
         if mine and own is not None:
@@ -1428,16 +1468,27 @@ class Agent:
         if mine and not run.restored:
             if context is not None:
                 run.base = context
-        else:
+        elif mine:
             run.base = base
-        if not mine:
-            self.entities.merge_restored(run.entity_snapshot, trusted_tools=base.trusted_tools)
+        else:
+            run = _copied(run)
+            run.base = base
+            run.entities = EntityStore()
+            run.entities.merge_restored(run.entity_snapshot, trusted_tools=base.trusted_tools)
             if run.pending is not None:
-                run.pending.hide(Redactor.of(getattr(self.router, "catalog", None), base).secrets)
+                hidden = Redactor.of(getattr(self.router, "catalog", None), base).secrets
+                run.pending = run.pending.model_copy().hide(hidden)
             where = "from the run store" if run.restored else "from another Agent's run"
             run.notes.append(f"restored {run.pending_id} {where} ({len(run.steps)} earlier steps)")
-        resumed: Pending | str = pending if mine or run.pending is None else run.pending
-        return run, resumed
+        if run.pending is None or (mine and (isinstance(pending, Pending) or self._router_holds(pending))):
+            return run, pending
+        return run, run.pending
+
+    def _router_holds(self, pending_id: str) -> bool:
+        """Whether the router still holds the card ``pending_id`` (a host router without ``pendings``: assumed). Only
+        a durable run outlives its card; the default store resumes a str id as it always did."""
+        pendings = getattr(self.router, "pendings", None)
+        return not getattr(self.runs, "durable", False) or not isinstance(pendings, Mapping) or pending_id in pendings
 
     def _release_run(self, principal: str, taken: RunClaim, own: PausedRun | None, exc: BaseException) -> None:
         """Put a claimed run back after a failure before any executor ran (a router error, a cancellation)."""
@@ -1511,8 +1562,8 @@ class Agent:
             digest = self._call_tag(call)
             previous = run.outcomes.get(digest)
             try:
-                repeat = previous == "ok" or self._executed_for(call.idempotency_key, who.principal) is not None or \
-                    self._done_elsewhere(who.principal, call.idempotency_key)  # fmt: skip
+                repeat = previous == "ok" or self._executed_for(call.idempotency_key, who.owner) is not None or \
+                    self._done_elsewhere(who.owner, call.idempotency_key)  # fmt: skip
             except _Held as held:
                 return self._held(run, record, held)
             if repeat:
@@ -1532,7 +1583,7 @@ class Agent:
             step = max((o.step for o in self._context(run).all_observations()), default=0) + 1
             try:
                 observation, attempts = yield from self._execute(call, tool, step, self._context(run).request,
-                                                                 who.principal, run.notes)  # fmt: skip
+                                                                 who.owner, run.notes)  # fmt: skip
             except _Held as held:
                 return self._held(run, record, held)
             run.outcomes[digest] = observation.status
@@ -1542,8 +1593,9 @@ class Agent:
                         "observation": observation.step}  # fmt: skip
             run.steps.append(record.model_copy(update=executed))
             if observation.status == "ok":
-                run.touch(self.entities.pin_call(call, tool, decision=decision, turn=run.turn, step=observation.step))
-            run.touch(self.entities.add_observation(observation, turn=run.turn,
+                run.touch(self._entities(run).pin_call(call, tool, decision=decision, turn=run.turn,
+                                                       step=observation.step))  # fmt: skip
+            run.touch(self._entities(run).add_observation(observation, turn=run.turn,
                                                     trusted=observation.tool in self._context(run).trusted_tools
                                                     and observation.vouches))  # fmt: skip
             content_key = self._content_tag(observation)
@@ -1556,14 +1608,15 @@ class Agent:
             decision, delayed = None, False
 
     def _execute(
-        self, call: ToolCall, tool: ToolSpec | None, step: int, request: str, principal: str,
+        self, call: ToolCall, tool: ToolSpec | None, step: int, request: str, owner: str,
         notes: list[str] | None = None,
     ) -> Generator[_Effect, Any, tuple[LoopObservation, int]]:  # fmt: skip
         """Run a call once (plus automatic retries for read/idempotent tools) and ingest its result; a key that
-        already ran returns its observation (0 attempts). The run store's ledger claims the key before the executor
-        runs and records it after (DECISIONS "§6.5 idempotency across processes"): a key running elsewhere, or whose
-        row does not verify, raises :class:`_Held` (``loop.in_doubt``), as a store failure before the call does
-        (``loop.store_error``); the executor is not called."""
+        already ran for ``owner`` (:meth:`_owner`) returns its observation (0 attempts). The run store's ledger
+        claims the key before the executor runs and records it after (DECISIONS "§6.5 idempotency across
+        processes"): a key running elsewhere, or whose row does not verify, raises :class:`_Held`
+        (``loop.in_doubt``), as a store failure before the call does (``loop.store_error``); the executor is not
+        called."""
         key = call.idempotency_key
         name = f"key:{key}"
         while True:  # the key is claimed before the executor runs: a concurrent run waits for its observation
@@ -1572,18 +1625,18 @@ class Agent:
                 break
             yield _Wait(claim)
         try:
-            held = self._executed_for(key, principal)
+            held = self._executed_for(key, owner)
             if held is not None:
                 return held, 0
             token = secrets.token_hex(16)
             try:
-                entry = self.runs.begin_execution(principal, key, token, call.name)
+                entry = self.runs.begin_execution(owner, key, token, call.name)
             except RunRecordError:
                 raise _Held(RULE_IN_DOUBT, "in_doubt", "the key's ledger row does not verify") from None
             except RunStoreError:
                 raise _Held(RULE_STORE, "store", "the run store failed before the call") from None
             if entry.state == "done" and isinstance(entry.observation, LoopObservation):
-                self._remember(key, principal, entry.observation)
+                self._remember(key, owner, entry.observation)
                 return entry.observation, 0
             if entry.state != "claimed":
                 raise _Held(RULE_IN_DOUBT, "in_doubt", "the key is running elsewhere, or may have run")
@@ -1601,16 +1654,16 @@ class Agent:
                         break
             except BaseException:  # interrupted while the executor may have run
                 try:
-                    self.runs.abort_execution(principal, key, token)
+                    self.runs.abort_execution(owner, key, token)
                 except RunStoreError:
                     pass  # the row stays running: in doubt, never executed again
                 raise
             try:
-                self.runs.finish_execution(principal, key, token, observation)
+                self.runs.finish_execution(owner, key, token, observation)
             except RunStoreError:
                 if notes is not None:
                     notes.append(f"execution of {key} not recorded in the run store; the key stays in doubt")
-            self._remember(key, principal, observation)
+            self._remember(key, owner, observation)
             return observation, attempts
         finally:
             self._release(name, claim)
@@ -1628,8 +1681,17 @@ class Agent:
         run.usage.steps = run.step
         return LoopResult(outcome=outcome, rule=rule, reason=reason, steps=list(run.steps),
                           decisions=list(run.decisions), observations=list(run.observations), pending=pending,
-                          usage=run.usage.model_copy(), entities=self.entities, content=content,
+                          usage=run.usage.model_copy(), entities=self._entities(run), content=content,
                           notes=list(run.notes))  # fmt: skip
+
+
+def _copied(run: PausedRun) -> PausedRun:
+    """A copy of ``run`` whose containers are its own: changing it never changes ``run``."""
+    return replace(run, messages=list(run.messages), observations=list(run.observations), steps=list(run.steps),
+                   decisions=list(run.decisions), outcomes=dict(run.outcomes), contents=set(run.contents),
+                   usage=run.usage.model_copy(), notes=list(run.notes), entity_ids=list(run.entity_ids),
+                   entity_snapshot=list(run.entity_snapshot),
+                   host={k: list(v) for k, v in run.host.items()})  # fmt: skip
 
 
 def _digest(router: Any, part: str) -> str:

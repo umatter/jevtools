@@ -103,11 +103,13 @@ class RunCipher(Protocol):
 class RunStore(Protocol):
     """Paused runs and the execution ledger of the Agents that share one store.
 
-    ``principal`` is :func:`principal_tag` of the requester and scope a row belongs to: a durable store keys every
-    row by it, so another requester or scope finds no row. :class:`InMemoryRunStore` ignores it for runs (its runs are
-    the Agent's own, or admitted fully by ``Agent._admit``). No method may let a store error, a row that does not
-    verify or a refused admission reach an executor: :class:`~jevtools.errors.RunRecordError` for a row that does not
-    verify, :class:`~jevtools.errors.RunStoreError` for any other failure."""
+    For the paused-run methods ``principal`` is :func:`principal_tag` of the requester and scope a row belongs to: a
+    durable store keys every row by it, so another requester or scope finds no run. :class:`InMemoryRunStore` ignores
+    it for runs (its runs are the Agent's own, or admitted fully by ``Agent._admit``). For the ledger methods it is
+    :func:`owner_tag` of the scope alone: a key belongs to the user, whatever the profile of one request. No method
+    may let a store error, a row that does not verify or a refused admission reach an executor:
+    :class:`~jevtools.errors.RunRecordError` for a row that does not verify, :class:`~jevtools.errors.RunStoreError`
+    for any other failure."""
 
     durable: bool
 
@@ -230,6 +232,14 @@ def principal_tag(id_key: bytes, requester_sha256: str, scope: str) -> str:
     return secret_tag(id_key, "run-principal", requester_sha256, scope)
 
 
+def owner_tag(id_key: bytes, scope: str) -> str:
+    """Who an executed key and a finished resume belong to: ``secret_tag(id_key, "run-owner", scope)``, the scope
+    alone (DECISIONS "§6.5 idempotency across processes"). Not the requester: a host that passes a per-request context
+    (one more profile field) to one call and none to the next is still one user, and a key runs at most once for it.
+    Without a scope (a default Agent) the owner is one per ``id_key``, so the key alone decides, as before stores."""
+    return secret_tag(id_key, "run-owner", scope)
+
+
 def call_tag(id_key: bytes, principal: str, call: ToolCall) -> str:
     """The keyed tag of the call a card shows, for one principal: ``secret_tag(id_key, "run-call-card", principal,
     name, sha256(arguments))``, the router's call identity (``_call_key``) under a key. Two cards of one call carry the
@@ -243,7 +253,7 @@ def run_row_key(principal: str, pending_id: str) -> str:
 
 
 def execution_row_key(principal: str, key: str) -> str:
-    """``exec:<principal>:<idempotency key>``."""
+    """``exec:<owner>:<idempotency key>`` (``principal`` is the key's :func:`owner_tag`)."""
     return f"exec:{principal}:{key}"
 
 
@@ -700,6 +710,7 @@ __all__ = [
     "observation_document",
     "observation_from_document",
     "open_record",
+    "owner_tag",
     "principal_tag",
     "run_document",
     "run_from_document",

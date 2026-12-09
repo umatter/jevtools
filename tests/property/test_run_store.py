@@ -34,6 +34,7 @@ from jevtools.loop import Agent, Entity, EntityStore, PausedRun, ingest_observat
 from jevtools.runs import (
     _same,
     open_record,
+    owner_tag,
     principal_tag,
     run_document,
     run_from_document,
@@ -419,9 +420,9 @@ def test_an_execution_key_runs_at_most_once_across_agents(plan: dict[str, Any]) 
         assert isinstance(planted, HookedSqliteRunStore)
         held = {pair for pair in plan["garbage"]} | {pair for pair in plan["running"]}
         for scope, key in plan["running"]:
-            planted.begin_execution(_principal_of(agents[0], scope), key, "another-process", "get_weather")
+            planted.begin_execution(_owner_of(agents[0], scope), key, "another-process", "get_weather")
         for scope, key in plan["garbage"]:
-            planted.rows[f"exec:{_principal_of(agents[0], scope)}:{key}"].value = b"garbage"
+            planted.rows[f"exec:{_owner_of(agents[0], scope)}:{key}"].value = b"garbage"
         for agent, fail in zip(agents, plan["fail"], strict=False):
             agent.runs.fail = set(fail)  # type: ignore[attr-defined]  # after the rows are planted
         event(f"{len(plan['ops'])} executions over {plan['agents']} agents, {len(held)} keys held")
@@ -447,8 +448,9 @@ def test_an_execution_key_runs_at_most_once_across_agents(plan: dict[str, Any]) 
             assert outcome.content["city"] == f"{scope}:{key}", (scope, key, outcome.content)
 
 
-def _principal_of(agent: Agent, scope: str) -> str:
-    return principal_tag(agent._id_key, agent.router.context.requester_sha256, scope)
+def _owner_of(agent: Agent, scope: str) -> str:
+    """The tag a scope's ledger rows carry (the scope alone: :func:`jevtools.runs.owner_tag`)."""
+    return owner_tag(agent._id_key, scope)
 
 
 # ====================================================================================================================
@@ -465,6 +467,7 @@ def resume_attempts(draw: st.DrawFn) -> list[dict[str, Any]]:
         "policy": st.sampled_from(["same", "same", "other"]),
         "trusted": st.sampled_from(["same", "same", "wider"]),
         "router_error": st.booleans(),
+        "shared": st.booleans(),
     })  # fmt: skip
     return draw(st.lists(attempt, min_size=1, max_size=4))
 
@@ -472,19 +475,30 @@ def resume_attempts(draw: st.DrawFn) -> list[dict[str, Any]]:
 @settings(max_examples=HALF)
 @given(resume_attempts())
 def test_a_run_resumes_at_most_once_and_only_for_its_principal(attempts: list[dict[str, Any]]) -> None:
-    """I17: fresh Agents (other processes) resume a paused run or a sibling card of its call, under drawn scopes,
-    requester contexts, policies and trusted tools, some with a router that fails before any executor runs. Only an
-    admitted resume (alice's scope, requester and policy, ``trusted_tools`` no wider) proceeds; the run and its
-    sibling resume at most once between them; every refusal and every router failure leaves them claimable, so the
-    owner resumes one at the end if nobody did; and the resumed call runs at most once."""
+    """I17: Agents (other processes; with ``shared``, one Agent that serves every attempt with the store's policy)
+    resume a paused run or a sibling card of its call, under drawn scopes, requester contexts, policies and trusted
+    tools, some with a router that fails before any executor runs. Only an admitted resume (alice's scope, requester
+    and policy, ``trusted_tools`` no wider) proceeds; the run and its sibling resume at most once between them; a
+    finished resume is replayed only by the Agent that ran it and only under alice's scope, never to bob; every
+    refusal and every router failure leaves them claimable, so the owner resumes one at the end if nobody did; the
+    resumed call runs at most once; and no Agent's own entity store receives the restored run's entities."""
     from tests.loop.test_run_store import _other_policy
 
     with _seeded() as (store, pid, sibling, principal):
-        executed: list[Any] = []
-        succeeded = False
+        workspaces: list[Any] = []
+        agents: list[Agent] = []
+        shared: tuple[Agent, Any] | None = None
+        resumed_by: Agent | None = None
         for attempt in attempts:
             kw = {"policy": _other_policy()} if attempt["policy"] == "other" else {}
-            agent, ws = _agent(store, **kw)
+            if attempt["shared"] and not kw:
+                shared = shared or _agent(store)
+                agent, ws = shared
+            else:
+                agent, ws = _agent(store, **kw)
+            if ws not in workspaces:
+                workspaces.append(ws)
+                agents.append(agent)
             context = agent.router.context
             if attempt["requester"] == "other":
                 context = context.model_copy(update={"user": {**context.user, "name": "Robin Other"}})
@@ -499,17 +513,24 @@ def test_a_run_resumes_at_most_once_and_only_for_its_principal(attempts: list[di
                 result = agent.resume(target, reply="Basel, please", scope=attempt["scope"], context=context)
             except (KeyError, PermissionError, RuntimeError) as exc:
                 event(f"refused: {type(exc).__name__}")
-                assert not (admitted and not succeeded and not attempt["router_error"]), (attempt, exc)
+                assert not (admitted and resumed_by is None and not attempt["router_error"]), (attempt, exc)
             else:
-                assert admitted and not succeeded, attempt
-                succeeded = True
-                event(f"resumed: {result.outcome.value}")
-            executed += ws.calls("get_weather")
-        if not succeeded:
+                if any(note.startswith("replayed resume of") for note in result.notes):
+                    assert agent is resumed_by and attempt["scope"] == "alice", attempt  # its owner's scope only
+                    event("replayed")
+                else:
+                    assert admitted and resumed_by is None, attempt
+                    resumed_by = agent
+                    event(f"resumed: {result.outcome.value}")
+            finally:
+                vars(agent.router).pop("resume", None)  # the shared Agent's router fails only when drawn
+        if resumed_by is None:
             owner, ws = _agent(store)
             owner.resume(pid, reply="Basel, please", scope="alice")
-            executed += ws.calls("get_weather")
+            workspaces.append(ws)
+    executed = [call for ws in workspaces for call in ws.calls("get_weather")]
     assert len(executed) <= 1, executed
+    assert all(len(agent.entities) == 0 for agent in agents)  # the restored run kept its entities to itself
 
 
 def _failing(pending: Any, **kw: Any) -> Any:

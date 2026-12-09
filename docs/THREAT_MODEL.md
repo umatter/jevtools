@@ -87,7 +87,7 @@ tests first) and what remains. "In scope" names the SECURITY.md "In scope" bulle
 | `scope:principals` | another principal resuming, confirming or clicking a card it did not raise |
 | `scope:fallback` | `fallback_llm` in read mode seeing or returning a write or critical tool, or receiving a never-forwarded request |
 | `scope:secrets` | API keys, withheld profile fields or a secret slot's value sent to a backend or written to cassettes or logs; a secret slot's value in a trace, `Decision.slots` or another record (only the executable call and the pending handle hold it) |
-| `scope:run-store` | an agent run store row written or changed without the store's key that resumes, relabels a channel or origin, or executes a key twice; a run resumed by another requester or scope, or with a handle other than its sealed one; a key replayed to a principal that did not run it |
+| `scope:run-store` | an agent run store row written or changed without the store's key that resumes, relabels a channel or origin, or executes a key twice; a run resumed by another requester or scope, or with a handle other than its sealed one; a key or a finished resume replayed to a scope that did not run it; a restored run's entities reaching another scope's decisions |
 
 ### A1. Prompt injection through tool output and retrieved content
 
@@ -922,22 +922,28 @@ In scope: `scope:run-store`, `scope:channels`, `scope:secrets`, `scope:fail-clos
   client-side.
 - **Goal.** Resume a run with planted `user`-channel text (a turn's role, an observation's tool renamed to a trusted
   one, its arguments or linkage changed so a lookup vouches, an entity's origin or `pinned`, a handle's messages or
-  options), execute an idempotency key twice, resume or replay another principal's run or execution, or read a
-  secret.
+  options), execute an idempotency key twice, resume or replay another principal's run, execution or entities, or
+  read a secret.
 - **Stopped by.** I17: the MAC over the exact bytes, bound to the row key and kind, compared before parsing
   (`jevtools.runs.open_record`); the decode invariants under a valid MAC (`jevtools.runs.run_from_document`); the
-  principal (a keyed tag of the requester and the required `scope=`) in every row key; admission and the sealed-handle
+  principal (a keyed tag of the requester and the required `scope=`) in every paused-run row key and the owner (a
+  keyed tag of the scope) in every ledger row key; admission and the sealed-handle
   check inside the claim (`jevtools.loop.Agent._admit`); sibling claims over the authenticated row keys, in the run
   store, for the run's lifetime (`jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`), not in the
   unauthenticated pending store; the ledger's in-doubt rule, which never claims over an existing or unverifiable row
-  (`jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._execute`); replays only to
-  the principal that ran a key (`jevtools.loop.Agent._executed_for`); and a merge that never raises an origin
-  (`jevtools.loop.EntityStore.merge_restored`). Secrets: rows are encrypted with `cipher=` unless the host opts into
+  (`jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._execute`); replays of a
+  key or a finished resume only to the scope that ran it (`jevtools.runs.owner_tag`,
+  `jevtools.loop.Agent._executed_for`, `jevtools.loop.Agent._resume`); a merge that never raises an origin
+  (`jevtools.loop.EntityStore.merge_restored`), into the restored run's own entity store
+  (`jevtools.loop.Agent._claimed_run`); and expired rows deleted at every write
+  (`jevtools.adapters.runs_sqlite.SqliteRunStore._purge`). Secrets: rows are encrypted with `cipher=` unless the host opts into
   `plaintext=True`; what jevtools writes beside the handle (steps, notes, tags) holds none (I12).
 - **Enforced in.** `jevtools.runs.open_record`, `jevtools.runs.run_from_document`, `jevtools.runs.run_document`,
   `jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`, `jevtools.adapters.runs_sqlite.SqliteRunStore.release_run`,
   `jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._admit`,
-  `jevtools.loop.Agent._execute`, `jevtools.loop.Agent._executed_for`, `jevtools.loop.EntityStore.merge_restored`.
+  `jevtools.loop.Agent._execute`, `jevtools.loop.Agent._executed_for`, `jevtools.loop.Agent._resume`,
+  `jevtools.loop.Agent._claimed_run`, `jevtools.loop.EntityStore.merge_restored`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore._purge`.
 - **Tests.** `tests/property/test_run_store.py`,
   `tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots_through_a_run_store`,
   `tests/property/test_secrets.py::test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle`,
@@ -1326,9 +1332,11 @@ doubt). A run resumes at most once across the Agents and processes sharing the s
 its call included; only for its principal (requester and scope), policy and catalog, with `trusted_tools` no wider
 and `secret_fields` no narrower than when it paused, and only with its sealed handle; a refusal claims nothing, and a
 failure before any executor ran puts the run and its siblings back. A restored entity never lowers the distrust of
-one the resumer holds, and a `registry` origin from a tool the resumer does not trust comes in as `tool_output`. An
-idempotency key reaches an executor at most once per principal while its ledger row lives, a key whose row is
-running or does not verify never does, and no principal is handed another principal's observation.
+one the resumer holds, a `registry` origin from a tool the resumer does not trust comes in as `tool_output`, and a
+restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read.
+An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
+passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
+observation or finished resume.
 `tests/property/test_run_store.py::test_a_stored_run_round_trips_every_channel_and_origin`,
 `tests/property/test_run_store.py::test_a_tampered_run_record_never_resumes_nor_relabels`,
 `tests/property/test_run_store.py::test_a_restored_run_resumes_only_with_its_sealed_handle`,

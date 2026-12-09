@@ -106,7 +106,8 @@ src/jevtools/
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, PausedRun, ingest_observation (§6)
   runs.py                RunStore protocol (paused runs, the execution ledger), InMemoryRunStore (the default), the
                          sealed-record codec durable stores share: seal_record/open_record (HMAC before parsing),
-                         run_document (fidelity check)/run_from_document (decode invariants), principal and call tags
+                         run_document (fidelity check)/run_from_document (decode invariants), principal, owner and
+                         call tags
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)
   feedback.py            FeedbackLog: users' verdicts on confirm cards as labelled rows, signed with a key; check_policy
   guard.py               Guard: ground an LLM agent's proposed calls (Router.check, no model call); screen()

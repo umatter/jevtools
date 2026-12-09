@@ -19,7 +19,8 @@ lock held past ``timeout``, a full disk) is a :class:`~jevtools.errors.RunStoreE
 
 What the rows hold (DECISIONS "§6.5 / §14 what a stored run holds"): a paused run keeps its card's handle (a secret
 slot's real value among its options), the user's turns and the tool output the run read; a done ledger row keeps a
-tool's full output for ``executed_ttl`` (7 days by default). SECURITY.md requires persisted handles to be encrypted at
+tool's full output for ``executed_ttl`` (7 days by default). A row past its deadline is deleted, its bytes overwritten
+(``secure_delete``), by the next write to the store. SECURITY.md requires persisted handles to be encrypted at
 rest, so the store takes a ``cipher=`` (anything with ``encrypt(bytes) -> bytes`` and ``decrypt(bytes) -> bytes``,
 such as ``cryptography.fernet.Fernet``) or, explicitly, ``plaintext=True`` for a file kept on an encrypted disk. The
 file is created readable by its owner only either way. The store logs nothing, and :meth:`SqliteRunStore.in_doubt`
@@ -127,7 +128,8 @@ class SqliteRunStore:
 
     Rows expire by the store's clock: a paused run ``ttl`` after it was put (24 hours), a claimed run's tombstone (and
     each sibling card's) no earlier than the paused row would have and at least ``ttl`` after the claim, a done key
-    ``executed_ttl`` after it finished (7 days). A ``running`` key and the binding row never expire. ``max_entries``
+    ``executed_ttl`` after it finished (7 days). A ``running`` key and the binding row never expire. Every write deletes
+    the rows past their deadline, with their bytes overwritten. ``max_entries``
     bounds the paused runs: past it the oldest go first (their resume is then refused as unknown), never the run just
     put; tombstones, ledger rows and the binding are never evicted before their time. ``timeout`` is how long a
     connection waits for another's write lock before the call fails with :class:`~jevtools.errors.RunStoreError`."""
@@ -188,6 +190,7 @@ class SqliteRunStore:
         if db is None:
             db = sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None, check_same_thread=True)
             db.execute(f"PRAGMA busy_timeout = {int(self.timeout * 1000)}")
+            db.execute("PRAGMA secure_delete = ON")  # a purged row's bytes (handles, tool output) are overwritten
             self._local.db = db
         return db
 
@@ -269,13 +272,18 @@ class SqliteRunStore:
                    (row_key, kind, str(body.get("state")), principal, call_tag, sealed,
                     deadline.timestamp()))  # fmt: skip
 
+    @staticmethod
+    def _purge(db: sqlite3.Connection, keep: str, now: datetime) -> None:
+        """Delete the rows past their deadline (a done row's tool output, a paused run's handle, a tombstone), never
+        ``keep``, a running row or the binding row (which do not expire). Runs in every write, so an expired row
+        leaves the file at the next write, whatever ``max_entries`` (DECISIONS "§6.5 the SQLite run store")."""
+        db.execute("DELETE FROM jevtools_runs WHERE deadline <= ? AND key != ? AND kind != 'meta' "
+                   "AND state != 'running'", (now.timestamp(), keep))  # fmt: skip
+
     def _evict(self, db: sqlite3.Connection, keep: str, now: datetime) -> None:
-        """Past ``max_entries``: expired rows go (never a running or binding row, which do not expire), then the
-        oldest paused runs (never ``keep``). Tombstones and ledger rows are never evicted before their time."""
-        (total,) = db.execute("SELECT COUNT(*) FROM jevtools_runs").fetchone()
-        if total > self.max_entries:
-            db.execute("DELETE FROM jevtools_runs WHERE deadline <= ? AND key != ? AND kind != 'meta' "
-                       "AND state != 'running'", (now.timestamp(), keep))  # fmt: skip
+        """Expired rows go (:meth:`_purge`); past ``max_entries`` the oldest paused runs go too (never ``keep``).
+        Tombstones and ledger rows are never evicted before their time."""
+        self._purge(db, keep, now)
         (paused,) = db.execute("SELECT COUNT(*) FROM jevtools_runs WHERE kind = 'run' AND state = 'paused'").fetchone()
         if paused > self.max_entries:
             oldest = ("SELECT key FROM jevtools_runs WHERE kind = 'run' AND state = 'paused' AND key != ? "
@@ -348,6 +356,7 @@ class SqliteRunStore:
             for target, claimed_id, spent_by, until in targets:
                 tomb = tombstone_document(claimed_id, principal, token, now, spent_by=spent_by)
                 self._put(db, target.key, "run", tomb, max(until, now + self.ttl), principal=principal)
+            self._purge(db, row_key, now)
             claim = _Claim(run, token)
             claim._saved = {target.key: target for target, *_ in targets}
             return claim
@@ -411,6 +420,7 @@ class SqliteRunStore:
                     return entry
             self._put(db, row_key, "execution", running_document(principal, key, token, tool, now), NEVER,
                       principal=principal)  # fmt: skip
+            self._purge(db, row_key, now)
             return ExecutionEntry("claimed")
 
     def finish_execution(self, principal: str, key: str, token: str, observation: LoopObservation) -> None:
@@ -425,6 +435,7 @@ class SqliteRunStore:
             now = self._now()
             body = done_document(principal, key, token, str(held[0].get("tool")), observation, now)
             self._put(db, row_key, "execution", body, now + self.executed_ttl, principal=principal)
+            self._purge(db, row_key, now)
 
     def abort_execution(self, principal: str, key: str, token: str) -> None:
         """Nothing: the executor may have run, so the row stays ``running`` and the key in doubt (:meth:`in_doubt`

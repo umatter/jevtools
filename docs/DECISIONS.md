@@ -851,7 +851,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   tombstones every paused row of the same principal showing the same call (`call_tag`, a keyed tag of the router's
   call identity) for the run's lifetime, outliving the 15-minute card and `SharedCards` marks; a router error or a
   cancellation before any executor ran puts the run and those siblings back (`release_run`; a release that fails
-  leaves them claimed, with a note on the exception). This holds for the default store too: a resume that raises
+  leaves them claimed, with a note on the exception the caller receives: the Agent's drivers throw an effect's error
+  into the flow, so the note lands on it and not on a `GeneratorExit`). This holds for the default store too: a resume that raises
   before executing no longer loses its run, and the next resume finds it instead of rebuilding it. `resume()` with
   neither a selection nor a reply is refused by the Agent (`UsageError`) before the store's claim (a replay of an
   answered pending still comes first). In a durable store a missing, expired or evicted run is
@@ -862,7 +863,7 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   pending. Part 2 (the same day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run
   store").
 - §6.5 idempotency across processes (2026-12-09; amends "§6.5 idempotency is per `Agent`"): the session spans every
-  Agent sharing a durable store, per principal. Execution is at-most-once: `Agent._execute` claims the key in the
+  Agent sharing a durable store, per scope (the owner, below). Execution is at-most-once: `Agent._execute` claims the key in the
   store's ledger (`begin_execution`, a random token) before the executor runs and records it done
   (`finish_execution`) after. A key running elsewhere, interrupted while its executor ran (`abort_execution`: a durable
   store keeps the row running) or whose row does not verify is *in doubt* and never executed again automatically:
@@ -873,12 +874,15 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   interrupted key, so with the default store a key may run again after an interruption, as before. The run's
   repeat and no-progress hashes are keyed (`secret_tag(id_key, "run-call" | "run-content", ...)`): an unkeyed hash of
   a call or result holding a secret would let a reader of a stored run check a guess. `Agent.executed` keeps its
-  meaning (per Agent, by key), but a key is replayed from it only to the principal that ran it (part 2: the I17
+  meaning (per Agent, by key), but a key is replayed from it only to the owner that ran it (part 2: the I17
   property test found an Agent handing alice's observation to bob when both used one key, which a host can do with
-  hand-made keys; router-made keys mix the scope in). Another principal's key goes to the ledger, runs once for it
-  and replaces the entry; the first principal's next call replays its own done row. An entry the host put into
-  `executed` itself has no principal and replays as before, and a default Agent called without `context=` or
-  `scope=` has one principal, so nothing changes for it. The repeat check reads the same way.
+  hand-made keys; router-made keys mix the scope in). The owner is the scope alone (`jevtools.runs.owner_tag`), not
+  the requester: the ledger rows are keyed by it, so a key runs at most once per scope, whatever context each call
+  passes, and runs without a scope share one owner, so a default Agent dedupes by the key alone, as before stores
+  (the repair below, "§6.5 a key belongs to its scope, not to one request's profile"). Another scope's key goes to
+  the ledger, runs once for it and replaces the entry; the first scope's next call replays its own done row. An entry
+  the host put into `executed` itself has no owner and replays as before. The repeat check of the loop reads the same
+  way, and a test now covers it.
 - §6.5 the SQLite run store (2026-12-09; piece C, part 2): `jevtools.adapters.runs_sqlite.SqliteRunStore(path,
   key=..., cipher=... | plaintext=True)` is the reference durable store, stdlib only. Its key needs 32 bytes (a `str`
   is UTF-8 encoded); a store without `cipher=` (anything with `encrypt`/`decrypt`, e.g. Fernet) needs an explicit
@@ -887,9 +891,10 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   way. Every method is one `BEGIN IMMEDIATE` transaction on a per-thread connection; a SQLite failure (a lock held
   past `timeout`) is a `RunStoreError`, never a bare `sqlite3` error. Deadlines: a paused run `ttl` (24 h) after it was
   put; a tombstone (claimed or sibling) no earlier than the paused row's and at least `ttl` after the claim; a running
-  ledger row and the binding row never; a done row `executed_ttl` (7 days) after it finished. Past `max_entries` the
-  store drops expired rows and then the oldest paused runs (never the one just put); tombstones and ledger rows are
-  never evicted before their time. The index columns (`kind`, `state`, `principal`, `call_tag`, `deadline`) only
+  ledger row and the binding row never; a done row `executed_ttl` (7 days) after it finished. Every write
+  (`put_run`, `claim_run`, `begin_execution`, `finish_execution`) deletes the rows past their deadline, with
+  `secure_delete` on, so their bytes leave the file; past `max_entries` the store also drops the oldest paused runs
+  (never the one just put); tombstones and ledger rows are never evicted before their time. The index columns (`kind`, `state`, `principal`, `call_tag`, `deadline`) only
   order and find rows: a claim looks for siblings over the row keys (`run:<principal>:…`, bound by every row's MAC)
   and spends a row only when its verified body carries the call's tag, so editing an index column hides no sibling.
   A release puts back exactly the bytes the claim replaced, which the claim object carries (no store-side memory
@@ -903,7 +908,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   A10). The store logs nothing.
 - §6.4 entity store across processes (2026-12-09): a stored run carries only the entities its own steps added or
   touched (`PausedRun.entity_ids`, snapshot taken at the pause), never the whole store. A run another Agent paused
-  merges them with `EntityStore.merge_restored`, which never raises trust: an entity the resumer holds keeps the less
+  merges them, into an entity store of its own (`PausedRun.entities`; the repair below, "§6.4 a restored run's
+  entities stay in the run"), with `EntityStore.merge_restored`, which never raises trust: an entity the resumer holds keeps the less
   trusted of the two origins and its own `pinned`, and a `registry` entity whose `tool` the resumer does not trust
   comes in as `tool_output`. Decoding refuses non-`history` entity channels and non-`tool_output` item channels even
   under a valid MAC.
@@ -917,12 +923,60 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   into a reply (an option's label may come from a tool result). Persisting the router's live card state is piece D.
 - §6.5 / §14 what a stored run holds (2026-12-09): a secret slot's real value only in the handle (jevtools writes it);
   the user's turns, tool output and entities may hold what the user or a tool wrote, and a done ledger row a tool's
-  full output (kept `EXECUTED_TTL`, 7 days, for `Agent.execute` replay). A durable store must be encrypted at rest
+  full output (kept `EXECUTED_TTL`, 7 days, for `Agent.execute` replay; `SqliteRunStore` deletes it, bytes
+  overwritten, at its next write after that). A durable store must be encrypted at rest
   (`SqliteRunStore(cipher=)`, or `plaintext=True` with the file on an encrypted disk), as SECURITY.md requires of
   persisted handles. Everything jevtools
   itself writes beside them (steps, the call's outward view, notes, every tag and row key) holds no profile secret,
   and every per-run hash and tag is keyed under the `id_key`. Errors name a row key, a check or a part of a run,
   never a value.
+- §6.5 a key belongs to its scope, not to one request's profile (2026-12-09, review of piece C): the per-principal
+  replay keyed an executed key by `principal_tag(requester_sha256, scope)`, and `execute()` without `context=` took
+  the router's context, so a host that ran a call under a per-request context (one more profile field) and then
+  re-offered it through `agent.execute(call)` sent the email twice; on main the key alone deduped it, and a durable
+  store re-ran it for the same scope → the ledger, `Agent.executed`'s owner and the repeat check of the loop use
+  `owner_tag(id_key, scope)` (the scope alone; `""` without one), and the ledger methods of a `RunStore` receive it as
+  their `principal` (rows `exec:<owner>:<key>`). Paused runs stay keyed by requester and scope. A key runs at most
+  once per scope across the Agents sharing a store; a default Agent without a scope dedupes by the key alone, as on
+  main. The Agent and `execute()` docstrings say so.
+- §6.5 a finished resume replays only to its scope (2026-12-09, review of piece C): `Agent._results` was keyed by the
+  pending id and checked before the principal, the claim and admission, so on an Agent serving several scopes (the
+  durable design) bob's `resume(alice_pid, scope="bob")` returned alice's whole `LoopResult` → `_results` is keyed by
+  `(owner, pending id)`; another scope misses it and goes on to the run store, which finds no run for it
+  (`UnknownPendingError` in a durable store; the router's refusal in memory). The replay still comes first for the
+  scope that resumed, as before.
+- §6.4 a restored run's entities stay in the run (2026-12-09, review of piece C): `_claimed_run` merged a restored
+  run's snapshot into the Agent-wide `EntityStore`, which every run of that Agent reads, so on an Agent serving many
+  scopes alice's pinned values (with `user`/`author` origins) became coreference candidates for bob → a run another
+  Agent paused resumes with an entity store of its own (`PausedRun.entities`) that holds its snapshot (merged with
+  `merge_restored`, so the registry downgrade holds) and what its later steps add; its `LoopResult.entities` is that
+  store, and the resuming Agent's store is never written. A run the Agent paused itself reads and writes the Agent's
+  store, as before (entities of one Agent's own executions were already shared; scope that store yourself, or use one
+  Agent per user, if one Agent serves several users).
+- §6.5 a foreign run resumes as a copy (2026-12-09, review of piece C): with a shared `InMemoryRunStore` the claimed
+  object is the pausing Agent's live run, and `_claimed_run` changed it in place (the resumer's base, a "restored"
+  note, `hide()` on the router's own `Pending`), so a resume that failed put the changed object back and the owner
+  later decided on the other Agent's context → a run another Agent paused is copied (`_copied`: its own lists, usage
+  and a copied `Pending` that is hidden), and a release puts back the object the claim took, unchanged.
+- §6.5 the pausing Agent resumes a durable run by id with its sealed handle (2026-12-09, review of piece C): a `str`
+  id from the pausing Agent went to `router.resume(str)`, which forgets a card after `PENDING_TTL` (15 minutes) or
+  past `LIVE_MAX`, so a durable run (24 hours) could be resumed by id only in another process → with a durable store,
+  a `str` id the router no longer holds resumes with the run's sealed handle (design 5.2), which the router
+  recompiles once the card expired. A `str` the router still holds, a host's `Pending`, and every resume through the
+  default store, are passed as before.
+- §6.5 a binding row that does not verify (2026-12-09, review of piece C): any `RunStoreError` from `bind` became
+  "bound to another id_key" (`from None`), so a second process with the right `id_key` and another store key or
+  cipher was told to fix its `id_key` → a `RunRecordError` (the row does not verify) is a `ConfigError` naming the
+  store key or cipher, and every other bind failure keeps the id_key message; both chain the store's error as the
+  cause.
+- §6.5 the SQLite run store purges at every write (2026-12-09, review of piece C): expired rows were deleted only past
+  `max_entries` (10,000), so below it a done row's tool output and a paused run's handle stayed in the file
+  indefinitely, though treated as absent, against SECURITY.md's "for 7 days" → every write deletes the rows past their
+  deadline (never a running or binding row), and `PRAGMA secure_delete = ON` overwrites their bytes. A row is deleted
+  by its `deadline` column, verified or not: whoever can write the file can delete a row anyway (A10). New tests also
+  pin two documented properties no test reached: editing a row's `principal` and `call_tag` columns hides no sibling
+  from a claim, and a stale release (a first claim released again after a second claim took the run) puts nothing
+  back.
 
 ### Extra sources (§4.4)
 

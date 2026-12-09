@@ -7,6 +7,7 @@ Scripted answers are illustrative [I]; they drive the policy branches, not Jev a
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -39,6 +40,7 @@ from jevtools.runs import (
     RunClaim,
     RunStore,
     execution_row_key,
+    owner_tag,
     principal_tag,
     run_row_key,
 )
@@ -378,6 +380,11 @@ def _principal(agent: Agent, scope: str, context: Context | None = None) -> str:
     return principal_tag(agent._id_key, (context or agent.router.context).requester_sha256, scope)
 
 
+def _owner(agent: Agent, scope: str) -> str:
+    """The owner of the keys a scope runs: its ledger rows' tag (the scope alone, whatever the requester)."""
+    return owner_tag(agent._id_key, scope)
+
+
 def _other_requester(agent: Agent) -> Context:
     ctx: Context = agent.router.context
     return ctx.model_copy(update={"user": {**ctx.user, "name": "Robin Other"}})
@@ -397,7 +404,7 @@ def test_two_requesters_with_identical_conversations_never_share_a_run_or_a_ledg
     assert done_a.outcome is done_b.outcome is Outcome.DONE
     assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Zurich", "Basel", "Basel"]
     rows = sorted(k for k in store.rows if k.startswith("exec:"))
-    assert len(rows) == 4 and {k.split(":")[1] for k in rows} == {_principal(one, "alice"), _principal(one, "bob")}
+    assert len(rows) == 4 and {k.split(":")[1] for k in rows} == {_owner(one, "alice"), _owner(one, "bob")}
 
 
 def test_a_resume_under_another_scope_or_requester_finds_no_run() -> None:
@@ -649,8 +656,8 @@ def test_a_release_that_fails_leaves_the_run_claimed() -> None:
     store.fail.add("release_run")
     with pytest.raises(RuntimeError) as raised:
         two.resume(first.pending.pending_id, reply="Basel, please", scope="alice")
-    if hasattr(raised.value, "__notes__"):
-        assert any("stays claimed" in n for n in raised.value.__notes__)
+    if sys.version_info >= (3, 11):  # add_note
+        assert any("stays claimed" in n for n in getattr(raised.value, "__notes__", ()))
     store.fail.clear()
     with pytest.raises(PendingSpentError):
         two.resume(first.pending.pending_id, reply="Basel, please", scope="alice")
@@ -669,7 +676,7 @@ def _zurich_key() -> str:
 
 def test_an_execution_running_elsewhere_escalates_in_doubt() -> None:
     store, ws, one, _ = durable_pair(weather_script)
-    store.begin_execution(_principal(one, "alice"), _zurich_key(), "another-process", "get_weather")
+    store.begin_execution(_owner(one, "alice"), _zurich_key(), "another-process", "get_weather")
     result = one.run(WEATHER, scope="alice")
     assert (result.outcome, result.rule, result.reason) == (Outcome.ESCALATE, RULE_IN_DOUBT, "in_doubt")
     assert ws.calls("get_weather") == [] and result.steps[-1].note == "the key is running elsewhere, or may have run"
@@ -677,7 +684,7 @@ def test_an_execution_running_elsewhere_escalates_in_doubt() -> None:
 
 def test_an_unverifiable_execution_row_is_in_doubt_and_never_executed() -> None:
     store, ws, one, _ = durable_pair(weather_script)
-    principal, key = _principal(one, "alice"), _zurich_key()
+    principal, key = _owner(one, "alice"), _zurich_key()
     store.begin_execution(principal, key, "another-process", "get_weather")
     row = store.rows[execution_row_key(principal, key)]
     row.value = row.value.replace(b'"running"', b'"done!!!"')  # changed without the key
@@ -747,7 +754,7 @@ def test_an_interrupted_execution_stays_in_doubt_in_a_durable_store() -> None:
     call = _weather_call("idem_interrupted01")
     with pytest.raises(KeyboardInterrupt):
         one.execute(call, scope="alice")
-    assert store.in_doubt() == [execution_row_key(_principal(one, "alice"), call.idempotency_key)]
+    assert store.in_doubt() == [execution_row_key(_owner(one, "alice"), call.idempotency_key)]
     with pytest.raises(ExecutionInDoubt):
         two.execute(call, scope="alice")
     with pytest.raises(ExecutionInDoubt):
@@ -787,7 +794,7 @@ def test_a_store_error_after_execution_keeps_the_key_in_doubt() -> None:
     assert result.outcome is Outcome.CLARIFY and len(ws.calls("get_weather")) == 1  # the run went on
     key = result.steps[0].call.idempotency_key if result.steps[0].call is not None else ""
     assert any("not recorded in the run store" in n for n in result.notes)
-    assert store.in_doubt() == [execution_row_key(_principal(one, "alice"), key)]
+    assert store.in_doubt() == [execution_row_key(_owner(one, "alice"), key)]
     store.fail.clear()
     with pytest.raises(ExecutionInDoubt):
         two.execute(_weather_call(key), scope="alice")
@@ -823,7 +830,7 @@ def test_a_store_error_in_the_repeat_check_escalates() -> None:
 def test_execute_raises_execution_in_doubt() -> None:
     store, ws, one, _ = durable_pair(weather_script)
     call = _weather_call("idem_running000001")
-    store.begin_execution(_principal(one, "alice"), call.idempotency_key, "another-process", "get_weather")
+    store.begin_execution(_owner(one, "alice"), call.idempotency_key, "another-process", "get_weather")
     with pytest.raises(ExecutionInDoubt):
         one.execute(call, scope="alice")
     assert ws.calls("get_weather") == []
@@ -951,3 +958,160 @@ def test_a_restored_registry_entity_from_an_untrusted_tool_is_downgraded() -> No
     again = EntityStore()
     again.merge_restored([vouched], trusted_tools=("lookup_order",))
     assert again.get(vouched.id).origin is Channel.REGISTRY  # type: ignore[union-attr]
+
+
+# -- review repairs: owners, replays, restored entities, own handles --------------------------------------------------
+
+
+def _locale(ctx: Context, locale: str = "de-CH") -> Context:
+    """The same user's context with one more profile field (a per-request context): another ``requester_sha256``."""
+    return ctx.model_copy(update={"user": {**ctx.user, "locale": locale}})
+
+
+def test_a_default_agent_replays_a_key_it_ran_under_a_per_request_context() -> None:
+    """A default Agent (no store, no scope) dedupes a key by the key alone, as before stores existed: a run under a
+    per-request context and a drop-in ``execute`` without it send one email (DECISIONS "§6.5 idempotency across
+    processes")."""
+    ws = Workspace()
+    router, _ = scenario_router(reply_script)
+    agent = Agent(router, ws.executors())
+    ctx = _locale(router.context)
+    first = agent.run(scripts.R2_REQUEST, context=ctx)
+    assert first.pending is not None
+    pick = next(i for i in first.pending.options if i.startswith("pick:"))
+    done = agent.resume(first.pending, selection=pick, context=ctx)
+    call = next(s.call for s in done.steps if s.executed and s.call is not None)
+    assert done.outcome is Outcome.DONE and len(ws.sent) == 1
+    replayed = agent.execute(call)  # the router's context, not the run's
+    again = agent.execute(call, context=_locale(router.context, "fr-CH"))
+    assert len(ws.sent) == 1 and replayed.content == again.content
+
+
+def test_a_durable_agent_replays_a_key_to_its_scope_whatever_the_profile() -> None:
+    """The ledger belongs to the scope (the user), not to the profile of one request: a key run under a per-request
+    context replays to ``execute(scope=)`` without it, in this Agent and in another; another scope runs its own."""
+    store, ws, one, two = durable_pair(weather_script)
+    first = one.run(WEATHER, scope="alice", context=_locale(one.router.context))
+    assert first.pending is not None and len(ws.calls("get_weather")) == 1
+    call = first.steps[0].call
+    assert call is not None
+    here = one.execute(_weather_call(call.idempotency_key), scope="alice")
+    there = two.execute(_weather_call(call.idempotency_key), scope="alice", context=_locale(two.router.context, "it"))
+    assert len(ws.calls("get_weather")) == 1 and here.content == there.content == first.observations[0].content
+    two.execute(_weather_call(call.idempotency_key), scope="bob")
+    assert len(ws.calls("get_weather")) == 2
+
+
+def test_the_loop_repeat_check_reads_the_owner_of_a_key() -> None:
+    """The repeat check of the loop replays a key only to its owner, like ``execute``: a key alice ran by hand does not
+    stop bob's run whose router made the same key (DECISIONS "§6.5 idempotency across processes")."""
+    _, _, fresh, _ = durable_pair(weather_script)
+    bobs = fresh.run(WEATHER, scope="bob").steps[0].call
+    assert bobs is not None
+    store, ws, one, two = durable_pair(weather_script)
+    one.execute(_weather_call(bobs.idempotency_key, city="Bern"), scope="alice")  # the same key, alice's
+    result = one.run(WEATHER, scope="bob")
+    assert result.outcome is Outcome.CLARIFY and result.rule != RULE_REPEAT
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Bern", "Zurich"]
+    again = two.run(WEATHER, scope="bob")  # bob's own key now, done in the ledger: a repeat
+    assert (again.outcome, again.rule) == (Outcome.ESCALATE, RULE_REPEAT) and len(ws.calls("get_weather")) == 2
+
+
+def test_a_finished_resume_replays_only_to_its_scope() -> None:
+    """A finished resume's result is replayed only under the scope that resumed it: another scope, with or without
+    another requester's context, finds no run (DECISIONS "§6.5 paused runs across processes")."""
+    store, ws, one, two = durable_pair(weather_script)
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    done = two.resume(pid, reply="Basel, please", scope="alice")
+    assert done.outcome is Outcome.DONE
+    with pytest.raises(UnknownPendingError):
+        two.resume(pid, reply="anything", scope="bob")
+    with pytest.raises(UnknownPendingError):
+        two.resume(pid, reply="anything", scope="bob", context=_other_requester(two))
+    replay = two.resume(pid, reply="anything", scope="alice")
+    assert replay.observations == done.observations and replay.notes[-1] == f"replayed resume of {pid}"
+    assert len(ws.calls("get_weather")) == 2
+
+
+def test_a_finished_resume_replays_only_to_its_scope_in_memory() -> None:
+    ws = Workspace()
+    router, _ = scenario_router(weather_script)
+    agent = Agent(router, ws.executors())
+    first = agent.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    done = agent.resume(first.pending, reply="Basel, please", scope="alice")
+    assert done.outcome is Outcome.DONE
+    with pytest.raises((KeyError, PendingScopeError)):
+        agent.resume(first.pending, reply="anything", scope="bob")
+    assert agent.resume(first.pending, reply="anything", scope="alice").observations == done.observations
+
+
+def test_a_restored_run_keeps_its_entities_to_itself() -> None:
+    """A run another Agent paused resumes with its own entity snapshot; the resuming Agent's store, which every other
+    principal's runs read, never receives them (DECISIONS "§6.4 entity store across processes")."""
+    store, ws, one, two = durable_pair(weather_script)
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None and len(one.entities) > 0 and len(two.entities) == 0
+    done = two.resume(first.pending.pending_id, reply="Basel, please", scope="alice")
+    assert done.outcome is Outcome.DONE and len(two.entities) == 0
+    assert {e.value for e in done.entities} >= {"Zurich", "Basel"}
+    seen: list[list[Any]] = []
+    real = two.router.decide
+
+    def spy(messages: Any, **kw: Any) -> Decision:
+        seen.append([e.value for e in kw["context"].entities])
+        return real(messages, **kw)
+
+    two.router.decide = spy  # type: ignore[method-assign]
+    two.run("What's the weather?", scope="bob", context=_other_requester(two))
+    assert seen and seen[0] == []
+
+
+def test_the_pausing_agent_resumes_its_durable_run_by_id_after_its_router_dropped_the_card() -> None:
+    """The router forgets a card after 15 minutes; the run waits 24 hours. The pausing Agent resumes a str id with the
+    sealed handle, as any other Agent does (design 5.2)."""
+    store, ws, one, _ = durable_pair(weather_script)
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    one.router._forget(pid)  # what the router's TTL prune does
+    done = one.resume(pid, reply="Basel, please", scope="alice")
+    assert done.outcome is Outcome.DONE and [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel"]
+
+
+def test_a_failed_foreign_resume_leaves_the_owners_live_run_unchanged() -> None:
+    """Agents sharing an in-memory store: another Agent's resume that fails puts back the run as it was, not with the
+    other Agent's context and notes."""
+    store, ws, one, two = _shared_memory_pair()
+    first = one.run(WEATHER)
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    two.router.resume = _raising  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        two.resume(pid, reply="Basel, please", context=two.router.context.model_copy(update={"tz": "Asia/Tokyo"}))
+    assert len(store) == 1
+    seen: list[Any] = []
+    real = one.router.resume
+
+    def spy(pending: Any, **kw: Any) -> Decision:
+        seen.append(kw["context"].tz)
+        return real(pending, **kw)
+
+    one.router.resume = spy  # type: ignore[method-assign]
+    done = one.resume(first.pending, reply="Basel, please")
+    assert done.outcome is Outcome.DONE and seen == [one.router.context.tz]
+    assert not any("restored" in n for n in done.notes)
+
+
+def test_one_default_agent_runs_a_key_once_per_scope_as_its_docstring_says() -> None:
+    ws = Workspace()
+    router, _ = scenario_router(weather_script)
+    agent = Agent(router, ws.executors())
+    call = _weather_call("idem_shared0000009")
+    for scope in ("alice", "bob", None, "alice", None):
+        agent.execute(call, scope=scope)
+    assert len(ws.calls("get_weather")) == 3
+    doc = " ".join((Agent.__doc__ or "").split()) + " ".join((Agent.execute.__doc__ or "").split())
+    assert "at most once per scope" in doc and "never executed again" not in doc
