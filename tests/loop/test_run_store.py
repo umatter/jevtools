@@ -1315,3 +1315,65 @@ def test_the_in_memory_store_tombstones_a_claimed_run_and_its_siblings_and_relea
     assert store.claim_run("p", "pnd_a", lambda run: None) == RunTaken("pnd_a", spent_by="pnd_b")
     assert store.put_run("p", tagged_run("pnd_a", "ct"))  # paused again under that id: resumable again
     assert isinstance(store.claim_run("p", "pnd_a", lambda run: None), RunClaim)
+
+
+async def test_a_cancelled_waiter_leaves_the_holders_claim_and_the_other_waiters_alone() -> None:
+    """Review of op2/integrate (round 4; on main too): a coroutine waiting for a key another flow of the same Agent
+    held waited on ``asyncio.wrap_future(claim)``, and cancelling that wrapper cancelled the holder's claim itself:
+    every other waiter woke with ``CancelledError`` while the holder still ran, and the holder's release raised
+    ``InvalidStateError`` after the executor had run, in place of its observation. A waiter is cancelled alone."""
+    store, ws, one, _ = _shared_memory_pair()
+    ran: list[str] = []
+    gate = asyncio.Event()
+
+    async def get_weather(city: str, unit: str | None = None, **kw: Any) -> dict[str, Any]:
+        ran.append(city)
+        await gate.wait()
+        return {"city": city, "temp_c": 3}
+
+    one.executors = {**ws.executors(), "get_weather": get_weather}
+    call = _weather_call("idem_cancelled_waiter")
+    holder = asyncio.ensure_future(one.aexecute(call, scope="alice"))
+    await asyncio.sleep(0.01)
+    waiter = asyncio.ensure_future(one.aexecute(call, scope="alice"))
+    bystander = asyncio.ensure_future(one.aexecute(call, scope="alice"))
+    await asyncio.sleep(0.01)
+    waiter.cancel()
+    await asyncio.sleep(0.01)
+    assert not bystander.done()  # still waiting for the holder
+    gate.set()
+    observation = await holder
+    assert observation.status == "ok" and (await bystander) is observation
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert ran == ["Zurich"] and (await one.aexecute(call, scope="alice")) is observation
+
+
+async def test_a_resume_whose_key_waiter_is_cancelled_keeps_its_result() -> None:
+    """Review of op2/integrate (round 4): Agent two resumed one's run through the shared in-memory store; while its
+    call ran, a request for the same key on two waited and was cancelled, which cancelled the resume's claim, so the
+    resume raised ``InvalidStateError`` after the call had run and its result was lost for good: the store had spent
+    the run, so a retry was ``PendingSpentError`` on both Agents. The resume returns its result, and a retry replays
+    it."""
+    store, ws, one, two = _shared_memory_pair()
+    first = await one.arun(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    real = ws.executors()["get_weather"]
+    waiters: list[asyncio.Future[Any]] = []
+
+    async def get_weather(city: str, unit: str | None = None, idempotency_key: str = "") -> Any:
+        if city == "Basel":
+            waiter = asyncio.ensure_future(two.aexecute(_weather_call(idempotency_key, "Basel"), scope="alice"))
+            await asyncio.sleep(0.01)
+            waiter.cancel()
+            await asyncio.sleep(0.01)
+            waiters.append(waiter)
+        return real(city=city, unit=unit) if unit else real(city=city)
+
+    two.executors = {**ws.executors(), "get_weather": get_weather}
+    done = await two.aresume(pid, reply="Basel, please", scope="alice")
+    assert done.outcome is Outcome.DONE and waiters and waiters[0].cancelled()
+    again = await two.aresume(pid, reply="Basel, please", scope="alice")
+    assert again.outcome is Outcome.DONE and f"replayed resume of {pid}" in again.notes
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel"]

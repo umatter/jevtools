@@ -1148,7 +1148,8 @@ class Agent:
         with self._claims_lock:
             if self._claims.get(name) is claim:
                 del self._claims[name]
-        claim.set_result(None)
+        if claim.set_running_or_notify_cancel():  # False: cancelled, which no waiter does (_aperform shields it)
+            claim.set_result(None)
 
     def _perform(self, effect: _Effect) -> Any:
         if isinstance(effect, _Wait):
@@ -1181,7 +1182,10 @@ class Agent:
 
     async def _aperform(self, effect: _Effect) -> Any:
         if isinstance(effect, _Wait):
-            await asyncio.wrap_future(effect.claim)
+            # shielded: cancelling a waiter must not cancel the holder's claim, which wakes every other waiter with
+            # CancelledError and makes the holder's release fail after its call ran (DECISIONS "§6.5 a cancelled
+            # waiter cancels only itself")
+            await asyncio.shield(asyncio.wrap_future(effect.claim))
             return None
         if isinstance(effect, _Decide):
             return await self.router.adecide(effect.messages, context=effect.context, mode="loop",
