@@ -34,6 +34,26 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   line naming it; the other records are still listed. A card raised again (the same request sent again) is one card
   even though its Jev calls were timed anew (DECISIONS "§3.9 a card raised again is one card").
 - `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
+- `Agent.run`/`resume` (and `arun`/`aresume`) take `scope=`, passed to every router decide and resume of the run when
+  it is set and never otherwise, so routers without the keyword keep working (DECISIONS "§3.8.5 resume scope in the
+  loop").
+- `Agent(runs=)` takes a run store (`jevtools.runs.RunStore`) for paused runs and executed keys. The default,
+  `InMemoryRunStore`, keeps them in the Agent as before. `jevtools.runs` also holds the sealed-record codec a durable
+  store shares (HMAC-SHA256 under the store's key, checked before a row is parsed; a run that would not decode to the
+  same values is not stored), so a store other processes read resumes a paused run there, once, for its own requester
+  and scope, with its steps, observations, usage and budget state. A durable store needs `Router(id_key=...)` and
+  `scope=` on every run, resume and `execute` (which now also takes `context=`). `jevtools.loop.PausedRun` is the
+  paused run (was the private `_Run`). New errors in `jevtools.errors`: `RunStoreError`, `RunRecordError`,
+  `ExecutionInDoubt`, `RunAdmissionError`; new loop rules `loop.in_doubt` and `loop.store_error`. In another process
+  a clarify answered in free text resumes; a confirm card, or a reply such as "yes", comes back instead of executing
+  (DECISIONS "§6.5 paused runs across processes", "§3.8.5 clicks and confirms across processes").
+- `jevtools.adapters.runs_sqlite.SqliteRunStore`, the reference durable run store: one SQLite file every process of a
+  host shares, `jt.Agent(router, executors, runs=SqliteRunStore(path, key=..., cipher=...))` with `Router(id_key=...)`
+  and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
+  (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
+  paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
+  file is on an encrypted disk; the store creates its file owner-only (a file that already exists keeps its mode, so
+  create it owner-only yourself) (DECISIONS "§6.5 the SQLite run store").
 
 ### Changed
 
@@ -56,9 +76,36 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   when the resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a
   filler, a cancellation or the shared pending store raises during it (the router closes the flow, as the agent loop
   does), so the next answer labels the card once.
+- An `Agent.resume` that raises before anything executed (the router failed, the call was cancelled) keeps its paused
+  run, so the next resume continues it instead of rebuilding a bare run from the handle. When the run store cannot put
+  the run back, the exception the caller receives carries the note saying so (the Agent throws an effect's error into
+  its flow instead of closing it). A run another Agent paused is resumed as a copy, so a failed resume puts the
+  owner's run back unchanged. With a durable store, the pausing Agent resumes a `str` id its router has forgotten (after
+  15 minutes) with the sealed handle; an Agent whose store key or cipher differs from the one a shared store was
+  bound with is told so, not that its `id_key` is wrong. `resume()` with neither a
+  selection nor a reply raises `UsageError` in the Agent, before the run is taken.
 
 ### Security
 
+- With a shared run store an idempotency key executes at most once per scope across Agents: the key is claimed
+  in the store before the executor runs, and a key running elsewhere, interrupted, or whose row does not verify is not
+  executed again (`loop.in_doubt`, `ExecutionInDoubt`). A row written or changed without the store's key is refused
+  (`RunRecordError`) and never relabels a value's channel; a run another Agent paused resumes only with its sealed
+  handle, for its own requester, scope, policy and catalog, with host settings no wider, and merges its entities
+  without raising any origin. The loop's repeat and no-progress hashes are keyed (DECISIONS "§6.5 idempotency across
+  processes", "§6.4 entity store across processes").
+- An Agent replays an executed key's observation only to the scope (`scope=`) that ran it: two scopes that reuse one
+  idempotency key each get their own execution and their own result, never the other's. The key belongs to the scope
+  alone, so a call run under a per-request context replays to `execute(call)` without it, and a default Agent without
+  a scope dedupes by the key alone, as before (DECISIONS "§6.5 idempotency across processes", "§6.5 a key belongs to
+  its scope, not to one request's profile").
+- An Agent replays a finished resume only under the scope that resumed it; another scope finds no run. A run another
+  Agent paused resumes with an entity store of its own, so its entities never reach the resuming Agent's store and the
+  runs of other users (DECISIONS "§6.5 a finished resume replays only to its scope", "§6.4 a restored run's entities
+  stay in the run").
+- `SqliteRunStore` deletes rows past their deadline (a done key's tool output after `executed_ttl`, a paused run's
+  handle after `ttl`) at every write, with `secure_delete` on; they stayed in the file until `max_entries` was
+  exceeded (DECISIONS "§6.5 the SQLite run store purges at every write").
 - `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
   that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
   and the closest catalog name.
@@ -67,6 +114,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   so is `Guard`'s refusal reason for it.
 - A resume of a spent pending id from another worker sharing the pending store named the live card that replaced it,
   which could be another requester's. It now does so only after checking the handle's scope.
+- `Router.resume` of a str pending id the router never held claimed the id before checking its scope, so whoever
+  knew or guessed another requester's id could hold that card's claim while the refusal ran (refusing its owner's
+  reply meanwhile) and tell from the error whether the card was spent or being resumed. Such an id is now checked
+  first, against the card the pending store holds for the resuming requester, and is otherwise refused exactly as an
+  unknown id is (`UnknownPendingError`, same message), before anything is claimed or written. One consequence: a
+  spent id resumed on a worker that holds no card of it now raises `UnknownPendingError`, not `PendingSpentError`.
+- `Agent.resume` replayed a finished resume, and took a paused run out of its memory, before the router checked who
+  was resuming. With an agent serving several requesters, another requester holding a leaked or guessed pending id
+  got the owner's whole `LoopResult` (call arguments, observations), or made the owner's click run without its paused
+  run (earlier steps lost, budget caps restarted). A resume with another requester's context is now refused first,
+  as an id never issued (`UnknownPendingError`, the router's message), and an id never issued raises that error
+  instead of a bare `KeyError`.
 - `jevtools serve` refuses to start when the trace key equals the id key, the feedback key or a bearer token, or
   either is a prefix of the other. As in 0.4.0, the feedback key is loaded (and an unset one refused) only when
   `feedback_log` is set.
@@ -82,6 +141,90 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The decision log's line shows a check refusal's bottleneck as the other records do, with every profile secret as
   `‹secret›`, rather than as the requester's view keeps it (a guessable secret as written); it no longer relies on
   the line's scrub to hide it.
+- A decision rebuilt with `model_validate(model_dump())` (a JSON queue, LangGraph state) lost the record view the
+  router gave it, so its `to_doc(redacted=True)` (the adapters' message metadata), the plain document of a rebuilt
+  card or refusal and a feedback row of it showed a profile secret in the call, guessable or not, and a guessable
+  one in the prompt; `repr` of a rebuilt pending handle (a shared pending store keeps cards as JSON) showed its
+  call's. Those records now fail closed: each call as the trace recorded it, else as `{"name", "arguments": {},
+  "arguments_not_shown": N}`; the prompt's kind and option ids without text; the bottleneck slot only from the
+  trace; a rebuilt handle's `repr` shows its id, kind, expiry and option ids only. A decision or handle the router
+  built, and copies of it (`model_copy`, `copy.deepcopy`, pickle), print what they printed before.
+- A tool call rebuilt from a dump (`decision.call`, `decision.tool_calls`, a rebuilt pending handle's `call`) still
+  showed its profile secrets in `str`, `repr` and `redacted_arguments`, and so in the MCP adapter's `to_observation`.
+  A call without the view `ToolCall.build` gives it now prints `name(N argument(s) not shown)` and redacts to `{}`;
+  `to_observation` takes such a call's arguments from the trace. LangGraph's `confirm_node` showed a blank card for a
+  rebuilt decision and sent a click as the option id, which could bind a value whose text read like it ("Something
+  else" bound a value `other`); `confirm_node` now shows the rebuilt card as its requester sees it and sends a click
+  as the option text again.
+- `Agent.execute` of a call rebuilt with `model_validate` or built by hand recorded an observation without
+  arguments, so a trusted lookup that only repeated an LLM-written value vouched for it and `Router.check` grounded
+  a write to it; the run store's ledger kept that observation. Such a call's observation keeps its arguments, with its
+  secret paths and every profile secret hidden (DECISIONS "§6.4 an executed call without its record view keeps its
+  arguments").
+- A stranger's `Agent.resume` of a pending id, arriving while the owner's resume of it ran on an Agent that did not
+  pause the run (claimed through a shared run store, or rebuilt from its handle), waited for the owner's and then got
+  the owner's whole result as a replay. The requester is checked again once the resume is claimed. With a durable
+  run store, refusing another requester and finding no run now give the same message, so the refusal does not tell
+  which ids the Agent issued (DECISIONS "§6.5 the requester check holds while a resume waits on the claim", "§6.5 a
+  durable Agent's requester refusal reads as its miss").
+- A run another Agent paused that paused again in the resuming Agent lost its own entity store once that Agent
+  dropped its live object, and its later steps wrote into the Agent-wide store other users' runs read. The stored run
+  now records that it has its own store (`own_entities` in the run body). A restored run that paused again also kept
+  its earlier steps' calls with no arguments; they keep their (redacted) arguments now (DECISIONS "§6.4 a foreign run
+  keeps its own entity store when it pauses again", "§6.5 a restored run stored again keeps its steps' arguments").
+- LangGraph's `confirm_node` showed the human a router-built card's record view, `‹secret›` in place of a guessable
+  profile secret the human had typed (telling them which value is the secret), and a click on a menu option shown as
+  `‹secret›` never matched, so that option could not be picked. `confirm_node` now shows the card as its requester
+  sees it, which `to_ai_message` keeps in process memory and never in the message (beside the record, the persisted
+  message would itself say which value is the secret); in a process that does not hold it, an option the record
+  hides reads `(not shown)` and a click on it is sent as its id. The Pydantic AI adapter gave hosts only the record
+  view of a menu's options; `jevtools.adapters.pydantic_ai.requester_prompt(response)` and `option_reply(prompt,
+  option_id)` give the requester's card and the text a click sends (DECISIONS "§3.5.1 / §14 `confirm_node` shows the
+  requester's card", "§3.5.1 / §14 the requester's card stays out of the message").
+- A durable run store stored a step call without its record view (a host router's hand-built call) with a secret
+  slot's value in clear when the slot's name is no secret name and its value comes from a nested profile field: the
+  store hid it without the router's catalog, while the observation of the same call hid it. The pausing Agent now
+  hands the store its catalog (`PausedRun.catalog`, never stored) (DECISIONS "§6.5 a stored step call hides what its
+  observation hides").
+- The MCP adapter's `to_observation` still recorded no arguments for a call of a decision rebuilt from a dump whose
+  trace is gone, and for any emitted call other than `decision.call`, so a trusted lookup that only repeated an
+  LLM-written value vouched for it and `Router.check` grounded a write to it. `to_observation` now takes `catalog=`
+  and `context=` and keeps such a call's arguments with every secret hidden; without `context=` it raises
+  `UsageError` rather than record nothing (DECISIONS "§6.4 the MCP observation of a call without its record view
+  keeps its arguments too").
+- Agents sharing one `InMemoryRunStore` could resume one run twice: once Agent two had resumed Agent one's run, one's
+  resume of the same id found no run, rebuilt it from its router's live card and ran the reply's call again (a
+  confirm card's send too), and a stranger holding the handle could do the same after the owner's resume. The store
+  now keeps a tombstone of each claimed id and of the sibling cards of its call, as a durable store does, so a second
+  resume is `PendingSpentError`. A stranger's resume of a run another Agent sharing the store paused raised
+  `PendingScopeError` naming the id, where an id never issued raises `UnknownPendingError`; it now gets the same
+  refusal as an id never issued (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again",
+  "§6.5 a shared in-memory store refuses another requester as an id never issued").
+- `to_observation(context=)` without `catalog=` of a call with neither its record view nor its trace put a
+  catalog-declared secret slot filled from a nested profile field (a slot whose name is no secret name) in clear into
+  the observation's arguments. Such a call now needs `catalog=` too, or `to_observation` raises `UsageError` (DECISIONS
+  "§6.4 an observation without its call's view needs the catalog").
+- A trusted lookup that only repeated an LLM-written argument vouched for it when the argument held a profile secret
+  as a token (`credit_card_777` with the profile CVV `777`): the observation records the argument as
+  `credit_card_‹secret›`, echoes were detected against that record, and the result's echo matched nothing, so
+  `Router.check` grounded a write to the value (also on 0.4.0 for router-built calls). Echoes are now detected against
+  the call's real arguments, which the Agent's and the MCP adapter's observations hold in memory (never in a record);
+  an observation read back without them (a restored run, a ledger replay), whose record hides a value or a part of
+  one, vouches for nothing, also when the hidden value is a whole argument: an LLM-written argument equal to a profile
+  secret, or one written into a catalog secret slot (DECISIONS "§6.4 echoes are read from the real arguments", "§6.4 a
+  read-back record hiding a whole value vouches for nothing").
+- Cancelling an `aresume`/`aexecute` that waited on another flow's claim of the same pending or key cancelled that
+  claim too: the other waiters got `CancelledError`, and the flow holding it raised `InvalidStateError` after its call
+  had run, losing its result for good once a run store had spent the run (also on 0.4.0, without the run store). A
+  waiter is now cancelled alone (DECISIONS "§6.5 a cancelled waiter cancels only itself").
+- `InMemoryRunStore` dropped a claimed id's tombstone once `taken_max` newer ids were claimed, however young, so an
+  Agent whose router still held the card could resume the run again and run its reply's call twice; a tombstone now
+  lives at least `PENDING_TTL`, over the cap if need be. A tombstone no longer keeps the claimed run's base context
+  (DECISIONS "§6.5 an in-memory tombstone outlives its card").
+- LangGraph keeps an interrupt's value in the thread's checkpoint beside the message, and `confirm_node`'s interrupt
+  held the requester's text of a menu option the message's record shows as `‹secret›`, so the checkpoint said which
+  value is the profile secret. In the interrupt such an option now reads `(not shown)` and a click on it is sent as
+  its id (DECISIONS "§3.5.1 / §14 a persisted interrupt labels no secret").
 
 ## [0.4.0] - 2026-12-07
 

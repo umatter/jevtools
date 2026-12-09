@@ -22,6 +22,7 @@ from jevtools.errors import (
     CatalogError,
     ConfigError,
     ConstraintError,
+    ExecutionInDoubt,
     InvalidCallError,
     InvalidSelectionError,
     JevtoolsError,
@@ -30,6 +31,9 @@ from jevtools.errors import (
     PendingError,
     PendingScopeError,
     PendingSpentError,
+    RunAdmissionError,
+    RunRecordError,
+    RunStoreError,
     ToolChoiceError,
     TraceStoreError,
     UnknownPendingError,
@@ -66,6 +70,10 @@ BUILTIN: dict[type[BaseException], type[BaseException] | None] = {
     MissingExecutor: LookupError,
     FallbackError: RuntimeError,
     TraceStoreError: RuntimeError,
+    RunStoreError: RuntimeError,
+    RunRecordError: RuntimeError,
+    ExecutionInDoubt: RuntimeError,
+    RunAdmissionError: PermissionError,
 }
 """Each typed class and the one builtin it keeps (``None``: a new family with none)."""
 
@@ -134,6 +142,10 @@ def test_typed_errors_pickle_with_their_attributes() -> None:
             outcome="execute",
             rule="P9.read.execute",
         ),  # fmt: skip
+        RunStoreError("run pnd_1 does not round-trip: observation step 3 content"),
+        RunRecordError("run:abc:pnd_1: mac", row_key="run:abc:pnd_1", check="mac"),
+        ExecutionInDoubt("the key idem_1 is running elsewhere, or may have run"),
+        RunAdmissionError("pnd_1 was paused under another policy", pending_id="pnd_1"),
     ]
     for exc in samples:
         back = pickle.loads(pickle.dumps(exc))
@@ -389,3 +401,13 @@ def test_resume_without_selection_or_reply_raises_usage_error() -> None:
     router, d = _r3_card()
     with pytest.raises(UsageError, match="needs a selection or a reply"):
         router.resume(d.pending_id)
+
+
+def test_run_store_errors_stay_in_the_module_only() -> None:
+    """DECISIONS "§6.5 paused runs across processes": the run store's errors are ``jevtools.errors`` names, not
+    top-level ones, and none propagates out of a backend call."""
+    for cls in (RunStoreError, RunRecordError, ExecutionInDoubt, RunAdmissionError):
+        assert cls.__name__ in errors.__all__ and not hasattr(jt, cls.__name__)
+        assert not cls.propagates_from_backend
+    assert issubclass(RunRecordError, RunStoreError) and issubclass(ExecutionInDoubt, RunStoreError)
+    assert issubclass(RunAdmissionError, PendingScopeError) and not issubclass(RunAdmissionError, RunStoreError)

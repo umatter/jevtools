@@ -29,13 +29,20 @@ from jevtools.policy import Outcome
 from jevtools.redact import SECRET_MARKER, redact_value, scrub
 
 if TYPE_CHECKING:
+    from jevtools.context import Context
     from jevtools.policy import Policy
+    from jevtools.spec.models import ToolSpec
 
 PENDING_TTL = timedelta(minutes=15)
 """How long a pending confirm/clarify stays resumable (spec §7.2.4)."""
 
 CALL_TEXT_MAX = 120
 """The longest call text a decision's one-line ``repr``/``str`` shows (longer ones end in ``…``)."""
+
+ARGUMENTS_NOT_SHOWN = "arguments_not_shown"
+"""The key a record document puts after a call's empty ``arguments`` when it cannot show them: the number of arguments
+the call has (a decision rebuilt from a dump without a trace, DECISIONS "§3.10 / §14 a decision without its record
+view")."""
 
 
 def _r(x: float | None) -> float | None:
@@ -104,7 +111,9 @@ class ToolCall(_Doc):
     show those. :meth:`redacted` is the copy records keep. A call the router builds also knows how every outward
     text shows its arguments (``shown``: the secret paths and every profile secret the marker, DECISIONS "§3.5.1 /
     §14 secrets in every outward text"); that is then :attr:`redacted_arguments`. It is held in memory only: a call
-    rebuilt from a document redacts its secret paths alone."""
+    rebuilt from a document (``model_validate``; a JSON queue, LangGraph state, a shared pending store) or built by
+    hand has no such view, and its records fail closed: ``str`` and ``repr`` show the name and the argument count,
+    :attr:`redacted_arguments` is empty (DECISIONS "§3.10 / §14 a decision without its record view")."""
 
     name: str
     arguments: dict[str, Any]
@@ -113,6 +122,11 @@ class ToolCall(_Doc):
     secret_paths: tuple[tuple[str, ...], ...] = ()
 
     _shown: dict[str, Any] | None = PrivateAttr(default=None)
+
+    _shown_known: bool = PrivateAttr(default=False)
+    """True on a call :meth:`build` made (its view: ``shown``, else the arguments with the secret paths redacted) and
+    on copies of it (``model_copy``, ``copy.deepcopy``, pickle). False on a call rebuilt from a dump or built by hand:
+    which of its values are profile secrets is not known, so no record of it shows an argument. Never serialized."""
 
     @classmethod
     def build(cls, name: str, arguments: dict[str, Any], *, trace_id: str,
@@ -131,24 +145,39 @@ class ToolCall(_Doc):
         )
         if shown is not None and shown != arguments:
             call._shown = dict(shown)
+        call._shown_known = True
         return call
 
     @property
     def redacted_arguments(self) -> dict[str, Any]:
-        """The arguments with every secret replaced by :data:`~jevtools.redact.SECRET_MARKER`."""
+        """The arguments with every secret replaced by :data:`~jevtools.redact.SECRET_MARKER`; ``{}`` for a call
+        without its view (:attr:`_shown_known`: rebuilt from a dump or built by hand), whose secrets are not known."""
         if self._shown is not None:
             return dict(self._shown)
+        return self._path_redacted() if self._shown_known else {}
+
+    def _path_redacted(self) -> dict[str, Any]:
+        """The arguments with the secret paths alone redacted (what a caller that also hides every profile secret,
+        the trace's :class:`~jevtools.redact.Redactor`, starts from)."""
         return dict(redact_value(self.arguments, self.secret_paths)) if self.secret_paths else dict(self.arguments)
 
     def redacted(self) -> ToolCall:
-        """This call as records keep it: the same name and ids, the secrets replaced by the marker."""
-        if not self.secret_paths and self._shown is None:
+        """This call as records keep it: the same name and ids, the secrets replaced by the marker (no argument for a
+        call without its view)."""
+        if self._shown_known and not self.secret_paths and self._shown is None:
             return self
         return self.model_copy(update={"arguments": self.redacted_arguments})
 
+    def _not_shown(self) -> int | None:
+        """The argument count a record shows in place of the arguments of a call without its view, else ``None``."""
+        return None if self._shown_known else len(self.arguments)
+
     def __str__(self) -> str:
         """Python-call form for logs and the quickstart: ``get_weather(city='Zurich', unit='fahrenheit')`` (secrets
-        shown as the marker)."""
+        shown as the marker); ``name(N argument(s) not shown)`` for a call without its view."""
+        hidden = self._not_shown()
+        if hidden is not None:
+            return f"{self.name}({hidden} argument(s) not shown)"
         return _call_text(self.name, self.redacted_arguments)
 
     @model_serializer(mode="wrap")
@@ -160,9 +189,13 @@ class ToolCall(_Doc):
         return data
 
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
-        """``repr`` shows the redacted arguments, as ``str`` does."""
+        """``repr`` shows the redacted arguments, as ``str`` does; for a call without its view none, and their count
+        (``arguments_not_shown``, as a record document puts it)."""
+        hidden = self._not_shown()
         for key, value in super().__repr_args__():
             yield key, (self.redacted_arguments if key == "arguments" else value)
+            if key == "arguments" and hidden:
+                yield ARGUMENTS_NOT_SHOWN, hidden
 
     def arguments_json(self) -> str:
         """Canonical JSON of the arguments (what OpenAI's ``function.arguments`` carries)."""
@@ -250,6 +283,12 @@ class Pending(_Doc):
 
     _hidden: frozenset[str] = PrivateAttr(default=frozenset())
 
+    _hidden_known: bool = PrivateAttr(default=False)
+    """True once :meth:`hide` has run (the router always calls it on a card's handle). False on a handle rebuilt from
+    a dump (a shared pending store keeps its cards as JSON; private attributes are not dumped), built by hand, or a
+    store's mark: ``repr`` then fails closed (DECISIONS "§3.10 / §14 a decision without its record view"). Never
+    serialized."""
+
     def expired(self, now: datetime | None = None) -> bool:
         """Whether the handle can no longer be resumed."""
         return (now or datetime.now(timezone.utc)) >= self.expires_at
@@ -258,13 +297,30 @@ class Pending(_Doc):
         """Mark the profile secrets ``repr`` shows as the marker (:attr:`jevtools.redact.Redactor.secrets`; held in
         memory only); returns this handle."""
         self._hidden = frozenset(secrets)
+        self._hidden_known = True
         return self
+
+    def _kind(self) -> str:
+        """``confirm`` (an option confirms), ``mark`` (a pending store's mark, :mod:`jevtools.marks`) or ``clarify``."""
+        from jevtools.marks import CONSUMED_STATE
+
+        if any(action.action == "confirm" for action in self.options.values()):
+            return "confirm"
+        return "mark" if CONSUMED_STATE in self.state else "clarify"
 
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
         """The handle holds a secret's real value to resume with (DECISIONS "§3.5.1 / §14 secrets never leave the
         host"), so ``repr`` (and with it ``repr`` of the decision) shows the options' values redacted at the call's
         secret paths, every profile secret the router hid the marker (DECISIONS "§3.5.1 / §14 secrets in every
-        outward text"), and only the keys of the router-private ``state``."""
+        outward text"), and only the keys of the router-private ``state``. Without the record view
+        (:attr:`_hidden_known`: a handle rebuilt from a dump has lost the hidden secrets and its call's ``shown``
+        arguments) only the id, the kind, the expiry and the option ids."""
+        if not self._hidden_known:
+            yield "pending_id", self.pending_id
+            yield "kind", self._kind()
+            yield "expires_at", self.expires_at
+            yield "options", sorted(self.options)
+            return
         paths = self.call.secret_paths if self.call is not None else ()
         for key, value in super().__repr_args__():
             if key == "options" and (paths or self._hidden):
@@ -444,15 +500,80 @@ class Decision(BaseModel):
         the call the trace recorded (redacted when it was built), else only the name and the argument count."""
         if self.call is None:
             return None
-        if self._hidden_known:
+        if self._viewed(self.call):
             text = _call_text(self.call.name, scrub(self.call.redacted_arguments, self._hidden))
         else:
-            trace = readable_trace(self.trace)
-            recorded = trace.call if trace is not None else None
-            if not isinstance(recorded, Mapping) or not isinstance(recorded.get("arguments"), Mapping):
+            recorded = self._traced_call()
+            if recorded is None:
                 return f"{self.call.name}({len(self.call.arguments)} argument(s) not shown)"
             text = _call_text(str(recorded.get("name")), recorded["arguments"])
         return text if limit is None else _clip(text, limit)
+
+    def _viewed(self, call: ToolCall) -> bool:
+        """Whether this decision and ``call`` both have their record view (the router gives every decision and call
+        it builds one): their records then show the call's :attr:`ToolCall.redacted_arguments`, every hidden secret
+        the marker; else they fail closed (DECISIONS "§3.10 / §14 a decision without its record view")."""
+        return self._hidden_known and call._shown_known
+
+    def _call_record_arguments(
+        self, call: ToolCall, catalog: Iterable[ToolSpec] | None = None, context: Context | None = None
+    ) -> dict[str, Any] | None:
+        """``call``'s arguments as a record outside the decision keeps them (the MCP adapter's loop observation): its
+        :attr:`ToolCall.redacted_arguments` when the call has its view; else, for ``call`` itself (or the emitted call
+        with its id), the trace's (redacted when it was built); else its arguments with its secret paths, ``catalog``'s
+        secret slots and every profile secret of ``context`` and of this decision's record view the marker, as
+        ``Agent.execute`` records such a call. ``None`` when nothing could hide its profile secrets (a decision without
+        its record view, no trace of the call, no ``context`` or no ``catalog``): ``{}`` would let a lookup that only
+        echoed an LLM-written argument vouch for it (DECISIONS "§6.4 an executed call without its record view keeps
+        its arguments"), and without the catalog a secret slot filled from a nested profile field, under a name that
+        is no secret name, would stay in clear (DECISIONS "§6.4 an observation without its call's view needs the
+        catalog")."""
+        if call._shown_known:
+            return call.redacted_arguments
+        recorded = self._traced_call() if self.call is not None and call.id == self.call.id else None
+        if recorded is not None:
+            return dict(jsonable(recorded["arguments"]))
+        if not self._hidden_known and (context is None or catalog is None):
+            return None
+        from jevtools.redact import Redactor
+
+        shown = Redactor.of(catalog, context).arguments(call.name, call._path_redacted())
+        return scrub(shown, self._hidden) if self._hidden else shown
+
+    def _traced_call(self) -> Mapping[str, Any] | None:
+        """The call the trace recorded (``{"name", "arguments"}``, redacted when it was built), or ``None`` without a
+        readable trace or a recorded call with arguments."""
+        trace = readable_trace(self.trace)
+        recorded = trace.call if trace is not None else None
+        if not isinstance(recorded, Mapping) or not isinstance(recorded.get("arguments"), Mapping):
+            return None
+        return recorded
+
+    def _record_arguments(self) -> dict[str, Any] | None:
+        """``call``'s arguments as records keep them (``None`` without a call): with the record view its
+        :attr:`ToolCall.redacted_arguments`; without it the trace's (redacted when it was built), else ``{}``."""
+        if self.call is None:
+            return None
+        if self._viewed(self.call):
+            return self.call.redacted_arguments
+        recorded = self._traced_call()
+        return dict(jsonable(recorded["arguments"])) if recorded is not None else {}
+
+    def _blind_call_doc(self, call: ToolCall, *, with_ids: bool) -> dict[str, Any]:
+        """``call``'s record document without the record view: ``call`` (and the emitted call with its id) as the
+        trace recorded it, else ``{"name", "arguments": {}, "arguments_not_shown": N}`` (no key or value of the call
+        shown; the count only when it has arguments); ``with_ids`` adds the ids as :meth:`ToolCall.to_doc` does."""
+        recorded = self._traced_call() if self.call is not None and call.id == self.call.id else None
+        doc: dict[str, Any]
+        if recorded is not None:
+            doc = {"name": str(recorded.get("name")), "arguments": jsonable(dict(recorded["arguments"]))}
+        else:
+            doc = {"name": call.name, "arguments": {}}
+            if call.arguments:
+                doc[ARGUMENTS_NOT_SHOWN] = len(call.arguments)
+        if with_ids:
+            doc = {"id": call.id, **doc, "idempotency_key": call.idempotency_key}
+        return doc
 
     def _record_bottleneck(self) -> str | None:
         """The bottleneck slot as records show it: with the record view, every hidden secret the marker (a check
@@ -532,28 +653,51 @@ class Decision(BaseModel):
         hide, so no part of it shows a guessable secret as written beside the marker that hides it elsewhere (which
         would tell a reader that the value is the secret). What the requester sees is the prompt and bottleneck
         fields themselves, the message text and ``x_jev`` (DECISIONS "§3.5.1 / §14 the plain document of a card or a
-        refusal is a record")."""
+        refusal is a record").
+
+        Without the record view (:attr:`_hidden_known`: a decision rebuilt from a dump or built by hand) every such
+        record fails closed (DECISIONS "§3.10 / §14 a decision without its record view"): ``call``, and an emitted call
+        with its id, as the trace recorded it (redacted when it was built), else ``{"name", "arguments": {},
+        "arguments_not_shown": N}``; any other emitted call that way too; the prompt's kind and option ids, each text
+        :data:`~jevtools.explain.NOT_SHOWN`; the bottleneck slot the trace's, else ``NOT_SHOWN``. The executable
+        document (execute, not ``redacted``) is unchanged."""
         executable = self.outcome is Outcome.EXECUTE and not redacted
-        call = self.call if self.call is None or executable else self.call.redacted()
-        hide = self._hidden if not executable else frozenset()
+        if executable or self._hidden_known:
+            hide = self._hidden if not executable else frozenset()
+            # a call without its own view (built by hand into a decision given one) fails closed as below
+            call_doc = None if self.call is None else self.call.to_doc(with_ids=False) if executable else \
+                self.call.redacted().to_doc(with_ids=False) if self.call._shown_known else \
+                self._blind_call_doc(self.call, with_ids=False)  # fmt: skip
+            tool_calls = [c.to_doc() if not redacted else c.redacted().to_doc() if c._shown_known else
+                          self._blind_call_doc(c, with_ids=True) for c in self.tool_calls]  # fmt: skip
+            bottleneck = (scrub(jsonable(self.bottleneck), hide) if hide else jsonable(self.bottleneck)) \
+                if self.bottleneck is not None else None  # fmt: skip
+            prompt = (scrub(jsonable(self.prompt), hide, doc=True) if hide else jsonable(self.prompt)) \
+                if self.prompt is not None else None  # fmt: skip
+        else:
+            # a record without the record view (a decision rebuilt from a dump): fail closed (DECISIONS "§3.10 / §14
+            # a decision without its record view")
+            call_doc = self._blind_call_doc(self.call, with_ids=False) if self.call is not None else None
+            tool_calls = [self._blind_call_doc(c, with_ids=True) for c in self.tool_calls]
+            bottleneck = {"slot": self._record_bottleneck() or NOT_SHOWN, "shape": self.bottleneck.shape} \
+                if self.bottleneck is not None else None  # fmt: skip
+            prompt = {"kind": self.prompt.kind, "text": NOT_SHOWN,
+                      "options": [{"id": o.id, "text": NOT_SHOWN} for o in self.prompt.options]} \
+                if self.prompt is not None else None  # fmt: skip
         return {
             "spec": self.spec,
             "decision_id": self.decision_id,
             "trace_id": self.trace_id,
             "outcome": self.outcome.value,
             "rule": self.rule,
-            "call": call.to_doc(with_ids=False) if call is not None else None,
-            "tool_calls": [(c.redacted() if redacted else c).to_doc() for c in self.tool_calls],
+            "call": call_doc,
+            "tool_calls": tool_calls,
             "confidence": self.confidence.to_doc() if self.confidence is not None else None,
-            "bottleneck": (scrub(jsonable(self.bottleneck), hide) if hide else jsonable(self.bottleneck))
-            if self.bottleneck is not None
-            else None,
+            "bottleneck": bottleneck,
             "slots": {name: report.to_doc() for name, report in self.slots.items()},
             "gates": {name: _r(p) for name, p in self.gates.items()},
             "flags": list(self.flags),
-            "prompt": (scrub(jsonable(self.prompt), hide, doc=True) if hide else jsonable(self.prompt))
-            if self.prompt is not None
-            else None,
+            "prompt": prompt,
             "pending_id": self.pending_id,
             "rounds": self.rounds,
             "usage": jsonable(self.usage),
@@ -598,6 +742,7 @@ class Decision(BaseModel):
 
 
 __all__ = [
+    "ARGUMENTS_NOT_SHOWN",
     "CALL_TEXT_MAX",
     "PENDING_TTL",
     "AlternativeReport",

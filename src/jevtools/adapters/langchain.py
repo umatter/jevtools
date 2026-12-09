@@ -47,6 +47,7 @@ try:
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError("jevtools.adapters.langchain needs langchain-core: pip install 'jevtools[langchain]'") from exc
 
+from jevtools.adapters import _requester
 from jevtools.adapters._router import as_output_tool, merge_context, router_for
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn, decide_turn
 from jevtools.context import Context
@@ -138,9 +139,14 @@ def to_ai_message(decision: Decision, *, content: str | None = None) -> AIMessag
     """The ``AIMessage`` of a decision: ``tool_calls`` on execute, else the prompt or handoff text;
     ``response_metadata["jev"]`` is the native decision document, its secrets redacted
     (``Decision.to_doc(redacted=True)``: metadata is what checkpointers and tracing persist; the executable call is in
-    ``tool_calls``)."""
+    ``tool_calls``). That document is a record: it shows a hidden secret as the marker, and that of a decision without
+    its record view (rebuilt from a dump) no prompt text at all. A card's prompt as the requester sees it (as
+    ``content`` and ``to_openai_message()["x_jev"]`` do, no record) is kept in process memory for :func:`confirm_node`,
+    never in the message: beside the record, it would tell whoever reads the persisted message which value the record
+    hides (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message")."""
     text = content if content is not None else (decision.prompt.text if decision.prompt else decision.content or "")
     tokens = decision.usage.jev_input_tokens
+    _requester.remember(decision)
     return AIMessage(
         content="" if decision.tool_calls else text,
         tool_calls=[
@@ -357,16 +363,6 @@ def _messages(state: Any) -> list[Any]:
     return list(getattr(state, "messages", []) or [])
 
 
-def _reply_text(answer: Any, options: Sequence[Mapping[str, Any]]) -> str:
-    if isinstance(answer, Mapping):
-        if "selection" in answer:
-            selection = str(answer["selection"])
-            return next((str(o["text"]) for o in options if o.get("id") == selection), selection)
-        if "reply" in answer:
-            return str(answer["reply"])
-    return str(answer)
-
-
 def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt: Callable[[Any], Any] | None = None
                  ) -> dict[str, Any]:  # fmt: skip
     """LangGraph node: when the last ``AIMessage`` is a CONFIRM/CLARIFY, ``interrupt()`` with
@@ -375,16 +371,27 @@ def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt:
     Resume the graph with ``Command(resume=…)``: a string (the user's reply), ``{"selection": "<option id>"}`` (a
     click, sent as the option text so it matches exactly) or ``{"reply": "…"}``. The node returns the reply as a
     ``HumanMessage``; routing it back to the model resumes the pending prompt (no Jev call for a click).
+
+    The prompt is the card as its requester sees it, which :func:`to_ai_message` keeps in process memory (never in the
+    message). In a process that does not hold it, an option the record hides reads ``(not shown)`` and a click on it
+    is sent as its id (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message"). LangGraph persists the
+    interrupt's value in the thread's checkpoint beside the message, so a text the record shows as the marker reads
+    ``(not shown)`` there too, and a click on it is sent as its id (DECISIONS "§3.5.1 / §14 a persisted interrupt labels
+    no secret").
     """
     messages = _messages(state)
     jev = pending_prompt(messages[-1]) if messages else None
     if jev is None:
         return {}
     ask = interrupt if interrupt is not None else _langgraph_interrupt()
-    prompt = jev["prompt"]
+    # the requester's card, never the record: the record shows a secret the requester typed as the marker, which
+    # beside the value would tell them which value is the secret (DECISIONS "§3.5.1 / §14 the requester sees no
+    # hidden value"); a decision without its record view shows no text at all. The checkpoint keeps the interrupt
+    # beside the record, so no text the record hides is the requester's here (beside_record)
+    prompt = _requester.requester_prompt(jev, _text(getattr(messages[-1], "content", None)), beside_record=True)
     answer = ask({"kind": "jevtools", "outcome": jev["outcome"], "prompt": prompt, "pending_id": jev.get("pending_id"),
                   "decision_id": jev.get("decision_id")})  # fmt: skip
-    return {"messages": [HumanMessage(content=_reply_text(answer, prompt.get("options") or []))]}
+    return {"messages": [HumanMessage(content=_requester.reply_text(answer, prompt.get("options") or []))]}
 
 
 def _langgraph_interrupt(caller: str = "confirm_node") -> Callable[[Any], Any]:

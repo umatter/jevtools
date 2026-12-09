@@ -66,6 +66,11 @@ reporter unless you prefer otherwise.
   Also an outcome, a card, a menu, `x_jev` or a `Router.check` verdict that differs because a value the requester
   wrote equals a profile secret a requester could guess (a PIN, a CVV, a short password), when Jev and the LLMs
   answer the marker as they answer the value (DECISIONS "§3.5.1 / §14 the requester sees no hidden value").
+- An agent run store (`Agent(runs=)`, `jevtools.adapters.runs_sqlite.SqliteRunStore`): a row written or changed
+  without the store's key that resumes, relabels a value's channel or origin, or lets an idempotency key execute
+  twice per scope; a run resumed by another requester or scope, or with a handle other than its sealed one; a key or
+  a finished resume replayed to a scope that did not run it; or a restored run's entities reaching another scope's
+  decisions.
 
 ## Out of scope
 
@@ -129,8 +134,10 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   (`Decision.call`, `Decision.tool_calls`, and so an executed decision's native document `call` and `tool_calls`,
   the OpenAI `tool_calls`, the adapters' tool calls, a `LoopResult`'s executed calls) and the pending handle of a
   card (`Pending.call` and its options, kept in memory by the router and the proxy's `InMemoryPendingStore`). A
-  `PendingStore` that persists handles must store them as it stores secrets (encrypted at rest, never logged). Every
-  record holds the marker `‹secret›` instead. The ids of a decision holding a secret mix in an HMAC under the router's
+  `PendingStore` that persists handles must store them as it stores secrets (encrypted at rest, never logged), and so
+  must an agent run store, whose paused rows hold the handle, the user's turns and tool output, and whose done rows
+  hold a tool's output for 7 days, after which `SqliteRunStore` deletes them at its next write
+  (`SqliteRunStore(cipher=...)`, or `plaintext=True` with the file on an encrypted disk). Every record holds the marker `‹secret›` instead. The ids of a decision holding a secret mix in an HMAC under the router's
   `id_key` (a random per-process key unless the host sets one), so they differ between processes that do not share
   the key: a host that dedupes on idempotency keys across restarts sets `Router(id_key=...)`, and `jevtools serve`
   with several workers or restarts sets `[serve] id_key_env` to a variable holding one key for all of them.
@@ -212,3 +219,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   directory can remove a click's record together with the card it answered, which is detected only against the
   decision log's `trace_id` of that request. The decision log holds no argument value, message, token or profile
   secret, but it names principals, tools, rules and timings: treat it as operational data.
+- An agent run store (`SqliteRunStore`) seals every row with its own key, so a row written or changed without it is
+  refused, but the seal proves a row authentic, not current: whoever can write the file can delete a `running` or
+  `done` ledger row (re-opening a key, which may then execute again) or a tombstone (re-opening a resumed run), and
+  can put back an old paused row, which resumes again. Keep the file writable by the agents' user only. Rows expire
+  by the store's clock: the processes sharing a file must agree on the time, and one whose clock runs 7 days ahead
+  treats done keys as expired. A key interrupted while its executor ran stays in doubt and never runs again by
+  itself; `in_doubt()` lists such keys for the host to resolve. In another process a confirm card, or a reply such as
+  "yes", comes back instead of executing: only a clarify answered in free text resumes there.

@@ -52,6 +52,7 @@ It does not protect against Jev electing a wrong but nominated value on a read, 
 | Proxy requests: body, messages, tools, the `jevtools` extra, echoed `x_jev`, headers | untrusted | Front door, limits, narrowing-only overrides (I10, I12). Request tools belong to the client, whose own calls they decide. |
 | `fallback_llm` answers | untrusted | Only read-tier tools are sent by default; with `tools = "all"` a call to any other tool is relayed only when `Router.check` executes it, and is dropped otherwise (I13). |
 | A stored trace given to `jt.verify` | untrusted | Checked for internal consistency against catalog, context and policy (I15), and, given the router's `trace_key`, for its signature (A9). |
+| An agent run store's rows (`Agent(runs=)`, `SqliteRunStore`) | untrusted bytes, authentic only under the store's own key | Each row is sealed with HMAC-SHA256 under the store's key, bound to its row key, and verified before it is parsed; a run is decoded under invariants (roles, item and entity channels), keyed by its principal, admitted against the resumer's scope, requester, policy, catalog and host settings, and resumed only with its sealed handle. A row that does not verify is refused, never treated as absent (I17, A10). |
 
 Channels and their default allow-lists are SPEC §3.4.2. The trust order is user = registry = author > history (by
 origin) > tool_output > generated.
@@ -67,6 +68,7 @@ origin) > tool_output > generated.
 | Withheld profile fields and secrets | data sent to Jev, the fallback LLM or the client | I12 |
 | The backend API key and the proxy's bearer tokens | spending on the operator's account; impersonation | I10, I12 |
 | The trace as an audit record | an audit that accepts a call that was not decided as recorded | I15 |
+| Paused agent runs and the execution ledger (`Agent(runs=)`) | a run resumed twice, by another principal or with planted values; a key executed twice | I17 |
 | Proxy availability | denial of service | I10 |
 
 ## 3. Attacker classes
@@ -85,6 +87,7 @@ tests first) and what remains. "In scope" names the SECURITY.md "In scope" bulle
 | `scope:principals` | another principal resuming, confirming or clicking a card it did not raise |
 | `scope:fallback` | `fallback_llm` in read mode seeing or returning a write or critical tool, or receiving a never-forwarded request |
 | `scope:secrets` | API keys, withheld profile fields or a secret slot's value sent to a backend or written to cassettes or logs; a secret slot's value in a trace, `Decision.slots` or another record (only the executable call and the pending handle hold it) |
+| `scope:run-store` | an agent run store row written or changed without the store's key that resumes, relabels a channel or origin, or executes a key twice; a run resumed by another requester or scope, or with a handle other than its sealed one; a key or a finished resume replayed to a scope that did not run it; a restored run's entities reaching another scope's decisions |
 
 ### A1. Prompt injection through tool output and retrieved content
 
@@ -609,7 +612,10 @@ In scope: `scope:principals`, `scope:serve-data`.
   `jevtools.adapters.pending.InMemoryPendingStore.put`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
   `jevtools.adapters.pending.call_key`, `jevtools.adapters.pending.SharedPendingStore`,
   `jevtools.adapters.pending_sqlite.SqlitePendingStore`, `jevtools.marks.store_lock`, `jevtools.marks.SharedCards`,
-  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context),
+  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context, and refuses a str id
+  it holds no card of for the resuming requester as an unknown id before anything is claimed),
+  `jevtools.loop.Agent.resume` (refuses another requester's context for a run it paused or resumed as an id never
+  issued, before anything is claimed, replayed or taken from its paused runs),
   `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
   `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
   `jevtools.eval.tuning.tune` (`certify=None`), `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
@@ -641,12 +647,25 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card`,
   `tests/adapters/test_pending_shared.py::test_eviction_keeps_both_keys_of_the_card_just_stored`,
   `tests/adapters/test_pending_shared.py::test_a_twin_is_late_when_the_consuming_workers_clock_is_off`,
+  `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
+  `tests/adapters/test_pending_shared.py::test_another_requesters_str_id_is_refused_as_unknown_and_claims_nothing`,
+  `tests/adapters/test_pending_shared.py::test_another_requesters_str_id_is_no_oracle_while_its_owner_resumes`,
+  `tests/unit/test_critical_click.py::test_a_str_id_the_router_never_held_claims_nothing_in_its_memory`,
   `tests/adapters/test_pending_sqlite.py::test_the_sqlite_store_evicts_the_oldest_cards_and_never_a_young_mark`,
   `tests/adapters/test_pending_sqlite.py::test_two_processes_replying_to_one_card_at_once_resume_it_once`,
   `tests/adapters/test_pending_sqlite.py::test_a_reply_turn_sent_again_to_the_other_process_executes_once`,
   `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
   `tests/adapters/test_pending_sqlite.py::test_another_processs_flood_of_cards_never_evicts_a_young_mark`,
   `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`,
+  `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
+  `tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`,
+  `tests/loop/test_resume_scope.py::test_a_strangers_resume_waiting_on_the_owners_claim_is_refused_not_replayed`,
+  `tests/loop/test_resume_scope.py::test_a_strangers_aresume_gathered_with_the_owners_on_another_agent_is_refused`,
+  `tests/loop/test_resume_scope.py::test_a_durable_agent_refuses_another_requester_as_it_refuses_an_id_never_issued`,
+  `tests/loop/test_resume_scope.py::test_a_finished_resume_is_replayed_only_for_its_requester`,
+  `tests/loop/test_resume_scope.py::test_another_requesters_resume_leaves_the_paused_run_alone`,
+  `tests/loop/test_resume_scope.py::test_another_requesters_aresume_leaves_the_paused_run_alone`,
+  `tests/loop/test_resume_scope.py::test_a_never_issued_id_is_refused_as_the_router_refuses_it`,
   `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`,
   `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`,
   `tests/serve/test_fail_closed_edges.py::test_a_feedback_key_variable_that_holds_no_key_stops_the_proxy`,
@@ -660,6 +679,17 @@ In scope: `scope:principals`, `scope:serve-data`.
   - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
     a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
   - A principal is a token name. Clients that share a token share their cards.
+  - A router asked to resume a str id it holds for another requester refuses it as `PendingScopeError`, and one it
+    does not hold (and holds no stored card of for the resuming requester) as an unknown id, so a host that passes
+    a client's pending id to `Router.resume` tells that client whether this router holds the id; it learns nothing of
+    whether another requester's card is spent or being resumed, and places no claim on it (DECISIONS "§7.2.4 a str id
+    is checked before it is claimed").
+  - An `Agent` refuses another requester's resume of a run it holds (paused or finished), or that its run store holds
+    or has handed over (another `Agent` sharing the store paused or resumed it), as an id never issued, but one
+    neither holds (another `Agent` with its own store, a restarted process) goes to `Router.resume`, with the refusals
+    above. A
+    resume that passes no context runs as the run's own requester, as `Router.resume` does: a host that resumes for
+    several requesters passes each one's context (DECISIONS "§6.5 an Agent resumes a run only for its requester").
   - Workers in several processes get all of the above only from a store that implements
     `jevtools.adapters.pending.SharedPendingStore` (`atomic()` and `take`; `SqlitePendingStore` on one host). A
     store with `get`/`put`/`delete` only is atomic within one process: across processes two workers can still both
@@ -909,6 +939,49 @@ know what a passing report means.
     checks consistency only, and only with `--trusted-store`. A writer of the directory can delete a click and its
     card together; the decision log's `trace_id` of the request is what reveals it (I16).
 
+### A10. A writer of the agent run store
+
+In scope: `scope:run-store`, `scope:channels`, `scope:secrets`, `scope:fail-closed`.
+
+- **Capability.** Reads and writes the run store's rows (`SqliteRunStore`'s file, and the pending store's if the
+  router has one), but not the agents' memory, environment or the store's key: edits bytes, copies rows between keys,
+  writes, deletes and restores rows, and passes altered `Pending` objects through a host that keeps handles
+  client-side.
+- **Goal.** Resume a run with planted `user`-channel text (a turn's role, an observation's tool renamed to a trusted
+  one, its arguments or linkage changed so a lookup vouches, an entity's origin or `pinned`, a handle's messages or
+  options), execute an idempotency key twice, resume or replay another principal's run, execution or entities, or
+  read a secret.
+- **Stopped by.** I17: the MAC over the exact bytes, bound to the row key and kind, compared before parsing
+  (`jevtools.runs.open_record`); the decode invariants under a valid MAC (`jevtools.runs.run_from_document`); the
+  principal (a keyed tag of the requester and the required `scope=`) in every paused-run row key and the owner (a
+  keyed tag of the scope) in every ledger row key; admission and the sealed-handle
+  check inside the claim (`jevtools.loop.Agent._admit`); sibling claims over the authenticated row keys, in the run
+  store, for the run's lifetime (`jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`), not in the
+  unauthenticated pending store; the ledger's in-doubt rule, which never claims over an existing or unverifiable row
+  (`jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._execute`); replays of a
+  key or a finished resume only to the scope that ran it (`jevtools.runs.owner_tag`,
+  `jevtools.loop.Agent._executed_for`, `jevtools.loop.Agent._resume`); a merge that never raises an origin
+  (`jevtools.loop.EntityStore.merge_restored`), into the restored run's own entity store
+  (`jevtools.loop.Agent._claimed_run`); and expired rows deleted at every write
+  (`jevtools.adapters.runs_sqlite.SqliteRunStore._purge`). Secrets: rows are encrypted with `cipher=` unless the host opts into
+  `plaintext=True`; what jevtools writes beside the handle (steps, notes, tags) holds none (I12).
+- **Enforced in.** `jevtools.runs.open_record`, `jevtools.runs.run_from_document`, `jevtools.runs.run_document`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`, `jevtools.adapters.runs_sqlite.SqliteRunStore.release_run`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._admit`,
+  `jevtools.loop.Agent._execute`, `jevtools.loop.Agent._executed_for`, `jevtools.loop.Agent._resume`,
+  `jevtools.loop.Agent._claimed_run`, `jevtools.loop.EntityStore.merge_restored`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore._purge`.
+- **Tests.** `tests/property/test_run_store.py`,
+  `tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots_through_a_run_store`,
+  `tests/property/test_secrets.py::test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle`,
+  `tests/loop/test_run_store.py`, `tests/adapters/test_runs_sqlite.py`, `tests/unit/test_runs_codec.py`.
+- **Residual risk.** The MAC proves a row authentic, not current. Deleting a `running`, `done` or tombstone row
+  re-opens a key or a run, and restoring an old paused row makes it resumable again; detecting either needs a
+  monotonic counter outside the writer's reach (left out). Keep the file writable by the agents' user only. A pending
+  store, if the router uses one, is unauthenticated, and nothing in the run store relies on it. Expiry depends on
+  agreeing clocks: a done key past `executed_ttl` may execute again. With `plaintext=True`, a reader of the file reads
+  handles (a secret slot's real value), user turns and tool output.
+
 ## 4. Invariants
 
 I1–I5 are SPEC §1's. I6 onward are stated here (SPEC defines no others); each names the property tests that check
@@ -991,6 +1064,8 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_coreference_to_untrusted_memories_never_executes`,
 `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
 `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`,
+`tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots_through_a_run_store`,
+`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
 `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`.
 
 **I7 (critical is confirm-only until certified, and only a click confirms it; SPEC §3.8.3, §11.4; DECISIONS "§3.8.5 a
@@ -1126,8 +1201,14 @@ error is its own is answered with its own status and is never forwarded.
 
 **I11 (pending cards are per principal and single use; DECISIONS "Proxy hardening and request limits", "§7.2.4
 consumption marks outlive the store's ttl", "§7.2.4 late twins behind another conversation", "§7.2.4 length of a
-card's key record", "§7.2.4 pending cards across processes").** A card is resumed only by the principal (and context
-scope) that raised it, by any route; another principal's card is never replaced or consumed; a consumed card, and
+card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked before it is claimed", "§6.5
+an Agent resumes a run only for its requester").** A card is resumed only by the principal (and context scope) that
+raised it, by any route; another principal's card is never replaced or consumed, and a resume of its str id by
+another requester on a router that does not hold it is refused as an unknown id, before anything is claimed or
+written; an `Agent` refuses another requester's resume of a run it holds the same way, paused or finished, before it
+replays the run's result or takes the paused run, also when that resume waited on the owner's concurrent one, and
+with a durable run store as it refuses an id it holds no run of, and an `Agent` sharing an in-memory run store
+refuses another requester's resume of a run another Agent paused, or resumed already, the same way; a consumed card, and
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
@@ -1140,7 +1221,12 @@ exceeds four.
 `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
-`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`.
+`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
+`tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
+`tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
+`tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`,
+`tests/loop/test_run_store.py::test_a_stranger_on_an_agent_sharing_the_in_memory_store_is_refused_as_an_id_never_issued`,
+`tests/loop/test_run_store.py::test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
@@ -1169,12 +1255,17 @@ holds the real value; and the honest trace verifies with the context and, by pro
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
 requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
 A critical card that a free-text reply brings back (I7) is such a record too; its pending handle and the click on
-it carry the real values.
+it carry the real values. A decision or pending handle rebuilt from a dump (a JSON queue, LangGraph state, a shared
+pending store) has lost the record view the router gave it, so every record of it (`repr`, `str`, the field view,
+`explain()`, the redacted and the plain non-execute document, the adapters' metadata, a feedback row, `repr` of
+the handle, `str` and `repr` of each rebuilt call, the MCP adapter's observation of it) fails closed: values only as
+the trace recorded them, else not shown (DECISIONS "§3.10 / §14 a decision without its record view").
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
 `tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
 `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
 `tests/property/test_secrets.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`,
 `tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
+`tests/property/test_secrets.py::test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle`,
 `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
 `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
@@ -1273,6 +1364,49 @@ token, a profile secret, the path or the `Host` (I12).
 `tests/property/test_proxy.py::test_exactly_one_log_line_per_chat_completion_request`,
 `tests/property/test_proxy.py::test_a_decision_log_line_never_holds_an_argument_value_message_text_token_or_profile_secret`.
 
+**I17 (paused runs are authentic, principal-bound, single use and keep their channels; DECISIONS "§6.5 paused runs
+across processes", "§6.5 idempotency across processes", "§6.4 entity store across processes", "§6.5 the SQLite run
+store").** A run read back from a durable run store decides as the run that paused: its turns, observations,
+entities and handle are equal in type and value, and so is every input of trust (roles, tool names, linkage, status,
+arguments, item channels, entity origins and `pinned`), or the run is not stored at all. A row not sealed by the
+store's key, or sealed under another row key or kind, never resumes and never counts as a key not run (it is in
+doubt). A run resumes at most once across the Agents and processes sharing the store, the in-memory store as well (a
+claimed id and its siblings leave tombstones, kept while a card of the run can live, and are never rebuilt from a card
+a router still holds), it and every
+sibling card of its call included; only for its principal (requester and scope), policy and catalog, with `trusted_tools` no wider
+and `secret_fields` no narrower than when it paused, and only with its sealed handle; a refusal claims nothing, and a
+failure before any executor ran puts the run and its siblings back. A restored entity never lowers the distrust of
+one the resumer holds, a `registry` origin from a tool the resumer does not trust comes in as `tool_output`, and a
+restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read,
+also after it pauses again there and that Agent drops its live object. An observation of an executed call keeps the
+call's arguments (secrets hidden) however the call was built, through `Agent.execute` and the MCP adapter's
+`to_observation` alike (which refuses a call it could not hide the secrets of, without the router's catalog
+included), and echoes are detected against the call's real arguments, held in memory, never against that record
+(an observation read back without them, a restored run's or a ledger replay's, whose record hides a value or a part
+of one, vouches for nothing), so an echo of an LLM-written argument never vouches, also when the argument holds or
+equals a profile secret or fills a secret slot. A cancelled resume or `execute`
+waiting on another's claim cancels only itself: the holder's result is kept and replayed.
+An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
+passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
+observation or finished resume.
+`tests/property/test_run_store.py::test_a_stored_run_round_trips_every_channel_and_origin`,
+`tests/property/test_run_store.py::test_a_tampered_run_record_never_resumes_nor_relabels`,
+`tests/property/test_run_store.py::test_a_restored_run_resumes_only_with_its_sealed_handle`,
+`tests/property/test_run_store.py::test_an_execution_key_runs_at_most_once_across_agents`,
+`tests/property/test_run_store.py::test_a_run_resumes_at_most_once_and_only_for_its_principal`,
+`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
+`tests/loop/test_run_store.py::test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped`,
+`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
+`tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`,
+`tests/loop/test_run_store.py::test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again`,
+`tests/loop/test_run_store.py::test_a_tombstone_outlives_the_card_however_many_ids_are_claimed_after_it`,
+`tests/loop/test_agent.py::test_execute_echo_of_an_argument_holding_a_profile_secret_never_vouches`,
+`tests/adapters/test_mcp.py::test_a_lookup_echoing_an_argument_that_holds_a_profile_secret_never_vouches`,
+`tests/adapters/test_mcp.py::test_the_observation_of_a_viewless_call_from_context_alone_is_refused`,
+`tests/loop/test_run_store.py::test_a_resume_whose_key_waiter_is_cancelled_keeps_its_result`; through the SQLite store with
+Agents in real processes, `tests/adapters/test_runs_sqlite.py::test_two_processes_resuming_one_run_resume_it_once`
+and `tests/adapters/test_runs_sqlite.py::test_two_processes_executing_one_key_execute_it_once`.
+
 ## 5. How we test
 
 **Property tests** (`tests/property/`) state each invariant over generated inputs with Hypothesis, and read only public
@@ -1289,7 +1423,11 @@ user is careless: they click `ok` on every card, and on a menu the option showin
 are not vacuous. The verify properties also forge traces as a careful forger would, recomputing every hash after an
 edit, and run every world again with every round sent in two stages (`STAGED`). `tests/property/test_pending_store.py`
 drives `jevtools.adapters.pending` directly, with `pending_id`s drawn from a small pool so that cards of different
-conversations collide, which the §13 router never produces. `tests/property/test_secrets.py` adds secret slots in
+conversations collide, which the §13 router never produces. `tests/property/test_run_store.py` pauses one run
+through a `SqliteRunStore`, copies its rows into a fresh file per example and tampers with them, resumes with fresh
+Agents (other processes: same `id_key`, their own routers) under drawn scopes, requesters, policies and failing
+routers, and executes overlapping keys from threads with injected store errors and interrupted executors.
+`tests/property/test_secrets.py` adds secret slots in
 every form to the drawn tools, with secret values sharing a prefix, so a leak into a record or a request is a
 substring search.
 
@@ -1408,6 +1546,10 @@ must be listed here, with what is wrong.
   sharing a `SqlitePendingStore` are exercised by example tests only (`tests/adapters/test_pending_sqlite.py`), and
   the router-level shared marks (spent ids, resume claims) by example tests in
   `tests/adapters/test_pending_shared.py`.
+- The Agent-level run store properties resume one paused run, the §13 weather clarify answered in free text, under
+  drawn admissions, tamperings and failures; the round trip is checked on drawn runs. Agents sharing the store are
+  threads with their own connections and routers; real processes are exercised by example tests only
+  (`tests/adapters/test_runs_sqlite.py`). Deleting or restoring rows (rollback) is not modelled: it is A10's residual.
 
 ### Not modelled, or known and open
 

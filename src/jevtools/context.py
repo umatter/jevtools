@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal, localcontext
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import unquote, unquote_plus
 from zoneinfo import ZoneInfo
 
@@ -157,6 +157,9 @@ _MEMO = "_jevtools_memo"
 """Where an :class:`Observation` keeps what it computed from its content (``vouches``, ``unconfirmed``)."""
 
 
+_O = TypeVar("_O", bound="Observation")
+
+
 class Observation(BaseModel):
     """A tool result in loop mode (spec §6.3). Its full ``content`` never reaches Jev; only ``preview`` does."""
 
@@ -186,6 +189,12 @@ class Observation(BaseModel):
     (:meth:`Context.all_observations`): the assistant took them from text anyone may have written, so this result
     repeating them confirms nothing (:attr:`confirmed`), even when it holds them as a record's field (a validator or
     an enrichment lookup answers about any input)."""
+    _real_echoes: frozenset[str] | None = PrivateAttr(default=None)
+    """The echoes of the call's real arguments (:func:`_echo_texts`) when ``arguments`` is a record of them, every
+    profile secret the marker (:func:`_with_call_arguments`): an echo is detected against what the call was made with,
+    never against the record, where ``gift_card_8765432`` reads ``gift_card_‹secret›`` and the result's echo of it
+    would match nothing. Held in memory only (no dump, document or run store keeps it); ``None`` on an observation read
+    back without it, which vouches for nothing when its record hides an argument or a part of one (:meth:`_masked`)."""
     _unlinked: bool = PrivateAttr(default=False)
     """A ``role: tool`` message tied to no call the conversation holds (no ``tool_call_id``, or one no earlier call
     has): what the call was made with is unknown, so the result vouches for nothing (:attr:`vouches`)."""
@@ -215,9 +224,18 @@ class Observation(BaseModel):
     def echoes(self) -> frozenset[str]:
         """The strings and numbers the call was made with, normalized like ``router._norm`` (:func:`_echo_texts`)."""
         found: frozenset[str] = self._memoized(
-            "echoes", lambda: _Echoes(_echo_texts(self.arguments) | self._call_echoes)
+            "echoes", lambda: _Echoes(_echo_texts(self.arguments) | self._call_echoes | (self._real_echoes or set()))
         )
         return found
+
+    def _masked(self) -> bool:
+        """Whether the recorded ``arguments`` hide a value or a part of one (a string or key holding the marker:
+        ``‹secret›``, ``gift_card_‹secret›``) and the real arguments' echoes are not held (:attr:`_real_echoes`): what
+        the call was made with is then not known, so the result vouches for nothing and repeats whatever it holds
+        (DECISIONS "§6.4 echoes are read from the real arguments", "§6.4 a read-back record hiding a whole value
+        vouches for nothing")."""
+        masked: bool = self._memoized("masked", lambda: self._real_echoes is None and _hides_a_value(self.arguments))
+        return masked
 
     @property
     def vouches(self) -> bool:
@@ -227,7 +245,7 @@ class Observation(BaseModel):
         wrote for it; its text stays ``tool_output``. A result tied to no call (``_unlinked``) vouches for nothing: what
         it would only repeat is unknown."""
         return bool(self._memoized("vouches", lambda: self.status == "ok" and not self._unlinked
-                                   and not _failed(self.content, self.echoes)))  # fmt: skip
+                                   and not self._masked() and not _failed(self.content, self.echoes)))  # fmt: skip
 
     @property
     def confirmed(self) -> frozenset[str]:
@@ -255,6 +273,8 @@ class Observation(BaseModel):
         (:attr:`confirmed`). The LLM chooses a lookup's arguments, and the shape of each, so such a value is its own
         and vouches for nothing (``Router.check``). A number counts as the same number in any form (``5000``,
         ``5000.0``, ``"5,000.00"``: :func:`_echo_keys`). Memoized per value."""
+        if self._masked():
+            return True
         keys = _echo_keys(value)
         memo: dict[tuple[str, ...], bool] = self._memoized("repeats", dict)
         if keys not in memo:
@@ -1269,6 +1289,34 @@ class _Echoes(frozenset[str]):
     def domain(self, text: str) -> bool:
         """Whether ``text`` is the domain of an echoed address (``evil example`` of ``eve@evil example``)."""
         return text in self._domains
+
+
+def _with_call_arguments(observation: _O, arguments: Any) -> _O:
+    """``observation`` (fresh, no memo read yet) with the echoes of the ``arguments`` its call was really made with
+    held in memory (:attr:`Observation._real_echoes`) beside its recorded ``arguments``, which hide every secret."""
+    observation._real_echoes = frozenset(_echo_texts(arguments))
+    observation.__dict__.pop(_MEMO, None)
+    return observation
+
+
+def _hides_a_value(arguments: Any) -> bool:
+    """Whether a string or key of ``arguments`` holds :data:`~jevtools.redact.SECRET_MARKER`, whole or beside other
+    text (iterative): a record that hides a value, or a part of one, so what the call was made with is not known. A
+    whole marker is no proof that the LLM did not write the value: it may be an LLM-written argument equal to a profile
+    secret, or what it wrote into a catalog secret slot."""
+    from jevtools.redact import SECRET_MARKER
+
+    stack = [arguments]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, Mapping):
+            stack.extend(value.values())
+            stack.extend(k for k in value if isinstance(k, str))
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
+        elif isinstance(value, str) and SECRET_MARKER in value:
+            return True
+    return False
 
 
 def _as_echoes(echoes: frozenset[str]) -> _Echoes:

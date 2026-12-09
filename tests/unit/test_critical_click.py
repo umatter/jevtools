@@ -836,3 +836,65 @@ def test_a_reply_turn_sent_again_through_a_pending_store_executes_once() -> None
             continue
         executed += [call.idempotency_key or "" for call in done.tool_calls]
     assert len(executed) == 1, executed
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# a str id is checked before it is claimed (DECISIONS "§7.2.4 a str id is checked before it is claimed")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class _Adds(set[str]):
+    """``Router._resuming`` that records every id a resume claimed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.added: list[str] = []
+
+    def add(self, item: str) -> None:
+        self.added.append(item)
+        super().add(item)
+
+
+def test_a_str_id_the_router_never_held_claims_nothing_in_its_memory() -> None:
+    """Without a pending store the claims are the router's memory. A worker resuming X's kept handle (it never held
+    the card: a restart) claims d while the resume runs; Mallory's resume of d's str id was refused there as
+    ``PendingClaimedError`` ("being resumed"), and, when it came first, claimed d itself until the unknown id was
+    refused, so X's resume meanwhile was refused. Now an id the router never held is refused before any claim, as an
+    id never issued is."""
+    from jevtools.errors import UnknownPendingError
+
+    started, release, armed = threading.Event(), threading.Event(), threading.Event()
+    script = reading(READ_AS_OK)
+
+    def hold(req: Any) -> Any:
+        if armed.is_set():
+            started.set()
+            release.wait(timeout=5)
+        return script(req)
+
+    _, _, d = card(script)
+    assert d.pending is not None and d.pending_id
+    restarted = demo_router(LiveLike(hold, model=MODEL))  # the same requester's worker after a restart
+    resuming = _Adds()
+    restarted._resuming = resuming
+    mallory = ctx(restarted).model_copy(update={"user": {"name": "Mallory", "home_city": "Bern"}})
+    never = "pnd_" + "0" * (len(d.pending_id) - 4)
+
+    def refusal(pending_id: str) -> tuple[type[BaseException], str, Any]:
+        with pytest.raises(KeyError) as raised:
+            restarted.resume(pending_id, selection="ok", context=mallory)
+        return type(raised.value), str(raised.value), getattr(raised.value, "pending_id", None)
+
+    assert refusal(d.pending_id) == refusal(never) and refusal(never)[0] is UnknownPendingError
+    assert resuming.added == []
+    armed.set()
+    results: list[Any] = []
+    first = threading.Thread(target=lambda: results.append(restarted.resume(d.pending, reply="sure, go ahead")))
+    first.start()
+    assert started.wait(timeout=5)
+    try:
+        assert refusal(d.pending_id) == refusal(never)  # not "being resumed"
+    finally:
+        release.set()
+        first.join(timeout=5)
+    assert len(results) == 1 and resuming.added == [d.pending_id]

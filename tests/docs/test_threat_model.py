@@ -30,6 +30,7 @@ IN_SCOPE_KEYS = {
     "scope:principals": "another principal resuming",
     "scope:fallback": "`fallback_llm` with",
     "scope:secrets": "secrets (api keys",
+    "scope:run-store": "an agent run store",
 }
 """One key per SECURITY.md "In scope" bullet, and a phrase (lower case) that identifies the bullet. A new or reworded
 bullet that no phrase matches fails :func:`test_every_in_scope_bullet_has_one_key`: give it a key here and claim it

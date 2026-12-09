@@ -12,7 +12,8 @@ observations, model responses → assistant with tool calls), decides with the r
 ``ModelResponse(parts=[ToolCallPart(...)])`` on execute, else a ``TextPart`` (the templated prompt, a handoff, or
 the loop's receipt). Output tools such as ``final_result`` are tools like any other, so structured output can be
 *elected*. ``provider_details["jev"]`` carries the native decision document (its ``pending_id`` lets the next
-request resume a prompt).
+request resume a prompt). That document is a record; a host that renders a card's options takes them from
+:func:`requester_prompt` and sends a click as :func:`option_reply`.
 
 When the agent's output type allows no text (``output_type=SomeModel``), a decision that is not a call — a confirm
 card, a clarify menu, an abstain or a finished loop without an elected output — cannot be answered as text
@@ -31,7 +32,7 @@ allow_text_output``, ``ModelResponse.provider_details/finish_reason``).
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -59,6 +60,7 @@ try:
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError("jevtools.adapters.pydantic_ai needs pydantic-ai: pip install 'jevtools[pydantic-ai]'") from exc
 
+from jevtools.adapters import _requester
 from jevtools.adapters._router import OUTPUT_TOOL_XJEV, merge_context, router_for
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn
 from jevtools.canonical import jsonable
@@ -281,6 +283,7 @@ class JevModel(Model):
         return ""
 
     def _response(self, decision: Decision, parts: list[ModelResponsePart], finish: Any) -> ModelResponse:
+        _requester.remember(decision)  # the requester's card, for requester_prompt(): never in the response (a record)
         return ModelResponse(
             parts=parts,
             usage=RequestUsage(input_tokens=decision.usage.jev_input_tokens, output_tokens=0),
@@ -290,6 +293,29 @@ class JevModel(Model):
             provider_response_id=decision.decision_id,
             finish_reason=finish,
         )
+
+
+def requester_prompt(response: ModelResponse) -> dict[str, Any] | None:
+    """The card of a jevtools ``ModelResponse`` as its requester sees it (``{"kind", "text", "options"}``), what a host
+    renders and answers; ``None`` for a message that is no card. ``provider_details["jev"]["prompt"]`` is a record: it
+    shows a profile secret the requester typed as the marker, so rendered it would tell them which value is the secret,
+    and a click sent as its text would match no option. The requester's card is kept in process memory when the
+    response is built, never in the response (which message histories persist); in a process that does not hold it, an
+    option the record hides reads ``(not shown)``, and :func:`option_reply` sends a click on it as its id (DECISIONS
+    "§3.5.1 / §14 the requester's card stays out of the message")."""
+    details = getattr(response, "provider_details", None)
+    jev = details.get("jev") if isinstance(details, Mapping) else None
+    if not isinstance(jev, Mapping) or not isinstance(jev.get("prompt"), Mapping):
+        return None
+    text = "".join(p.content for p in getattr(response, "parts", ()) if isinstance(p, TextPart))
+    return _requester.requester_prompt(jev, text)
+
+
+def option_reply(prompt: Mapping[str, Any], option_id: str) -> str:
+    """The user message a click on option ``option_id`` of :func:`requester_prompt`'s card sends
+    (``agent.run(option_reply(prompt, "pick:ticket:1"), message_history=...)``): the option's text, or its id when its
+    text is not shown, so the resume matches it exactly."""
+    return _requester.reply_text({"selection": option_id}, prompt.get("options") or [])
 
 
 def _events(result: Any) -> Iterable[ModelResponseStreamEvent]:
@@ -357,6 +383,8 @@ __all__ = [
     "OUTPUT_TOOL_XJEV",
     "JevModel",
     "JevPromptRequired",
+    "option_reply",
+    "requester_prompt",
     "to_openai_messages",
     "tool_to_openai",
 ]

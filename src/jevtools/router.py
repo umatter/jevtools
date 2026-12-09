@@ -108,7 +108,7 @@ from jevtools.feedback import FeedbackLog, Label, label_of
 from jevtools.kinds.base import ResolveContext, SlotResult, context_digests, get_resolver, resolve_default
 from jevtools.kinds.derived import SECRET_DISPLAY
 from jevtools.kinds.ref import RefResolver
-from jevtools.marks import SharedCards
+from jevtools.marks import SCOPE_STATE, SharedCards, is_mark, store_lock
 from jevtools.plan import (
     PoolKey,
     RoundPlan,
@@ -841,8 +841,10 @@ class Router:
         claims the pending id while it runs: another resume of it meanwhile (a second thread, a gathered
         ``aresume``) raises :class:`~jevtools.errors.PendingClaimedError` (:meth:`_claimed`); so does one in another
         router sharing :attr:`pending_store`. An id this router does not hold raises
-        :class:`~jevtools.errors.UnknownPendingError`, a spent card :class:`~jevtools.errors.PendingSpentError` (all
-        three are ``KeyError`` subclasses), a click on no option of the card
+        :class:`~jevtools.errors.UnknownPendingError` before anything is claimed (unless :attr:`pending_store` holds a
+        card of it for this requester: :meth:`_refuse_scope`), a spent card
+        :class:`~jevtools.errors.PendingSpentError` (all three are ``KeyError`` subclasses), a click on no option of
+        the card
         :class:`~jevtools.errors.InvalidSelectionError` and a resume with neither a selection nor a reply
         :class:`~jevtools.errors.UsageError` (both ``ValueError`` subclasses). ``scope``: the one the card was raised
         under (:meth:`decide`); a handle raised under another scope is refused
@@ -878,10 +880,17 @@ class Router:
         context than the live decision's, or another scope than the one the handle records (``state["scope"]``,
         :meth:`_scope_tag`), live or not, so a router that did not raise the card (another worker sharing
         :attr:`pending_store`, this one after a restart or an eviction) refuses it too. It runs before
-        :meth:`_claimed`, so a refused resume claims nothing and spends no other card of the call."""
+        :meth:`_claimed`, so a refused resume claims nothing and spends no other card of the call.
+
+        A str id this router does not hold is refused here as an id never issued
+        (:class:`~jevtools.errors.UnknownPendingError`, the message :meth:`_pending` gives), before anything is
+        claimed, unless :attr:`pending_store` holds a card of it for this requester (:meth:`_stored_card`), whose
+        handle is then checked like a held one. A guessed or leaked id of another requester's card therefore places no
+        ``resuming`` mark (which raced its owner's reply) and says nothing of whether the card is spent or being
+        resumed (DECISIONS "§7.2.4 a str id is checked before it is claimed")."""
         handle = pending if isinstance(pending, Pending) else self.pendings.get(str(pending))
         if handle is None:
-            return  # unknown: _resume_flow raises UnknownPendingError
+            handle = self._stored_card(pending, context)
         live = self._live.get(handle.pending_id)
         if context is not None and live is not None and context.requester_sha256 != live.session.ctx.requester_sha256:
             raise PendingScopeError(f"{handle.pending_id} was raised for a different requester (user profile or "
@@ -891,6 +900,34 @@ class Router:
         if (live is not None and live.session.scope != scope) or handle.state.get("scope") != self._scope_tag(scope):
             raise PendingScopeError(f"{handle.pending_id} was raised under another requester scope; resume it under "
                                     "that scope", pending_id=handle.pending_id)  # fmt: skip
+
+    def _stored_card(self, pending: Pending | str, context: Context | None) -> Pending:
+        """The card :attr:`pending_store` holds for a str id this router does not hold, read without claiming
+        anything, for the requester resuming it; :class:`~jevtools.errors.UnknownPendingError` (as :meth:`_pending`
+        raises it) when there is none. The card is looked up only under the key the adapters store this requester's
+        cards under (:func:`~jevtools.adapters.pending.pending_key` under its
+        :func:`~jevtools.adapters.pending.pending_scope`, or under the router scope the resume runs in when it has
+        one, as :func:`~jevtools.adapters.pending.decide_turn` passes it), so another requester's card is never
+        reached, whatever its id. A card under that key is this requester's for as long as it lives: the key is a
+        hash of the scope and the id, and :func:`~jevtools.adapters.pending.remember` writes only a card of that
+        scope there, so the check cannot be made stale before the claim that follows it."""
+        if self.pending_store is None or not isinstance(pending, str):
+            raise self._unknown(pending)
+        from jevtools.adapters.pending import pending_key, pending_scope  # the adapters import the router
+
+        scope = _SCOPE.get()
+        if scope is None:
+            scope = pending_scope(self, context if context is not None else self.context)
+        with store_lock(self.pending_store):  # a read only: a store shared by processes reads inside atomic()
+            held: Pending | None = self.pending_store.get(pending_key(pending, scope))
+        if (held is None or is_mark(held) or held.pending_id != pending or held.state.get(SCOPE_STATE) != scope
+                or held.expired()):  # fmt: skip
+            raise self._unknown(pending)
+        return held
+
+    @staticmethod
+    def _unknown(pending: object) -> UnknownPendingError:
+        return UnknownPendingError.for_id(pending)
 
     @contextmanager
     def _claimed(self, pending: Pending | str, context: Context | None = None) -> Iterator[None]:
@@ -1567,9 +1604,7 @@ class Router:
         try:
             return self.pendings[pending]
         except KeyError:
-            # the id is the caller's text: its length only (exception messages are records)
-            size = f"a {len(pending)}-character id" if isinstance(pending, str) else f"a {type(pending).__name__}"
-            raise UnknownPendingError(f"unknown pending id ({size})") from None
+            raise self._unknown(pending) from None
 
     def spent_by(self, pending_id: str) -> str | None:
         """The id of the card that replaced ``pending_id`` when it was spent (a reply brought it back, it was raised

@@ -21,7 +21,8 @@ from jevtools.canonical import canonical_str
 from jevtools.cli import explain
 from jevtools.context import Context
 from jevtools.decision import Decision, Pending, PendingAction, Prompt, ToolCall, idempotency_key
-from jevtools.errors import PendingScopeError
+from jevtools.errors import PendingScopeError, UsageError
+from jevtools.explain import NOT_SHOWN
 from jevtools.feedback import FeedbackLog, FeedbackRecord
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome
@@ -160,7 +161,7 @@ def test_a_pending_handles_repr_holds_the_marker_but_the_handle_the_value() -> N
     options = {"pick:login:0": PendingAction(action="bind", slot="login", value=PASSWORD, label="NOT_STATED"),
                "pick:user:0": PendingAction(action="bind", slot="user", value="sam", label="sam")}  # fmt: skip
     pending = Pending.new(pending_id="p", decision_id="d", ballot_sha256="b", created_at=NOW, call=call,
-                          options=options, state={"messages": [{"content": PASSWORD}]})  # fmt: skip
+                          options=options, state={"messages": [{"content": PASSWORD}]}).hide(())  # fmt: skip
     assert pending.options["pick:login:0"].value == PASSWORD and pending.call is not None
     assert pending.call.arguments["login"] == PASSWORD
     text = repr(pending)
@@ -648,6 +649,22 @@ def test_a_late_default_copying_a_secret_leaf_of_a_sibling_is_secret() -> None:
     for context in (router.context_for(REQUEST), None):
         report = verify(card.trace, catalog=router.catalog, context=context, policy=router.policy)
         assert report.ok, report.failures
+
+
+@pytest.mark.parametrize("built", ["rebuilt", "by hand"])
+def test_execute_of_a_call_without_its_view_records_no_profile_secret(built: str) -> None:
+    """Review of op2/integrate: the observation of a call without its record view keeps its arguments (an echo needs
+    them), with every secret path and every profile secret the marker, as the trace keeps such a call."""
+    router, _ = _router()
+    agent = Agent(router, {"post_update": lambda **kw: {"posted": True}})
+    real = {**REAL, "channel": "ops"}
+    if built == "rebuilt":
+        call = ToolCall.model_validate(ToolCall.build("post_update", real, trace_id="t").model_dump(mode="json"))
+    else:
+        call = ToolCall(name="post_update", arguments=real, id="c1", idempotency_key="k1")
+    observation = agent.execute(call)
+    assert observation.arguments["channel"] == "ops"
+    assert _leaks(canonical_str(observation.arguments)) == [] and _leaks(repr(observation)) == []
 
 
 TWO_PASSWORDS = "Sign me in to the portal, my password is alpha-pw-1 (if that fails try beta-pw-2)"
@@ -1326,7 +1343,8 @@ def test_a_rebuilt_decision_fails_closed_in_its_records() -> None:
     d = router.decide(f"Close ticket {PIN} please")
     assert d.outcome is Outcome.EXECUTE and d.tool_calls[0].arguments == {"ticket": PIN}
     rebuilt = Decision.model_validate(d.model_dump())
-    assert rebuilt.call is not None and str(rebuilt.call) == f"close_ticket(ticket='{PIN}')"  # the hole it closes
+    # the rebuilt call itself fails closed too (review of op2/records; it printed the PIN)
+    assert rebuilt.call is not None and str(rebuilt.call) == "close_ticket(1 argument(s) not shown)"
     for text in (str(rebuilt), repr(rebuilt), rebuilt.explain()):
         assert PIN not in text, text
     assert f"close_ticket(ticket='{SECRET_MARKER}')" in str(rebuilt)  # from the trace
@@ -1376,6 +1394,384 @@ def test_the_field_view_of_a_rebuilt_decision_fails_closed(confirm: str | None) 
         assert fields["pending"] == (f"Pending(pending_id={rebuilt.pending_id!r}, options={options!r}, "
                                      "call and values not shown)")  # fmt: skip
     assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": PIN}  # the dump still executes
+
+
+def _ticket_decision(secret: str, confirm: str | None) -> Decision:
+    """A ``close_ticket`` decision whose ticket is the profile secret ``secret`` (guessable: :data:`PIN`; beyond
+    guessing: :data:`API_KEY`), on a card (``confirm="always"``) or not."""
+    tool = copy.deepcopy(_CLOSE_TICKET)
+    if confirm is None:
+        del tool["function"]["x-jev"]["confirm"]
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {SECRET_MARKER: 0.97, secret: 0.97}}
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {secret} please")
+    assert d.call is not None and d.call.arguments == {"ticket": secret}
+    return d
+
+
+def _rebuilt(d: Decision) -> Decision:
+    return Decision.model_validate(d.model_dump())
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+@pytest.mark.parametrize("confirm", ["always", None])
+def test_the_record_document_of_a_rebuilt_decision_fails_closed(secret: str, confirm: str | None) -> None:
+    """DECISIONS "§3.10 / §14 a decision without its record view": ``to_doc(redacted=True)`` (what the adapters embed
+    in message metadata) and the plain document of a card (a record too) of a decision rebuilt from a dump printed
+    the call's profile secret (guessable or not), which the rebuilt call no longer knows to hide, and a guessable one
+    in the prompt. Without the record view each call comes from the trace (redacted when it was built), else as its
+    name and argument count; the prompt keeps its kind and option ids; the bottleneck slot comes from the trace."""
+    from jevtools.decision import ARGUMENTS_NOT_SHOWN
+
+    d = _ticket_decision(secret, confirm)
+    original = canonical_str(d.to_doc(redacted=True))
+    assert secret not in original
+    rebuilt = _rebuilt(d)
+    bare = rebuilt.model_copy(update={"trace": None})
+    for view in (rebuilt, bare):
+        docs = {"redacted": view.to_doc(redacted=True)}
+        if view.outcome is not Outcome.EXECUTE:
+            docs["plain"] = view.to_doc()  # the plain document of a card is a record too
+        for where, doc in docs.items():
+            assert secret not in canonical_str(doc), where
+            assert list(doc) == list(d.to_doc(redacted=True)), where  # the normative keys, in order
+            traced = view.trace is not None
+            arguments = {"arguments": {"ticket": SECRET_MARKER}} if traced else \
+                {"arguments": {}, ARGUMENTS_NOT_SHOWN: 1}  # fmt: skip
+            assert doc["call"] == {"name": "close_ticket", **arguments}, where
+            if d.outcome is Outcome.EXECUTE:
+                c = d.tool_calls[0]
+                assert doc["tool_calls"] == [{"id": c.id, "name": "close_ticket", **arguments,
+                                              "idempotency_key": c.idempotency_key}]  # fmt: skip
+                assert doc["prompt"] is None and doc["bottleneck"] is None
+            else:
+                assert d.prompt is not None and d.bottleneck is not None
+                assert doc["prompt"] == {
+                    "kind": d.prompt.kind,
+                    "text": NOT_SHOWN,
+                    "options": [{"id": o.id, "text": NOT_SHOWN} for o in d.prompt.options],
+                }
+                # the trace records a bottleneck only where the shape routed the outcome (not on these cards)
+                slot = d.trace.outcome.get("bottleneck") if traced else None
+                assert doc["bottleneck"] == {"slot": slot or NOT_SHOWN, "shape": d.bottleneck.shape}
+            assert doc["slots"] == d.to_doc(redacted=True)["slots"] and doc["pending_id"] == d.pending_id
+    assert canonical_str(d.to_doc(redacted=True)) == original  # the original is untouched
+    assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": secret}  # the dump still executes
+    if d.outcome is Outcome.EXECUTE:
+        assert rebuilt.to_doc()["tool_calls"][0]["arguments"] == {"ticket": secret}  # the executable document
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_copies_of_a_decision_keep_its_record_view(secret: str) -> None:
+    """``model_copy``, ``copy.deepcopy`` and pickle keep the private record view (``Decision._hidden``,
+    ``ToolCall._shown``, ``Pending._hidden``): their records are the original's, byte for byte."""
+    import pickle
+
+    d = _ticket_decision(secret, "always")
+    for copied in (d.model_copy(), copy.deepcopy(d), pickle.loads(pickle.dumps(d))):  # noqa: S301 - our own bytes
+        assert canonical_str(copied.to_doc(redacted=True)) == canonical_str(d.to_doc(redacted=True))
+        assert canonical_str(copied.to_doc()) == canonical_str(d.to_doc())
+        assert repr(copied.pending) == repr(d.pending) and repr(copied) == repr(d)
+        assert repr(list(copied.__rich_repr__())) == repr(list(d.__rich_repr__()))
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_repr_of_a_rebuilt_pending_handle_fails_closed(secret: str) -> None:
+    """DECISIONS "§3.10 / §14 a decision without its record view": ``repr`` of a pending handle rebuilt from a dump (a
+    shared pending store keeps its cards as JSON) showed its call with the profile secret the original hid. Without
+    the record view (``Pending.hide``) it shows only the id, the kind, the expiry and the option ids."""
+    d = _ticket_decision(secret, "always")
+    assert d.pending is not None and secret not in repr(d.pending)
+    for rebuilt in (Pending.model_validate(d.pending.model_dump()), _rebuilt(d).pending):
+        assert rebuilt is not None and rebuilt.call is not None and rebuilt.call.arguments == {"ticket": secret}
+        assert repr(rebuilt) == (
+            f"Pending(pending_id={d.pending.pending_id!r}, kind='confirm', "
+            f"expires_at={d.pending.expires_at!r}, options={sorted(d.pending.options)!r})"
+        )
+    assert secret not in repr(_rebuilt(d))
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_the_feedback_row_of_a_rebuilt_card_holds_no_secret(secret: str, tmp_path: Path) -> None:
+    """``FeedbackRecord.of`` took the call's ``redacted_arguments``, which a rebuilt call computes from its secret
+    paths alone: a feedback log keeping arguments wrote the profile secret of a rebuilt card. Without the record view
+    the row takes the arguments from the trace, else none."""
+    d = _ticket_decision(secret, "always")
+    log = FeedbackLog(tmp_path / "f.jsonl", keep_arguments=True)
+    for view, arguments in ((d, {"ticket": SECRET_MARKER}), (_rebuilt(d), {"ticket": SECRET_MARKER}),
+                            (_rebuilt(d).model_copy(update={"trace": None}), {})):  # fmt: skip
+        record = log.add(view, "accepted")
+        assert record is not None and record.arguments == arguments
+    assert secret not in (tmp_path / "f.jsonl").read_text(encoding="utf-8")
+
+
+def _rebuilds(model: Any) -> list[Any]:
+    """``model`` rebuilt from each kind of dump a queue or a store keeps (private attributes are not dumped)."""
+    kind = type(model)
+    return [kind.model_validate(model.model_dump()), kind.model_validate_json(model.model_dump_json()),
+            kind.model_validate(model.model_dump(mode="json"))]  # fmt: skip
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_a_rebuilt_tool_call_prints_no_secret(secret: str) -> None:
+    """Review of op2/records: ``ToolCall._shown`` (how every outward text shows the arguments, every profile secret the
+    marker) is private, so a call rebuilt from a dump redacted only its secret paths, and ``str``, ``repr``,
+    ``redacted_arguments`` and ``redacted()`` printed a profile secret in any other slot, guessable or not. A call
+    without that view (``ToolCall.build`` gives it one) fails closed: its name and argument count, no argument."""
+    import pickle
+
+    call = ToolCall.build("close_ticket", {"ticket": secret}, trace_id="t", shown={"ticket": SECRET_MARKER})
+    assert str(call) == f"close_ticket(ticket='{SECRET_MARKER}')" and secret not in repr(call)
+    for copied in (call.model_copy(), copy.deepcopy(call), pickle.loads(pickle.dumps(call))):  # noqa: S301 - ours
+        assert str(copied) == str(call) and repr(copied) == repr(call)
+        assert copied.redacted_arguments == {"ticket": SECRET_MARKER}
+    for rebuilt in _rebuilds(call):
+        assert rebuilt.arguments == {"ticket": secret} and rebuilt.id == call.id  # it still executes
+        texts = [str(rebuilt), repr(rebuilt), repr([rebuilt]), canonical_str(rebuilt.redacted_arguments),
+                 repr(rebuilt.redacted()), canonical_str(rebuilt.redacted().to_doc())]  # fmt: skip
+        assert not [t for t in texts if secret in t]
+        assert str(rebuilt) == "close_ticket(1 argument(s) not shown)" and rebuilt.redacted_arguments == {}
+        assert "arguments_not_shown=1" in repr(rebuilt)
+    plain = ToolCall.build("get_weather", {"city": "Zurich"}, trace_id="t")  # built: its view is the arguments
+    assert str(plain) == "get_weather(city='Zurich')" and plain.redacted_arguments == {"city": "Zurich"}
+    secret_path = ToolCall.build("login", {"pin": secret}, trace_id="t", secret_paths=[["pin"]])
+    assert str(secret_path) == f"login(pin='{SECRET_MARKER}')"
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+@pytest.mark.parametrize("confirm", ["always", None])
+def test_the_calls_of_a_rebuilt_decision_print_no_secret(secret: str, confirm: str | None) -> None:
+    """Review of op2/records: the records of a rebuilt decision failed closed, but its calls did not:
+    ``str(decision.call)``, ``repr(decision.tool_calls)``, the call of a rebuilt pending handle and the MCP
+    adapter's observation (``to_observation``, from ``redacted_arguments``) showed the profile secret. Each now fails
+    closed; the observation takes the emitted call's arguments from the trace (redacted when it was built)."""
+    from jevtools.adapters.mcp import to_observation
+
+    d = _ticket_decision(secret, confirm)
+    assert d.call is not None and str(d.call) == f"close_ticket(ticket='{SECRET_MARKER}')"
+    for rebuilt in _rebuilds(d):
+        assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": secret}
+        texts = {"str(call)": str(rebuilt.call), "repr(call)": repr(rebuilt.call),
+                 "repr(tool_calls)": repr(rebuilt.tool_calls)}  # fmt: skip
+        if d.pending is not None:
+            for handle in (rebuilt.pending, *_rebuilds(d.pending)):
+                assert handle is not None and handle.call is not None
+                texts["handle call"] = f"{handle.call} {handle.call!r}"
+        assert {k: t for k, t in texts.items() if secret in t} == {}
+        assert str(rebuilt.call) == "close_ticket(1 argument(s) not shown)"
+        if d.outcome is Outcome.EXECUTE:
+            original = to_observation(d, {"ok": True}, step=1)
+            assert original.arguments == {"ticket": SECRET_MARKER}
+            assert to_observation(rebuilt, {"ok": True}, step=1).arguments == original.arguments  # from the trace
+            # without the trace nothing hides the profile's secrets: refused, rather than an observation with no
+            # arguments, whose echo would vouch (review of op2/integrate, round 3)
+            with pytest.raises(UsageError, match="context="):
+                to_observation(rebuilt.model_copy(update={"trace": None}), {"ok": True}, step=1)
+    assert str(d.call) == f"close_ticket(ticket='{SECRET_MARKER}')"  # the original is untouched
+
+
+def test_langchain_click_and_interrupt_of_a_rebuilt_card() -> None:
+    """``to_ai_message`` of a rebuilt card embeds the fail-closed record document; ``confirm_node`` showed the human
+    a blank card (every text ``NOT_SHOWN``) and sent a click as the option id. Review of op2/records: the interrupt
+    now shows the card as the requester sees it (the message's text and options, what the message itself carries),
+    and a click is sent as the option's text again, as on the card the router built."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+
+    d = _ticket_decision(PIN, "always")
+    assert d.prompt is not None
+    original = to_ai_message(d)
+    message = to_ai_message(_rebuilt(d))
+    assert PIN not in canonical_str(message.response_metadata)
+    asked: list[Any] = []
+
+    def interrupt(request: Any) -> Any:
+        asked.append(request)
+        return {"selection": "ok"}
+
+    update = confirm_node({"messages": [message]}, interrupt=interrupt)
+    assert update["messages"][0].content == "Close"  # the option's text, as the router-built card sends it
+    assert asked[-1]["prompt"] == {"kind": d.prompt.kind, "text": d.prompt.text,
+                                   "options": [{"id": o.id, "text": o.text} for o in d.prompt.options]}  # fmt: skip
+    assert asked[-1]["prompt"]["text"] == message.content  # what the message shows the requester already
+    routed = confirm_node({"messages": [original]}, interrupt=interrupt)
+    assert routed["messages"][0].content == "Close"
+    assert asked[-1]["prompt"]["text"] == original.content  # the router's card: the requester's too (below)
+
+
+def _pin_menu() -> tuple[Router, Decision, Any]:
+    """The clarify menu of ``Close ticket 1180 or <PIN>``: the requester typed the profile's PIN, so the record shows
+    that option as the marker and the requester's view as written."""
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {"1180": 0.5, SECRET_MARKER: 0.5}}
+    router, _ = _router(copy.deepcopy(_CLOSE_TICKET), script=script)
+    menu = router.decide(f"Close ticket 1180 or {PIN}")
+    assert menu.outcome is Outcome.CLARIFY and menu.prompt is not None and menu.pending is not None
+    return router, menu, next(o for o in menu.prompt.options if o.text == PIN)
+
+
+def _forget_requester_prompts() -> None:
+    """What a confirm node in another process than the model sees: no requester prompt in its memory."""
+    from jevtools.adapters import _requester
+
+    _requester.PROMPTS.clear()
+
+
+def test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card() -> None:
+    """Review of op2/integrate (on main too): ``confirm_node`` showed the human the record view of a router-built
+    card, ``ticket number ‹secret›?`` where the message's text (which the human typed) reads ``4321``, so the human
+    learned which value they wrote is the operator's PIN (DECISIONS "§3.5.1 / §14 the requester sees no hidden
+    value"), and a click on a menu option shown as ``‹secret›`` sent that marker, which matched no option: the same
+    menu came back forever. ``confirm_node`` shows the requester's card, kept in process memory by
+    ``to_ai_message``; without it (another process) an option shown as the marker is shown as not shown and sent as
+    its id."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+
+    d = _ticket_decision(PIN, "always")
+    assert d.prompt is not None and PIN in d.prompt.text
+    message = to_ai_message(d)
+    assert PIN not in canonical_str(message.response_metadata)  # the record: unchanged
+    asked: list[Any] = []
+    update = confirm_node({"messages": [message]}, interrupt=lambda q: asked.append(q) or {"selection": "ok"})
+    assert asked[-1]["prompt"]["text"] == d.prompt.text == message.content
+    assert SECRET_MARKER not in canonical_str(asked[-1]) and update["messages"][0].content == "Close"
+
+    router, menu, option = _pin_menu()
+    for elsewhere in (False, True):
+        shown = to_ai_message(menu)
+        if elsewhere:
+            _forget_requester_prompts()
+        asked.clear()
+        update = confirm_node({"messages": [shown]}, interrupt=lambda q: asked.append(q) or {"selection": option.id})
+        reply = update["messages"][0].content
+        texts = {o["id"]: o["text"] for o in asked[-1]["prompt"]["options"]}
+        # never the requester's text of an option the record hides: LangGraph persists the interrupt beside the
+        # record (review of op2/integrate, round 4)
+        assert (reply, texts[option.id]) == (option.id, NOT_SHOWN)
+        assert SECRET_MARKER not in canonical_str(asked[-1])
+        done = router.resume(menu.pending.model_copy(), reply=reply)
+        assert done.outcome is not Outcome.CLARIFY and done.call is not None, (done.outcome, done.rule)
+        assert done.call.arguments == {"ticket": PIN}
+
+
+def test_a_persisted_langchain_menu_message_does_not_label_the_secret_the_requester_typed() -> None:
+    """Review of op2/integrate (round 3): ``to_ai_message`` wrote every card's requester prompt into
+    ``additional_kwargs["jev_prompt"]``, beside the record in ``response_metadata``; checkpointers and tracing persist
+    both, so for the menu of ``Close ticket 1180 or 4321`` the stored message read option ``pick:ticket:1`` as
+    ``4321`` in one field and ``‹secret›`` in the other: it told its reader which value is the operator's PIN, where
+    before op2 the menu's message held no option text but the record's. The requester's texts stay out of the
+    message."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import to_ai_message
+
+    _, menu, option = _pin_menu()
+    message = to_ai_message(menu)
+    assert message.additional_kwargs == {}
+    persisted = canonical_str({k: v for k, v in message.model_dump().items() if k != "content"})
+    assert PIN not in persisted and SECRET_MARKER in persisted  # the record hides it; nothing beside it shows it
+    assert PIN not in str(message.content)
+
+
+def test_a_langgraph_checkpoint_does_not_label_the_secret_the_requester_typed() -> None:
+    """Review of op2/integrate (round 4): ``confirm_node`` interrupted with the requester's card, and LangGraph
+    persists an interrupt's value in the thread's checkpoint beside the message, so for the menu of ``Close ticket
+    1180 or 4321`` the checkpoint read option ``pick:ticket:1`` as ``4321`` in the interrupt and as ``‹secret›`` in the
+    message's record: it told its reader which value is the operator's PIN. The interrupt shows no option text the
+    record hides (it reads as not shown, and a click on it is sent as its id, which the resume reads)."""
+    pytest.importorskip("langgraph")
+    from typing import Annotated, TypedDict
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.graph.message import add_messages
+
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+
+    router, menu, option = _pin_menu()
+
+    State = TypedDict("State", {"messages": Annotated[list, add_messages]})  # type: ignore[misc]  # noqa: UP013
+
+    graph = StateGraph(State)
+    graph.add_node("model", lambda state: {"messages": [to_ai_message(menu)]})
+    graph.add_node("confirm", confirm_node)
+    graph.add_edge(START, "model")
+    graph.add_edge("model", "confirm")
+    graph.add_edge("confirm", END)
+    saver = InMemorySaver()
+    config: Any = {"configurable": {"thread_id": "t1"}}
+    graph.compile(checkpointer=saver).invoke({"messages": [("user", f"Close ticket 1180 or {PIN}")]}, config)
+    checkpoint = saver.get_tuple(config)
+    assert checkpoint is not None
+    interrupts = [w[2] for w in checkpoint.pending_writes or [] if w[1] == "__interrupt__"]
+    assert interrupts
+    value = interrupts[0][0].value if isinstance(interrupts[0], (list, tuple)) else interrupts[0].value
+    texts = {o["id"]: o["text"] for o in value["prompt"]["options"]}
+    assert texts[option.id] == NOT_SHOWN and PIN not in canonical_str(value["prompt"]["options"])
+    done = router.resume(menu.pending.model_copy(), reply=option.id)  # a click on it, sent as its id
+    assert done.call is not None and done.call.arguments == {"ticket": PIN}
+
+
+def test_pydantic_ai_hosts_render_and_click_the_requesters_menu() -> None:
+    """Review of op2/integrate (round 3; pre-existing): the Pydantic AI adapter gave a text-output host only the
+    record view of a menu's options (``provider_details["jev"]["prompt"]``), ``1180 / ‹secret›`` for a user who typed
+    ``1180 or 4321``: rendered, it told the user which value is the PIN, and a click sent as the option text sent the
+    marker, which matches no option. ``requester_prompt(response)`` is the menu as its requester sees it and
+    ``option_reply`` the text a click sends; without the requester's view in memory (another process) an option the
+    record hides reads as not shown and a click on it is sent as its id. The response itself keeps the record only."""
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent as PydanticAgent
+
+    from jevtools.adapters.pydantic_ai import JevModel, option_reply, requester_prompt
+
+    router, menu, option = _pin_menu()
+    agent = PydanticAgent(JevModel(router))
+
+    @agent.tool_plain
+    def close_ticket(ticket: str) -> str:
+        """Close a support ticket."""
+        return "closed " + ticket
+
+    result = agent.run_sync(f"Close ticket 1180 or {PIN}")
+    response = result.all_messages()[-1]
+    assert PIN not in canonical_str(response.provider_details) and PIN not in str(result.output)
+    for elsewhere in (False, True):
+        if elsewhere:
+            _forget_requester_prompts()
+        prompt = requester_prompt(response)
+        assert prompt is not None and SECRET_MARKER not in canonical_str(prompt)
+        texts = {o["id"]: o["text"] for o in prompt["options"]}
+        assert texts[option.id] == (NOT_SHOWN if elsewhere else PIN)
+        reply = option_reply(prompt, option.id)
+        assert reply == (option.id if elsewhere else PIN)
+        done = router.resume(menu.pending.model_copy(), reply=reply)
+        assert done.call is not None and done.call.arguments == {"ticket": PIN}, (done.outcome, done.rule)
+    assert requester_prompt(result.all_messages()[0]) is None  # a request, no card
+
+
+def test_langchain_click_on_something_else_of_a_rebuilt_menu() -> None:
+    """Review of op2/records: on a rebuilt menu whose value option reads ``other``, a click on "Something else"
+    (option id ``other``) was sent as the bare id, which the resume's click grammar (texts first) matched to the value
+    option: the user asked to type their own value and the resume bound ``other``. The click is sent as the option's
+    text, from the message's requester view, else (a message without it) the fixed text of a fixed option."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+    from jevtools.decision import PromptOption
+    from jevtools.prompts import parse_short_reply
+    from jevtools.templates import SOMETHING_ELSE
+
+    options = [PromptOption(id="pick:reason:0", text="billing"), PromptOption(id="pick:reason:1", text="other"),
+               PromptOption(id="other", text=SOMETHING_ELSE)]  # fmt: skip
+    # built by hand, no hide(): no record view, as a decision rebuilt from a dump
+    d = Decision(spec="jevtools/0.1", decision_id="dec_m", trace_id="tr_m", outcome=Outcome.CLARIFY,
+                 rule="P9.write.ambiguous", prompt=Prompt(kind="menu", text="Which reason did you mean?",
+                                                          options=options))  # fmt: skip
+    message = to_ai_message(d)
+    stripped = message.model_copy(update={"additional_kwargs": {}})  # a message without the requester view
+    for view in (message, stripped):
+        for selection, expected in (("other", "other"), ("pick:reason:1", "pick:reason:1"),
+                                    ("pick:reason:0", "pick:reason:0")):  # fmt: skip
+            update = confirm_node({"messages": [view]}, interrupt=lambda _r, s=selection: {"selection": s})
+            assert parse_short_reply(update["messages"][0].content, options) == expected, (selection, view)
 
 
 def test_pydantic_ai_prompt_required_message_holds_no_card_text() -> None:
@@ -1525,3 +1921,26 @@ def test_a_secret_slot_bound_from_a_tool_result_verifies_and_a_forged_label_fail
     for name, edit in forgeries.items():
         report = verify(_forged_doc(d.trace, edit), catalog=router.catalog, policy=router.policy)
         assert "secrets" in {c.name for c in report.failures}, (name, report.checks)
+
+
+@pytest.mark.parametrize("secret", [PIN])  # an API key in the ticket is capped to a card: no execute
+def test_the_mcp_observation_of_a_rebuilt_call_without_its_trace_hides_secrets_with_the_context(secret: str) -> None:
+    """Review of op2/integrate (round 3): ``to_observation`` recorded ``{}`` for a call of a rebuilt decision without
+    its trace (and for any emitted call other than ``decision.call``), so a trusted lookup that only echoed an
+    LLM-written argument vouched for it. With ``context=`` (and ``catalog=``) such a call's observation keeps its
+    arguments, every profile secret the marker, as ``Agent.execute`` records it; a decision that kept its record view
+    hides them with its own hidden secrets."""
+    from jevtools.adapters.mcp import to_observation
+
+    tool = copy.deepcopy(_CLOSE_TICKET)
+    del tool["function"]["x-jev"]["confirm"]
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {SECRET_MARKER: 0.97, secret: 0.97}}
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {secret} please")
+    assert d.outcome is Outcome.EXECUTE
+    bare = _rebuilt(d).model_copy(update={"trace": None})
+    observation = to_observation(bare, {"ok": True}, step=1, catalog=router.catalog, context=router.context)
+    assert observation.arguments == {"ticket": SECRET_MARKER} and secret not in repr(observation)
+    hand = ToolCall(name="close_ticket", arguments={"ticket": secret}, id=d.tool_calls[0].id, idempotency_key="k")
+    viewed = d.model_copy(update={"tool_calls": [hand], "call": hand})  # the record view of d, a call without one
+    assert to_observation(viewed, {"ok": True}, step=1).arguments == {"ticket": SECRET_MARKER}

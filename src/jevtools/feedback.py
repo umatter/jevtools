@@ -116,9 +116,12 @@ class FeedbackRecord(BaseModel):
             return None
         outcome = getattr(decision.trace, "outcome", None)
         caps = outcome.get("caps", []) if isinstance(outcome, Mapping) else []
+        # the record view's arguments: a decision rebuilt from a dump takes them from its trace, else keeps none
+        # (DECISIONS "§3.10 / §14 a decision without its record view")
+        arguments = decision._record_arguments() or {}
         return cls(
             decision_id=decision.decision_id, at=at or datetime.now(timezone.utc), label=label, tool=call.name,
-            arguments=call.redacted_arguments, outcome=str(decision.outcome), rule=decision.rule, tier=conf.tier,
+            arguments=arguments, outcome=str(decision.outcome), rule=decision.rule, tier=conf.tier,
             composition=conf.composition, C=conf.call, W=conf.W, PI=conf.PI, L=conf.L, J=conf.J,
             shadow="shadow" in caps,
         )  # fmt: skip
