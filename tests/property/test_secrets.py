@@ -31,14 +31,16 @@ key only as the marker (DECISIONS "§9.1 / §14 a check refusal's bottleneck").
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from hypothesis import Phase, event, find, given, settings
 from hypothesis import strategies as st
 
-from jevtools.canonical import canonical_str
+from jevtools.canonical import canonical_str, jsonable, sha256_of
 from jevtools.decision import Decision
 from jevtools.feedback import FeedbackRecord
 from jevtools.kinds.base import context_sha256
@@ -256,6 +258,73 @@ def test_the_loop_never_records_or_sends_a_secret(sw: SecretWorld, plan: S.Answe
     assert [t for t in backend.wire_texts() if sw.leaks(t)] == []
     for args in received:
         assert SECRET_MARKER not in canonical_str(args)
+
+
+RUN_STORE_KEY = b"run-store-key-for-the-secret-properties-012"
+RUN_ID_KEY = b"router-id-key-for-the-secret-properties-01"
+
+
+def _unkeyed_digests(sw: SecretWorld, calls: list[Any], observations: list[Any]) -> set[str]:
+    """Unkeyed hashes a stored tag must never equal: of the profile, the requester, each executed call (its arguments,
+    and the loop's call identity) and each observation's content (the loop's content identity)."""
+    ctx = sw.world.context
+    found = {sha256_of(jsonable(ctx.user)), ctx.requester_sha256}
+    for call in calls:
+        arguments = jsonable(call.arguments)
+        found |= {sha256_of(arguments), sha256_of({"name": call.name, "arguments": arguments})}
+    for o in observations:
+        found.add(sha256_of({"tool": o.tool, "status": o.status, "content": jsonable(o.content)}))
+    return {d.removeprefix("sha256:") for d in found}
+
+
+@given(secret_worlds(), S.cooperative_plans())
+def test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle(sw: SecretWorld, plan: S.AnswerPlan) -> None:
+    """DECISIONS "§6.5 / §14 what a stored run holds" (I12): an Agent with a ``SqliteRunStore`` (``plaintext=True``, so
+    the rows can be read) runs the world. In every row, the parts jevtools writes (row keys, steps, the call's shown
+    view, notes, the principal, scope, requester and call tags, outcome and content tags, host settings, ledger row
+    fields and a done row's arguments) hold no profile secret and no secret slot's value, and no stored tag equals an
+    unkeyed hash of the profile, an executed call or a result. Only the pending handle holds a secret slot's real
+    value; user turns and tool output may hold what the user or a tool wrote, and are left out on purpose."""
+    from jevtools.adapters.runs_sqlite import SqliteRunStore
+    from jevtools.runs import open_record
+
+    world = sw.world
+    backend = _backend(sw, plan)
+    received: list[Any] = []
+
+    def executor(call: Any) -> dict[str, Any]:
+        received.append(call)
+        return {"status": "done", "id": "R-1"}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SqliteRunStore(Path(tmp) / "runs.db", key=RUN_STORE_KEY, plaintext=True)
+        agent = Agent(world.router(backend, id_key=RUN_ID_KEY), executor, budget=LoopBudget(max_steps=3), runs=store)
+        result = agent.run(world.messages, scope="user")
+        rows = store._db().execute("SELECT key, kind, value FROM jevtools_runs").fetchall()
+        store.close()
+    unkeyed = _unkeyed_digests(sw, received, result.observations)
+    paused = 0
+    for key, kind, value in rows:
+        assert sw.leaks(key) == [] and not any(d in key for d in unkeyed)
+        body, _ = open_record(RUN_STORE_KEY, key, kind, bytes(value))
+        if kind == "run" and body.get("state") == "paused":
+            paused += 1
+            run = body["run"]
+            written = {"steps": run["steps"], "shown": body["pending_call_shown"], "notes": run["notes"],
+                       "outcomes": sorted(run["outcomes"]), "contents": run["contents"], "host": body["host"],
+                       "entity_ids": body["entity_ids"], "usage": run["usage"]}  # fmt: skip
+            tags = [body[k] for k in ("principal", "agent", "scope_tag", "requester_tag", "call_tag") if body[k]]
+            tags += list(run["outcomes"]) + list(run["contents"])
+        elif kind == "execution":
+            written = {k: v for k, v in body.items() if k != "observation"}
+            if "observation" in body:
+                written["arguments"] = body["observation"]["doc"]["arguments"]
+            tags = [body["principal"], body["key"]]
+        else:
+            written, tags = body, []
+        assert sw.leaks(canonical_str(written)) == [], key
+        assert not any(tag.removeprefix("sha256:") in unkeyed for tag in tags), key
+    event(f"{paused} paused run(s) and {len(rows) - paused} other row(s) stored")
 
 
 def _other_profile(profile: dict[str, Any]) -> dict[str, Any]:

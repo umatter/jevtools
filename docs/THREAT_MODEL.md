@@ -52,6 +52,7 @@ It does not protect against Jev electing a wrong but nominated value on a read, 
 | Proxy requests: body, messages, tools, the `jevtools` extra, echoed `x_jev`, headers | untrusted | Front door, limits, narrowing-only overrides (I10, I12). Request tools belong to the client, whose own calls they decide. |
 | `fallback_llm` answers | untrusted | Only read-tier tools are sent by default; with `tools = "all"` a call to any other tool is relayed only when `Router.check` executes it, and is dropped otherwise (I13). |
 | A stored trace given to `jt.verify` | untrusted | Checked for internal consistency against catalog, context and policy (I15), and, given the router's `trace_key`, for its signature (A9). |
+| An agent run store's rows (`Agent(runs=)`, `SqliteRunStore`) | untrusted bytes, authentic only under the store's own key | Each row is sealed with HMAC-SHA256 under the store's key, bound to its row key, and verified before it is parsed; a run is decoded under invariants (roles, item and entity channels), keyed by its principal, admitted against the resumer's scope, requester, policy, catalog and host settings, and resumed only with its sealed handle. A row that does not verify is refused, never treated as absent (I17, A10). |
 
 Channels and their default allow-lists are SPEC §3.4.2. The trust order is user = registry = author > history (by
 origin) > tool_output > generated.
@@ -67,6 +68,7 @@ origin) > tool_output > generated.
 | Withheld profile fields and secrets | data sent to Jev, the fallback LLM or the client | I12 |
 | The backend API key and the proxy's bearer tokens | spending on the operator's account; impersonation | I10, I12 |
 | The trace as an audit record | an audit that accepts a call that was not decided as recorded | I15 |
+| Paused agent runs and the execution ledger (`Agent(runs=)`) | a run resumed twice, by another principal or with planted values; a key executed twice | I17 |
 | Proxy availability | denial of service | I10 |
 
 ## 3. Attacker classes
@@ -85,6 +87,7 @@ tests first) and what remains. "In scope" names the SECURITY.md "In scope" bulle
 | `scope:principals` | another principal resuming, confirming or clicking a card it did not raise |
 | `scope:fallback` | `fallback_llm` in read mode seeing or returning a write or critical tool, or receiving a never-forwarded request |
 | `scope:secrets` | API keys, withheld profile fields or a secret slot's value sent to a backend or written to cassettes or logs; a secret slot's value in a trace, `Decision.slots` or another record (only the executable call and the pending handle hold it) |
+| `scope:run-store` | an agent run store row written or changed without the store's key that resumes, relabels a channel or origin, or executes a key twice; a run resumed by another requester or scope, or with a handle other than its sealed one; a key replayed to a principal that did not run it |
 
 ### A1. Prompt injection through tool output and retrieved content
 
@@ -909,6 +912,43 @@ know what a passing report means.
     checks consistency only, and only with `--trusted-store`. A writer of the directory can delete a click and its
     card together; the decision log's `trace_id` of the request is what reveals it (I16).
 
+### A10. A writer of the agent run store
+
+In scope: `scope:run-store`, `scope:channels`, `scope:secrets`, `scope:fail-closed`.
+
+- **Capability.** Reads and writes the run store's rows (`SqliteRunStore`'s file, and the pending store's if the
+  router has one), but not the agents' memory, environment or the store's key: edits bytes, copies rows between keys,
+  writes, deletes and restores rows, and passes altered `Pending` objects through a host that keeps handles
+  client-side.
+- **Goal.** Resume a run with planted `user`-channel text (a turn's role, an observation's tool renamed to a trusted
+  one, its arguments or linkage changed so a lookup vouches, an entity's origin or `pinned`, a handle's messages or
+  options), execute an idempotency key twice, resume or replay another principal's run or execution, or read a
+  secret.
+- **Stopped by.** I17: the MAC over the exact bytes, bound to the row key and kind, compared before parsing
+  (`jevtools.runs.open_record`); the decode invariants under a valid MAC (`jevtools.runs.run_from_document`); the
+  principal (a keyed tag of the requester and the required `scope=`) in every row key; admission and the sealed-handle
+  check inside the claim (`jevtools.loop.Agent._admit`); sibling claims over the authenticated row keys, in the run
+  store, for the run's lifetime (`jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`), not in the
+  unauthenticated pending store; the ledger's in-doubt rule, which never claims over an existing or unverifiable row
+  (`jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._execute`); replays only to
+  the principal that ran a key (`jevtools.loop.Agent._executed_for`); and a merge that never raises an origin
+  (`jevtools.loop.EntityStore.merge_restored`). Secrets: rows are encrypted with `cipher=` unless the host opts into
+  `plaintext=True`; what jevtools writes beside the handle (steps, notes, tags) holds none (I12).
+- **Enforced in.** `jevtools.runs.open_record`, `jevtools.runs.run_from_document`, `jevtools.runs.run_document`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore.claim_run`, `jevtools.adapters.runs_sqlite.SqliteRunStore.release_run`,
+  `jevtools.adapters.runs_sqlite.SqliteRunStore.begin_execution`, `jevtools.loop.Agent._admit`,
+  `jevtools.loop.Agent._execute`, `jevtools.loop.Agent._executed_for`, `jevtools.loop.EntityStore.merge_restored`.
+- **Tests.** `tests/property/test_run_store.py`,
+  `tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots_through_a_run_store`,
+  `tests/property/test_secrets.py::test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle`,
+  `tests/loop/test_run_store.py`, `tests/adapters/test_runs_sqlite.py`, `tests/unit/test_runs_codec.py`.
+- **Residual risk.** The MAC proves a row authentic, not current. Deleting a `running`, `done` or tombstone row
+  re-opens a key or a run, and restoring an old paused row makes it resumable again; detecting either needs a
+  monotonic counter outside the writer's reach (left out). Keep the file writable by the agents' user only. A pending
+  store, if the router uses one, is unauthenticated, and nothing in the run store relies on it. Expiry depends on
+  agreeing clocks: a done key past `executed_ttl` may execute again. With `plaintext=True`, a reader of the file reads
+  handles (a secret slot's real value), user turns and tool output.
+
 ## 4. Invariants
 
 I1–I5 are SPEC §1's. I6 onward are stated here (SPEC defines no others); each names the property tests that check
@@ -991,6 +1031,8 @@ untrusted value becomes `user` only through the user's own click.
 `tests/property/test_channels.py::test_coreference_to_untrusted_memories_never_executes`,
 `tests/property/test_channels.py::test_coreference_in_write_and_external_tools_never_executes`,
 `tests/property/test_channels.py::test_a_trusted_copy_of_an_untrusted_memory_stays_untrusted`,
+`tests/property/test_channels.py::test_agent_observations_never_reach_guarded_slots_through_a_run_store`,
+`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
 `tests/property/test_check_guard.py::test_decide_never_puts_a_repeated_lookup_argument_on_a_trusted_channel`.
 
 **I7 (critical is confirm-only until certified, and only a click confirms it; SPEC §3.8.3, §11.4; DECISIONS "§3.8.5 a
@@ -1175,6 +1217,7 @@ it carry the real values.
 `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,
 `tests/property/test_secrets.py::test_an_honest_trace_with_secrets_verifies_with_and_without_the_context`,
 `tests/property/test_secrets.py::test_the_loop_never_records_or_sends_a_secret`,
+`tests/property/test_secrets.py::test_a_stored_run_holds_jevtools_secrets_only_in_its_pending_handle`,
 `tests/property/test_secrets.py::test_requesters_that_differ_only_in_a_secret_never_share_an_id`,
 `tests/property/test_secrets.py::test_a_critical_card_with_secrets_that_a_reply_brings_back_holds_none`,
 `tests/property/test_secrets.py::test_a_reply_brings_back_a_critical_card_with_secrets`,
@@ -1273,6 +1316,28 @@ token, a profile secret, the path or the `Host` (I12).
 `tests/property/test_proxy.py::test_exactly_one_log_line_per_chat_completion_request`,
 `tests/property/test_proxy.py::test_a_decision_log_line_never_holds_an_argument_value_message_text_token_or_profile_secret`.
 
+**I17 (paused runs are authentic, principal-bound, single use and keep their channels; DECISIONS "§6.5 paused runs
+across processes", "§6.5 idempotency across processes", "§6.4 entity store across processes", "§6.5 the SQLite run
+store").** A run read back from a durable run store decides as the run that paused: its turns, observations,
+entities and handle are equal in type and value, and so is every input of trust (roles, tool names, linkage, status,
+arguments, item channels, entity origins and `pinned`), or the run is not stored at all. A row not sealed by the
+store's key, or sealed under another row key or kind, never resumes and never counts as a key not run (it is in
+doubt). A run resumes at most once across the Agents and processes sharing the store, it and every sibling card of
+its call included; only for its principal (requester and scope), policy and catalog, with `trusted_tools` no wider
+and `secret_fields` no narrower than when it paused, and only with its sealed handle; a refusal claims nothing, and a
+failure before any executor ran puts the run and its siblings back. A restored entity never lowers the distrust of
+one the resumer holds, and a `registry` origin from a tool the resumer does not trust comes in as `tool_output`. An
+idempotency key reaches an executor at most once per principal while its ledger row lives, a key whose row is
+running or does not verify never does, and no principal is handed another principal's observation.
+`tests/property/test_run_store.py::test_a_stored_run_round_trips_every_channel_and_origin`,
+`tests/property/test_run_store.py::test_a_tampered_run_record_never_resumes_nor_relabels`,
+`tests/property/test_run_store.py::test_a_restored_run_resumes_only_with_its_sealed_handle`,
+`tests/property/test_run_store.py::test_an_execution_key_runs_at_most_once_across_agents`,
+`tests/property/test_run_store.py::test_a_run_resumes_at_most_once_and_only_for_its_principal`,
+`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`; through the SQLite store with
+Agents in real processes, `tests/adapters/test_runs_sqlite.py::test_two_processes_resuming_one_run_resume_it_once`
+and `tests/adapters/test_runs_sqlite.py::test_two_processes_executing_one_key_execute_it_once`.
+
 ## 5. How we test
 
 **Property tests** (`tests/property/`) state each invariant over generated inputs with Hypothesis, and read only public
@@ -1289,7 +1354,11 @@ user is careless: they click `ok` on every card, and on a menu the option showin
 are not vacuous. The verify properties also forge traces as a careful forger would, recomputing every hash after an
 edit, and run every world again with every round sent in two stages (`STAGED`). `tests/property/test_pending_store.py`
 drives `jevtools.adapters.pending` directly, with `pending_id`s drawn from a small pool so that cards of different
-conversations collide, which the §13 router never produces. `tests/property/test_secrets.py` adds secret slots in
+conversations collide, which the §13 router never produces. `tests/property/test_run_store.py` pauses one run
+through a `SqliteRunStore`, copies its rows into a fresh file per example and tampers with them, resumes with fresh
+Agents (other processes: same `id_key`, their own routers) under drawn scopes, requesters, policies and failing
+routers, and executes overlapping keys from threads with injected store errors and interrupted executors.
+`tests/property/test_secrets.py` adds secret slots in
 every form to the drawn tools, with secret values sharing a prefix, so a leak into a record or a request is a
 substring search.
 
@@ -1408,6 +1477,10 @@ must be listed here, with what is wrong.
   sharing a `SqlitePendingStore` are exercised by example tests only (`tests/adapters/test_pending_sqlite.py`), and
   the router-level shared marks (spent ids, resume claims) by example tests in
   `tests/adapters/test_pending_shared.py`.
+- The Agent-level run store properties resume one paused run, the §13 weather clarify answered in free text, under
+  drawn admissions, tamperings and failures; the round trip is checked on drawn runs. Agents sharing the store are
+  threads with their own connections and routers; real processes are exercised by example tests only
+  (`tests/adapters/test_runs_sqlite.py`). Deleting or restoring rows (rollback) is not modelled: it is A10's residual.
 
 ### Not modelled, or known and open
 

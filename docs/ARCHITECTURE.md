@@ -55,7 +55,8 @@ executors with idempotency keys and ingests each result as an `Observation`: a p
 parsed values go into the pools with the `tool_output` channel. Entities are remembered in an `EntityStore`. The
 loop stops on `done`/`done_after`, a budget cap, repeat detection or lack of progress. A run paused on a card waits in
 the Agent's run store (`jevtools.runs`); a durable store, shared across processes, keeps it sealed and bound to its
-principal, and its ledger claims each idempotency key before the executor runs.
+principal, and its ledger claims each idempotency key before the executor runs; `adapters/runs_sqlite.py` is the
+reference durable store (one SQLite file shared by the processes of a host).
 
 **Extension point.** Kind-specific logic lives in resolvers (`kinds/base.py`: `Resolver.pool`, `questions` and
 `decode`, plus the optional `widen`, `verify` and `clarify_values` hooks). `register_resolver(kind, resolver)` replaces or
@@ -167,6 +168,8 @@ src/jevtools/
                          (per-store lock, optional atomic take) and consumes it under every key before resuming;
                          cards of one call linked by call_key (HMAC under id_key); SharedPendingStore: atomic()
     pending_sqlite.py    SqlitePendingStore: the reference shared store (one SQLite file, several processes)
+    runs_sqlite.py       SqliteRunStore: paused runs, sibling-card claims and the execution ledger in one SQLite file
+                         (sealed rows verified before they are read; cipher= or plaintext=True; owner-only file)
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;

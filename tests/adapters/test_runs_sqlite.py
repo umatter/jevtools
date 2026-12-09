@@ -739,3 +739,8 @@ def test_two_processes_executing_one_key_execute_it_once(workers: tuple[Any, Any
     assert sum(len(r["cities"]) for r in results) == 1, results
     loser = next(r for r in results if not r["cities"])
     assert loser.get("error") == "ExecutionInDoubt" or loser.get("content") is not None, results
+
+
+def test_uses_key_reads_a_str_key_as_utf8(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert store.uses_key(STORE_KEY.decode()) and store.uses_key(STORE_KEY) and not store.uses_key("another key")

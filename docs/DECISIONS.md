@@ -859,7 +859,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   usage, step count and notes continue the paused run; its `decisions` start at the restore; its entity snapshot
   is merged (below); its pending hides the resumer's profile secrets in `repr`. A pause the store refuses (it fails,
   the run does not round-trip, a tombstone holds the id) escalates `loop.store_error` (reason `store`) with no
-  pending. Part 2 adds the SQLite store and its tests.
+  pending. Part 2 (the same day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run
+  store").
 - §6.5 idempotency across processes (2026-12-09; amends "§6.5 idempotency is per `Agent`"): the session spans every
   Agent sharing a durable store, per principal. Execution is at-most-once: `Agent._execute` claims the key in the
   store's ledger (`begin_execution`, a random token) before the executor runs and records it done
@@ -872,7 +873,34 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   interrupted key, so with the default store a key may run again after an interruption, as before. The run's
   repeat and no-progress hashes are keyed (`secret_tag(id_key, "run-call" | "run-content", ...)`): an unkeyed hash of
   a call or result holding a secret would let a reader of a stored run check a guess. `Agent.executed` keeps its
-  meaning (per Agent, by key).
+  meaning (per Agent, by key), but a key is replayed from it only to the principal that ran it (part 2: the I17
+  property test found an Agent handing alice's observation to bob when both used one key, which a host can do with
+  hand-made keys; router-made keys mix the scope in). Another principal's key goes to the ledger, runs once for it
+  and replaces the entry; the first principal's next call replays its own done row. An entry the host put into
+  `executed` itself has no principal and replays as before, and a default Agent called without `context=` or
+  `scope=` has one principal, so nothing changes for it. The repeat check reads the same way.
+- §6.5 the SQLite run store (2026-12-09; piece C, part 2): `jevtools.adapters.runs_sqlite.SqliteRunStore(path,
+  key=..., cipher=... | plaintext=True)` is the reference durable store, stdlib only. Its key needs 32 bytes (a `str`
+  is UTF-8 encoded); a store without `cipher=` (anything with `encrypt`/`decrypt`, e.g. Fernet) needs an explicit
+  `plaintext=True`, and both together are refused (`ConfigError`), because SECURITY.md requires persisted handles to
+  be encrypted at rest and the rows hold handles, user turns and tool output; the file is created owner-only either
+  way. Every method is one `BEGIN IMMEDIATE` transaction on a per-thread connection; a SQLite failure (a lock held
+  past `timeout`) is a `RunStoreError`, never a bare `sqlite3` error. Deadlines: a paused run `ttl` (24 h) after it was
+  put; a tombstone (claimed or sibling) no earlier than the paused row's and at least `ttl` after the claim; a running
+  ledger row and the binding row never; a done row `executed_ttl` (7 days) after it finished. Past `max_entries` the
+  store drops expired rows and then the oldest paused runs (never the one just put); tombstones and ledger rows are
+  never evicted before their time. The index columns (`kind`, `state`, `principal`, `call_tag`, `deadline`) only
+  order and find rows: a claim looks for siblings over the row keys (`run:<principal>:…`, bound by every row's MAC)
+  and spends a row only when its verified body carries the call's tag, so editing an index column hides no sibling.
+  A release puts back exactly the bytes the claim replaced, which the claim object carries (no store-side memory
+  outlives it); a claim this store did not make, or a key another claim now holds, releases nothing (fail closed).
+  `abort_execution` keeps the row `running`: the design's pseudo-code aborts on every interruption and its failure
+  table keeps interrupted keys in doubt, and keeping the row satisfies both. `in_doubt()` lists the row keys of
+  running and unverifiable ledger rows, for the host to resolve by checking the side effect and deleting the row. A
+  done row past `executed_ttl` counts as absent, so its key may run again; a running row never expires. Expiry uses
+  the store's clock, so the processes sharing a file must agree on the time. The MAC proves a row authentic, not
+  current: deleting a running, done or tombstone row, or restoring an old paused row, is not detected (THREAT_MODEL
+  A10). The store logs nothing.
 - §6.4 entity store across processes (2026-12-09): a stored run carries only the entities its own steps added or
   touched (`PausedRun.entity_ids`, snapshot taken at the pause), never the whole store. A run another Agent paused
   merges them with `EntityStore.merge_restored`, which never raises trust: an entity the resumer holds keeps the less
@@ -890,7 +918,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
 - §6.5 / §14 what a stored run holds (2026-12-09): a secret slot's real value only in the handle (jevtools writes it);
   the user's turns, tool output and entities may hold what the user or a tool wrote, and a done ledger row a tool's
   full output (kept `EXECUTED_TTL`, 7 days, for `Agent.execute` replay). A durable store must be encrypted at rest
-  (`cipher=` on the codec, or an encrypted disk), as SECURITY.md requires of persisted handles. Everything jevtools
+  (`SqliteRunStore(cipher=)`, or `plaintext=True` with the file on an encrypted disk), as SECURITY.md requires of
+  persisted handles. Everything jevtools
   itself writes beside them (steps, the call's outward view, notes, every tag and row key) holds no profile secret,
   and every per-run hash and tag is keyed under the `id_key`. Errors name a row key, a check or a part of a run,
   never a value.

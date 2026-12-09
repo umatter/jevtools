@@ -47,6 +47,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `ExecutionInDoubt`, `RunAdmissionError`; new loop rules `loop.in_doubt` and `loop.store_error`. In another process
   a clarify answered in free text resumes; a confirm card, or a reply such as "yes", comes back instead of executing
   (DECISIONS "§6.5 paused runs across processes", "§3.8.5 clicks and confirms across processes").
+- `jevtools.adapters.runs_sqlite.SqliteRunStore`, the reference durable run store: one SQLite file every process of a
+  host shares, `jt.Agent(router, executors, runs=SqliteRunStore(path, key=..., cipher=...))` with `Router(id_key=...)`
+  and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
+  (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
+  paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
+  file is on an encrypted disk; the file is owner-only (DECISIONS "§6.5 the SQLite run store").
 
 ### Changed
 
@@ -82,6 +88,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   handle, for its own requester, scope, policy and catalog, with host settings no wider, and merges its entities
   without raising any origin. The loop's repeat and no-progress hashes are keyed (DECISIONS "§6.5 idempotency across
   processes", "§6.4 entity store across processes").
+- An Agent replays an executed key's observation only to the principal (requester and `scope=`) that ran it: two
+  principals that reuse one idempotency key each get their own execution and their own result, never the other's
+  (DECISIONS "§6.5 idempotency across processes").
 - `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
   that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
   and the closest catalog name.

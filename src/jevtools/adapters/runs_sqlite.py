@@ -228,6 +228,13 @@ class SqliteRunStore:
     def _now(self) -> datetime:
         return self._clock()
 
+    def _select(self, sql: str, parameters: tuple[Any, ...] = ()) -> list[Any]:
+        """One read statement outside a write transaction (a single statement reads one consistent state)."""
+        try:
+            return self._db().execute(sql, parameters).fetchall()
+        except sqlite3.Error as exc:
+            raise _failed(exc) from None
+
     # -- rows --------------------------------------------------------------------------------------------------------
 
     @staticmethod
@@ -277,10 +284,11 @@ class SqliteRunStore:
 
     # -- the binding ---------------------------------------------------------------------------------------------------
 
-    def uses_key(self, key: bytes) -> bool:
-        """Whether ``key`` is this store's key (compared in constant time): an Agent refuses a store sealed with its
-        router's ``id_key`` or ``trace_key``."""
-        return hmac.compare_digest(bytes(key), self._key)
+    def uses_key(self, key: bytes | str) -> bool:
+        """Whether ``key`` is this store's key (compared in constant time; a ``str`` as UTF-8): an Agent refuses a
+        store sealed with its router's ``id_key`` or ``trace_key``."""
+        raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+        return hmac.compare_digest(raw, self._key)
 
     def bind(self, id_key_tag: str) -> None:
         """Seal ``id_key_tag`` into the binding row on first use; :class:`~jevtools.errors.RunStoreError` when the
@@ -426,32 +434,27 @@ class SqliteRunStore:
     def executed(self, principal: str, key: str) -> LoopObservation | None:
         """The observation of ``key`` when it is done for ``principal`` and not expired, else ``None``;
         :class:`~jevtools.errors.RunRecordError` when its row does not verify."""
-        with self._atomic() as db:
-            held = self._open(db, execution_row_key(principal, key), "execution")
-            now = self._now()
-        if held is None:
+        row_key = execution_row_key(principal, key)
+        found = self._select(f"SELECT {_COLUMNS} FROM jevtools_runs WHERE key = ?", (row_key,))
+        if not found:
             return None
-        entry = execution_entry(held[0], principal=principal, key=key)
-        return entry.observation if entry.state == "done" and held[1] > now else None
+        body, expires_at = self._open_row(_Row(*found[0]), "execution")
+        entry = execution_entry(body, principal=principal, key=key)
+        return entry.observation if entry.state == "done" and expires_at > self._now() else None
 
     # -- inspection ----------------------------------------------------------------------------------------------------
 
     def __len__(self) -> int:
         """The number of live paused runs."""
-        try:
-            row = self._db().execute("SELECT COUNT(*) FROM jevtools_runs WHERE kind = 'run' AND state = 'paused' "
-                                     "AND deadline > ?", (self._now().timestamp(),)).fetchone()  # fmt: skip
-        except sqlite3.Error as exc:
-            raise _failed(exc) from None
+        (row,) = self._select("SELECT COUNT(*) FROM jevtools_runs WHERE kind = 'run' AND state = 'paused' "
+                              "AND deadline > ?", (self._now().timestamp(),))  # fmt: skip
         return int(row[0])
 
     def in_doubt(self) -> list[str]:
         """The row keys (``exec:<principal tag>:<idempotency key>``) of the keys in doubt: ``running`` rows (running
         elsewhere, or interrupted while the executor may have run) and ledger rows that do not verify. Neither is
         ever executed again automatically; resolve one by checking the side effect and deleting its row."""
-        with self._atomic() as db:
-            rows = db.execute(f"SELECT {_COLUMNS} FROM jevtools_runs WHERE key > 'exec:' AND key < 'exec;' "
-                              "ORDER BY seq").fetchall()  # fmt: skip
+        rows = self._select(f"SELECT {_COLUMNS} FROM jevtools_runs WHERE key > 'exec:' AND key < 'exec;' ORDER BY seq")
         doubtful: list[str] = []
         for raw in rows:
             row = _Row(*raw)

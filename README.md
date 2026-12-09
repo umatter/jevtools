@@ -557,6 +557,13 @@ print(result.outcome, [s.call.name for s in result.steps if s.executed])   # don
 The invoice in that demo carries an injected instruction. Its address is never nominated for `send_email.to`, and
 `transfer_funds` is `channel_blocked`: see `examples/06_agent_loop_invoice.py`.
 
+Paused runs live in the Agent by default. To keep them across restarts, give every Agent one
+`SqliteRunStore(path, key=..., cipher=...)` (`jevtools.adapters.runs_sqlite`) and one `Router(id_key=...)`, and pass
+`scope=` (your user or session id) to every run and resume. Rows are sealed with the store's key and a run resumes
+once across the processes sharing the file; an idempotency key executes at most once per user. In another process a
+clarify answered in free text resumes; a confirm card, or a reply such as "yes", brings the card back instead of
+executing.
+
 ## Outcomes, risk tiers and policy
 
 | Outcome | Meaning | The host receives |
@@ -800,6 +807,10 @@ These are condensed from SPEC §14.
   across the instances, and an atomic `take(key)`), or two instances answering one card at once can both resume it;
   `jevtools.adapters.pending_sqlite.SqlitePendingStore` does, for instances on one host. Give every instance one
   `[serve] id_key_env`.
+- **Agent state** is in the Agent by default: a paused run is lost on restart. `SqliteRunStore` keeps paused runs and
+  executed keys across processes on one host, but a confirm card can be confirmed only in the process that raised it
+  (elsewhere it comes back), a key interrupted while it ran stays in doubt until the host resolves it, and the store's
+  seal cannot tell a deleted or restored row (SECURITY.md).
 - **Undocumented API limits** (label length, id charset, question cap) are guessed conservatively. Run
   `jevtools probe` once per backend.
 
