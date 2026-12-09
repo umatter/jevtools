@@ -53,7 +53,10 @@ fresh sources (TOCTOU, §3.8.5).
 **Agent loop.** `loop.Agent` calls the router in loop mode once per step (§6). It executes calls through host
 executors with idempotency keys and ingests each result as an `Observation`: a preview goes into the state and the
 parsed values go into the pools with the `tool_output` channel. Entities are remembered in an `EntityStore`. The
-loop stops on `done`/`done_after`, a budget cap, repeat detection or lack of progress.
+loop stops on `done`/`done_after`, a budget cap, repeat detection or lack of progress. A run paused on a card waits in
+the Agent's run store (`jevtools.runs`); a durable store, shared across processes, keeps it sealed and bound to its
+principal, and its ledger claims each idempotency key before the executor runs; `adapters/runs_sqlite.py` is the
+reference durable store (one SQLite file shared by the processes of a host).
 
 **Extension point.** Kind-specific logic lives in resolvers (`kinds/base.py`: `Resolver.pool`, `questions` and
 `decode`, plus the optional `widen`, `verify` and `clarify_values` hooks). `register_resolver(kind, resolver)` replaces or
@@ -69,7 +72,9 @@ src/jevtools/
   errors.py              JevtoolsError, CatalogError, BallotError, ConstraintError; the typed families that keep the
                          builtin they replace (PendingError and its KeyErrors, UsageError, ConfigError,
                          UnknownToolError, AsyncContextError); TraceStoreError (a RuntimeError: the store failed, no
-                         decision returned); propagates_from_backend (False for those: P0)
+                         decision returned); RunStoreError, RunRecordError, ExecutionInDoubt (RuntimeErrors: an agent
+                         run store failed, a row does not verify, a key may have run) and RunAdmissionError (a
+                         PendingScopeError); propagates_from_backend (False for those: P0)
   wire.py                Jev wire models: DecisionRequest/Response, Choice/Noul/Score questions and answers, Usage
   canonical.py           canonical JSON, sha256_of, NFC, round4 (§3.1)
   context.py             Context, Turn, Observation, Clock; build_state: the Jev `state` (§3.5.1, §6.2)
@@ -98,7 +103,11 @@ src/jevtools/
   router.py              Router: decide/adecide, resume/aresume, compile; the round loop and internal rounds (§9.1);
                          scope= (the requester beyond the context) mixed into ids and call marks, recorded as a
                          keyed tag in a card's handle; a resume under another scope: PendingScopeError
-  loop.py                Agent, LoopBudget, LoopResult, EntityStore, ingest_observation (§6)
+  loop.py                Agent, LoopBudget, LoopResult, EntityStore, PausedRun, ingest_observation (§6)
+  runs.py                RunStore protocol (paused runs, the execution ledger), InMemoryRunStore (the default), the
+                         sealed-record codec durable stores share: seal_record/open_record (HMAC before parsing),
+                         run_document (fidelity check)/run_from_document (decode invariants), principal, owner and
+                         call tags
   fallback.py            Filler, Escalator, TextLLM protocols + OpenAI-compatible reference implementations (§4.7)
   feedback.py            FeedbackLog: users' verdicts on confirm cards as labelled rows, signed with a key; check_policy
   guard.py               Guard: ground an LLM agent's proposed calls (Router.check, no model call); screen()
@@ -160,6 +169,8 @@ src/jevtools/
                          (per-store lock, optional atomic take) and consumes it under every key before resuming;
                          cards of one call linked by call_key (HMAC under id_key); SharedPendingStore: atomic()
     pending_sqlite.py    SqlitePendingStore: the reference shared store (one SQLite file, several processes)
+    runs_sqlite.py       SqliteRunStore: paused runs, sibling-card claims and the execution ledger in one SQLite file
+                         (sealed rows verified before they are read; cipher= or plaintext=True; owner-only file)
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;

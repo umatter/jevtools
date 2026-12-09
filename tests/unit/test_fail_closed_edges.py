@@ -25,6 +25,8 @@ from jevtools.errors import (
     PendingClaimedError,
     PendingScopeError,
     PendingSpentError,
+    RunRecordError,
+    RunStoreError,
     ToolChoiceError,
     UnknownPendingError,
     UnknownToolError,
@@ -108,6 +110,8 @@ TYPED_REPLACEMENTS = [
     MissingExecutor("send_email"),
     FallbackError("no API key: set OPENAI_API_KEY"),
     ContextOverrideError(["user"], []),
+    RunStoreError("run pnd_1 does not round-trip: observation step 3 content"),
+    RunRecordError("run:abc:pnd_1: mac", row_key="run:abc:pnd_1", check="mac"),
 ]
 """The typed errors that replaced a builtin raise (and every ``PendingError``): ``propagates_from_backend`` is off."""
 

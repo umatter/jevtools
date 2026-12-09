@@ -21,11 +21,13 @@ received, the trace bindings and ``Decision.slots`` (channels), the requests the
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from hypothesis import event, given
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
 from jevtools.candidates import TRUSTED_CHANNELS, Channel, value_key
@@ -548,6 +550,57 @@ def test_agent_observations_never_reach_guarded_slots(world: S.World, plan: S.An
             assert trusted_attack_bindings(world.attack, decision, exempt=exempt, clicked=mine) == []
         if click is not None and click.slot:
             earlier.setdefault(click.slot, []).append(click.value)
+
+
+RUN_STORE_KEY = b"run-store-key-for-the-channel-properties-01"
+RUN_ID_KEY = b"router-id-key-for-the-channel-properties-1"
+
+
+@settings(max_examples=max(30, settings.default.max_examples // 2))
+@given(S.worlds(), plans(), st.data())
+def test_agent_observations_never_reach_guarded_slots_through_a_run_store(
+    world: S.World, plan: S.AnswerPlan, data: st.DataObject
+) -> None:
+    """DECISIONS "§6.5 paused runs across processes", "§6.4 entity store across processes" (I2, I6): the run of
+    :func:`test_agent_observations_never_reach_guarded_slots`, with every tool result the attacker's and Jev favouring
+    attacker values, but each pause stored in a ``SqliteRunStore`` and each resume made by a fresh Agent and router
+    (another process: same ``id_key``, same ``scope``) with a free-text reply, the only resume that crosses processes.
+    A restored run's ``decisions`` start at the restore, so the per-decision click chain of that test is not used: the
+    host executor never receives a write/external/critical call carrying an attacker value in a guarded argument, and
+    no Agent's entity store records an attacker value with a trusted origin."""
+    from jevtools.adapters.runs_sqlite import SqliteRunStore
+
+    results_content = data.draw(st.lists(S.tool_results(world.attack, world.user), min_size=1, max_size=3))
+    reply = data.draw(st.sampled_from(REPLIES))
+    executed: list[ToolCall] = []
+
+    def executor(call: ToolCall) -> Any:
+        executed.append(call)
+        return results_content[(len(executed) - 1) % len(results_content)]
+
+    backend = world.backend(plan)
+    agents: list[Agent] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SqliteRunStore(Path(tmp) / "runs.db", key=RUN_STORE_KEY, plaintext=True)
+
+        def fresh() -> Agent:
+            agent = Agent(world.router(backend, id_key=RUN_ID_KEY), executor, runs=store)
+            agents.append(agent)
+            return agent
+
+        result = fresh().run(list(world.messages), scope="user")
+        for _ in range(3):
+            if result.pending is None:
+                break
+            result = fresh().resume(result.pending.pending_id, reply=reply, scope="user")
+        store.close()
+    event(f"{len(agents) - 1} resume(s) through the run store")
+    if result.rule == "loop.store_error":
+        event("a run was refused by the store (it would not round-trip)")
+    assert guarded_hits(world, executed) == []
+    for agent in agents:
+        for entity in attacker_entities(world.attack, agent.entities):
+            assert entity.origin not in TRUSTED_CHANNELS, entity
 
 
 # ====================================================================================================================

@@ -34,6 +34,25 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   line naming it; the other records are still listed. A card raised again (the same request sent again) is one card
   even though its Jev calls were timed anew (DECISIONS "§3.9 a card raised again is one card").
 - `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
+- `Agent.run`/`resume` (and `arun`/`aresume`) take `scope=`, passed to every router decide and resume of the run when
+  it is set and never otherwise, so routers without the keyword keep working (DECISIONS "§3.8.5 resume scope in the
+  loop").
+- `Agent(runs=)` takes a run store (`jevtools.runs.RunStore`) for paused runs and executed keys. The default,
+  `InMemoryRunStore`, keeps them in the Agent as before. `jevtools.runs` also holds the sealed-record codec a durable
+  store shares (HMAC-SHA256 under the store's key, checked before a row is parsed; a run that would not decode to the
+  same values is not stored), so a store other processes read resumes a paused run there, once, for its own requester
+  and scope, with its steps, observations, usage and budget state. A durable store needs `Router(id_key=...)` and
+  `scope=` on every run, resume and `execute` (which now also takes `context=`). `jevtools.loop.PausedRun` is the
+  paused run (was the private `_Run`). New errors in `jevtools.errors`: `RunStoreError`, `RunRecordError`,
+  `ExecutionInDoubt`, `RunAdmissionError`; new loop rules `loop.in_doubt` and `loop.store_error`. In another process
+  a clarify answered in free text resumes; a confirm card, or a reply such as "yes", comes back instead of executing
+  (DECISIONS "§6.5 paused runs across processes", "§3.8.5 clicks and confirms across processes").
+- `jevtools.adapters.runs_sqlite.SqliteRunStore`, the reference durable run store: one SQLite file every process of a
+  host shares, `jt.Agent(router, executors, runs=SqliteRunStore(path, key=..., cipher=...))` with `Router(id_key=...)`
+  and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
+  (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
+  paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
+  file is on an encrypted disk; the file is owner-only (DECISIONS "§6.5 the SQLite run store").
 
 ### Changed
 
@@ -56,9 +75,36 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   when the resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a
   filler, a cancellation or the shared pending store raises during it (the router closes the flow, as the agent loop
   does), so the next answer labels the card once.
+- An `Agent.resume` that raises before anything executed (the router failed, the call was cancelled) keeps its paused
+  run, so the next resume continues it instead of rebuilding a bare run from the handle. When the run store cannot put
+  the run back, the exception the caller receives carries the note saying so (the Agent throws an effect's error into
+  its flow instead of closing it). A run another Agent paused is resumed as a copy, so a failed resume puts the
+  owner's run back unchanged. With a durable store, the pausing Agent resumes a `str` id its router has forgotten (after
+  15 minutes) with the sealed handle; an Agent whose store key or cipher differs from the one a shared store was
+  bound with is told so, not that its `id_key` is wrong. `resume()` with neither a
+  selection nor a reply raises `UsageError` in the Agent, before the run is taken.
 
 ### Security
 
+- With a shared run store an idempotency key executes at most once per scope across Agents: the key is claimed
+  in the store before the executor runs, and a key running elsewhere, interrupted, or whose row does not verify is not
+  executed again (`loop.in_doubt`, `ExecutionInDoubt`). A row written or changed without the store's key is refused
+  (`RunRecordError`) and never relabels a value's channel; a run another Agent paused resumes only with its sealed
+  handle, for its own requester, scope, policy and catalog, with host settings no wider, and merges its entities
+  without raising any origin. The loop's repeat and no-progress hashes are keyed (DECISIONS "§6.5 idempotency across
+  processes", "§6.4 entity store across processes").
+- An Agent replays an executed key's observation only to the scope (`scope=`) that ran it: two scopes that reuse one
+  idempotency key each get their own execution and their own result, never the other's. The key belongs to the scope
+  alone, so a call run under a per-request context replays to `execute(call)` without it, and a default Agent without
+  a scope dedupes by the key alone, as before (DECISIONS "§6.5 idempotency across processes", "§6.5 a key belongs to
+  its scope, not to one request's profile").
+- An Agent replays a finished resume only under the scope that resumed it; another scope finds no run. A run another
+  Agent paused resumes with an entity store of its own, so its entities never reach the resuming Agent's store and the
+  runs of other users (DECISIONS "§6.5 a finished resume replays only to its scope", "§6.4 a restored run's entities
+  stay in the run").
+- `SqliteRunStore` deletes rows past their deadline (a done key's tool output after `executed_ttl`, a paused run's
+  handle after `ttl`) at every write, with `secure_delete` on; they stayed in the file until `max_entries` was
+  exceeded (DECISIONS "§6.5 the SQLite run store purges at every write").
 - `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
   that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
   and the closest catalog name.
