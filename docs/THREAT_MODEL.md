@@ -1136,8 +1136,10 @@ error is its own is answered with its own status and is never forwarded.
 
 **I11 (pending cards are per principal and single use; DECISIONS "Proxy hardening and request limits", "§7.2.4
 consumption marks outlive the store's ttl", "§7.2.4 late twins behind another conversation", "§7.2.4 length of a
-card's key record", "§7.2.4 pending cards across processes").** A card is resumed only by the principal (and context
-scope) that raised it, by any route; another principal's card is never replaced or consumed; a consumed card, and
+card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked before it is claimed").** A
+card is resumed only by the principal (and context scope) that raised it, by any route; another principal's card is
+never replaced or consumed, and a resume of its str id by another requester on a router that does not hold it is
+refused as an unknown id, before anything is claimed or written; a consumed card, and
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
@@ -1150,7 +1152,8 @@ exceeds four.
 `tests/property/test_proxy.py::test_a_card_never_resumes_once_a_twin_asked_alongside_it_was_consumed`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
-`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`.
+`tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
+`tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in

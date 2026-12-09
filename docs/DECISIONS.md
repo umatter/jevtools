@@ -929,6 +929,9 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   `::test_another_requesters_str_id_is_no_oracle_while_its_owner_resumes`,
   `::test_a_spent_id_from_another_worker_names_no_live_card` (now with the card stored),
   `::test_every_store_access_runs_inside_the_stores_atomic_section` (the read too),
+  `tests/adapters/test_pending_sqlite.py::test_a_claim_refused_by_another_router_is_typed` (the bare id: now unknown),
+  `tests/unit/test_integration_review_3.py::test_a_card_registered_after_the_first_scope_check_is_refused_on_the_handle_resumed`
+  (the race it staged inside the claim is no longer reached),
   `tests/unit/test_critical_click.py::test_a_str_id_the_router_never_held_claims_nothing_in_its_memory`,
   `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`.
 

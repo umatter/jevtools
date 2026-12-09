@@ -245,8 +245,10 @@ def test_a_kept_handle_answered_in_the_other_process_is_refused(workers: tuple[A
 
 def test_a_claim_refused_by_another_router_is_typed(workers: tuple[Any, Any, Path]) -> None:
     """The refusal of the other process's spent mark is a :class:`~jevtools.errors.PendingSpentError` (a
-    ``KeyError``). For a kept handle, whose scope the resuming router checked, it names the card that replaced it; for
-    a bare id the router never held, it does not (DECISIONS "§7.2.4 SharedCards.claim refusals")."""
+    ``KeyError``). For a kept handle, whose scope the resuming router checked, it names the card that replaced it
+    (DECISIONS "§7.2.4 SharedCards.claim refusals"). A bare id the router never held, whose card the reply consumed
+    from the store, is refused before any claim as an unknown id: it says nothing of the card, spent or not
+    (DECISIONS "§7.2.4 a str id is checked before it is claimed")."""
     from tests.scenario import scripts
 
     a, b, _ = workers
@@ -256,7 +258,7 @@ def test_a_claim_refused_by_another_router_is_typed(workers: tuple[Any, Any, Pat
     handle = b.submit(_resume, d["pending"], selection="ok").result()
     assert handle["error"] == "PendingSpentError" and came_back["pending_id"] in handle["refused"], handle
     bare = b.submit(_resume, d["pending"], selection="ok", as_id=True).result()
-    assert bare["error"] == "PendingSpentError" and "was answered" in bare["refused"], bare
+    assert bare["error"] == "UnknownPendingError" and "unknown pending id" in bare["refused"], bare
     assert came_back["pending_id"] not in bare["refused"]
 
 
