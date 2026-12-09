@@ -32,6 +32,7 @@ from typing import Any, Protocol
 
 from jevtools.canonical import canonical_str, sha256_of
 from jevtools.decision import PENDING_TTL, Pending
+from jevtools.errors import PendingClaimedError, PendingSpentError
 from jevtools.redact import secret_tag
 
 SCOPE_STATE = "adapter_scope"
@@ -291,22 +292,25 @@ class SharedCards:
             return dropped
 
     def claim(self, pending_id: str, call: Sequence[str] | None) -> tuple[str, list[str]]:
-        """Claim ``pending_id`` for a resume: ``KeyError`` when a router sharing the store spent it, is resuming it,
-        or is resuming another card of its call. Returns the claim's token and the other live cards of the call,
-        which the router spends."""
+        """Claim ``pending_id`` for a resume: :class:`~jevtools.errors.PendingSpentError` when a router sharing the
+        store spent it, :class:`~jevtools.errors.PendingClaimedError` when one is resuming it or another card of its
+        call (both ``KeyError`` subclasses). Returns the claim's token and the other live cards of the call, which the
+        router spends. A spent refusal does not name the card that replaced it: the id may be another requester's, whose
+        scope the resuming router could not check (it names it only after checking a handle, ``Router._claimed``)."""
         with store_lock(self.store):
-            replaced_by = self.spent(pending_id)
-            if replaced_by is not None:
-                raise KeyError(f"pending {pending_id!r} was answered, or another card of its call was: the call's "
-                               f"card is {replaced_by!r}")  # fmt: skip
+            if self.spent(pending_id) is not None:
+                raise PendingSpentError(f"pending {pending_id!r} was answered, or another card of its call was",
+                                        pending_id=pending_id)  # fmt: skip
             if is_mark(self.store.get(self.resuming_key(pending_id)), "resuming"):
-                raise KeyError(f"pending {pending_id!r} is being resumed; resume the decision that resume returns")
+                raise PendingClaimedError(f"pending {pending_id!r} is being resumed; resume the decision that resume "
+                                          "returns", pending_id=pending_id)  # fmt: skip
             siblings: list[str] = []
             if call is not None:
                 ids, resuming = self._call(call)
                 if resuming not in (None, pending_id) and is_mark(self.store.get(self.resuming_key(str(resuming))),
                                                                   "resuming"):  # fmt: skip
-                    raise KeyError(f"another card of the call {pending_id!r} shows is being resumed")
+                    raise PendingClaimedError(f"another card of the call {pending_id!r} shows is being resumed",
+                                              pending_id=pending_id, sibling=True)  # fmt: skip
                 siblings = [i for i in ids if i != pending_id]
                 self._put_call(call, [pending_id], pending_id)
             token = secrets.token_hex(8)

@@ -17,6 +17,7 @@ from typing import Any
 
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.context import HOST_FIELDS, OVERRIDE_FIELDS, Context
+from jevtools.errors import JevtoolsError
 from jevtools.router import Router
 from jevtools.spec.catalog import Catalog, to_raw
 from jevtools.spec.ingest import RawTool
@@ -31,9 +32,11 @@ CONTEXT_FIELDS = OVERRIDE_FIELDS
 may allow fewer (:func:`merge_context` ``allowed``). ``shareable`` only ever narrows."""
 
 
-class ContextOverrideError(ValueError):
+class ContextOverrideError(JevtoolsError, ValueError):
     """A context override names fields its host does not let a request set (``jevtools serve``:
     ``request_overrides``). ``fields`` are the refused names, ``allowed`` what the host allows."""
+
+    propagates_from_backend = False
 
     def __init__(self, fields: Sequence[str], allowed: Sequence[str]) -> None:
         self.fields = tuple(fields)

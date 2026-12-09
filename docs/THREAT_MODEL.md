@@ -580,6 +580,9 @@ In scope: `scope:front-door`, `scope:serve-data`, `scope:secrets`.
     Planning and decoding a round still run on the loop, and compiles share the thread pool and the process's CPU:
     a schema within the limits can still slow other requests on the same worker.
   - An unauthenticated `/healthz` answers `{"status": "ok"}`.
+  - A client cannot keep a request off the record: every chat completion request and every refusal writes one
+    decision-log line, and a decision whose trace the configured store cannot record is not answered (I16). The
+    client strings a line keeps (`model`, `X-Request-ID`) are scrubbed of tokens and profile secrets and capped.
 
 ### A6. Another tenant of the proxy
 
@@ -900,6 +903,11 @@ know what a passing report means.
     needs the sibling's row is not compared (its `p` and channel are).
   - A `card=` chain longer than `jevtools.trace.MAX_CARD_CHAIN` cards fails `shape` without being checked.
   - `jt.verify` does not re-run normalizers (DECISIONS "Merge of the review fixes", open).
+  - A stored trace is only as good as the store. `jevtools verify --store` reads every record under an id and, for
+    a click, the card it answered (`jevtools.trace_store.card_chain`); with the key, a record that fails its
+    signature is reported and fails the run, and the card is the oldest record that verifies. Without the key it
+    checks consistency only, and only with `--trusted-store`. A writer of the directory can delete a click and its
+    card together; the decision log's `trace_id` of the request is what reveals it (I16).
 
 ## 4. Invariants
 
@@ -1147,13 +1155,16 @@ the history the Escalator, the text LLM and `fallback_llm` get, nor the value of
 history call to a tool the catalog lacks), and no profile secret of three characters or more appears as a whole token
 in any outward text: the user's and assistant's turns, tool results, history calls, labels, cards, requests, records
 and the context hash show `‹secret›` (DECISIONS "§3.5.1 / §14 secrets in every outward text"); nothing the
-requester sees (the outcome and its rule, a card, a menu, `x_jev`, `Router.check`'s verdict) tells whether a value it
-wrote equals a profile secret a requester could guess, and a write-side call whose value outside a secret slot holds
+requester sees (the outcome and its rule, a card, a menu, `x_jev`, `Router.check`'s verdict; the plain native document
+of a card or a refusal is a record, not that view: DECISIONS "§3.5.1 / §14 the plain document of a card or a refusal
+is a record") tells whether a value it wrote equals a profile secret a requester could guess, and a write-side call whose value outside a secret slot holds
 a secret beyond guessing is shown on a card before it runs (DECISIONS "§3.5.1 / §14 the requester sees no hidden
 value"); for a secret slot's value,
 the trace, `Decision.slots`, the native
 document but for an executed call, its redacted form and the adapters' message metadata, `x_jev`, a menu's options,
-a stored Ballot, a feedback row, a loop observation, a progress line and `repr` hold `‹secret›`; the executable call
+a stored Ballot, a feedback row, a loop observation, a progress line, `repr`, `str`, `explain()` and the
+decision log's record of the decision (whatever scrub it is given) hold `‹secret›`,
+and no exception's message repeats a tool name, selection or pending id the caller wrote that is unknown; the executable call
 holds the real value; and the honest trace verifies with the context and, by provenance, without it. Requesters that
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
 requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
@@ -1174,6 +1185,14 @@ it carry the real values.
 `tests/property/test_secrets.py::test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret`,
 `tests/unit/test_secret_redaction.py::test_a_history_call_to_a_tool_outside_the_catalog_sends_no_profile_secret`,
 `tests/unit/test_secret_redaction.py::test_a_profile_default_secret_with_a_runner_up_verifies_card_and_click`,
+`tests/unit/test_secret_redaction.py::test_a_secret_argument_key_is_no_clear_bottleneck`,
+`tests/unit/test_secret_redaction.py::test_a_guards_undeclared_refusal_names_no_secret_key`,
+`tests/unit/test_secret_redaction.py::test_explain_hides_a_hidden_profile_secret_the_card_shows`,
+`tests/unit/test_secret_redaction.py::test_a_rebuilt_decision_fails_closed_in_its_records`,
+`tests/unit/test_secret_redaction.py::test_check_of_an_unknown_tool_names_neither_the_tool_nor_the_arguments`,
+`tests/unit/test_secret_redaction.py::test_unknown_tool_and_tool_choice_errors_do_not_echo_the_name`,
+`tests/unit/test_secret_redaction.py::test_an_invalid_selection_is_not_stored`,
+`tests/adapters/test_pending_shared.py::test_a_spent_id_from_another_worker_names_no_live_card`,
 `tests/serve/test_fallback.py::test_the_fallback_llm_never_gets_a_profile_secret_from_the_history`; the redaction by
 `tests/adapters/test_openai.py::test_error_mapping`.
 
@@ -1235,6 +1254,24 @@ passed (A9).
 `tests/property/test_bind.py::test_tampering_with_a_card_call_fails_verify`,
 `tests/property/test_bind.py::test_forging_a_clicked_value_fails_verify`,
 `tests/property/test_bind.py::test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
+
+**I16 (every answered decision is on the record; DECISIONS "§3.9 / §9.1 the trace store is stored inside the flow,
+before the card", "§7.2.4 the proxy stores every decision's trace before it answers", "§7.2.4 the decision log").**
+With a trace store configured, a decision is returned only after its trace was stored. A store that fails raises
+`TraceStoreError` without the store's text and commits nothing of the decision: no card remembered, none spent in a
+shared pending store, no feedback card kept or verdict written, the resume claim released; a card answered when it
+failed stays live and answerable (I5, I11). What claiming that card did before the flow ran stands: the other live
+cards of its call stay spent by it, so it remains the call's one live card. In `jevtools serve` such a decision is a 503 `trace_store_unavailable`,
+never forwarded and never executed, and a `tools = "all"` fallback call whose check cannot be stored is not relayed;
+every answer that carries a decision's trace id, and every decision a request's log line names, has its trace in
+the store, signed with the trace key. The decision log writes exactly one line per chat completion request (and per
+front-door refusal), and no line holds an argument value or anything computed from one, a message's text, a bearer
+token, a profile secret, the path or the `Host` (I12).
+`tests/property/test_fail_closed.py::test_a_failing_trace_store_returns_no_decision_and_commits_no_card`,
+`tests/property/test_proxy.py::test_a_failing_trace_store_never_executes_never_forwards_and_answers_503`,
+`tests/property/test_proxy.py::test_every_proxy_answer_from_a_decision_has_its_signed_trace_stored`,
+`tests/property/test_proxy.py::test_exactly_one_log_line_per_chat_completion_request`,
+`tests/property/test_proxy.py::test_a_decision_log_line_never_holds_an_argument_value_message_text_token_or_profile_secret`.
 
 ## 5. How we test
 
@@ -1299,7 +1336,9 @@ executable call and a card's pending handle hold a secret slot's real value (eve
 a persistent `PendingStore` must store handles as secrets; a secret no secret word or secret kind marks and the
 host does not declare (`Context.secret_fields`) is not detected, and a detected one is hidden by value, as a whole
 token of three characters or more; what the requester sees hides only a secret beyond guessing, and a live model
-answering the hidden view may answer the marker differently from the value; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`.
+answering the hidden view may answer the marker differently from the value; the ids of a decision holding a secret differ between processes unless the host sets one `id_key`. The proxy's trace store holds the conversations Jev saw, and its records are evidence only when signed
+(`[serve] trace_key_env`) or when the auditor trusts the directory; a writer of the directory can delete a click with
+its card, detectable only against the decision log (I16).
 
 ### Open strict xfails
 
@@ -1485,7 +1524,7 @@ must be listed here, with what is wrong.
   secret to it (A9; DECISIONS "§3.5.1 / §14 secrets in every outward text").
 - **One live card per call needs one shared store and one `id_key`.** Within a `Router`, and across the routers
   sharing a `pending_store` (and an `id_key`, which keys the call links), a second resume of a pending id while one
-  runs is refused (`KeyError`), a card brought back by a reply is spent when the answered card is raised again, and
+  runs is refused (`PendingClaimedError`, a `KeyError`), a card brought back by a reply is spent when the answered card is raised again, and
   answering one card of a call spends every other live card of the same call and requester. The pending stores link
   the cards of a call too (`decide_turn` with the router's `id_key`), so through `jevtools serve` a reply turn sent
   again to another worker leaves two stored cards of the call, and the first "yes" consumes both. Workers that share

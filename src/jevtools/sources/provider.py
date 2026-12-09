@@ -13,6 +13,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from jevtools.candidates import Candidate, Channel
+from jevtools.errors import AsyncContextError
 from jevtools.sources.base import SourceQuery
 
 ProviderFn = Callable[[SourceQuery], Any]
@@ -54,7 +55,7 @@ class Provider:
             return self._convert(asyncio.run(_await(result)))
         if inspect.iscoroutine(result):
             result.close()
-        raise RuntimeError(f"provider {self.name!r} is async; call acandidates() inside an event loop")
+        raise AsyncContextError(f"provider {self.name!r} is async; call acandidates() inside an event loop")
 
     async def acandidates(self, q: SourceQuery) -> list[Candidate]:
         """Async variant (works for sync and async providers)."""

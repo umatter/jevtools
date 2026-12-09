@@ -329,6 +329,12 @@ click: a longer reply that Jev reads as its `ok` brings the same card back (`P9.
 choose "Confirm" or reply "yes" (`[tiers.critical] reply_confirms = true` lets such a reply confirm). Before any
 delayed call executes, TOCTOU revalidation re-resolves registry values and re-runs the constraints.
 
+A resume that cannot run raises a `jt.PendingError`: `UnknownPendingError` (no such card here),
+`PendingSpentError` (the card was answered; its message names the card that replaced it only when that card is
+yours to see, and it is never a card to resume on your own) or `PendingClaimedError` (another resume holds it).
+These are `KeyError`s. `PendingScopeError` (another requester) is a `PermissionError`, and a click on no option of the
+card raises `InvalidSelectionError`, a `ValueError`.
+
 ## Integration
 
 **OpenAI Chat Completions.** `jt.openai.complete` takes OpenAI `messages` and `tools` and returns a
@@ -489,7 +495,8 @@ what jevtools cannot serve (tools that do not compile, Jev failure, a decision i
 error is its own is never forwarded: whatever the front door or the limits above reject, request sources that do not
 build, a tool naming an unregistered `x-jev.source` or binding a withheld profile field (400 `jevtools_bad_tool`), and
 a context the operator does not allow (400 `jevtools_context_not_allowed`) or that is invalid (400
-`jevtools_bad_context`); SPEC §7.2.4 lists every code.
+`jevtools_bad_context`), and a decision whose trace the configured store could not record (503
+`trace_store_unavailable`); SPEC §7.2.4 lists every code.
 By default only read-tier tools are forwarded to the fallback LLM, and a call it returns to any other tool is dropped
 (`tools = "all"` opts in to forwarding write and critical tools, and relays a call to one only when `Router.check`
 executes it). A returned read call that carries a profile secret beyond guessing the user did not type is refused
@@ -506,6 +513,16 @@ answer's `x_jev` names the
 never executes a non-read call: it sends a confirm card, and only the user's click (or a short reply such as "yes"
 that names an option) runs the call shown on it. `jevtools serve --dev` (or `dev = true`) lifts that cap for
 development.
+
+**Records.** `[serve.traces] path = "traces"` keeps every decision's trace, one JSON file per decision under a
+directory per UTC day, written before the answer leaves (a decision whose trace cannot be written is not answered),
+and signed with the key `[serve] trace_key_env` names, which must be a key of its own. `jevtools verify <trace id>
+--store traces --key-env VAR` checks a stored decision, and for a click the card it answered. `[serve.log] decisions`
+writes one JSON line per chat completion request and per refused request (`logger`, the default, at INFO on
+`jevtools.serve.decisions`; `stderr`, `stdout`, `off` or a file path): ids, principal, outcome, rule, confidence,
+latencies and failures, never an argument value, a message, a token or a profile secret. The answer to a chat
+completion request or a refused request carries an `x-request-id` that names its line; other answers carry one too,
+with no line behind it.
 
 **R (ellmer).** Point ellmer at the proxy and register tools as usual. The snippet follows SPEC §7.3. It was **not
 run here**, because the build environment has no R. The proxy speaks Chat Completions only, so if your ellmer's
@@ -650,7 +667,12 @@ d = router.decide(request)
 report = jt.verify(d.trace, catalog=router.catalog, context=router.context_for(request))
 print(report.ok)   # True: hashes, ballot_rebuild, redecode, values, channels, composition, policy
 open("trace.json", "wb").write(d.trace.to_json())   # then: jevtools explain trace.json
+print(d)              # execute P9.read.execute get_weather(city='Zurich', unit='fahrenheit') C=0.92 [dec_…]
+print(d.explain())    # outcome and rule, tool distribution, bindings with provenance, factors, thresholds, rounds
 ```
+
+`repr` and `str` of a decision are one line, and `d.explain()` (or `d.trace.explain()`) is what `jevtools explain`
+prints. All three are records: every secret the trace hides is `‹secret›` there too.
 
 The hashes show that a trace agrees with itself, not who wrote it. To make traces evidence, sign them:
 `jt.Router(tools, trace_key=key)` adds an HMAC `signature` to every trace, and `jt.verify(trace, key=key)` (or

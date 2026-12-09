@@ -51,7 +51,8 @@ reporter unless you prefer otherwise.
   field or to a secret leaf of a sibling, a record leaf holding one; DECISIONS "§3.5.1 / §14 secrets never leave the
   host") in a
   trace, `Decision.slots`, a stored Ballot, a feedback row, a loop observation or entity, a note, `x_jev`, a card's
-  or menu's text, an adapter's message metadata, a `Guard` refusal, `str`/`repr` of a call or decision, or a hash or
+  or menu's text, an adapter's message metadata, a `Guard` refusal, `str`/`repr`/`explain()` of a call, decision or trace, an exception's
+  message, or a hash or
   id a record holds that would confirm a guess (`context_sha256`, a Ballot hash, the call id or idempotency key,
   a pending store's key), or a record that marks which of several honest values equals a profile secret.
   Also two requesters, or two checked proposals, that differ only in a secret sharing a pending handle, a trace id or
@@ -171,7 +172,7 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
 - A free-text reply that the backend reads as a card's `ok` confirms a read, write or external card; a wrong or
   adversarial backend can read a refusal as a confirmation there. Only a click is unambiguous, and only a click
   confirms a critical card (`tiers.<tier>.reply_confirms`; DECISIONS "§3.8.5 a critical card needs a click"). The
-  card such a reply answered is spent, a second resume of a pending id while one is running is refused (`KeyError`),
+  card such a reply answered is spent, a second resume of a pending id while one is running is refused (`PendingClaimedError`, a `KeyError`),
   the card a reply brought back is spent once the answered card is raised again, and answering one card of a call
   spends every other live card of the same call. A router keeps this in its `pending_store` when it has one, and the
   pending stores link the cards of one call, so workers that share one store and one `id_key` share all of it
@@ -203,3 +204,11 @@ These are documented gaps rather than vulnerabilities, and are on the roadmap:
   client's verdict: a principal can raise and accept critical cards at scale. Check the per-principal counts `tune`
   prints, and keep only principals you trust with `--principal`. Rows are signed one by one: whoever can write the
   file can delete rows or truncate it without the key, so keep the log append-only and writable by the proxy alone.
+- `jevtools serve`'s trace store (`[serve.traces]`) holds every decision's trace, and a trace holds the conversation
+  as Jev saw it (profile secrets as `‹secret›`, everything else as sent): keep the directory as private as the
+  conversations, on a file system only the proxy writes. Records are signed only when `[serve] trace_key_env` names
+  a key; an unsigned store is evidence only for an auditor who trusts the directory, so `jevtools verify --store`
+  wants `--key-env` or an explicit `--trusted-store`. A signature does not stop deletion: whoever can write the
+  directory can remove a click's record together with the card it answered, which is detected only against the
+  decision log's `trace_id` of that request. The decision log holds no argument value, message, token or profile
+  secret, but it names principals, tools, rules and timings: treat it as operational data.

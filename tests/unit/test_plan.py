@@ -8,6 +8,7 @@ import pytest
 
 from jevtools.canonical import canonical_json
 from jevtools.context import Context, Observation
+from jevtools.errors import ToolChoiceError
 from jevtools.plan import (
     compile_round,
     cut_state,
@@ -73,10 +74,15 @@ def test_tool_choice_semantics(scenario_catalog: Catalog) -> None:
     assert named.ballot.questions[0].qid == "send_email.authorized"  # no tool question, authorized still asked
     none = r2(scenario_catalog, tool_choice="none").ballot
     assert none.questions == [] and none.calls == [] and none.tools == []
-    with pytest.raises(ValueError, match="unknown tool"):
+    with pytest.raises(ValueError, match="unknown tool") as raised:
         parse_tool_choice({"name": "nope"}, scenario_catalog)
-    with pytest.raises(ValueError):
+    assert isinstance(raised.value, ToolChoiceError) and "nope" not in str(raised.value)
+    with pytest.raises(ToolChoiceError, match="did you mean 'send_email'") as close:
+        parse_tool_choice({"name": "send_emial"}, scenario_catalog)
+    assert close.value.suggestion == "send_email"
+    with pytest.raises(ValueError) as unsupported:
         parse_tool_choice("sometimes", scenario_catalog)
+    assert isinstance(unsupported.value, ToolChoiceError) and "sometimes" not in str(unsupported.value)
 
 
 def test_channel_blocked_and_speculate_only(scenario_catalog: Catalog) -> None:

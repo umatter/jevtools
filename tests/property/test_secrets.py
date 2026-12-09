@@ -9,10 +9,12 @@ default the author wrote, a ``derived`` copy of a secret profile field, a slot o
 
 Whatever the adversarial backend answers, and after clicks: no secret value appears in the trace document,
 ``Decision.slots`` (or any part of the native document but the executable call), the redacted native document and
-LangChain's message metadata, the OpenAI message's ``x_jev`` and text, ``repr(decision)``, a feedback row, or any
-request a backend received; an executed call carries the real values; the honest trace verifies with the context
-and, by provenance, without it. Two requesters whose profiles differ only in their secrets never share an id, and a
-history that sends an executed call back with its real arguments is neither recorded nor sent. A critical card with
+LangChain's message metadata, the OpenAI message's ``x_jev`` and text, ``repr``, ``str`` and ``explain()`` of the
+decision (with and without its trace), the field view rich and devtools show, ``repr`` of the pending handle, a
+feedback row, or any request a backend received; an executed call carries the real values; the honest trace
+verifies with the context and, by provenance, without it. Two requesters whose profiles differ only in their secrets
+never share an id, and a history that sends an executed call back with its real arguments is neither recorded nor
+sent. A critical card with
 secrets that a free-text reply brings back (DECISIONS "§3.8.5 a critical card needs a click") holds none either,
 while its pending handle and the click on it carry the real values.
 
@@ -21,7 +23,9 @@ name, even one equal to a value the user states (an e-mail, an order id), is the
 request and record wherever it stands. What the requester sees never depends on a guessable one (DECISIONS "§3.5.1 /
 §14 the requester sees no hidden value"): two requesters who send the same messages, one of whose profile PIN is a
 number they wrote, see the same outcome, rule, card, menu and ``x_jev``, whatever Jev answers; only a secret beyond
-guessing sends a write that carries it to a card first.
+guessing sends a write that carries it to a card first. A proposer whose call carries an argument the tool does not
+declare, keyed by the PIN, is refused alike for both (``C4.check.undeclared``), and the records of the first show the
+key only as the marker (DECISIONS "§9.1 / §14 a check refusal's bottleneck").
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ from jevtools.policy import Outcome, Tier
 from jevtools.redact import SECRET_MARKER, Redactor, redact_value, secret_pattern, unguessable
 from jevtools.trace import verify
 from tests.property import strategies as S
+from tests.support import record_texts
 
 try:
     from jevtools.adapters.langchain import to_ai_message
@@ -129,17 +134,22 @@ def _record_texts(d: Decision, *, requester: bool = True) -> dict[str, str]:
     """Every record of a decision, canonical: what must never hold a secret. The native document's ``call`` is the
     executable call only on an execute; the redacted document (what the adapters embed in message metadata) holds no
     secret at all. With ``requester`` (a secret slot's value, hidden whatever it is), also what the requester sees:
-    the native document's card, ``x_jev`` and the message text, which show a guessable profile secret the requester
-    may have written as it is (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
+    ``x_jev`` and the message text, which show a guessable profile secret the requester may have written as it is
+    (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"). The native document of an outcome other than
+    execute is a record throughout, its prompt and bottleneck included (DECISIONS "§3.5.1 / §14 the plain document of
+    a card or a refusal is a record"), so it is checked in both modes.
+    :func:`tests.support.record_texts` adds ``str``, ``explain()`` (with and without the trace), the field view rich
+    and devtools show and ``repr`` of the pending handle."""
     doc = d.to_doc()
     message = d.to_openai_message()
     executable = ("call", "tool_calls") if d.outcome is Outcome.EXECUTE else ("tool_calls",)
-    seen = (*executable, "prompt") if not requester else executable
+    seen = executable
     texts = {
         "trace": canonical_str(d.trace.to_doc()),
         "native document (but the executable call)": canonical_str({k: v for k, v in doc.items() if k not in seen}),
         "redacted native document": canonical_str(d.to_doc(redacted=True)),
         "repr": repr(d),
+        **{f"record {name}": text for name, text in record_texts(d).items()},
     }
     if requester:
         texts["x_jev"] = canonical_str(message["x_jev"])
@@ -593,6 +603,7 @@ def guesses(draw: st.DrawFn) -> dict[str, Any]:
         "p": draw(st.sampled_from([0.97, 0.7, 0.5, 0.3])),
         "authorized": draw(st.sampled_from([0.97, 0.6, 0.1])),
         "echo": draw(st.booleans()),
+        "undeclared": draw(st.booleans()),
     }
 
 
@@ -633,6 +644,7 @@ def _requester_view(d: Decision) -> dict[str, Any]:
     x_jev = {k: v for k, v in message["x_jev"].items() if k not in ("trace_id", "pending_id", "idempotency_key")}
     return {"outcome": d.outcome, "rule": d.rule, "prompt": d.prompt.model_dump() if d.prompt else None,
             "content": message.get("content"), "x_jev": x_jev,
+            "bottleneck": d.bottleneck.model_dump() if d.bottleneck is not None else None,
             "calls": [(c.name, c.arguments) for c in d.tool_calls]}  # fmt: skip
 
 
@@ -660,7 +672,9 @@ def test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret(probe
             {"role": "tool", "tool_call_id": "c0", "content": json.dumps({"open": numbers})},
             *messages,
         ]  # fmt: skip
-    proposed = {"name": name, "arguments": {slot: " ".join(numbers)}}
+    proposed: dict[str, Any] = {"name": name, "arguments": {slot: " ".join(numbers)}}
+    if probe["undeclared"]:  # an argument the tool does not declare, keyed by a number: refused (C4) alike for both
+        proposed["arguments"][probe["secret"]] = "1"
     seen, verdicts = [], []
     for pin in (probe["secret"], probe["absent"]):
         sent: list[str] = []

@@ -201,3 +201,35 @@ def test_dev_is_off_by_default_and_the_example_needs_a_key() -> None:
     assert example.dev is False and example.backend.allow_offline is False
     with pytest.raises(BackendConfigError):
         example.build_backend(env={})
+
+
+def test_serve_log_and_traces_sections_parse(tmp_path: Path) -> None:
+    from jevtools.trace_store import DirectoryTraceStore
+
+    text = (
+        '[serve]\ntrace_key_env = "JT_TRACE"\n'
+        '[serve.log]\ndecisions = "decisions.jsonl"\nprincipal = "none"\n'
+        '[serve.traces]\npath = "traces"\nfsync = false\n'
+    )
+    config = ServeConfig.from_toml_text(text, base_dir=tmp_path)
+    assert config.serve.trace_key_env == "JT_TRACE" and config.serve.log.principal == "none"
+    assert config.decision_sink() == tmp_path / "decisions.jsonl"
+    store = config.build_trace_store()
+    assert isinstance(store, DirectoryTraceStore) and store.root == tmp_path / "traces" and store.fsync is False
+    assert not (tmp_path / "traces").exists()  # building the store touches nothing
+    assert config.serve.load_trace_key({"JT_TRACE": "k" * 16}) == "k" * 16
+    defaults = ServeConfig()
+    assert defaults.decision_sink() == "logger" and defaults.build_trace_store() is None
+    assert defaults.serve.load_trace_key({}) is None
+    for sink in ("stderr", "stdout", "off"):
+        assert ServeConfig.from_dict({"serve": {"log": {"decisions": sink}}}).decision_sink() == sink
+    with pytest.raises(ValueError):
+        ServeConfig.from_dict({"serve": {"traces": {"path": "t", "store": "x:y"}}})
+
+
+def test_principal_must_be_name_or_none() -> None:
+    assert ServeConfig.from_dict({"serve": {"log": {"principal": "name"}}}).serve.log.principal == "name"
+    with pytest.raises(ValueError, match="principal"):
+        ServeConfig.from_dict({"serve": {"log": {"principal": "tag"}}})
+    with pytest.raises(ValueError):
+        ServeConfig.from_dict({"serve": {"log": {"decisions": "  "}}})

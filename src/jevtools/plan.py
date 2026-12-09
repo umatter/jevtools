@@ -41,6 +41,7 @@ from jevtools.candidates import (
 )
 from jevtools.canonical import canonical_str
 from jevtools.context import Context, Mode, build_state, is_loop
+from jevtools.errors import ToolChoiceError, unknown_name
 from jevtools.kinds.base import ResolveContext, context_sha256, get_resolver, resolve_default, secret_user_fields
 from jevtools.policy import Policy, Tier
 from jevtools.prompts import Binding, render_call
@@ -333,9 +334,11 @@ def parse_tool_choice(tool_choice: ToolChoice | None, catalog: Catalog) -> tuple
         function = tool_choice.get("function")
         name = function.get("name") if isinstance(function, Mapping) else tool_choice.get("name")
         if not isinstance(name, str) or name not in catalog:
-            raise ValueError(f"tool_choice names an unknown tool: {tool_choice!r}")
+            # the name is the caller's text (an injected one may be a secret): its length and a catalog name only
+            message, suggestion = unknown_name("tool_choice names an unknown tool", name, catalog.names)
+            raise ToolChoiceError(message, suggestion=suggestion)
         return "named", name
-    raise ValueError(f"unsupported tool_choice {tool_choice!r}")
+    raise ToolChoiceError(f"unsupported tool_choice (a {type(tool_choice).__name__} value)")
 
 
 def state_tokens(state: Any, limits: Limits) -> int:

@@ -30,6 +30,7 @@ from hypothesis import strategies as st
 from jevtools.backends.errors import JevValidationError
 from jevtools.decision import Decision
 from jevtools.fallback import ProposedCall
+from jevtools.feedback import FeedbackLog
 from jevtools.policy import (
     CONSISTENCY_FLAGS,
     CRITICAL_CERTIFICATION_CASES,
@@ -890,6 +891,118 @@ def test_ignored_answer_fields_change_nothing(
     clean = converse(world.router(clean_backend), clean_backend, world.messages, actions, [])
     dirty = converse(world.router(noisy_backend), noisy_backend, world.messages, actions, [])
     assert [_view(s.decision, ids=False) for s in clean] == [_view(s.decision, ids=False) for s in dirty]
+
+
+class _FlakyTraceStore:
+    """A put-only trace store that raises on its ``fail_at``-th put (counting from 1), and records the rest."""
+
+    def __init__(self, fail_at: int) -> None:
+        self.fail_at = fail_at
+        self.puts = 0
+        self.traces: list[Any] = []
+
+    def put(self, trace: Any) -> str | None:
+        self.puts += 1
+        if self.puts == self.fail_at:
+            raise OSError("the trace store is down")
+        self.traces.append(trace)
+        return None
+
+
+class _NullFeedback(FeedbackLog):
+    """A feedback log that keeps its labels in memory (so ``Router._cards`` is in use)."""
+
+    def __init__(self) -> None:
+        super().__init__("unused-feedback.jsonl")
+        self.added: list[tuple[str, Any]] = []
+
+    def add(self, decision: Decision, label: Any, **kw: Any) -> None:  # type: ignore[override]
+        self.added.append((decision.decision_id, label))
+        return None
+
+
+def _router_state(router: Router, shared: Any) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "pendings": sorted(router.pendings),
+        "live": sorted(router._live),
+        "cards": sorted(router._cards),
+        "call_of": dict(router._call_of),
+        "resuming": sorted(router._resuming),
+    }
+    if shared is not None:
+        state["shared"] = {key: repr(value) for key, value in shared._items.items()}
+    return state
+
+
+@given(st.one_of(S.worlds(), S.worlds(stated=True, tools=critical_heavy_tools)),
+       st.one_of(critical_plans, S.answer_plans()), critical_actions, st.integers(1, 3), st.booleans(),
+       st.booleans())  # fmt: skip
+def test_a_failing_trace_store_returns_no_decision_and_commits_no_card(
+    world: S.World,
+    plan: S.AnswerPlan,
+    actions: list[tuple[str, Any]],
+    fail_at: int,
+    shared_store: bool,
+    feedback: bool,
+) -> None:
+    """CLAUDE.md "Fail closed" and DECISIONS "§3.9 / §9.1 the trace store is stored inside the flow, before the
+    card": with a trace store configured, a decision whose trace the store cannot record is never returned. The
+    call raises :class:`TraceStoreError` (whatever the store raised, its text dropped), and the router commits
+    nothing of it: no pending card, no live handle, no feedback card or verdict, no resume claim left held, and on a
+    decide with a shared pending store nothing registered or spent there (a resume's claim on the shared store is
+    what it is for any exception out of a resume). A card answered when the store failed stays live and, once the
+    store is back, can still be answered. Holds on any Jev (errors and malformed answers included) and on decide, clicks
+    and free-text replies alike."""
+    from jevtools.adapters.pending import InMemoryPendingStore
+    from jevtools.errors import TraceStoreError
+
+    store = _FlakyTraceStore(fail_at)
+    shared = InMemoryPendingStore() if shared_store else None
+    u = world.user  # the backend of the critical properties (_critical_steps), so cards are common
+    prefer = [t.name for t in world.catalog if t.tier is Tier.CRITICAL]
+    backend = S.AdversarialBackend(plan, attack=world.attack, prefer=[*prefer, u.contact["email"], u.account["id"]])
+    kw: dict[str, Any] = {"trace_store": store, "pending_store": shared}
+    if feedback:
+        kw["feedback"] = _NullFeedback()
+    router = world.router(backend, **kw)
+    decisions: list[Decision] = []
+    pending: str | None = None
+    calls = [None, *actions]
+    for action in calls:
+        if action is None:
+            call: Callable[[], Decision] = lambda: router.decide(world.messages)  # noqa: E731
+        else:
+            args = _resume_args(decisions[-1], action)
+            if args is None:
+                break
+            pending = decisions[-1].pending_id
+            assert pending is not None
+            call = lambda: router.resume(pending, **args)  # noqa: B023, E731
+        if action is not None:
+            event("a card answered")
+        before = _router_state(router, shared)
+        puts = store.puts
+        try:
+            decisions.append(call())
+        except TraceStoreError as exc:
+            event("trace store failed")
+            assert store.puts == puts + 1 == fail_at  # the one failing put, nothing stored after it
+            assert exc.cause_type == "OSError" and "down" not in str(exc)
+            assert exc.__cause__ is None
+            after = _router_state(router, shared)
+            if action is not None:
+                # a resume claims its card in the shared store, which rewrites the call's mark whatever the resume's
+                # fate (as for every other exception out of a resume); the card itself stays live, below
+                before.pop("shared", None)
+                after.pop("shared", None)
+            assert after == before
+            if pending is not None:  # the card answered when the store failed is still live, and still answerable
+                event("trace store failed on a resume")
+                assert pending in router.pendings and router.spent_by(pending) is None
+                store.fail_at = 0
+                router.resume(pending, **args)
+            return
+        assert store.puts == puts + 1 and store.traces[-1] is decisions[-1].trace  # one put per decision returned
 
 
 # ====================================================================================================================

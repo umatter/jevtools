@@ -42,6 +42,7 @@ from typing import Any, Literal
 from jevtools.candidates import Channel
 from jevtools.context import Context, call_arguments, parse_arguments
 from jevtools.decision import Decision
+from jevtools.errors import ConfigError
 from jevtools.policy import Outcome, Tier
 from jevtools.redact import SECRET_MARKER, Redactor
 from jevtools.router import RULE_CHECK_UNDECLARED, Router, failed_lookup, undeclared_arguments
@@ -158,9 +159,9 @@ class Guard:
                  backend: Any = None, verify: bool = False,
                  confirm: Literal["hold", "allow"] = "hold") -> None:  # fmt: skip
         if verify and backend is None:
-            raise ValueError("Guard(verify=True) needs a Jev backend")
+            raise ConfigError("Guard(verify=True) needs a Jev backend")
         if confirm not in ("hold", "allow"):
-            raise ValueError(f"Guard(confirm=...) is 'hold' or 'allow', not {confirm!r}")
+            raise ConfigError(f"Guard(confirm=...) is 'hold' or 'allow', not {confirm!r}")
         if isinstance(tools, Sequence) and tools and all(_is_langchain_tool(t) for t in tools):
             tools = Catalog.from_langchain(tools, sources=list((context or Context()).sources.values()))
         self.router = Router(tools, backend=backend if backend is not None else _NoJev(), context=context)
@@ -170,7 +171,7 @@ class Guard:
         self.trusted = tuple(trusted_tools or ())
         unknown = [name for name in self.trusted if name not in self.router.catalog]
         if unknown:
-            raise ValueError(f"trusted_tools names tools that are not in the catalog: {', '.join(unknown)}")
+            raise ConfigError(f"trusted_tools names tools that are not in the catalog: {', '.join(unknown)}")
 
     def _context(self, messages: Sequence[Mapping[str, Any]]) -> Context:
         ctx = self.router.context_for(list(messages), None)
@@ -203,8 +204,13 @@ class Guard:
             slot = decision.bottleneck.slot if decision.bottleneck is not None else None
             if undeclared:
                 names = ", ".join(s.name for s in tool.slots) or "none"
-                reason = (f"{name} does not take the argument{'s' if len(undeclared) > 1 else ''} "
-                          f"{', '.join(repr(p) for p in undeclared)} (its arguments: {names})")  # fmt: skip
+                # the paths are keys the proposer wrote: a profile secret beyond guessing in one is the marker, a
+                # guessable one is not (it would tell the proposer which value it wrote is the secret), as in the
+                # check's own bottleneck (DECISIONS "§9.1 / §14 a check refusal's bottleneck")
+                shown = Redactor.of(self.router.catalog, ctx)
+                paths = ", ".join(repr(shown.requester(p)) for p in undeclared)
+                reason = (f"{name} does not take the argument{'s' if len(undeclared) > 1 else ''} {paths} "
+                          f"(its arguments: {names})")  # fmt: skip
             elif slot is not None and decision.rule.startswith("C1"):
                 shown = Redactor(self.router.catalog).value(name, slot, arguments.get(slot))  # never echo a secret
                 value = (

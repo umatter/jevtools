@@ -92,9 +92,14 @@ async def test_only_executed_decisions_reach_the_server() -> None:
     router, _ = scenario_router(scripts.R2)
     confirm = router.decide(scenario_messages(scripts.R2_REQUEST, history=True))
     session = _Session()
-    with pytest.raises(ValueError, match="no tool call to execute"):
+    with pytest.raises(ValueError, match="no tool call to execute") as raised:
         await jm.call_decision(session, confirm)
     assert session.calls == []
+    from jevtools.errors import NotExecutableError
+
+    assert isinstance(raised.value, NotExecutableError)
+    assert (raised.value.decision_id, raised.value.outcome, raised.value.rule) == (
+        confirm.decision_id, confirm.outcome.value, confirm.rule)  # fmt: skip
 
 
 async def test_call_decision_on_a_real_client_session_signature() -> None:

@@ -27,6 +27,7 @@ messages + tools + Context
   ├─ emit ───────── prompts.py (cards, menus), decision.py (Decision, Pending,
   │                 to_openai_message, to_anthropic_content), adapters/*                 → Decision
   └─ record ─────── trace.py build_trace; verify replays with the model out of the loop  → Trace
+                    explain.py renders it (Trace.explain, Decision.explain, jevtools explain)
 ```
 
 | Stage | What happens | Main code | Spec |
@@ -40,10 +41,10 @@ messages + tools + Context
 | compose | Factors combine into W, Π, L and J. The tier's prior composition is applied, then the isotonic calibrator when one is fitted, then the coherence cap `C ≤ W`. | `confidence.py` | §3.7 |
 | decide | Ordered rules P0–P10 run with tier thresholds, gates, hysteresis and caps. `widen` and `fill` are internal actions: the router runs another round and evaluates again. A call about to be shown is gated by the `verify` Nouls on its elected records (asked in round 1 for the best-anchored ones, else in one follow-up round); a doubted record becomes a menu (`P9.<tier>.unverified`). | `policy.py`, `router.py` (`_policy_loop`, `_widen`, `_fill`), `kinds/widen.py`, `fallback.py` | §3.8, §4.6, §4.7 |
 | emit | Prompts are templates filled with candidate labels: confirm cards, clarify menus, grid menus, open questions and refuse notices. The `Decision` carries the call, confidence, bottleneck, slots, prompt and `Pending`, and adapters translate it to other ecosystems' formats. | `prompts.py`, `decision.py`, `adapters/*`, `serve/app.py` | §3.8.4, §3.10, §7.2 |
-| record | The `Trace` holds hashes, rounds with request and response bodies, bindings, factors, the composition and the rule that fired. `jt.verify` rebuilds the Ballot, re-decodes and re-applies the policy offline. | `trace.py`, `canonical.py` | §3.1, §3.9 |
+| record | The `Trace` holds hashes, rounds with request and response bodies, bindings, factors, the composition and the rule that fired. With a trace store it is stored before the decision commits anything (the `_Store` effect; a failed put raises `TraceStoreError`). `jt.verify` rebuilds the Ballot, re-decodes and re-applies the policy offline. `Trace.explain()` and `Decision.explain()` render the account `jevtools explain` prints, redacted like the trace; `jevtools explain --store` renders a trace read back from a store the same way. | `trace.py`, `canonical.py`, `trace_store.py`, `explain.py` | §3.1, §3.9, §9.1 |
 
 **Router mechanics.** The round loop is written once, as a generator that yields effects (ask Jev, fill, escalate,
-text LLM). `decide` drives it synchronously, with split calls in a thread pool; `adecide` drives it with
+text LLM, store the trace). `decide` drives it synchronously, with split calls in a thread pool; `adecide` drives it with
 `asyncio.gather`. `resume` either binds a click with no Jev call, or compiles one resume round for a free-text
 reply; a reply Jev reads as a critical card's `ok` confirms nothing, and the card comes back
 (`policy.require_click`, `P9.critical.click_required`). Before a delayed call executes, it is revalidated against
@@ -65,7 +66,10 @@ src/jevtools/
   __init__.py            public API (`import jevtools as jt`, §9)
   _version.py            __version__ = "0.1.0", SPEC_VERSION = "jevtools/0.1"
   _compat.py             Python 3.10 shims (StrEnum, TOML via tomli)
-  errors.py              JevtoolsError, CatalogError, BallotError, ConstraintError
+  errors.py              JevtoolsError, CatalogError, BallotError, ConstraintError; the typed families that keep the
+                         builtin they replace (PendingError and its KeyErrors, UsageError, ConfigError,
+                         UnknownToolError, AsyncContextError); TraceStoreError (a RuntimeError: the store failed, no
+                         decision returned); propagates_from_backend (False for those: P0)
   wire.py                Jev wire models: DecisionRequest/Response, Choice/Noul/Score questions and answers, Usage
   canonical.py           canonical JSON, sha256_of, NFC, round4 (§3.1)
   context.py             Context, Turn, Observation, Clock; build_state: the Jev `state` (§3.5.1, §6.2)
@@ -82,6 +86,9 @@ src/jevtools/
   prompts.py             confirm cards, clarify/grid/yes-no/tool menus, open questions, natural call rendering (§3.8.4)
   decision.py            Decision, ToolCall, Prompt, Pending, Confidence, SlotReport; emitted formats (§3.10)
   trace.py               Trace, build_trace, sign_trace (optional HMAC), verify → VerifyReport (§3.9)
+  explain.py             the explain renderer (leaf module): RULE_TEXT, explain_trace, explain_decision
+  trace_store.py         TraceStore/ReadableTraceStore protocols; DirectoryTraceStore (one JSON file per trace under a
+                         UTC day, atomic, owner-only); card_chain: the cards a stored click answered (§3.9, §9.1)
   redact.py              which slots and profile values are secret; Redactor: the outward view every sent or recorded
                          text goes through (SECRET_MARKER for each profile secret), the requester view (only a
                          secret beyond guessing hidden), restore of a marker an LLM copied; secret_tag: id HMAC
@@ -156,10 +163,13 @@ src/jevtools/
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;
-                         FrontDoor middleware (Host allow-list, bearer tokens whose name scopes pending cards), limits
+                         FrontDoor middleware (Host allow-list, bearer tokens whose name scopes pending cards, the
+                         x-request-id and one decision-log line per request), limits
     config.py            ServeConfig from jevtools.toml; [serve] allowed_hosts, [serve.auth] tokens_env, [serve.limits];
                          request_overrides (context fields a request may set), request_user_fields (withheld profile
-                         fields a request's tools may bind)
+                         fields a request's tools may bind); trace_key_env, [serve.log], [serve.traces]
+    records.py           the decision log (LogEntry, DecisionLog: sinks, writer thread, scrubbed client strings) and
+                         ServedTraceStore (which traces a request stored)
     fallback.py          what fallback_llm gets (read-tier tools, allowed parameters); its other calls need Router.check
   eval/
     dataset.py           EvalCase JSONL (§11.1)

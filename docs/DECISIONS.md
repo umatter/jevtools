@@ -89,6 +89,35 @@ behaviour and records it here. Format: `§section: issue → decision`.
   Sphinx-style docstring parameter descriptions become schema descriptions.
 - §9: TOML on Python 3.10 needs `tomli` (a conditional dependency since the final merge, see the last section);
   `Policy.from_toml(path)` reads a file and `Policy.from_toml_text(text)` parses content.
+- §3.10 Decision repr (2026-12-08): pydantic's full repr ran to about 33 KB for one clarify (it embeds the whole
+  trace and the pending handle) → `Decision.__repr__` and `__str__` are one line: `repr` is
+  `Decision(outcome=…, rule=…, call=…, C=…, bottleneck=…, decision_id=…, pending_id=…)` (the bottleneck and pending
+  id only when set; no trace id, which shares the digest), `str` the log line
+  `execute P9.read.execute get_weather(city='Zurich', unit='fahrenheit') C=0.92 [dec_…]`. The call shows its record
+  arguments (`ToolCall.redacted_arguments`, every hidden profile secret scrubbed before formatting) clipped to
+  `CALL_TEXT_MAX` (120) characters after it. `__repr_args__` is unchanged but for the bottleneck, so rich and
+  devtools still show every field, redacted; `ToolCall` and `Pending` keep their reprs. Leak tests read every record
+  through `tests/support.record_texts`, field view included.
+- §3.10 / §14 explain is a record (2026-12-08): `Decision.explain(policy=None)` renders the trace's account
+  (`jevtools explain`), or without a trace the same sections from the decision's own fields, then the prompt (its
+  kind, text and option ids), the pending id with its expiry and the handoff text's length. It reads only redacted
+  sources (the trace, redacted at build; `Decision.slots`, outward at build; the call's record arguments) and scrubs
+  each value fragment it takes from the decision (prompt, call, slot values, bottleneck) with the hidden profile
+  secrets, never the computed numbers or ids, so a usage count equal to a hidden PIN is printed. It never prints the
+  handoff text, option texts, the pending handle's options or state, or executable arguments. It never raises on a
+  decision: an unreadable trace is explained without (the header says so).
+- §3.10 / §14 a decision without its record view (2026-12-08): `model_validate(model_dump())` (a JSON queue,
+  LangGraph state) drops `Decision._hidden` and `ToolCall._shown`, private attributes, so a rebuilt decision's call
+  printed a guessable profile secret the original hid → `Decision._hidden_known` (set by `hide()`, which the router
+  always calls; never serialized, no protocol change); without it `repr`, `str` and `explain` show the call from the
+  trace (redacted at build) or as `name(N argument(s) not shown)`, the bottleneck only from the trace, and no prompt
+  text. `model_copy` and pickle keep the record view. `to_doc(redacted=True)` on a rebuilt decision has the same hole;
+  open (it needs a persisted record view). Amended (review of op/integrate): the field view rich and devtools show
+  (`__repr_args__`) gated every scrub on `_hidden` and so printed the rebuilt call, `tool_calls`, the prompt and the
+  pending handle as written → without the record view it shows each call as `repr` does (an emitted call other than
+  `call` as `name(N argument(s) not shown)`), the prompt's kind and option ids with no text, no handoff text, the
+  bottleneck slot only from the trace, and of the pending handle only its id and option ids. `repr` of the rebuilt
+  `Pending` itself has the same hole as `to_doc(redacted=True)`; open.
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -413,6 +442,75 @@ behaviour and records it here. Format: `§section: issue → decision`.
   the host that holds the key can still sign what it likes, and the key's custody is the operator's. Tests:
   `tests/unit/test_trace_signing.py`; property `tests/property/test_bind.py::
   test_a_signed_trace_verifies_only_unchanged_and_under_its_key`.
+- §9.1 / §14 a check refusal's bottleneck (2026-12-08): `C4.check.undeclared`'s bottleneck is an argument key the
+  proposer wrote, and the trace's outcome was copied raw, so an injected proposer that used the profile's API key as
+  a key got it into the trace, `to_doc(redacted=True)`, `repr` and `jevtools explain` (C4 runs before the C5 secret
+  check; C5's bottleneck is an argument name too, so reordering would not help) → `Router._check_flow` builds the
+  bottleneck (and the C4 note) with `Redactor.requester`: a secret beyond guessing is the marker, a guessable one stays
+  as written, since the marker there would tell the proposer which value is the secret (§3.5.1). The records hide
+  every profile secret: `build_trace` scrubs the outcome's bottleneck string with the full redactor (a declared slot
+  name holds none, so no other trace changes), `to_doc(redacted=True)` and `__repr_args__` scrub it with the hidden
+  secrets, and `repr`/`str`/`explain` show it scrubbed. The plain `to_doc()` was the requester's side and hid only
+  the unguessable ones (reversed below: "the plain document of a card or a refusal is a record"). `Guard`'s own C4 refusal reason (`Verdict.reason`, which the proposer reads) names the
+  undeclared paths through `Redactor.requester` too. A C4/C5 trace has no policy input and is not replayed.
+- §3.5.1 / §14 the plain document of a card or a refusal is a record (review of op/integrate-r1): the rule above
+  kept a guessable key as written in the plain `to_doc()`'s bottleneck, calling that document the requester's side,
+  but the same document built `call` from `ToolCall.redacted()` (every profile secret the marker) for any outcome
+  other than execute, and `slots` from the record view, so `{"4321": 1}` came back as `{"‹secret›": 1}` beside
+  `"slot": "4321"`, and a confirm for `deploy 4321 done` showed that text in its prompt and `deploy ‹secret› done` in
+  `call` and `slots` (`deploy 4322 done` came back as written everywhere): one document told its reader which value
+  is the PIN (older than the rule; `pydantic_ai.JevPromptRequired.doc` is this document). The call and slots of that
+  document are records (`tests/property/test_secrets.py` holds them to it), so showing them as the requester sees
+  them would put a guessable secret in a record → the plain document of an outcome other than execute is a record
+  throughout: its prompt and bottleneck hide what the records hide (`Decision._hidden`, as `to_doc(redacted=True)`
+  does), so no part of it shows a guessable secret as written beside the marker. This reverses the rule above's
+  "the plain `to_doc()` is the requester's side": what the requester sees is the `Decision.bottleneck` and
+  `Decision.prompt` fields themselves (built with `Redactor.requester`), the message text, `x_jev` and `Guard`'s
+  reason, and none of those carries the call. An execute's plain document is unchanged (the executable call). No
+  golden case holds a profile secret, so no fixture moves. The property
+  `test_what_the_requester_sees_never_tells_a_guessed_value_is_the_secret` compares the `bottleneck` field (it read
+  the plain document's), and both its record modes now check the plain document's prompt and bottleneck. Test:
+  `tests/unit/test_secret_redaction.py::test_the_plain_document_of_a_card_or_refusal_is_a_record_and_no_oracle`.
+- §9.1 typed errors (2026-12-08): resume, check and lookup refusals raise `JevtoolsError` subclasses that keep the
+  builtin they replace as their one other base, so existing `except` clauses still catch them:
+  `UnknownPendingError`, `PendingSpentError`, `PendingClaimedError` (`KeyError`s, under `PendingError`),
+  `InvalidSelectionError` (a `PendingError` and a `ValueError`), `PendingScopeError` (re-parented under
+  `PendingError`, still a `PermissionError`), `UnknownToolError` (`KeyError`), `InvalidCallError`, `ToolChoiceError`,
+  `NotExecutableError` (`UsageError`, a `ValueError`), `ConfigError` (`ValueError`; `ServeConfigError` is one) and
+  `AsyncContextError` (`RuntimeError`). `str()` of the `KeyError` ones is the bare message, without `KeyError`'s quotes.
+  `MissingExecutor`, `FallbackError` and `ContextOverrideError` are `JevtoolsError`s too. A missing Jev key stays a
+  `BackendConfigError` (a `BackendError`): `except ConfigError` does not catch it. Raises inside pydantic validators
+  reach the caller as `ValidationError` whatever their class and were left alone, as were the backends' own raises.
+- §9.1 / §14 error messages are records (2026-12-08): `Router.check`'s error named the proposed call with its
+  arguments and name, and `Catalog.get`, `tool_choice` parsing (core, LangChain, Anthropic), unknown pending ids and
+  invalid selections echoed a name or text the caller wrote, so a profile secret an injected proposer put there reached
+  logs → no message or attribute repeats such text: a name not in the catalog is given by its length and a `difflib`
+  suggestion from the catalog's own names (`errors.unknown_name`; the `suggestion` attribute), an unknown pending id by
+  its length, a selection by its length with the card's own option ids (`InvalidSelectionError.options`). The old
+  message stays the prefix wherever a caller may match it (`unknown tool`, `unknown pending id`, `was answered`,
+  `being resumed`, `is not an option`, `is not a bound tool`). Amended (review of op/integrate): the Pydantic AI
+  adapter's `JevPromptRequired` (an `AgentRunError`, not a `JevtoolsError`, but a record all the same) put the card
+  text in its message, and the card is the requester view, which shows a guessable profile secret as written → the
+  message names the outcome and rule only and points at `.text`, which still holds the prompt for the host.
+- §8.4 a typed error raised inside a backend (2026-12-08): `Router._failed` let every `JevtoolsError` a backend raised
+  propagate, so retyping a builtin raise as a `JevtoolsError` would have undone "§8.4 a backend that raises or returns
+  garbage" for it → `JevtoolsError.propagates_from_backend` (a class flag, default `True`: a cassette miss and a golden
+  mismatch still propagate); the classes that replace a builtin raise, and every `PendingError`, set it `False`, so a
+  custom backend that hits one fails the round closed (P0) as the builtin did. `ServeConfigError` keeps `True` (it
+  propagated before). A backend raising `PendingScopeError` used to propagate it into `decide_turn`'s documented-miss
+  fallback (a fresh decide over the whole conversation); it is a P0 decision now, which `decide_turn` returns.
+- §9.1 `TraceStoreError` among the typed errors (2026-12-08, merge of the explain and the trace-store pieces): the
+  two pieces were written apart, and `TraceStoreError` came in as a bare `JevtoolsError`, so it propagated out of a
+  backend and was neither exported from `jevtools` nor in the typed-error tests → it is a `JevtoolsError` and a
+  `RuntimeError` (what a failing store raised before was its own exception, usually an `OSError`: there is no one
+  builtin it replaces, and a runtime failure of the host's infrastructure is neither the caller's mistake nor a
+  missing key). It is not a `ValueError`, `KeyError`, `LookupError` or `PermissionError`, so no handler written for a
+  usage or resume refusal (`decide_turn`'s `PendingScopeError` fallback, a resume's `except KeyError`, a 400 mapping
+  of `ValueError`) reads a lost decision as the caller's fault. `propagates_from_backend` is `False`: only the
+  router's own store raises it truthfully (from the `_Store` effect, outside any backend call); a backend raising one
+  is a fault, and letting it propagate would report a store failure, with ids the router never made, for a round
+  whose own trace the store never got. That round fails closed (P0) and its trace is stored. `jt.TraceStoreError` is
+  exported. Tests: `tests/unit/test_errors.py`, `tests/unit/test_records_interplay.py`.
 
 ## Kinds, extractors, sources (extract, sources, kinds/*)
 
@@ -789,6 +887,14 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   (`default_store(router)`); `openai.complete` without a router uses one module-level store (each call builds a
   fresh router, so a reply is safely re-compiled by `Router.resume`, which the core already does for a pending
   without live state).
+- §7.2.4 SharedCards.claim refusals (2026-12-08): `KeyError` → `PendingClaimedError` (being resumed; `sibling` when
+  another card of the call is) and `PendingSpentError`. The store refuses a spent id before the resuming router can
+  check the scope of a str id it never held (`_refuse_scope` returns early for an unknown id), and its message named
+  the live card that replaced it, which may be another requester's → `SharedCards.claim` names no live card;
+  `Router._claimed` re-raises with the live card's id in the message only when `_refuse_scope` checked the spent
+  card's handle (a `Pending` was passed, or the id is in `router.pendings`). The live id is not an attribute (no
+  `replaced_by`): it is no authorization, and a host must not resume it on its own. The claim-before-scope order
+  itself (a foreign str id can briefly hold a `resuming` mark) is left to the pending-store work.
 
 ### OpenAI (`adapters/openai.py`)
 
@@ -887,6 +993,15 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   prints the headline §11.2 metrics, writes the report with `--out`, and marks simulator/scripted runs as never
   evidence about Jev. `tune <report.json>` runs `jevtools.eval.tune` (`--alpha tier=x`, `--method cp|crc`,
   `--calibrate` or `--held-out`) and writes `policy.toml` (+ calibrators). `fixtures --update` (§9) is not built.
+- §3.9 / §7.5 explain (2026-12-08): `cli.explain` moved to `jevtools.explain.explain_trace` (`cli.explain` stays
+  an alias) so `Trace.explain()` and `Decision.explain()` share one renderer; `explain.py` is a leaf module (stdlib,
+  `policy`, `redact`, `canonical`), so `decision.py` and `trace.py` both import it. `cli.load_trace` and
+  `explain_trace` accept the same shapes through `trace_of` (a trace, a trace document, or a document with a `trace`
+  key and no `trace_id`). For P-rule traces the text is byte-identical; check rules `C1`–`C6` get an explanatory line
+  too. `Decision.explain` with a trace and the policy it names prints exactly `jevtools explain --policy`; without a
+  matching policy the thresholds line is the decision's own record (`thresholds (tier, as decided): …`, no
+  hysteresis, which the record does not carry); without a trace the recorded thresholds always, and a given policy's
+  only as an unchecked second line (a decision records no policy version to check it against).
 
 ## Evaluation harness and proxy (`eval/*`, `serve/*`)
 
@@ -4915,3 +5030,142 @@ none adds a mechanism. Scripted answers only [I].
   a word the window cuts is dropped.
 - Tests: `tests/serve/test_fallback_outward.py` pinned that an unrestored call passes through byte for byte (an
   ASCII-escaped marker kept its escapes); it asserts the re-encoded form now.
+
+## Operability: decision log and trace store (2026-12-08)
+
+What an operator of `jevtools serve` needs to answer "what did it decide, for whom, and can I prove it": every
+decision's trace stored before the answer leaves, one log line per request, and the CLI reading both. No golden case
+configures a store, so no fixture moves; `Trace.to_doc`/`to_json`, `Decision.to_doc`, `x_jev`, qids and templates
+are unchanged.
+
+### §3.9 / §9.1 the trace store is stored inside the flow, before the card
+
+- §9.1 `Router(trace_store=)` was called by the drivers after the flow had remembered the decision's card and spent
+  the answered one, so a failing `put` left an undelivered card resumable in process (and a sibling of its call
+  spent in a shared pending store); its exception escaped as itself, a traceback quoting the store's text, and in
+  `adecide` it ran on the event loop → `_finish` yields a `_Store` effect between `_assemble` (the decision and its
+  card built) and `_commit` (the card remembered, its siblings spent, the feedback card kept, the answered card
+  spent). The sync driver calls `put`; the async driver awaits `aput` when the store defines it, else calls `put` on
+  the loop as before. A failed put raises `TraceStoreError` from inside the flow, `from None`, carrying the exception
+  type (`cause_type`), the trace and decision ids, the outcome and the rule, never the store's text; it is logged as
+  a warning with the type alone. Nothing of the decision is committed. A resume claim is released as for any other
+  exception; what claiming a card did in a shared pending store (the call's mark rewritten to the answered card)
+  stands, as it does for any exception out of a resume, and the adapters' own `PendingStore` handling of a resumed
+  card is unchanged. The answered card stays live and answerable. So does the in-process spend of the answered card's
+  siblings (the other live cards of its call), which the claim makes before the flow runs: they stay spent by the
+  answered card, which remains the call's one live card (review of op/integrate; the docs had said no sibling is
+  spent).
+- The verdict on a confirm card (`feedback`) was written when a resume started, so a resume that then raised (a
+  trace store that failed, a selection that is no option, a fault in jevtools' code) had labelled the card and
+  dropped it → the verdict is written once the resumed decision is stored, before it is committed; a resume that
+  raises writes none and keeps the card, so the next answer labels it once. Found by
+  `tests/property/test_fail_closed.py::test_a_failing_trace_store_returns_no_decision_and_commits_no_card`.
+  Amended (review of op/integrate): the rollback ran only for an exception thrown into the flow; one raised by an
+  effect (a backend's propagating error such as a cassette miss, a filler, an escalator, a cancellation while
+  `aresume` awaits Jev) left the flow suspended until garbage collection, its verdict in place to label the next
+  answer and the answered card put back afterwards → `Router._drive`/`_adrive` close the flow in a `finally`, as
+  `Agent._drive` does, so the rollback runs at once, inside the resume's claim. Amended (review of op/integrate-r1):
+  the verdict was written after the store but before the commit, so a commit that raised (a shared pending store's
+  read or write failing in `_remember`, `sqlite3.OperationalError: database is locked`) put the card back with its
+  verdict already in the log, and the retry labelled the card a second time (`['edited', 'accepted']`) → the verdict
+  is written last, once the resumed decision is stored and committed, and dropped from `_verdicts` only once written;
+  the rollback puts the card back only while its verdict is unwritten (and its id not spent). A feedback log that
+  raises therefore leaves a committed decision unreturned (the card it raised live, the answered one spent, so a
+  retry of the answered id names the live card); its verdict is unwritten, so a card that is still live is labelled
+  once by its next answer. Test: `tests/unit/test_router.py::
+  test_a_commit_failure_on_a_resume_writes_no_verdict_and_keeps_the_card`.
+- `TraceStore` (`put`, the §9.1 name) and `ReadableTraceStore` (`get`) are runtime-checkable protocols in
+  `jevtools.trace_store`; a duck store with only `put` keeps working. `DirectoryTraceStore` is the reference store:
+  `<root>/<YYYY-MM-DD, UTC>/<trace_id>.<first 12 hex of sha256>.json` holding exactly `trace.to_json()`, written to
+  a temporary file and renamed into place (optionally fsynced, the directory too), files `0600` and directories
+  `0700`, opened with `O_NOFOLLOW`/`O_EXCL`; it refuses a root that is a symlink, not a directory, owned by another
+  user or writable by group or others, and reports (never follows) a symlinked or unreadable record. `get` returns
+  every record under an id, oldest first: a click retried after a lost answer stores the same id twice, and a reader
+  must see both. `prune(older_than)` removes whole day directories. Amended (review of op/integrate): a record the
+  store could not read (mode 000, an I/O error) raised its `OSError` out of `records`, `get` and `card_chain`, so
+  `jevtools explain|verify --store` stopped at it and listed no other record → it is a problem naming the file and the
+  error's type (`… is not readable (PermissionError)`), never its content, as a symlinked one is. Amended (review of
+  op/integrate-r1): the same held for a day directory (`lstat`/`listdir` unguarded), so one unreadable day hid the
+  id's records in every other day → a day directory the store cannot read is a problem naming it and the error's type
+  (`<root>/<day> is not readable (PermissionError)`), and one pruned between listing the root and reading it
+  (`FileNotFoundError`) is skipped, as a record removed meanwhile is. Tests: `tests/unit/test_trace_store.py::
+  test_directory_store_reports_an_unreadable_day_directory_as_a_problem`,
+  `::test_directory_store_reports_a_day_directory_pruned_meanwhile_as_gone`.
+
+### §7.2.4 the proxy stores every decision's trace before it answers
+
+- §7.2.4 named no record of what the proxy decided beyond the answer itself → `[serve.traces] path` (relative to the
+  configuration file; `fsync = true` by default) stores every decision's trace, `Router.check` decisions of fallback
+  calls included, through the router's `_Store` effect, so no answer leaves without its record. Traces are signed
+  with the key `[serve] trace_key_env` names (at least 16 characters). The trace key must be a key of its own: the
+  proxy refuses to start when it is equal to the id key, the feedback key or any bearer token, or either is a prefix
+  of the other, so a holder of one secret never holds the signing key. Relations between the other keys (the id key
+  against a token, say) are not checked here. Without a key the proxy warns at startup that traces are stored
+  unsigned. The feedback key is loaded, and an unset or short one refused, only when `feedback_log` is set, as in
+  0.4.0; without a feedback log a trace key is compared with the variable's key only if it holds one (review of
+  op/integrate: loading it unconditionally refused to start a config naming `feedback_key_env` without a log or the
+  variable, the sample config's shape).
+- A store that fails answers 503 `server_error`, `trace_store_unavailable` ("the decision could not be recorded;
+  nothing was executed"), never forwarded to `fallback_llm`: forwarding would answer the turn with no record of the
+  decision. A `tools = "all"` fallback call whose `Router.check` cannot be stored is listed in
+  `x_jev.checked_calls` with outcome `error` and not relayed. `/healthz` (authenticated) reports `traces` and
+  `traces_signed`.
+
+### §7.2.4 the decision log
+
+- §7.2.4 had no log an operator could count or alert on → one JSON line (`v = 1`) per chat completion request,
+  marked by the route (`chat`, from a closed vocabulary), never the path, and one per front-door refusal on any
+  path: `ts`, `event` (`decision`, `fallback`, `error`, `refused`), `request_id` (also sent as `x-request-id` on
+  every answer), the client's `X-Request-ID` (kept when printable and short), `principal` (the token's name; `none`
+  logs null; a `tag` mode is left for later), `auth` (`missing`, `malformed`, `invalid`), `route`, `method`,
+  `status`, `code`, `latency_ms`, `stream`, `model`, `backend`, `test_double`, the decision record (ids, endpoint
+  `decide`/`click`/`resume`, outcome, rule, tool, tier, confidence, bottleneck, caps, flags, per-slot `p`, stakes and
+  channel, rounds, usage, Jev latency, policy version, catalog hash, and whether its trace was stored and signed),
+  backend failures by type and status, the fallback's reason, counts and checks, and an error's type.
+- A line holds no argument value and nothing computed from one: not the idempotency key (`sha256(trace_id ‖ name ‖
+  arguments)`, whose other inputs are in the line, so a reader could confirm a guessed payee or amount), not a call
+  id, not the trace's digest; no message text, token, profile secret, raw path or `Host`. The client strings it
+  keeps (`model`, `X-Request-ID`, a tool name) are scrubbed of every token and profile secret (the configured
+  profile's and the request's) and then capped at 128 characters, so a cut never leaves a secret's prefix; strings
+  that arrive before the request's redactor exists are logged null.
+- `[serve.log] decisions` is `logger` (the default: INFO on `jevtools.serve.decisions`, silent under default
+  logging), `stderr`, `stdout`, `off` or a file path (appended with `O_APPEND`, created `0600`, a symlink, a file of
+  another owner or one readable by group or others refused at startup). Streams and files are written by one writer
+  thread from a bounded queue (10,000 lines; a dropped line is counted in `/healthz` `decision_log_dropped`); a
+  callable sink, and the logger, run where the request ends, on the event loop. A sink that fails never changes an
+  answer and is warned about at most once a minute, by exception type.
+
+### §7.2.4 the decision log takes the record view
+
+- (merge of the explain and the trace-store pieces, 2026-12-08) The decision record took `decision.bottleneck.slot`,
+  the requester's view: a check refusal's slot is an argument key the proposer wrote, and that view keeps a guessable
+  profile secret there as written ("§9.1 / §14 a check refusal's bottleneck"). The proxy's scrub hid it,
+  but only because the scrub was built from the same profile → the record takes the record view
+  (`Decision._record_bottleneck`, what `repr`, `str` and `to_doc(redacted=True)` show: every profile secret the
+  decision hides is the marker, and for a decision rebuilt from a dump the trace's own, redacted when it was built),
+  and the scrub runs on top. A decision rebuilt with `model_validate(model_dump())` holds its trace as a document; the
+  record read it as a `Trace` and raised, and now reads it with `explain.readable_trace`. A trace read back from a
+  store (`DirectoryTraceStore.get`, `jevtools explain --store`) explains exactly as the decision's own trace does, and
+  `Decision.explain(policy)` opens with it under the policy that decided. `tests.support.record_texts` adds the
+  decision record, built with a scrub that knows no profile secret, so every leak test of a decision's records
+  (`test_secret_redaction`, `test_critical_click_secrets`, `test_secret_outward`, the property test of
+  `test_secrets.py`) covers the log line too. Tests: `tests/unit/test_records_interplay.py`,
+  `tests/serve/test_records_interplay.py`.
+
+### §3.9 the CLI reads traces from a store
+
+- `jevtools explain` and `verify` took a trace file only → both take a trace id with `--store DIR` and read every
+  record under it. `verify` follows a click to the card it answered (`tr_` of the click's `resumed_from`) and on
+  through the cards that card answered (`jevtools.trace_store.card_chain`, at most `MAX_CARD_CHAIN`). With
+  `--key-env VAR` a record that fails its signature is reported and fails the run (exit 1), and the card used is the
+  oldest record of the identical ones that verify; without a key `--trusted-store` is required, and the run checks
+  consistency only, saying so. A click whose card cannot be established (missing, looping, differing records) exits
+  1; there is no flag to pass it anyway.
+- §3.9 a card raised again is one card (review of op/integrate-r1): `card_identity` left out `created_at` and
+  `signature` only, but a card raised again (the client resends the request whose answer it lost) gets the same ids
+  from the same answers while the router times each Jev call anew, so the two stored records differed in
+  `rounds[].calls[].latency_ms`, `card_chain` reported "records that differ" and `verify --store` failed a valid
+  click → each call's transport measurements (`trace_store.CALL_MEASUREMENTS`: `latency_ms`, `retries`), which no id
+  or hash covers, are left out of the identity too. Anything else that differs (a note, a binding, the outcome, a
+  request or response hash) still splits the records. Test: `tests/unit/test_cli.py::
+  test_verify_from_the_store_holds_a_re_raised_card_measured_at_another_latency_to_one_card`.

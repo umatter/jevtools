@@ -1,10 +1,33 @@
-"""Exception types shared across jevtools (backend errors live in ``jevtools.backends``)."""
+"""Exception types shared across jevtools (backend errors live in ``jevtools.backends``).
+
+Every class here is a :class:`JevtoolsError`. A class that replaces a builtin raise keeps exactly that builtin as its
+other base (``UnknownPendingError`` is a ``KeyError``, ``InvalidSelectionError`` a ``ValueError``,
+``PendingScopeError`` a ``PermissionError``), so an ``except`` clause written for the builtin still catches it.
+
+Exception messages are records (logs, error trackers keep them), so no message and no attribute repeats text a caller
+or a proposer wrote that is not a known id: a tool name not in the catalog, a selection, an argument key or value. A
+name not in the catalog is given by its length and a suggestion from the catalog's own names (:func:`unknown_name`).
+
+Backend errors are not ``JevtoolsError`` subclasses: a missing Jev API key raises
+:class:`~jevtools.backends.errors.BackendConfigError`, which ``except ConfigError`` does not catch.
+"""
 
 from __future__ import annotations
+
+import difflib
+from collections.abc import Iterable
+from typing import Any, ClassVar
 
 
 class JevtoolsError(Exception):
     """Base class for jevtools errors that are not backend failures."""
+
+    propagates_from_backend: ClassVar[bool] = True
+    """Whether :meth:`Router._failed <jevtools.router.Router._failed>` lets this error propagate when a backend raises
+    it (a replay cassette's miss, a golden mismatch: jevtools' own loud signals). False on the classes that replace a
+    builtin raise and on every :class:`PendingError`: raised inside a backend they become a ``BackendFault`` and the
+    round fails closed (P0) (DECISIONS "§8.4 a typed error raised inside a backend"). Backend configuration errors
+    (``BackendConfigError``) stay in the ``BackendError`` family and are not :class:`ConfigError`."""
 
 
 class CatalogError(JevtoolsError, ValueError):
@@ -30,9 +53,177 @@ class BallotError(JevtoolsError):
         super().__init__(f"{where}: {rule}" + (f": {message}" if message else ""))
 
 
-class PendingScopeError(JevtoolsError, PermissionError):
+class ConfigError(JevtoolsError, ValueError):
+    """Host configuration the library refuses (an empty signing key, a guard's unknown option, a bearer list without
+    a token). Not raised for a missing Jev API key (``BackendConfigError``)."""
+
+    propagates_from_backend = False
+
+
+class UsageError(JevtoolsError, ValueError):
+    """An argument a caller passed is not acceptable (a resume with neither a selection nor a reply, an unknown
+    feedback label)."""
+
+    propagates_from_backend = False
+
+
+class _KeyMessage(KeyError):
+    """A ``KeyError`` whose ``str()`` is its message, not the message's ``repr``."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if len(self.args) == 1 else super().__str__()
+
+
+class UnknownToolError(JevtoolsError, _KeyMessage):
+    """A tool lookup (``Catalog.get``) names no tool of the catalog. ``suggestion``: the closest catalog tool name,
+    or ``None``; the name looked up is not kept."""
+
+    propagates_from_backend = False
+
+    def __init__(self, message: str, *, suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.suggestion = suggestion
+
+
+class InvalidCallError(UsageError):
+    """``Router.check`` was handed something that is no call of a catalog tool. ``suggestion``: the closest catalog
+    tool name, or ``None``; neither the proposed name nor its arguments are kept."""
+
+    def __init__(self, message: str, *, suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.suggestion = suggestion
+
+
+class ToolChoiceError(UsageError):
+    """A ``tool_choice`` names no bound tool or is malformed. ``suggestion``: the closest bound tool name, or
+    ``None``; the name given is not kept."""
+
+    def __init__(self, message: str, *, suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.suggestion = suggestion
+
+
+class NotExecutableError(UsageError):
+    """An executor adapter was handed a decision that is not ``execute`` (no tool call to run)."""
+
+    def __init__(self, message: str, *, decision_id: str | None = None, outcome: str | None = None,
+                 rule: str | None = None) -> None:  # fmt: skip
+        super().__init__(message)
+        self.decision_id = decision_id
+        self.outcome = outcome
+        self.rule = rule
+
+
+class AsyncContextError(JevtoolsError, RuntimeError):
+    """A synchronous API was called where it cannot run: inside a running event loop, or on an async provider."""
+
+    propagates_from_backend = False
+
+
+class PendingError(JevtoolsError):
+    """Base of every refusal to resume a pending prompt. ``pending_id``: the card's id when it is a known handle's
+    (``None`` for an id the router does not know)."""
+
+    propagates_from_backend = False
+
+    def __init__(self, message: str, *, pending_id: str | None = None) -> None:
+        super().__init__(message)
+        self.pending_id = pending_id
+
+
+class UnknownPendingError(PendingError, _KeyMessage):
+    """The pending id names no card this router holds (expired and forgotten, never raised, or answered)."""
+
+
+class PendingSpentError(PendingError, _KeyMessage):
+    """The card was answered, or another card of its call was: one call keeps one live card. The message names the
+    live card only when the resuming router verified the scope of the spent card's handle."""
+
+
+class PendingClaimedError(PendingError, _KeyMessage):
+    """Another resume holds the card (or, with ``sibling``, another card of the same call) right now; resume the
+    decision that resume returns."""
+
+    def __init__(self, message: str, *, pending_id: str | None = None, sibling: bool = False) -> None:
+        super().__init__(message, pending_id=pending_id)
+        self.sibling = sibling
+
+
+class InvalidSelectionError(PendingError, UsageError):
+    """A click names no option of the card. ``options``: the card's own option ids (router-made); the selection
+    given is not kept."""
+
+    def __init__(self, message: str, *, pending_id: str | None = None, options: tuple[str, ...] = ()) -> None:
+        super().__init__(message, pending_id=pending_id)
+        self.options = tuple(options)
+
+
+class PendingScopeError(PendingError, PermissionError):
     """A pending prompt was resumed with the context of a different requester (another user profile or source set
     than the decision that raised it). The handle stays pending for its own requester."""
 
 
-__all__ = ["BallotError", "CatalogError", "ConstraintError", "JevtoolsError", "PendingScopeError"]
+class TraceStoreError(JevtoolsError, RuntimeError):
+    """The trace store (``Router(trace_store=...)``) failed to record a decision: the router returns no decision and
+    commits nothing (no card remembered, none spent, no feedback card kept). Raised ``from None``: the store's own
+    exception is not chained, since its message may quote the record (conversation text); ``cause_type`` names its
+    class. ``outcome`` and ``rule`` are what the router reached, never served (DECISIONS "§3.9 / §9.1 the trace store
+    is stored inside the flow, before the card").
+
+    A ``RuntimeError`` (a store's own failure surfaced as whatever it raised, usually an ``OSError``): not a
+    ``ValueError``, ``KeyError`` or ``PermissionError``, so no handler written for a usage or resume refusal
+    (``decide_turn``'s ``PendingScopeError`` fallback, a 400 mapping of ``ValueError``) reads a lost decision as the
+    caller's mistake. ``propagates_from_backend`` is False: only the router's own store raises it truthfully; a backend
+    that raises one is a fault and the round fails closed (P0), and that round's trace is still stored."""
+
+    propagates_from_backend = False
+
+    def __init__(self, *, cause_type: str, trace_id: str, decision_id: str, outcome: str, rule: str) -> None:
+        self.cause_type = cause_type
+        self.trace_id = trace_id
+        self.decision_id = decision_id
+        self.outcome = outcome
+        self.rule = rule
+        super().__init__(f"the trace store failed ({cause_type}); the decision {decision_id} was not returned")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_trace_store_error, (self.cause_type, self.trace_id, self.decision_id, self.outcome, self.rule))
+
+
+def _trace_store_error(cause_type: str, trace_id: str, decision_id: str, outcome: str, rule: str) -> TraceStoreError:
+    return TraceStoreError(cause_type=cause_type, trace_id=trace_id, decision_id=decision_id, outcome=outcome,
+                           rule=rule)  # fmt: skip
+
+
+def unknown_name(what: str, name: object, known: Iterable[str]) -> tuple[str, str | None]:
+    """``(message, suggestion)`` for a name that is not among ``known``: ``"{what} (a name of 12 characters); did you
+    mean 'send_email'?"``. The name itself is never repeated (it may be a secret an injected proposer wrote); the
+    suggestion is one of ``known``."""
+    text = name if isinstance(name, str) else None
+    size = f"a name of {len(text)} characters" if text is not None else f"a {type(name).__name__} value"
+    # a long text names no tool anyway, and difflib is quadratic in it
+    matches = difflib.get_close_matches(text, sorted(set(known)), n=1) if text and len(text) <= 128 else []
+    suggestion = matches[0] if matches else None
+    return f"{what} ({size})" + (f"; did you mean {suggestion!r}?" if suggestion else ""), suggestion
+
+
+__all__ = [
+    "AsyncContextError",
+    "BallotError",
+    "CatalogError",
+    "ConfigError",
+    "ConstraintError",
+    "InvalidCallError",
+    "InvalidSelectionError",
+    "JevtoolsError",
+    "NotExecutableError",
+    "PendingClaimedError",
+    "PendingError",
+    "PendingScopeError",
+    "PendingSpentError",
+    "ToolChoiceError",
+    "TraceStoreError",
+    "UnknownPendingError",
+    "UnknownToolError",
+    "UsageError",
+]

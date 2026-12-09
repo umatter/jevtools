@@ -19,6 +19,7 @@ from jevtools.backends.scripted import ScriptedBackend
 from jevtools.canonical import sha256_of
 from jevtools.decision import Decision
 from jevtools.demo.scenario import SCENARIO_MODEL, demo_router
+from jevtools.errors import TraceStoreError
 from jevtools.fallback import FillCandidate, FillRequest, ProposedCall
 from jevtools.policy import Outcome, Policy
 from jevtools.router import RULE_CHECK_GROUNDED, Router
@@ -1021,3 +1022,405 @@ def test_verify_without_a_context_returns_on_a_decoded_ordinal_slot() -> None:
     doc["bindings"]["rating"]["value"] = 4
     with deadline(5):
         assert not verify(Trace.from_doc(doc), catalog=jt_router.catalog).ok
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# The trace store runs inside the flow, before the card is committed (DECISIONS "§3.9 / §9.1 the trace store is stored
+# inside the flow, before the card")
+# --------------------------------------------------------------------------------------------------------------------
+
+STORE_SENTINEL = "conversation-text-SENTINEL-7f3a"
+NOW_LATER = datetime(2026, 9, 24, 14, 6, 0, tzinfo=timezone.utc)
+NOTE_MESSAGES = [{"role": "user", "content": "Write a note saying buy milk."}]
+
+
+class StoreDown(Exception):
+    pass
+
+
+class Puts:
+    """A put-only trace store that records what it was given and raises (``StoreDown``, its message quoting a
+    sentinel) while ``failing`` is set."""
+
+    def __init__(self, *, failing: bool = False, check: Any = None) -> None:
+        self.traces: list[Trace] = []
+        self.failing = failing
+        self.check = check
+
+    def put(self, trace: Trace) -> str | None:
+        if self.check is not None:
+            self.check(trace)
+        if self.failing:
+            raise StoreDown(f"row rejected: {STORE_SENTINEL}")
+        self.traces.append(trace)
+        return None
+
+
+def _reply_script(request: DecisionRequest) -> Mapping[str, Any]:
+    answers: dict[str, Any] = dict(NO_HISTORY_SCRIPT)
+    if "reply" in request.questions:
+        labels = list(request.questions["reply"].criteria)  # type: ignore[union-attr]
+        answers["reply"] = {labels[1]: 0.9, "OTHER": 0.05, "CANCEL": 0.05}
+    return answers
+
+
+def _later() -> Any:
+    return scenario_context(R2_MESSAGES).model_copy(update={"now": NOW_LATER})
+
+
+@pytest.mark.parametrize("path", ["decide", "adecide", "resume", "click", "check"])
+async def test_a_failing_trace_store_raises_trace_store_error_and_returns_no_decision(
+    scenario_catalog: Catalog, stubs: list[Any], path: str
+) -> None:
+    store = Puts()
+    if path == "check":
+        r = Router([NOTE_TOOL], backend=ScriptedBackend({"note.authorized": 0.99}), trace_store=store)
+        store.failing = True
+        with pytest.raises(TraceStoreError) as caught:
+            r.check(NOTE_MESSAGES, {"name": "note", "arguments": {"text": "buy milk"}}, verify=False)
+        assert caught.value.outcome == "execute" and store.traces == []
+        return
+    r, _ = router(scenario_catalog, _reply_script if path == "resume" else R2_SCRIPT, trace_store=store)
+    first = r.decide(R2_REQUEST if path == "resume" else R2_MESSAGES)
+    store.failing = True
+    with pytest.raises(TraceStoreError) as caught:
+        if path == "decide":
+            r.decide(R2_MESSAGES, context=_later())
+        elif path == "adecide":
+            await r.adecide(R2_MESSAGES, context=_later())
+        elif path == "resume":
+            r.resume(first.pending_id or "", reply="the gmail one please")
+        else:
+            r.resume(first.pending_id or "", selection="ok")
+    assert store.traces == [first.trace]
+    exc = caught.value
+    assert exc.trace_id.startswith("tr_") and exc.decision_id == "dec_" + exc.trace_id[3:]
+    assert exc.cause_type == "StoreDown" and exc.rule
+
+
+def test_trace_store_error_carries_no_cause_text(
+    scenario_catalog: Catalog, stubs: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    import traceback
+
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(failing=True))
+    with caplog.at_level("DEBUG"), pytest.raises(TraceStoreError) as caught:
+        r.decide(R2_MESSAGES)
+    exc = caught.value
+    printed = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    assert STORE_SENTINEL not in str(exc) + repr(exc) + printed
+    assert exc.__cause__ is None and exc.__suppress_context__ and exc.cause_type == "StoreDown"
+    assert STORE_SENTINEL not in caplog.text and "StoreDown" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_the_trace_is_stored_before_the_card_is_remembered(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    seen: list[bool] = []
+    holder: dict[str, Router] = {}
+
+    def check(trace: Trace) -> None:
+        seen.append("pnd_" + trace.trace_id[3:] in holder["r"].pendings)
+
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(check=check))
+    holder["r"] = r
+    d = r.decide(R2_MESSAGES)
+    assert d.pending_id in r.pendings and seen == [False]
+
+
+def test_a_trace_store_failure_remembers_no_card(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(failing=True))
+    with pytest.raises(TraceStoreError) as caught:
+        r.decide(R2_MESSAGES)
+    pending_id = "pnd_" + caught.value.trace_id[3:]
+    assert r.pendings == {} and r._live == {} and r._call_of == {}
+    with pytest.raises(KeyError):
+        r.resume(pending_id, selection="ok")
+
+
+def test_a_trace_store_failure_spends_no_sibling_card(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    """Two cards of one call (the same request a minute apart) in a shared pending store: raising the second spends
+    the first. When the second's trace cannot be stored, the first stays live and runs on a click."""
+    from jevtools.adapters.pending import InMemoryPendingStore
+
+    def snapshot(shared: InMemoryPendingStore) -> dict[str, str]:
+        return {key: repr(value) for key, value in shared._items.items()}
+
+    store, shared = Puts(), InMemoryPendingStore()
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=store, pending_store=shared)
+    first = r.decide(R2_MESSAGES)
+    before = snapshot(shared)
+    store.failing = True
+    with pytest.raises(TraceStoreError) as caught:
+        r.decide(R2_MESSAGES, context=_later())
+    assert caught.value.trace_id != first.trace_id
+    assert snapshot(shared) == before  # nothing registered, nothing spent in the shared store
+    store.failing = False
+    assert r.spent_by(first.pending_id or "") is None
+    done = r.resume(first.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE and store.traces[-1] == done.trace
+    # stored, the second card is registered as a card of the call in the shared store
+    r2, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(), pending_store=(shared2 := InMemoryPendingStore()))
+    r2.decide(R2_MESSAGES)
+    before = snapshot(shared2)
+    r2.decide(R2_MESSAGES, context=_later())
+    assert snapshot(shared2) != before
+
+
+def test_a_trace_store_failure_keeps_no_feedback_card(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    from jevtools.feedback import FeedbackLog
+
+    log = FeedbackLog(tmp_path / "f.jsonl")
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(failing=True), feedback=log)
+    with pytest.raises(TraceStoreError):
+        r.decide(R2_MESSAGES)
+    assert r._cards == {}
+    kept, _ = router(scenario_catalog, R2_SCRIPT, trace_store=Puts(), feedback=log)
+    card = kept.decide(R2_MESSAGES)
+    assert list(kept._cards) == [card.pending_id]
+
+
+def test_a_trace_store_failure_on_a_resume_writes_no_verdict_and_keeps_the_card(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    """The verdict on a confirm card is written once the resumed decision is stored: a resume whose trace cannot be
+    stored labels nothing and keeps the feedback card, and the retry labels it once."""
+    from jevtools.feedback import FeedbackLog
+
+    log, store = FeedbackLog(tmp_path / "f.jsonl"), Puts()
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=store, feedback=log)
+    card = r.decide(R2_MESSAGES)
+    assert list(r._cards) == [card.pending_id]
+    store.failing = True
+    with pytest.raises(TraceStoreError):
+        r.resume(card.pending_id or "", selection="ok")
+    assert log.records() == [] and list(r._cards) == [card.pending_id] and r._verdicts == {}
+    store.failing = False
+    done = r.resume(card.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE
+    assert [row.label for row in log.records()] == ["accepted"] and r._cards == {} and r._verdicts == {}
+
+
+def test_a_commit_failure_on_a_resume_writes_no_verdict_and_keeps_the_card(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    """Review of op/integrate-r1: the verdict was written after the resumed decision was stored but before it was
+    committed, and a commit that raised (the shared pending store's read failing in ``_remember``) put the card back
+    with its verdict already in the log, so the retry labelled the one card a second time (``['edited',
+    'accepted']``). The verdict is written once the decision is committed: a resume that raises writes none and keeps
+    the card, and the retry labels it once."""
+    from jevtools.adapters.pending import InMemoryPendingStore
+    from jevtools.feedback import FeedbackLog
+
+    class FlakyShared(InMemoryPendingStore):
+        fail = False
+
+        def get(self, key: str) -> Any:
+            if self.fail:
+                self.fail = False  # one failed read
+                raise OSError("pending store down")
+            return super().get(key)
+
+    class ArmingStore:  # the put succeeds; the pending store's next read fails
+        def __init__(self, shared: FlakyShared) -> None:
+            self.shared, self.arm = shared, False
+
+        def put(self, trace: Trace) -> None:
+            if self.arm:
+                self.shared.fail = True
+
+    def script(request: DecisionRequest) -> Mapping[str, Any]:
+        answers: dict[str, Any] = dict(R2_SCRIPT)
+        if "reply" in request.questions:
+            labels = list(request.questions["reply"].criteria)  # type: ignore[union-attr]
+            answers["reply"] = {labels[0]: 0.9, "OTHER": 0.05, "CANCEL": 0.05}  # Jev reads the reply as Send
+        return answers
+
+    shared = FlakyShared()
+    store = ArmingStore(shared)
+    log = FeedbackLog(tmp_path / "f.jsonl")
+    r, _ = router(scenario_catalog, script, trace_store=store, feedback=log, pending_store=shared,
+                  test_double_cap=True)  # fmt: skip
+    card = r.decide(R2_MESSAGES)
+    assert card.outcome is Outcome.CONFIRM and list(r._cards) == [card.pending_id]
+    store.arm = True
+    with pytest.raises(OSError, match="pending store down"):
+        # the card comes back (a test double needs a click): _commit -> _remember -> revive's read raises
+        r.resume(card.pending_id or "", reply="yes please go ahead and send it now")
+    store.arm = False
+    assert log.records() == [] and list(r._cards) == [card.pending_id] and r._verdicts == {}
+    done = r.resume(card.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE
+    assert [row.label for row in log.records()] == ["accepted"] and r._cards == {} and r._verdicts == {}
+
+
+class _RaisingBackend:
+    """A backend whose every call raises a propagating ``JevtoolsError`` (as a cassette miss does), or, with
+    ``hang``, never answers (an ``aresume`` a timeout cancels)."""
+
+    name = "raising"
+    test_double = True
+
+    def __init__(self, *, hang: bool = False) -> None:
+        self.hang = hang
+
+    def decide(self, request: DecisionRequest) -> DecisionResponse:
+        raise jt.JevtoolsError("cassette miss")
+
+    async def adecide(self, request: DecisionRequest) -> DecisionResponse:
+        if self.hang:
+            import asyncio
+
+            await asyncio.Event().wait()
+        raise jt.JevtoolsError("cassette miss")
+
+
+def test_a_resume_that_fails_in_an_effect_rolls_back_at_once(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    """Review of op/integrate: ``Router._drive`` never closed the flow, so a resume whose effect raised (a backend's
+    propagating error) was rolled back only when the generator was collected. Until then its verdict stayed in
+    ``_verdicts`` and labelled the next answer (an ``ok`` click logged ``edited``); afterwards the answered card was put
+    back. The driver now closes the flow, as ``Agent._drive`` does: the card and no verdict are kept at once."""
+    import gc
+
+    from jevtools.feedback import FeedbackLog
+
+    log = FeedbackLog(tmp_path / "f.jsonl")
+    r, backend = router(scenario_catalog, R2_SCRIPT, feedback=log)
+    card = r.decide(R2_MESSAGES)
+    r.backend = _RaisingBackend()
+    kept: list[BaseException] = []
+    try:
+        r.resume(card.pending_id or "", reply="hmm, something else entirely")
+    except jt.JevtoolsError as exc:
+        kept.append(exc)  # a retry loop's last_error keeps the traceback, and with it the flow
+    assert r._verdicts == {} and list(r._cards) == [card.pending_id] and r._resuming == set()
+    r.backend = backend
+    assert r.resume(card.pending_id or "", selection="ok").outcome is Outcome.EXECUTE
+    assert [row.label for row in log.records()] == ["accepted"]
+    kept.clear()
+    gc.collect()
+    assert r._cards == {} and r._verdicts == {} and [row.label for row in log.records()] == ["accepted"]
+
+
+async def test_an_aresume_cancelled_in_an_effect_rolls_back_at_once(
+    scenario_catalog: Catalog, stubs: list[Any], tmp_path: Any
+) -> None:
+    """The async driver closes the flow too: an ``aresume`` a timeout cancels while it awaits Jev keeps the card and
+    leaves no verdict for the next answer."""
+    import asyncio
+
+    from jevtools.feedback import FeedbackLog
+
+    log = FeedbackLog(tmp_path / "f.jsonl")
+    r, backend = router(scenario_catalog, R2_SCRIPT, feedback=log)
+    card = await r.adecide(R2_MESSAGES)
+    r.backend = _RaisingBackend(hang=True)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(r.aresume(card.pending_id or "", reply="hmm, something else entirely"), 0.2)
+    assert r._verdicts == {} and list(r._cards) == [card.pending_id] and r._resuming == set()
+    r.backend = backend
+    assert (await r.aresume(card.pending_id or "", selection="ok")).outcome is Outcome.EXECUTE
+    assert [row.label for row in log.records()] == ["accepted"]
+
+
+def test_a_trace_store_failure_on_a_click_leaves_the_siblings_spent(stubs: list[Any]) -> None:
+    """Review of op/integrate: CHANGELOG and THREAT_MODEL I16 said a failing store spends no sibling card, but the
+    claim on the clicked card spends the other live cards of its call before the flow runs, and that stands (DECISIONS
+    "§3.9 / §9.1 the trace store is stored inside the flow, before the card"): the clicked card stays live and remains
+    the call's one live card."""
+    from jevtools.demo.scenario import scenario_messages, scenario_router
+    from tests.scenario import scripts
+
+    store = Puts()
+    r, _ = scenario_router(scripts.R2, trace_store=store)
+    m = scenario_messages(scripts.R2_REQUEST, history=True)
+    a = r.decide(m)
+    b = r.decide([*m[:-1], {"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello."}, m[-1]])
+    assert a.pending_id and b.pending_id and r._call_of[a.pending_id] == r._call_of[b.pending_id]
+    store.failing = True
+    with pytest.raises(TraceStoreError):
+        r.resume(a.pending_id, selection="ok")
+    assert a.pending_id in r.pendings and b.pending_id not in r.pendings
+    assert r.spent_by(b.pending_id) == a.pending_id
+    with pytest.raises(jt.UnknownPendingError):
+        r.resume(b.pending_id, selection="ok")
+    store.failing = False
+    assert r.resume(a.pending_id, selection="ok").outcome is Outcome.EXECUTE
+
+
+def test_a_trace_store_failure_releases_the_resume_claim(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    store = Puts()
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=store)
+    card = r.decide(R2_MESSAGES)
+    store.failing = True
+    with pytest.raises(TraceStoreError):
+        r.resume(card.pending_id or "", selection="ok")
+    assert r._resuming == set() and card.pending_id in r.pendings
+    store.failing = False
+    done = r.resume(card.pending_id or "", selection="ok")
+    assert done.outcome is Outcome.EXECUTE and store.traces == [card.trace, done.trace]
+
+
+async def test_adecide_awaits_aput_when_the_store_defines_it(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    class Async:
+        def __init__(self) -> None:
+            self.traces: list[Trace] = []
+
+        def put(self, trace: Trace) -> str:
+            raise AssertionError("the async driver awaits aput")
+
+        async def aput(self, trace: Trace) -> str:
+            self.traces.append(trace)
+            return "sha256:" + "0" * 64
+
+    store = Async()
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=store)
+    d = await r.adecide(R2_MESSAGES)
+    done = await r.aresume(d.pending_id or "", selection="ok")
+    assert store.traces == [d.trace, done.trace]
+
+
+async def test_a_put_only_store_still_receives_async_decisions(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    store = Puts()
+    r, _ = router(scenario_catalog, R2_SCRIPT, trace_store=store)
+    d = await r.adecide(R2_MESSAGES)
+    done = await r.aresume(d.pending_id or "", selection="ok")
+    assert store.traces == [d.trace, done.trace]
+
+
+def test_the_escalation_preliminary_is_not_stored(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    class Escalator:
+        def __init__(self) -> None:
+            self.seen: list[Decision] = []
+
+        def escalate(self, messages: Any, tools: Any, decision: Decision) -> Any:
+            self.seen.append(decision)
+            return "I can't do that."
+
+        async def aescalate(self, messages: Any, tools: Any, decision: Decision) -> Any:
+            return self.escalate(messages, tools, decision)
+
+    store = Puts()
+    escalator = Escalator()
+    script = {**R2_SCRIPT, "tool": {"send_email": 0.45, "create_event": 0.3, "NO_TOOL": 0.25}}
+    r, _ = router(scenario_catalog, script, escalator=escalator, policy=fixed_gate_policy(), trace_store=store)
+    d = r.decide(R2_MESSAGES)
+    assert d.outcome is Outcome.ABSTAIN and store.traces == [d.trace]
+    assert escalator.seen and escalator.seen[0].outcome is Outcome.ESCALATE
+
+
+def test_every_decision_is_stored_exactly_once(scenario_catalog: Catalog, stubs: list[Any]) -> None:
+    store = Puts()
+    r, _ = router(scenario_catalog, _reply_script, trace_store=store)
+    returned = [r.decide(R2_REQUEST)]
+    returned.append(r.resume(returned[0].pending_id or "", reply="the gmail one please"))
+    returned.append(r.resume(returned[1].pending_id or "", selection="ok"))
+    checker = Router([NOTE_TOOL], backend=ScriptedBackend({"note.authorized": 0.99}), trace_store=store)
+    returned.append(checker.check(NOTE_MESSAGES, {"name": "note", "arguments": {"text": "buy milk"}}))
+    down = http_router(scenario_catalog, lambda request: httpx.Response(503, json={}), trace_store=store)
+    returned.append(down.decide(R2_MESSAGES))  # P0
+    assert returned[-1].rule.startswith("P0")
+    assert [t.trace_id for t in store.traces] == [d.trace_id for d in returned]

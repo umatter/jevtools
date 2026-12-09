@@ -9,9 +9,13 @@ requests a fake OpenAI-compatible ``fallback_llm`` (``httpx.MockTransport``) rec
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
+import os
 import string
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -32,11 +36,13 @@ from jevtools.prompts import parse_short_reply  # noqa: E402
 from jevtools.serve.app import create_app  # noqa: E402
 from jevtools.serve.config import MIN_TOKEN_LENGTH, ServeConfig  # noqa: E402
 from jevtools.spec.catalog import Catalog, to_raw  # noqa: E402
+from jevtools.trace import signature_problem  # noqa: E402
+from jevtools.trace_store import DirectoryTraceStore  # noqa: E402
 from jevtools.wire import DecisionRequest, DecisionResponse  # noqa: E402
 from tests.property import strategies as S  # noqa: E402
 from tests.scenario import scripts  # noqa: E402
 from tests.scenario.fixtures import scenario_messages, scenario_tools  # noqa: E402
-from tests.serve.support import scenario_config  # noqa: E402
+from tests.serve.support import SCENARIO_CONTEXT, scenario_config  # noqa: E402
 
 URL = "/v1/chat/completions"
 JEV_MODEL = "~typesafe/jev-latest"
@@ -1624,3 +1630,283 @@ def test_requests_beyond_max_concurrency_are_429_server_busy(limit: int, extra: 
         if response.status_code == 429:
             assert response.headers["retry-after"] == "1" and error_of(response)["code"] == "server_busy"
     assert after.status_code == 200 and app.state.jevtools.gate.active == 0
+
+
+# ====================================================================================================================
+# 9. Records: the trace store and the decision log
+# ====================================================================================================================
+
+TRACE_KEY_ENV = "JEVTOOLS_PROPERTY_TRACE_KEY"
+TRACE_KEY = "property-trace-key-0123456789abcdef"
+
+
+class StoreDown(Exception):
+    """What a broken trace store raises (its text names the store's own detail, which no answer may carry)."""
+
+
+class BrokenStore:
+    """A put-only trace store that never records anything."""
+
+    def __init__(self) -> None:
+        self.puts = 0
+
+    def put(self, trace: Any) -> None:
+        self.puts += 1
+        raise StoreDown("disk full at /srv/traces/STOREDETAIL")
+
+
+@contextlib.contextmanager
+def environment(name: str, value: str) -> Iterator[None]:
+    """``os.environ[name] = value`` for the block (the app reads ``[serve] trace_key_env`` when it is built)."""
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+def recorded_case(case: dict[str, Any], mode: str, serve: dict[str, Any] | None = None) -> ServeConfig:
+    """The configuration of a drawn :func:`fallback_cases` world: its rows, its profile, a ``fallback_llm`` with
+    ``tools = mode``, and ``[serve]`` fields."""
+    user = case["user"]
+    fallback = {"base_url": "https://llm.example/v1", "model": FALLBACK_MODEL, "api_key": FALLBACK_KEY, "tools": mode}
+    data: dict[str, Any] = {"backend": "simulator", "context": {"now": NOW, "tz": "Europe/Zurich",
+                            "user": dict(user.profile)}, "sources": source_configs(user),
+                            "fallback_llm": fallback}  # fmt: skip
+    if serve:
+        data["serve"] = serve
+    return ServeConfig.from_dict(data)
+
+
+def jev_backend(kind: str, plan: S.AnswerPlan, case: dict[str, Any]) -> Any:
+    return {"down": Down, "raising": Raising}.get(kind, lambda: S.AdversarialBackend(plan, attack=case["attack"]))()
+
+
+def post_case(c: TestClient, case: dict[str, Any]) -> httpx.Response:
+    body = {"model": "jevtools", "messages": case["messages"], "tools": case["tools"], "stream": case["stream"]}
+    return c.post(URL, headers={"Content-Type": "application/json"}, content=json.dumps(body).encode())
+
+
+@settings(max_examples=examples(1 / 2))
+@given(fallback_cases(), S.answer_plans(), st.sampled_from(["down", "raising", "adversarial"]),
+       st.sampled_from(["read", "all"]))  # fmt: skip
+def test_a_failing_trace_store_never_executes_never_forwards_and_answers_503(case: dict[str, Any],
+                                                                              plan: S.AnswerPlan, jev: str,
+                                                                              mode: str) -> None:  # fmt: skip
+    """CLAUDE.md "Fail closed" and DECISIONS "§7.2.4 the proxy stores every decision's trace before it answers": a
+    decision whose trace the configured store cannot record is a 503 ``server_error`` ``trace_store_unavailable``
+    that is never forwarded to the fallback LLM (as every exception out of the decision) and never relays a call; the
+    store's own text never reaches the client or the decision log. A fallback answer can still come back for a
+    request whose tools do not compile (no decision was made), but with ``tools = "all"`` every non-read call the
+    fallback LLM returns needs a stored ``Router.check`` decision, so none is relayed. Over the drawn catalogs,
+    conversations, upstream answers and a Jev that is down, raises or is adversarial: nothing executes, no answer is
+    a 500, and the request writes exactly one log line whose decision, if any, is recorded as not stored."""
+    upstream: Upstream = case["upstream"]
+    lines: list[dict[str, Any]] = []
+    store = BrokenStore()
+    c = http(create_app(recorded_case(case, mode), backend=jev_backend(jev, plan, case), trace_store=store,
+                        fallback_transport=upstream.transport, decision_log=lines.append))  # fmt: skip
+    response = post_case(c, case)
+    note(f"{response.status_code} {response.text[:600]}")
+    assert response.status_code != 500, response.text
+    assert "STOREDETAIL" not in response.text and "STOREDETAIL" not in json.dumps(lines)
+    event(f"status {response.status_code}")
+    [line] = lines
+    if line["decision"] is not None:  # the decision the store refused, recorded as such
+        assert line["decision"]["trace"]["stored"] is False, line["decision"]
+    if response.status_code == 503:
+        assert error_of(response)["code"] == "trace_store_unavailable" and error_of(response)["type"] == "server_error"
+        assert upstream.requests == [] and store.puts >= 1, "a decision the store refused is never forwarded"
+        assert line["event"] == "error" and line["code"] == "trace_store_unavailable"
+        return
+    if response.status_code != 200:
+        return
+    for message in messages_of(response):
+        outcome = message["x_jev"].get("outcome")
+        event(f"outcome {outcome}")
+        assert outcome == "fallback", "no decision is answered without its trace stored"
+        for verdict in message["x_jev"].get("checked_calls") or []:
+            assert verdict["outcome"] != "execute", verdict
+        for name in call_names(message):
+            originals = [t for t in case["tools"] if (t.get("function") or t).get("name") == name]
+            assert len(originals) == 1 and tier_alone(originals[0], S.registries(case["user"])) is Tier.READ, name
+
+
+@settings(max_examples=examples(1 / 2))
+@given(fallback_cases(), S.answer_plans(), st.sampled_from(["down", "adversarial"]), st.sampled_from(["read", "all"]))
+def test_every_proxy_answer_from_a_decision_has_its_signed_trace_stored(case: dict[str, Any], plan: S.AnswerPlan,
+                                                                        jev: str, mode: str) -> None:  # fmt: skip
+    """SPEC §9.1 and DECISIONS "§7.2.4 the proxy stores every decision's trace before it answers": with
+    ``[serve.traces]`` and ``[serve] trace_key_env`` configured, every answer that carries a decision's ``trace_id``
+    has that trace in the store, signed with the trace key, before the client sees it; so has every decision the
+    request's log line names: the decision itself (a P0 decision before a forward among them) and every
+    ``Router.check`` of a fallback call (``tools = "all"``)."""
+    with tempfile.TemporaryDirectory() as root:
+        serve = {"traces": {"path": root, "fsync": False}, "trace_key_env": TRACE_KEY_ENV}
+        lines: list[dict[str, Any]] = []
+        with environment(TRACE_KEY_ENV, TRACE_KEY):
+            app = create_app(recorded_case(case, mode, serve), backend=jev_backend(jev, plan, case),
+                             fallback_transport=case["upstream"].transport, decision_log=lines.append)  # fmt: skip
+        response = post_case(http(app), case)
+        note(f"{response.status_code} {response.text[:600]}")
+        assert response.status_code != 500, response.text
+        event(f"status {response.status_code}")
+        store = DirectoryTraceStore(root)
+        ids = []
+        if response.status_code == 200:
+            ids += [m["x_jev"]["trace_id"] for m in messages_of(response) if m["x_jev"].get("trace_id")]
+        [line] = lines
+        if line["decision"] is not None:
+            assert line["decision"]["trace"] == {"stored": True, "signed": True}, line["decision"]
+            ids.append(line["decision"]["trace_id"])
+        for check in (line["fallback"] or {}).get("checks") or []:
+            if check["trace_id"] is not None:
+                event("a stored fallback check")
+                assert check["stored"] is True, check
+                ids.append(check["trace_id"])
+        for trace_id in ids:
+            records = store.get(trace_id)
+            assert records, f"{trace_id} answered but not stored"
+            assert all(signature_problem(trace, TRACE_KEY) is None for trace in records), trace_id
+        event(f"{len(set(ids))} trace(s) stored")
+
+
+def scenario_script(request: DecisionRequest) -> dict[str, Any]:
+    """The §13 R1 answers for a request whose latest ask is R1's, else R2's (one backend for both)."""
+    text = json.dumps(request.state, ensure_ascii=False)
+    return scripts.R1 if text.rfind(scripts.R1_REQUEST) > text.rfind(scripts.R2_REQUEST) else scripts.R2
+
+
+# Every chat-completion request kind the front door, the body checks and the router can answer.
+REQUEST_KINDS = ("execute", "card", "click", "stream", "unauthenticated", "bad_token", "wrong_host", "oversized",
+                 "non_json", "wrong_media", "saturated")  # fmt: skip
+LOG_TOKEN = "log-property-token-0123456789"
+
+
+def _send(c: TestClient, prefix: str, kind: str, token: str, state: Any, card: list[dict[str, Any]]) -> httpx.Response:
+    auth = {"authorization": f"Bearer {token}"}
+    url = prefix + URL
+    if kind == "unauthenticated":
+        return c.post(url, json=_r1_body())
+    if kind == "bad_token":
+        return c.post(url, json=_r1_body(), headers={"authorization": f"Bearer {token}-not-it"})
+    if kind == "wrong_host":
+        return c.post(url, json=_r1_body(), headers={**auth, "host": "elsewhere.example"})
+    if kind == "oversized":
+        return c.post(url, content=b"x" * 5000, headers={**auth, "content-type": "application/json"})
+    if kind == "non_json":
+        return c.post(url, content=b"not json", headers={**auth, "content-type": "application/json"})
+    if kind == "wrong_media":
+        return c.post(url, content=b"{}", headers={**auth, "content-type": "text/plain"})
+    if kind == "saturated":
+        state.gate.active = state.gate.limit
+        try:
+            return c.post(url, json=_r1_body(), headers=auth)
+        finally:
+            state.gate.active = 0
+    if kind in ("card", "click"):
+        history = scenario_messages(scripts.R2_REQUEST, history=True)
+        messages = [*history, *card] if kind == "click" and card else history
+        response = c.post(url, json={"model": "jevtools", "messages": messages, "tools": scenario_tools()},
+                          headers=auth)  # fmt: skip
+        if kind == "card" and response.status_code == 200:
+            text = response.json()["choices"][0]["message"]["content"]
+            card[:] = [{"role": "assistant", "content": text}, {"role": "user", "content": "yes"}]
+        return response
+    return c.post(url, json={**_r1_body(), "stream": kind == "stream"}, headers=auth)
+
+
+@settings(max_examples=examples(1 / 3), phases=[Phase.explicit, Phase.reuse, Phase.generate])
+@given(st.lists(st.sampled_from(REQUEST_KINDS), min_size=1, max_size=6), st.booleans())
+def test_exactly_one_log_line_per_chat_completion_request(kinds: list[str], under_root_path: bool) -> None:
+    """DECISIONS "§7.2.4 the decision log": every chat completion request writes exactly one line, whatever answers
+    it (a decision, a card and its click, a stream, the front door's 401 and 400, the body checks' 413, 400 and 415,
+    the 429 of a saturated gate), under a ``root_path`` too; the line's ``request_id`` is the answer's
+    ``x-request-id``, in order."""
+    lines: list[dict[str, Any]] = []
+    config = scenario_config(serve={"limits": {"max_body_bytes": 4096}})
+    app = create_app(config, backend=ScriptedBackend(scenario_script, model=JEV_MODEL),
+                     tokens={"alice": LOG_TOKEN}, decision_log=lines.append)  # fmt: skip
+    prefix = "/jev" if under_root_path else ""
+    c = TestClient(app, base_url="http://localhost", raise_server_exceptions=False, root_path=prefix)
+    card: list[dict[str, Any]] = []
+    responses = [_send(c, prefix, kind, LOG_TOKEN, app.state.jevtools, card) for kind in kinds]
+    note(str([(kind, r.status_code) for kind, r in zip(kinds, responses, strict=True)]))
+    assert all(r.status_code != 500 for r in responses), [r.text for r in responses]
+    assert len(lines) == len(kinds), (kinds, [line["code"] for line in lines])
+    assert [line["request_id"] for line in lines] == [r.headers["x-request-id"] for r in responses]
+    assert all(line["route"] == "chat" for line in lines)
+    for kind, line in zip(kinds, lines, strict=True):
+        event(f"{kind}: {line['event']}")
+
+
+SECRET_ALPHABET = string.ascii_letters + string.digits + "-_"
+sentinels = st.text(SECRET_ALPHABET, min_size=12, max_size=24).map("SNTL{}".format)
+
+
+@settings(max_examples=examples(1 / 3), phases=[Phase.explicit, Phase.reuse, Phase.generate])
+@given(token_maps(max_size=1), st.lists(sentinels, min_size=6, max_size=6, unique=True), st.data())
+def test_a_decision_log_line_never_holds_an_argument_value_message_text_token_or_profile_secret(
+    tokens: dict[str, str], marks: list[str], data: st.DataObject
+) -> None:
+    """DECISIONS "§7.2.4 the decision log" and SECURITY.md "In scope" (the decision log): a line holds ids, codes,
+    numbers and the principal's name, never an argument value or anything computed from one (the idempotency key, a
+    call id, a hash of an argument), a message's text, a bearer token, a profile secret (configured or sent with the
+    request) or the raw path or ``Host``. Tokens and secrets are drawn into every client string a line keeps
+    (``model``, ``X-Request-ID``) and into the path and ``Host`` of refused requests; sentinels into the messages and
+    a source row. No line contains any of them."""
+    configured_secret, request_secret, said, row_note, path_mark, host_mark = marks
+    token = next(iter(tokens.values()))
+    secrets = [token, configured_secret, request_secret]
+    ctx = dict(SCENARIO_CONTEXT, user={**SCENARIO_CONTEXT["user"], "api_key": configured_secret})
+    sources = [{"name": n, "type": "source", "function": f"tests.scenario.fixtures:{n}"}
+               for n in ("contacts", "accounts")]  # fmt: skip
+    sources.append({"name": "notes", "rows": [{"id": "N-1", "text": row_note}], "key": "id", "label": "{id}",
+                    "match": ["id"], "provides": ["note_id"], "attrs": ["text"]})  # fmt: skip
+    lines: list[dict[str, Any]] = []
+    app = create_app(scenario_config(context=ctx, sources=sources), tokens=tokens, decision_log=lines.append,
+                     backend=ScriptedBackend(scenario_script, model=JEV_MODEL))  # fmt: skip
+    c = http(app)
+    answers: list[httpx.Response] = []
+    for _ in range(data.draw(st.integers(1, 3), label="requests")):
+        own_user = data.draw(st.booleans(), label="sends its own user")
+        hidden = data.draw(st.sampled_from(secrets if own_user else secrets[:2]), label="hidden in client strings")
+        headers = {"authorization": f"Bearer {token}", "x-request-id": f"id-{hidden}"}
+        messages = scenario_messages(data.draw(st.sampled_from([scripts.R1_REQUEST, scripts.R2_REQUEST])),
+                                     history=data.draw(st.booleans()))  # fmt: skip
+        messages.insert(0, {"role": "user", "content": f"Remember the code {said} for later."})
+        body: dict[str, Any] = {"model": f"m-{hidden}", "messages": messages, "tools": scenario_tools()}
+        if own_user:  # its secrets are a secret of this request only
+            body["jevtools"] = {"context": {"user": {"name": "Sam", "password": request_secret}}}
+        answers.append(c.post(URL, json=body, headers=headers))
+    refused = data.draw(st.sampled_from(["path", "host", "token"]), label="refused")
+    if refused == "path":
+        c.get(f"/{path_mark}/{token}", headers={"authorization": f"Bearer {token}"})
+    elif refused == "host":
+        c.post(URL, json=_r1_body(), headers={"authorization": f"Bearer {token}", "host": f"{host_mark}.example"})
+    else:
+        c.post(URL, json=_r1_body(), headers={"authorization": f"Bearer {configured_secret}"})
+    assert all(a.status_code != 500 for a in answers), [a.text for a in answers]
+    text = json.dumps(lines, ensure_ascii=False)
+    for mark in [*secrets, said, row_note, path_mark, host_mark]:
+        assert mark not in text, mark
+    for answer in answers:
+        if answer.status_code != 200:
+            continue
+        for message in messages_of(answer):
+            x = message["x_jev"]
+            if x.get("idempotency_key"):
+                assert x["idempotency_key"] not in text
+            for call in message.get("tool_calls") or []:
+                event("a call answered")
+                assert call["id"] not in text
+                arguments = json.loads(call["function"]["arguments"])
+                assert "arguments" not in text and hashlib.sha256(call["function"]["arguments"].encode()).hexdigest() \
+                    not in text  # fmt: skip
+                for value in arguments.values():
+                    if isinstance(value, str) and len(value) >= 5:
+                        assert value not in text, value
