@@ -810,6 +810,14 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   free-text resume round (and a recompile after expiry) keeps loop semantics, so it asks `done_after` even before
   the first observation exists, and the confirmed execution can end the run without one more round. Turn-mode
   pendings are unchanged.
+- §3.8.5 resume scope in the loop (2026-12-09): the Agent never passed `scope=`, so a host that resumes cards under
+  a principal (`Router.decide(scope=)`) could not drive a loop for one, and every loop decision of two requesters with
+  the same profile and the same conversation shared ids → `Agent.run`/`arun`/`resume`/`aresume(scope=)` pass the
+  scope to every `router.decide`/`adecide`/`resume`/`aresume` of the run, **only when it is set**
+  (`**({"scope": s} if s is not None else {})`), so a host router whose methods take no `scope` keyword (a duck
+  type, the golden `ContextLog.resume`) keeps working and a default Agent sends exactly what it sent before. A run
+  paused under a scope resumes only under it: the router refuses another scope, or none, with `PendingScopeError`
+  (the handle records the scope's keyed tag).
 
 ### Extra sources (§4.4)
 

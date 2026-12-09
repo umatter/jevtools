@@ -762,6 +762,7 @@ class LoopResult(BaseModel):
 class _Decide:
     messages: list[Turn]
     context: Context
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -770,6 +771,7 @@ class _Resume:
     selection: str | None
     reply: str | None
     context: Context
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -859,13 +861,21 @@ class Agent:
 
     # -- public API -----------------------------------------------------------------------------------------------
 
-    def run(self, messages: str | Sequence[Message | Turn], context: Context | None = None) -> LoopResult:
-        """Run the loop on ``messages`` until done, a prompt, a stop outcome or a guard (sync)."""
-        return self._drive(self._start(messages, context))
+    def run(
+        self, messages: str | Sequence[Message | Turn], context: Context | None = None, *, scope: str | None = None
+    ) -> LoopResult:
+        """Run the loop on ``messages`` until done, a prompt, a stop outcome or a guard (sync). ``scope``: who the run
+        is for beyond its context (an authenticated principal or session id), passed to every ``router.decide`` and
+        ``router.resume`` of the run as :meth:`Router.decide(scope=) <jevtools.router.Router.decide>`, and only when
+        it is set, so a host router without the keyword keeps working (DECISIONS "§3.8.5 resume scope in the
+        loop"). A run paused under a scope resumes only under it."""
+        return self._drive(self._start(messages, context, scope))
 
-    async def arun(self, messages: str | Sequence[Message | Turn], context: Context | None = None) -> LoopResult:
+    async def arun(
+        self, messages: str | Sequence[Message | Turn], context: Context | None = None, *, scope: str | None = None
+    ) -> LoopResult:
         """Async :meth:`run` (async executors and sources are awaited)."""
-        return await self._adrive(self._start(messages, context))
+        return await self._adrive(self._start(messages, context, scope))
 
     def resume(
         self,
@@ -874,11 +884,12 @@ class Agent:
         selection: str | None = None,
         reply: str | None = None,
         context: Context | None = None,
+        scope: str | None = None,
     ) -> LoopResult:
         """Continue a run paused on a confirm/clarify: ``selection`` is a click, ``reply`` free text. ``context``
         replaces the host context (fresh sources for the TOCTOU check). Resuming the same pending again replays
-        the first result: nothing is executed twice."""
-        return self._drive(self._resume(pending, selection, reply, context))
+        the first result: nothing is executed twice. ``scope``: the one the run was paused under (:meth:`run`)."""
+        return self._drive(self._resume(pending, selection, reply, context, scope))
 
     async def aresume(
         self,
@@ -887,9 +898,10 @@ class Agent:
         selection: str | None = None,
         reply: str | None = None,
         context: Context | None = None,
+        scope: str | None = None,
     ) -> LoopResult:
         """Async :meth:`resume`."""
-        return await self._adrive(self._resume(pending, selection, reply, context))
+        return await self._adrive(self._resume(pending, selection, reply, context, scope))
 
     # -- drivers --------------------------------------------------------------------------------------------------
 
@@ -960,10 +972,10 @@ class Agent:
             effect.claim.result()
             return None
         if isinstance(effect, _Decide):
-            return self.router.decide(effect.messages, context=effect.context, mode="loop")
+            return self.router.decide(effect.messages, context=effect.context, mode="loop", **_scoped(effect.scope))
         if isinstance(effect, _Resume):
             return self.router.resume(effect.pending, selection=effect.selection, reply=effect.reply,
-                                      context=effect.context)  # fmt: skip
+                                      context=effect.context, **_scoped(effect.scope))  # fmt: skip
         if isinstance(effect, _Refresh):
             for source in effect.context.sources.values():
                 refresh = getattr(source, "refresh", None)
@@ -980,10 +992,11 @@ class Agent:
             await asyncio.wrap_future(effect.claim)
             return None
         if isinstance(effect, _Decide):
-            return await self.router.adecide(effect.messages, context=effect.context, mode="loop")
+            return await self.router.adecide(effect.messages, context=effect.context, mode="loop",
+                                             **_scoped(effect.scope))  # fmt: skip
         if isinstance(effect, _Resume):
             return await self.router.aresume(effect.pending, selection=effect.selection, reply=effect.reply,
-                                             context=effect.context)  # fmt: skip
+                                             context=effect.context, **_scoped(effect.scope))  # fmt: skip
         if isinstance(effect, _Refresh):
             for source in effect.context.sources.values():
                 arefresh = getattr(source, "arefresh", None)
@@ -1041,7 +1054,7 @@ class Agent:
         return run.base.model_copy(update={"messages": list(run.messages), "observations": list(run.observations),
                                            "entities": self.entities})  # fmt: skip
 
-    def _start(self, messages: str | Sequence[Message | Turn], context: Context | None) -> _Flow:
+    def _start(self, messages: str | Sequence[Message | Turn], context: Context | None, scope: str | None) -> _Flow:
         base = context or self.router.context
         turns = parse_messages(messages)
         run = _Run(base=base, messages=turns, observations=list(base.observations),
@@ -1049,11 +1062,12 @@ class Agent:
         self._bind_sources(base)
         ctx = self._context(run)
         self.entities.add_assistant_mentions(ctx, turn=run.turn)
-        return (yield from self._loop(run))
+        return (yield from self._loop(run, scope))
 
     def _resume(
-        self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None
-    ) -> _Flow:
+        self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None,
+        scope: str | None,
+    ) -> _Flow:  # fmt: skip
         pending_id = pending if isinstance(pending, str) else pending.pending_id
         name = f"resume:{pending_id}"
         while True:  # claimed before the first effect, so a concurrent resume of the same pending waits and replays
@@ -1078,9 +1092,9 @@ class Agent:
             self._bind_sources(run.base)
             ctx = self._context(run)
             yield _Refresh(ctx)
-            decision: Decision = yield _Resume(pending, selection, reply, ctx)
+            decision: Decision = yield _Resume(pending, selection, reply, ctx, scope)
             self._account(run, decision)
-            result = yield from self._loop(run, first=decision)
+            result = yield from self._loop(run, scope, first=decision)
             self._results[pending_id] = result
             return result
         finally:
@@ -1118,7 +1132,7 @@ class Agent:
         catalog = self.router.catalog
         return catalog.get(name) if name in catalog else None
 
-    def _loop(self, run: _Run, first: Decision | None = None) -> _Flow:
+    def _loop(self, run: _Run, scope: str | None, first: Decision | None = None) -> _Flow:
         """Steps until a stop: decide → act → (observe → remember → maybe done) → next step."""
         decision = first
         delayed = first is not None
@@ -1130,7 +1144,7 @@ class Agent:
                 run.step += 1
                 ctx = self._context(run)
                 yield _Refresh(ctx)
-                decision = yield _Decide(list(run.messages), ctx)
+                decision = yield _Decide(list(run.messages), ctx, scope)
                 self._account(run, decision)
             record = LoopStep(step=max(run.step, 1), decision_id=decision.decision_id, outcome=decision.outcome.value,
                               rule=decision.rule, call=decision.call, rounds=decision.rounds,
@@ -1227,6 +1241,11 @@ class Agent:
                           decisions=list(run.decisions), observations=list(run.observations), pending=pending,
                           usage=run.usage.model_copy(), entities=self.entities, content=content,
                           notes=list(run.notes))  # fmt: skip
+
+
+def _scoped(scope: str | None) -> dict[str, str]:
+    """``scope=`` for a router call, only when set: a host router (or a subclass) without the keyword keeps working."""
+    return {"scope": scope} if scope is not None else {}
 
 
 def _auto_retry(tool: ToolSpec | None) -> bool:

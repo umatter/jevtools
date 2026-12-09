@@ -34,6 +34,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   line naming it; the other records are still listed. A card raised again (the same request sent again) is one card
   even though its Jev calls were timed anew (DECISIONS "§3.9 a card raised again is one card").
 - `TraceStore` and `ReadableTraceStore` protocols; a store may define `aput`, which `adecide`/`aresume` await.
+- `Agent.run`/`resume` (and `arun`/`aresume`) take `scope=`, passed to every router decide and resume of the run when
+  it is set and never otherwise, so routers without the keyword keep working (DECISIONS "§3.8.5 resume scope in the
+  loop").
 
 ### Changed
 
