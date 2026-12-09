@@ -1169,7 +1169,11 @@ holds the real value; and the honest trace verifies with the context and, by pro
 differ only in a secret share the context hash records hold but no id, and a click on each one's card runs that
 requester's call (two checked proposals that differ only in a secret get two ids too); a history that sends an executed call back with its secrets moves no hash and reaches no record.
 A critical card that a free-text reply brings back (I7) is such a record too; its pending handle and the click on
-it carry the real values.
+it carry the real values. A decision or pending handle rebuilt from a dump (a JSON queue, LangGraph state, a shared
+pending store) has lost the record view the router gave it, so every record of it (`repr`, `str`, the field view,
+`explain()`, the redacted and the plain non-execute document, the adapters' metadata, a feedback row, `repr` of
+the handle) fails closed: values only as the trace recorded them, else not shown (DECISIONS "§3.10 / §14 a
+decision without its record view").
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
 `tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
 `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,

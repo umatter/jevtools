@@ -111,13 +111,32 @@ behaviour and records it here. Format: `§section: issue → decision`.
   printed a guessable profile secret the original hid → `Decision._hidden_known` (set by `hide()`, which the router
   always calls; never serialized, no protocol change); without it `repr`, `str` and `explain` show the call from the
   trace (redacted at build) or as `name(N argument(s) not shown)`, the bottleneck only from the trace, and no prompt
-  text. `model_copy` and pickle keep the record view. `to_doc(redacted=True)` on a rebuilt decision has the same hole;
-  open (it needs a persisted record view). Amended (review of op/integrate): the field view rich and devtools show
+  text. `model_copy` and pickle keep the record view. `to_doc(redacted=True)` on a rebuilt decision has the same hole
+  (closed below, 2026-12-09). Amended (review of op/integrate): the field view rich and devtools show
   (`__repr_args__`) gated every scrub on `_hidden` and so printed the rebuilt call, `tool_calls`, the prompt and the
   pending handle as written → without the record view it shows each call as `repr` does (an emitted call other than
   `call` as `name(N argument(s) not shown)`), the prompt's kind and option ids with no text, no handoff text, the
   bottleneck slot only from the trace, and of the pending handle only its id and option ids. `repr` of the rebuilt
-  `Pending` itself has the same hole as `to_doc(redacted=True)`; open.
+  `Pending` itself has the same hole as `to_doc(redacted=True)` (closed below, 2026-12-09).
+- §3.10 / §14 the record documents of a decision without its record view (2026-12-09): `to_doc(redacted=True)` (the
+  adapters' metadata) and the plain document of a card or refusal (a record too) of a rebuilt decision showed the
+  call's profile secrets (a rebuilt call redacts only its secret paths, so a secret beyond guessing in another slot
+  too) and a guessable one in the prompt; `repr` of a rebuilt `Pending` showed its call's; a feedback row of a
+  rebuilt decision kept the call's arguments the same way → no serialized field is added and `_hidden_known` is not
+  persisted (no protocol change, golden bytes unchanged): those records fail closed as `repr` does. Each call
+  (`call`, and the emitted call with its id) is the trace's record of it (redacted at build); without one, and for any
+  other emitted call, `{"name", "arguments": {}, "arguments_not_shown": N}` (ids kept on `tool_calls` entries; the
+  count only when N > 0; no argument key either, since a check refusal's key may be a secret). The prompt is
+  `{"kind", "text": NOT_SHOWN, "options": [{"id", "text": NOT_SHOWN}]}` (the trace never holds the prompt text); the
+  bottleneck `{"slot": <the trace's outcome bottleneck, else NOT_SHOWN>, "shape"}`; `pending_id`, slots, gates and the
+  rest are as before (redacted at build). The document keeps the normative keys and their order; the extra key sits
+  only in a call the record cannot show. The executable document (execute, not `redacted`) is unchanged.
+  `Pending.hide` sets `Pending._hidden_known`; without it `repr` is `Pending(pending_id, kind, expires_at, options)`,
+  the option ids sorted and `kind` `confirm` (an option confirms), `mark` (a pending store's mark) or `clarify`. A
+  feedback row of a rebuilt decision takes the trace's arguments, else none. LangChain's `confirm_node` sends a click
+  on an option whose text is `NOT_SHOWN` as the option id, which the resume matches. A decision built by hand has no
+  record view either (`hide(())` gives it one). The router always calls both `hide`s, so its decisions, their
+  handles, and copies of them (`model_copy`, `copy.deepcopy`, pickle) print byte for byte what they did.
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 

@@ -139,7 +139,8 @@ def _record_texts(d: Decision, *, requester: bool = True) -> dict[str, str]:
     execute is a record throughout, its prompt and bottleneck included (DECISIONS "§3.5.1 / §14 the plain document of
     a card or a refusal is a record"), so it is checked in both modes.
     :func:`tests.support.record_texts` adds ``str``, ``explain()`` (with and without the trace), the field view rich
-    and devtools show and ``repr`` of the pending handle."""
+    and devtools show and ``repr`` of the pending handle, and every record of the decision and its handle rebuilt from
+    a dump (no record view)."""
     doc = d.to_doc()
     message = d.to_openai_message()
     executable = ("call", "tool_calls") if d.outcome is Outcome.EXECUTE else ("tool_calls",)
@@ -154,13 +155,17 @@ def _record_texts(d: Decision, *, requester: bool = True) -> dict[str, str]:
     if requester:
         texts["x_jev"] = canonical_str(message["x_jev"])
         texts["message text"] = str(message.get("content") or "")
+    rebuilt = Decision.model_validate(d.model_dump())  # no record view (DECISIONS "§3.10 / §14 a decision without
+    # its record view"): record_texts covers its records; the adapters' metadata and a feedback row of it here
     if to_ai_message is not None:
         texts["LangChain response_metadata"] = canonical_str(to_ai_message(d).response_metadata)
+        texts["rebuilt LangChain response_metadata"] = canonical_str(to_ai_message(rebuilt).response_metadata)
     if d.call is not None:
         texts["str(call)"] = str(d.call)
-    record = FeedbackRecord.of(d, "accepted")
-    if record is not None:
-        texts["feedback row"] = record.model_dump_json()
+    for name, view in (("feedback row", d), ("rebuilt feedback row", rebuilt)):
+        record = FeedbackRecord.of(view, "accepted")
+        if record is not None:
+            texts[name] = record.model_dump_json()
     return texts
 
 

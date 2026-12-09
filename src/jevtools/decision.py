@@ -37,6 +37,11 @@ PENDING_TTL = timedelta(minutes=15)
 CALL_TEXT_MAX = 120
 """The longest call text a decision's one-line ``repr``/``str`` shows (longer ones end in ``…``)."""
 
+ARGUMENTS_NOT_SHOWN = "arguments_not_shown"
+"""The key a record document puts after a call's empty ``arguments`` when it cannot show them: the number of arguments
+the call has (a decision rebuilt from a dump without a trace, DECISIONS "§3.10 / §14 a decision without its record
+view")."""
+
 
 def _r(x: float | None) -> float | None:
     return None if x is None else round4(x)
@@ -250,6 +255,12 @@ class Pending(_Doc):
 
     _hidden: frozenset[str] = PrivateAttr(default=frozenset())
 
+    _hidden_known: bool = PrivateAttr(default=False)
+    """True once :meth:`hide` has run (the router always calls it on a card's handle). False on a handle rebuilt from
+    a dump (a shared pending store keeps its cards as JSON; private attributes are not dumped), built by hand, or a
+    store's mark: ``repr`` then fails closed (DECISIONS "§3.10 / §14 a decision without its record view"). Never
+    serialized."""
+
     def expired(self, now: datetime | None = None) -> bool:
         """Whether the handle can no longer be resumed."""
         return (now or datetime.now(timezone.utc)) >= self.expires_at
@@ -258,13 +269,30 @@ class Pending(_Doc):
         """Mark the profile secrets ``repr`` shows as the marker (:attr:`jevtools.redact.Redactor.secrets`; held in
         memory only); returns this handle."""
         self._hidden = frozenset(secrets)
+        self._hidden_known = True
         return self
+
+    def _kind(self) -> str:
+        """``confirm`` (an option confirms), ``mark`` (a pending store's mark, :mod:`jevtools.marks`) or ``clarify``."""
+        from jevtools.marks import CONSUMED_STATE
+
+        if any(action.action == "confirm" for action in self.options.values()):
+            return "confirm"
+        return "mark" if CONSUMED_STATE in self.state else "clarify"
 
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
         """The handle holds a secret's real value to resume with (DECISIONS "§3.5.1 / §14 secrets never leave the
         host"), so ``repr`` (and with it ``repr`` of the decision) shows the options' values redacted at the call's
         secret paths, every profile secret the router hid the marker (DECISIONS "§3.5.1 / §14 secrets in every
-        outward text"), and only the keys of the router-private ``state``."""
+        outward text"), and only the keys of the router-private ``state``. Without the record view
+        (:attr:`_hidden_known`: a handle rebuilt from a dump has lost the hidden secrets and its call's ``shown``
+        arguments) only the id, the kind, the expiry and the option ids."""
+        if not self._hidden_known:
+            yield "pending_id", self.pending_id
+            yield "kind", self._kind()
+            yield "expires_at", self.expires_at
+            yield "options", sorted(self.options)
+            return
         paths = self.call.secret_paths if self.call is not None else ()
         for key, value in super().__repr_args__():
             if key == "options" and (paths or self._hidden):
@@ -447,12 +475,46 @@ class Decision(BaseModel):
         if self._hidden_known:
             text = _call_text(self.call.name, scrub(self.call.redacted_arguments, self._hidden))
         else:
-            trace = readable_trace(self.trace)
-            recorded = trace.call if trace is not None else None
-            if not isinstance(recorded, Mapping) or not isinstance(recorded.get("arguments"), Mapping):
+            recorded = self._traced_call()
+            if recorded is None:
                 return f"{self.call.name}({len(self.call.arguments)} argument(s) not shown)"
             text = _call_text(str(recorded.get("name")), recorded["arguments"])
         return text if limit is None else _clip(text, limit)
+
+    def _traced_call(self) -> Mapping[str, Any] | None:
+        """The call the trace recorded (``{"name", "arguments"}``, redacted when it was built), or ``None`` without a
+        readable trace or a recorded call with arguments."""
+        trace = readable_trace(self.trace)
+        recorded = trace.call if trace is not None else None
+        if not isinstance(recorded, Mapping) or not isinstance(recorded.get("arguments"), Mapping):
+            return None
+        return recorded
+
+    def _record_arguments(self) -> dict[str, Any] | None:
+        """``call``'s arguments as records keep them (``None`` without a call): with the record view its
+        :attr:`ToolCall.redacted_arguments`; without it the trace's (redacted when it was built), else ``{}``."""
+        if self.call is None:
+            return None
+        if self._hidden_known:
+            return self.call.redacted_arguments
+        recorded = self._traced_call()
+        return dict(jsonable(recorded["arguments"])) if recorded is not None else {}
+
+    def _blind_call_doc(self, call: ToolCall, *, with_ids: bool) -> dict[str, Any]:
+        """``call``'s record document without the record view: ``call`` (and the emitted call with its id) as the
+        trace recorded it, else ``{"name", "arguments": {}, "arguments_not_shown": N}`` (no key or value of the call
+        shown; the count only when it has arguments); ``with_ids`` adds the ids as :meth:`ToolCall.to_doc` does."""
+        recorded = self._traced_call() if self.call is not None and call.id == self.call.id else None
+        doc: dict[str, Any]
+        if recorded is not None:
+            doc = {"name": str(recorded.get("name")), "arguments": jsonable(dict(recorded["arguments"]))}
+        else:
+            doc = {"name": call.name, "arguments": {}}
+            if call.arguments:
+                doc[ARGUMENTS_NOT_SHOWN] = len(call.arguments)
+        if with_ids:
+            doc = {"id": call.id, **doc, "idempotency_key": call.idempotency_key}
+        return doc
 
     def _record_bottleneck(self) -> str | None:
         """The bottleneck slot as records show it: with the record view, every hidden secret the marker (a check
@@ -532,28 +594,48 @@ class Decision(BaseModel):
         hide, so no part of it shows a guessable secret as written beside the marker that hides it elsewhere (which
         would tell a reader that the value is the secret). What the requester sees is the prompt and bottleneck
         fields themselves, the message text and ``x_jev`` (DECISIONS "§3.5.1 / §14 the plain document of a card or a
-        refusal is a record")."""
+        refusal is a record").
+
+        Without the record view (:attr:`_hidden_known`: a decision rebuilt from a dump or built by hand) every such
+        record fails closed (DECISIONS "§3.10 / §14 a decision without its record view"): ``call``, and an emitted call
+        with its id, as the trace recorded it (redacted when it was built), else ``{"name", "arguments": {},
+        "arguments_not_shown": N}``; any other emitted call that way too; the prompt's kind and option ids, each text
+        :data:`~jevtools.explain.NOT_SHOWN`; the bottleneck slot the trace's, else ``NOT_SHOWN``. The executable
+        document (execute, not ``redacted``) is unchanged."""
         executable = self.outcome is Outcome.EXECUTE and not redacted
-        call = self.call if self.call is None or executable else self.call.redacted()
-        hide = self._hidden if not executable else frozenset()
+        if executable or self._hidden_known:
+            call = self.call if self.call is None or executable else self.call.redacted()
+            hide = self._hidden if not executable else frozenset()
+            call_doc = call.to_doc(with_ids=False) if call is not None else None
+            tool_calls = [(c.redacted() if redacted else c).to_doc() for c in self.tool_calls]
+            bottleneck = (scrub(jsonable(self.bottleneck), hide) if hide else jsonable(self.bottleneck)) \
+                if self.bottleneck is not None else None  # fmt: skip
+            prompt = (scrub(jsonable(self.prompt), hide, doc=True) if hide else jsonable(self.prompt)) \
+                if self.prompt is not None else None  # fmt: skip
+        else:
+            # a record without the record view (a decision rebuilt from a dump): fail closed (DECISIONS "§3.10 / §14
+            # a decision without its record view")
+            call_doc = self._blind_call_doc(self.call, with_ids=False) if self.call is not None else None
+            tool_calls = [self._blind_call_doc(c, with_ids=True) for c in self.tool_calls]
+            bottleneck = {"slot": self._record_bottleneck() or NOT_SHOWN, "shape": self.bottleneck.shape} \
+                if self.bottleneck is not None else None  # fmt: skip
+            prompt = {"kind": self.prompt.kind, "text": NOT_SHOWN,
+                      "options": [{"id": o.id, "text": NOT_SHOWN} for o in self.prompt.options]} \
+                if self.prompt is not None else None  # fmt: skip
         return {
             "spec": self.spec,
             "decision_id": self.decision_id,
             "trace_id": self.trace_id,
             "outcome": self.outcome.value,
             "rule": self.rule,
-            "call": call.to_doc(with_ids=False) if call is not None else None,
-            "tool_calls": [(c.redacted() if redacted else c).to_doc() for c in self.tool_calls],
+            "call": call_doc,
+            "tool_calls": tool_calls,
             "confidence": self.confidence.to_doc() if self.confidence is not None else None,
-            "bottleneck": (scrub(jsonable(self.bottleneck), hide) if hide else jsonable(self.bottleneck))
-            if self.bottleneck is not None
-            else None,
+            "bottleneck": bottleneck,
             "slots": {name: report.to_doc() for name, report in self.slots.items()},
             "gates": {name: _r(p) for name, p in self.gates.items()},
             "flags": list(self.flags),
-            "prompt": (scrub(jsonable(self.prompt), hide, doc=True) if hide else jsonable(self.prompt))
-            if self.prompt is not None
-            else None,
+            "prompt": prompt,
             "pending_id": self.pending_id,
             "rounds": self.rounds,
             "usage": jsonable(self.usage),
@@ -598,6 +680,7 @@ class Decision(BaseModel):
 
 
 __all__ = [
+    "ARGUMENTS_NOT_SHOWN",
     "CALL_TEXT_MAX",
     "PENDING_TTL",
     "AlternativeReport",

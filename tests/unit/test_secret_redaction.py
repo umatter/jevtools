@@ -160,7 +160,7 @@ def test_a_pending_handles_repr_holds_the_marker_but_the_handle_the_value() -> N
     options = {"pick:login:0": PendingAction(action="bind", slot="login", value=PASSWORD, label="NOT_STATED"),
                "pick:user:0": PendingAction(action="bind", slot="user", value="sam", label="sam")}  # fmt: skip
     pending = Pending.new(pending_id="p", decision_id="d", ballot_sha256="b", created_at=NOW, call=call,
-                          options=options, state={"messages": [{"content": PASSWORD}]})  # fmt: skip
+                          options=options, state={"messages": [{"content": PASSWORD}]}).hide(())  # fmt: skip
     assert pending.options["pick:login:0"].value == PASSWORD and pending.call is not None
     assert pending.call.arguments["login"] == PASSWORD
     text = repr(pending)
@@ -1376,6 +1376,137 @@ def test_the_field_view_of_a_rebuilt_decision_fails_closed(confirm: str | None) 
         assert fields["pending"] == (f"Pending(pending_id={rebuilt.pending_id!r}, options={options!r}, "
                                      "call and values not shown)")  # fmt: skip
     assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": PIN}  # the dump still executes
+
+
+def _ticket_decision(secret: str, confirm: str | None) -> Decision:
+    """A ``close_ticket`` decision whose ticket is the profile secret ``secret`` (guessable: :data:`PIN`; beyond
+    guessing: :data:`API_KEY`), on a card (``confirm="always"``) or not."""
+    tool = copy.deepcopy(_CLOSE_TICKET)
+    if confirm is None:
+        del tool["function"]["x-jev"]["confirm"]
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {SECRET_MARKER: 0.97, secret: 0.97}}
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {secret} please")
+    assert d.call is not None and d.call.arguments == {"ticket": secret}
+    return d
+
+
+def _rebuilt(d: Decision) -> Decision:
+    return Decision.model_validate(d.model_dump())
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+@pytest.mark.parametrize("confirm", ["always", None])
+def test_the_record_document_of_a_rebuilt_decision_fails_closed(secret: str, confirm: str | None) -> None:
+    """DECISIONS "§3.10 / §14 a decision without its record view": ``to_doc(redacted=True)`` (what the adapters embed
+    in message metadata) and the plain document of a card (a record too) of a decision rebuilt from a dump printed
+    the call's profile secret (guessable or not), which the rebuilt call no longer knows to hide, and a guessable one
+    in the prompt. Without the record view each call comes from the trace (redacted when it was built), else as its
+    name and argument count; the prompt keeps its kind and option ids; the bottleneck slot comes from the trace."""
+    from jevtools.decision import ARGUMENTS_NOT_SHOWN
+    from jevtools.explain import NOT_SHOWN
+
+    d = _ticket_decision(secret, confirm)
+    original = canonical_str(d.to_doc(redacted=True))
+    assert secret not in original
+    rebuilt = _rebuilt(d)
+    bare = rebuilt.model_copy(update={"trace": None})
+    for view in (rebuilt, bare):
+        docs = {"redacted": view.to_doc(redacted=True)}
+        if view.outcome is not Outcome.EXECUTE:
+            docs["plain"] = view.to_doc()  # the plain document of a card is a record too
+        for where, doc in docs.items():
+            assert secret not in canonical_str(doc), where
+            assert list(doc) == list(d.to_doc(redacted=True)), where  # the normative keys, in order
+            traced = view.trace is not None
+            arguments = {"arguments": {"ticket": SECRET_MARKER}} if traced else \
+                {"arguments": {}, ARGUMENTS_NOT_SHOWN: 1}  # fmt: skip
+            assert doc["call"] == {"name": "close_ticket", **arguments}, where
+            if d.outcome is Outcome.EXECUTE:
+                c = d.tool_calls[0]
+                assert doc["tool_calls"] == [{"id": c.id, "name": "close_ticket", **arguments,
+                                              "idempotency_key": c.idempotency_key}]  # fmt: skip
+                assert doc["prompt"] is None and doc["bottleneck"] is None
+            else:
+                assert d.prompt is not None and d.bottleneck is not None
+                assert doc["prompt"] == {
+                    "kind": d.prompt.kind,
+                    "text": NOT_SHOWN,
+                    "options": [{"id": o.id, "text": NOT_SHOWN} for o in d.prompt.options],
+                }
+                # the trace records a bottleneck only where the shape routed the outcome (not on these cards)
+                slot = d.trace.outcome.get("bottleneck") if traced else None
+                assert doc["bottleneck"] == {"slot": slot or NOT_SHOWN, "shape": d.bottleneck.shape}
+            assert doc["slots"] == d.to_doc(redacted=True)["slots"] and doc["pending_id"] == d.pending_id
+    assert canonical_str(d.to_doc(redacted=True)) == original  # the original is untouched
+    assert rebuilt.call is not None and rebuilt.call.arguments == {"ticket": secret}  # the dump still executes
+    if d.outcome is Outcome.EXECUTE:
+        assert rebuilt.to_doc()["tool_calls"][0]["arguments"] == {"ticket": secret}  # the executable document
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_copies_of_a_decision_keep_its_record_view(secret: str) -> None:
+    """``model_copy``, ``copy.deepcopy`` and pickle keep the private record view (``Decision._hidden``,
+    ``ToolCall._shown``, ``Pending._hidden``): their records are the original's, byte for byte."""
+    import pickle
+
+    d = _ticket_decision(secret, "always")
+    for copied in (d.model_copy(), copy.deepcopy(d), pickle.loads(pickle.dumps(d))):  # noqa: S301 - our own bytes
+        assert canonical_str(copied.to_doc(redacted=True)) == canonical_str(d.to_doc(redacted=True))
+        assert canonical_str(copied.to_doc()) == canonical_str(d.to_doc())
+        assert repr(copied.pending) == repr(d.pending) and repr(copied) == repr(d)
+        assert repr(list(copied.__rich_repr__())) == repr(list(d.__rich_repr__()))
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_repr_of_a_rebuilt_pending_handle_fails_closed(secret: str) -> None:
+    """DECISIONS "§3.10 / §14 a decision without its record view": ``repr`` of a pending handle rebuilt from a dump (a
+    shared pending store keeps its cards as JSON) showed its call with the profile secret the original hid. Without
+    the record view (``Pending.hide``) it shows only the id, the kind, the expiry and the option ids."""
+    d = _ticket_decision(secret, "always")
+    assert d.pending is not None and secret not in repr(d.pending)
+    for rebuilt in (Pending.model_validate(d.pending.model_dump()), _rebuilt(d).pending):
+        assert rebuilt is not None and rebuilt.call is not None and rebuilt.call.arguments == {"ticket": secret}
+        assert repr(rebuilt) == (
+            f"Pending(pending_id={d.pending.pending_id!r}, kind='confirm', "
+            f"expires_at={d.pending.expires_at!r}, options={sorted(d.pending.options)!r})"
+        )
+    assert secret not in repr(_rebuilt(d))
+
+
+@pytest.mark.parametrize("secret", [PIN, API_KEY])
+def test_the_feedback_row_of_a_rebuilt_card_holds_no_secret(secret: str, tmp_path: Path) -> None:
+    """``FeedbackRecord.of`` took the call's ``redacted_arguments``, which a rebuilt call computes from its secret
+    paths alone: a feedback log keeping arguments wrote the profile secret of a rebuilt card. Without the record view
+    the row takes the arguments from the trace, else none."""
+    d = _ticket_decision(secret, "always")
+    log = FeedbackLog(tmp_path / "f.jsonl", keep_arguments=True)
+    for view, arguments in ((d, {"ticket": SECRET_MARKER}), (_rebuilt(d), {"ticket": SECRET_MARKER}),
+                            (_rebuilt(d).model_copy(update={"trace": None}), {})):  # fmt: skip
+        record = log.add(view, "accepted")
+        assert record is not None and record.arguments == arguments
+    assert secret not in (tmp_path / "f.jsonl").read_text(encoding="utf-8")
+
+
+def test_langchain_metadata_and_click_of_a_rebuilt_card() -> None:
+    """``to_ai_message`` of a rebuilt card embeds the fail-closed record document, and ``confirm_node`` still resumes
+    a click on it: an option whose text is not shown is sent as its id, which the resume matches."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+
+    d = _ticket_decision(PIN, "always")
+    message = to_ai_message(_rebuilt(d))
+    assert PIN not in canonical_str(message.response_metadata)
+    asked: list[Any] = []
+
+    def interrupt(request: Any) -> Any:
+        asked.append(request)
+        return {"selection": "ok"}
+
+    update = confirm_node({"messages": [message]}, interrupt=interrupt)
+    assert update["messages"][0].content == "ok" and PIN not in canonical_str(asked)
+    original = confirm_node({"messages": [to_ai_message(d)]}, interrupt=interrupt)
+    assert original["messages"][0].content == "Close"  # the original card's option text, as before
 
 
 def test_pydantic_ai_prompt_required_message_holds_no_card_text() -> None:

@@ -39,20 +39,41 @@ def record_texts(d: Any) -> dict[str, str]:
     text and the pending handle stay in the leak tests although ``repr`` is one line), ``explain()``, ``explain()``
     of the decision without its trace, ``repr`` of the pending handle, and the decision log's record of it
     (``jevtools serve``'s line) built with a scrub that knows no profile secret: the line must hold none on its own,
-    whatever scrub the proxy hands it."""
+    whatever scrub the proxy hands it.
+
+    The same records of the decision rebuilt from a dump (``Decision.model_validate(d.model_dump())``: a JSON queue,
+    LangGraph state), with and without its trace, which has lost its record view, and ``repr`` of the pending handle
+    rebuilt alone (a shared pending store keeps cards as JSON), are under ``rebuilt …`` (DECISIONS "§3.10 / §14 a
+    decision without its record view"); so is the rebuilt document of an outcome other than execute (a record too)."""
     from jevtools.canonical import canonical_str
+    from jevtools.decision import Decision, Pending
+    from jevtools.policy import Outcome
     from jevtools.redact import Redactor
     from jevtools.serve.records import DecisionLog, decision_record
 
     blind = DecisionLog("off").scrubber(Redactor.of((), None))
-    return {
-        "decision_log": canonical_str(decision_record(d, stored={}, store=True, scrub=blind)),
+
+    def records(view: Any) -> dict[str, str]:
+        return {
+            "decision_log": canonical_str(decision_record(view, stored={}, store=True, scrub=blind)),
+            "redacted_doc": canonical_str(view.to_doc(redacted=True)),
+            "repr": repr(view),
+            "str": str(view),
+            "rich_repr": repr(list(view.__rich_repr__())),
+            "explain": view.explain(),
+            "pending": repr(view.pending),
+        }
+
+    texts = {
+        **records(d),
         "trace": canonical_str(d.trace.to_doc()) if d.trace is not None else "",
-        "redacted_doc": canonical_str(d.to_doc(redacted=True)),
-        "repr": repr(d),
-        "str": str(d),
-        "rich_repr": repr(list(d.__rich_repr__())),
-        "explain": d.explain(),
         "explain_without_trace": d.model_copy(update={"trace": None}).explain(),
-        "pending": repr(d.pending),
     }
+    rebuilt = Decision.model_validate(d.model_dump())
+    for name, view in (("rebuilt", rebuilt), ("rebuilt without trace", rebuilt.model_copy(update={"trace": None}))):
+        texts.update({f"{name} {key}": text for key, text in records(view).items()})
+        if view.outcome is not Outcome.EXECUTE:
+            texts[f"{name} doc"] = canonical_str(view.to_doc())
+    if d.pending is not None:
+        texts["rebuilt pending"] = repr(Pending.model_validate(d.pending.model_dump()))
+    return texts

@@ -52,6 +52,7 @@ from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecid
 from jevtools.context import Context
 from jevtools.decision import Decision
 from jevtools.errors import ConfigError, ToolChoiceError, unknown_name
+from jevtools.explain import NOT_SHOWN
 from jevtools.policy import Outcome
 from jevtools.router import Router
 
@@ -361,7 +362,10 @@ def _reply_text(answer: Any, options: Sequence[Mapping[str, Any]]) -> str:
     if isinstance(answer, Mapping):
         if "selection" in answer:
             selection = str(answer["selection"])
-            return next((str(o["text"]) for o in options if o.get("id") == selection), selection)
+            # an option whose text a record could not show (a rebuilt decision) is sent as its id, which a resume
+            # matches as well (DECISIONS "§3.10 / §14 a decision without its record view")
+            return next((str(o["text"]) for o in options if o.get("id") == selection and o.get("text") != NOT_SHOWN),
+                        selection)  # fmt: skip
         if "reply" in answer:
             return str(answer["reply"])
     return str(answer)
