@@ -775,7 +775,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `ToolCall`; an MCP `ClientSession`-like executor (has `call_tool`, is not callable) receives
   `meta={"jevtools/idempotency_key": key}` when its `call_tool` accepts `meta`. `jevtools.adapters.mcp` uses the
   same constant, result helpers and `ingest_observation` (merge: one implementation of MCP result handling).
-  (Amended for concurrent resumes: Review fixes, "§6.5 concurrent resumes and executions".)
+  (Amended for concurrent resumes: Review fixes, "§6.5 concurrent resumes and executions"; and for Agents sharing a
+  durable run store: "§6.5 idempotency across processes".)
 - §6.5 retries: `LoopBudget.max_retries` (1) automatic retries, only for read-tier or `idempotent: true` tools; an
   exception and an MCP `isError: true` result are both failures; the last attempt's observation is kept.
 - §6.5 TOCTOU: the router revalidates every resumed decision against the context the Agent passes
@@ -817,7 +818,82 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   (`**({"scope": s} if s is not None else {})`), so a host router whose methods take no `scope` keyword (a duck
   type, the golden `ContextLog.resume`) keeps working and a default Agent sends exactly what it sent before. A run
   paused under a scope resumes only under it: the router refuses another scope, or none, with `PendingScopeError`
-  (the handle records the scope's keyed tag).
+  (the handle records the scope's keyed tag). (Amended the same day by "§6.5 paused runs across processes": the Agent
+  records the scope's keyed tag on the paused run and refuses another scope itself, inside the run store's claim, so
+  nothing is claimed; a durable run store requires `scope=` on every `run`, `resume` and `execute`, a `UsageError`
+  before any effect. A run *another* Agent paused (restored from a durable store, or paused by another Agent sharing
+  an in-memory store) is admitted only for the same scope, requester (a keyed tag of `requester_sha256`), policy and
+  catalog digests, with `trusted_tools` no wider and `secret_fields` no narrower than the pausing context's
+  (`RunAdmissionError`, a `PendingScopeError`), and only with its sealed handle: a `Pending` the host passes must
+  equal the stored one field for field (`model_dump(mode="json")`), else `RunRecordError`. It resumes under the
+  resumer's context, never the pausing Agent's base.)
+- §6.5 paused runs across processes (2026-12-09; roadmap item 4, piece C, part 1): a paused run lived in
+  `Agent._paused` only; another process rebuilt a bare run from `Pending.state["messages"]` (no observations, steps,
+  usage or budget state) and could not find a handle by `str` id → `Agent(runs=)` takes a `jevtools.runs.RunStore`.
+  `InMemoryRunStore` (the default) holds the live `PausedRun` objects (`_Run` renamed; its `repr` shows ids and
+  counts only) by pending id, so a default Agent pauses, resumes, rebuilds and replays as before. A *durable* store
+  (`durable = True`, one other processes read) needs an explicit `Router(id_key=...)` (the process-random default is a
+  `ConfigError`), a store key of its own (`uses_key` must not match the `id_key` or `trace_key`), and binds a keyed tag
+  of the `id_key` on first use (another `id_key` is a `ConfigError`). Its rows are keyed by a principal,
+  `secret_tag(id_key, "run-principal", requester_sha256, scope)`, so another requester or scope finds no row.
+  `jevtools.runs` holds the codec a durable store uses: `seal_record` / `open_record` (HMAC-SHA256 under the
+  store's key over the format, row key, kind and exact payload bytes, `json.dumps` and not the canonical form, so
+  no text is NFC-folded; the MAC is compared before anything is parsed; checks `cipher`, `prefix`, `mac`, `json`,
+  `format`, `kind`, `key`, `expires_at_format`; expiry is the store's to judge, after the MAC), `run_document`
+  (refuses, as `RunStoreError` naming the part, a run whose turns, observations, snapshot entities or handle would
+  not decode to the same values and types: a `datetime`, `tuple`, `set`, `bytes`, `Decimal`, NaN or model in a
+  result's content) and `run_from_document` (decode invariants under a valid MAC: `extra="forbid"` models, observation
+  classes `Observation`/`LoopObservation`, every item `tool_output`, every entity `history`, outcomes `ok`/`error`,
+  counters not negative, the handle's id the row's, the body's principal the row's). Not stored: the base context
+  (only keyed tags of its requester and scope), earlier `Decision`s and callables; steps keep redacted calls; the
+  call's outward view (`ToolCall._shown`) is stored beside the handle so a restored call's `repr` stays redacted.
+  A resume claims the run inside the store, after admission (a refusal claims nothing), and a durable store
+  tombstones every paused row of the same principal showing the same call (`call_tag`, a keyed tag of the router's
+  call identity) for the run's lifetime, outliving the 15-minute card and `SharedCards` marks; a router error or a
+  cancellation before any executor ran puts the run and those siblings back (`release_run`; a release that fails
+  leaves them claimed, with a note on the exception). This holds for the default store too: a resume that raises
+  before executing no longer loses its run, and the next resume finds it instead of rebuilding it. `resume()` with
+  neither a selection nor a reply is refused by the Agent (`UsageError`) before the store's claim (a replay of an
+  answered pending still comes first). In a durable store a missing, expired or evicted run is
+  `UnknownPendingError` (never rebuilt) and a claimed one `PendingSpentError`. A restored run's `steps`, observations,
+  usage, step count and notes continue the paused run; its `decisions` start at the restore; its entity snapshot
+  is merged (below); its pending hides the resumer's profile secrets in `repr`. A pause the store refuses (it fails,
+  the run does not round-trip, a tombstone holds the id) escalates `loop.store_error` (reason `store`) with no
+  pending. Part 2 adds the SQLite store and its tests.
+- §6.5 idempotency across processes (2026-12-09; amends "§6.5 idempotency is per `Agent`"): the session spans every
+  Agent sharing a durable store, per principal. Execution is at-most-once: `Agent._execute` claims the key in the
+  store's ledger (`begin_execution`, a random token) before the executor runs and records it done
+  (`finish_execution`) after. A key running elsewhere, interrupted while its executor ran (`abort_execution`: a durable
+  store keeps the row running) or whose row does not verify is *in doubt* and never executed again automatically:
+  the loop escalates `loop.in_doubt` (reason `in_doubt`), `Agent.execute` raises `ExecutionInDoubt`. A store error
+  before the call escalates `loop.store_error` (`Agent.execute`: `RunStoreError`); one after it leaves a note and the
+  key in doubt. A key done elsewhere for the same principal is a repeat (`loop.repeat`), and `Agent.execute` replays
+  its observation; `execute(context=, scope=)` names the principal. `InMemoryRunStore`'s ledger forgets an
+  interrupted key, so with the default store a key may run again after an interruption, as before. The run's
+  repeat and no-progress hashes are keyed (`secret_tag(id_key, "run-call" | "run-content", ...)`): an unkeyed hash of
+  a call or result holding a secret would let a reader of a stored run check a guess. `Agent.executed` keeps its
+  meaning (per Agent, by key).
+- §6.4 entity store across processes (2026-12-09): a stored run carries only the entities its own steps added or
+  touched (`PausedRun.entity_ids`, snapshot taken at the pause), never the whole store. A run another Agent paused
+  merges them with `EntityStore.merge_restored`, which never raises trust: an entity the resumer holds keeps the less
+  trusted of the two origins and its own `pinned`, and a `registry` entity whose `tool` the resumer does not trust
+  comes in as `tool_output`. Decoding refuses non-`history` entity channels and non-`tool_output` item channels even
+  under a valid MAC.
+- §3.8.5 clicks and confirms across processes (2026-12-09; a limit of piece C): `parse_short_reply` turns `yes`,
+  `ok`, `send`, `cancel`, an option's number or an option's text into a click, and a click in a process whose router
+  did not raise the card (no `_live` state) recompiles, so a confirm card cannot be confirmed across processes; the
+  card comes back and nothing executes. A clarify answered in free text resumes, but without the router's live state
+  the resume round also lacks the candidates the card carried (`_carried_candidates`: the drafted subject and body of
+  an email, for one), so its decision may differ from the in-process one (another clarify, where the card's drafts
+  were needed); a clarify over values the conversation itself holds decides the same. The Agent never turns a click
+  into a reply (an option's label may come from a tool result). Persisting the router's live card state is piece D.
+- §6.5 / §14 what a stored run holds (2026-12-09): a secret slot's real value only in the handle (jevtools writes it);
+  the user's turns, tool output and entities may hold what the user or a tool wrote, and a done ledger row a tool's
+  full output (kept `EXECUTED_TTL`, 7 days, for `Agent.execute` replay). A durable store must be encrypted at rest
+  (`cipher=` on the codec, or an encrypted disk), as SECURITY.md requires of persisted handles. Everything jevtools
+  itself writes beside them (steps, the call's outward view, notes, every tag and row key) holds no profile secret,
+  and every per-run hash and tag is keyed under the `id_key`. Errors name a row key, a check or a part of a run,
+  never a value.
 
 ### Extra sources (§4.4)
 

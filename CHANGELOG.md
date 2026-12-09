@@ -37,6 +37,16 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `Agent.run`/`resume` (and `arun`/`aresume`) take `scope=`, passed to every router decide and resume of the run when
   it is set and never otherwise, so routers without the keyword keep working (DECISIONS "§3.8.5 resume scope in the
   loop").
+- `Agent(runs=)` takes a run store (`jevtools.runs.RunStore`) for paused runs and executed keys. The default,
+  `InMemoryRunStore`, keeps them in the Agent as before. `jevtools.runs` also holds the sealed-record codec a durable
+  store shares (HMAC-SHA256 under the store's key, checked before a row is parsed; a run that would not decode to the
+  same values is not stored), so a store other processes read resumes a paused run there, once, for its own requester
+  and scope, with its steps, observations, usage and budget state. A durable store needs `Router(id_key=...)` and
+  `scope=` on every run, resume and `execute` (which now also takes `context=`). `jevtools.loop.PausedRun` is the
+  paused run (was the private `_Run`). New errors in `jevtools.errors`: `RunStoreError`, `RunRecordError`,
+  `ExecutionInDoubt`, `RunAdmissionError`; new loop rules `loop.in_doubt` and `loop.store_error`. In another process
+  a clarify answered in free text resumes; a confirm card, or a reply such as "yes", comes back instead of executing
+  (DECISIONS "§6.5 paused runs across processes", "§3.8.5 clicks and confirms across processes").
 
 ### Changed
 
@@ -59,9 +69,19 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   when the resume starts: a resume that raises labels nothing and keeps the card, at once, also when the backend, a
   filler, a cancellation or the shared pending store raises during it (the router closes the flow, as the agent loop
   does), so the next answer labels the card once.
+- An `Agent.resume` that raises before anything executed (the router failed, the call was cancelled) keeps its paused
+  run, so the next resume continues it instead of rebuilding a bare run from the handle. `resume()` with neither a
+  selection nor a reply raises `UsageError` in the Agent, before the run is taken.
 
 ### Security
 
+- With a shared run store an idempotency key executes at most once per principal across Agents: the key is claimed
+  in the store before the executor runs, and a key running elsewhere, interrupted, or whose row does not verify is not
+  executed again (`loop.in_doubt`, `ExecutionInDoubt`). A row written or changed without the store's key is refused
+  (`RunRecordError`) and never relabels a value's channel; a run another Agent paused resumes only with its sealed
+  handle, for its own requester, scope, policy and catalog, with host settings no wider, and merges its entities
+  without raising any origin. The loop's repeat and no-progress hashes are keyed (DECISIONS "§6.5 idempotency across
+  processes", "§6.4 entity store across processes").
 - `Router.check` with a call of an unknown tool raised an error that held the proposed call, so a profile secret
   that an injected proposer put in the arguments or the tool name reached logs. The error now gives the name's length
   and the closest catalog name.

@@ -27,13 +27,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import secrets
 import threading
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from functools import cache
-from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,7 +43,19 @@ from jevtools.candidates import Channel, value_key
 from jevtools.canonical import canonical_str, jsonable, sha256_hex, sha256_of
 from jevtools.context import Context, Message, Observation, Turn, parse_messages
 from jevtools.decision import Decision, Pending, ToolCall
-from jevtools.errors import AsyncContextError, JevtoolsError
+from jevtools.errors import (
+    AsyncContextError,
+    ConfigError,
+    ExecutionInDoubt,
+    JevtoolsError,
+    PendingScopeError,
+    PendingSpentError,
+    RunAdmissionError,
+    RunRecordError,
+    RunStoreError,
+    UnknownPendingError,
+    UsageError,
+)
 from jevtools.extract.base import SourceText
 from jevtools.extract.catalogs import currencies
 from jevtools.extract.money import SYMBOLS as MONEY_SYMBOLS
@@ -52,6 +65,7 @@ from jevtools.extract.tokens import fold
 from jevtools.kinds.text import handle_text
 from jevtools.policy import Outcome, Policy, Tier, loop_done
 from jevtools.preview import PREVIEW_CHARS, chunk_text, select_preview
+from jevtools.redact import ID_KEY, Redactor, secret_tag
 from jevtools.sources.registry import render_template
 from jevtools.sources.toolsource import (
     child_path,
@@ -62,6 +76,9 @@ from jevtools.sources.toolsource import (
     result_data,
 )
 from jevtools.spec.models import ToolSpec
+
+if TYPE_CHECKING:
+    from jevtools.runs import RunClaim, RunStore
 
 MAX_ITEMS = 200
 """Items kept per observation (typed items, flattened leaves and text entities together)."""
@@ -81,6 +98,14 @@ RULE_MAX_LLM_CALLS = "loop.max_llm_calls"
 RULE_RETRY_CONFIRM = "loop.retry_needs_confirm"
 RULE_REVALIDATE = "loop.revalidate"
 RULE_DONE = "P10.loop.done"
+RULE_IN_DOUBT = "loop.in_doubt"
+"""An idempotency key that is running elsewhere, was interrupted while its executor ran, or whose ledger row does not
+verify: it may have run, so it is never executed again automatically (reason ``in_doubt``; DECISIONS "§6.5
+idempotency across processes")."""
+RULE_STORE = "loop.store_error"
+"""The run store failed or cannot keep the run: nothing executed (reason ``store``)."""
+LIVE_MAX = 256
+"""Runs an Agent keeps as live objects beside its run store (its own pauses; the oldest are dropped first)."""
 
 
 # ====================================================================================================================
@@ -606,6 +631,27 @@ class EntityStore:
                                            turn=turn, attrs=attrs))  # fmt: skip
         return added
 
+    def merge_restored(self, entities: Iterable[Entity], *, trusted_tools: Collection[str]) -> list[Entity]:
+        """Merge a restored run's entity snapshot (DECISIONS "§6.4 entity store across processes"). Never raises
+        trust: a ``registry`` entity whose ``tool`` is set and not in ``trusted_tools`` comes in as ``tool_output``
+        (the resumer does not vouch for that tool); an entity this store already holds keeps the *less* trusted of the
+        two origins, and its own ``pinned`` and other fields; a new entity is added as it is (after that downgrade)."""
+        trusted = frozenset(trusted_tools)
+        merged: list[Entity] = []
+        for entity in entities:
+            if entity.origin is Channel.REGISTRY and entity.tool is not None and entity.tool not in trusted:
+                entity = entity.model_copy(update={"origin": Channel.TOOL_OUTPUT})
+            held = self._entities.get(entity.id)
+            if held is None:
+                self._entities[entity.id] = entity
+                merged.append(entity)
+                continue
+            if entity.origin.trust > held.origin.trust:  # a higher number is less trusted
+                held = held.model_copy(update={"origin": entity.origin})
+                self._entities[entity.id] = held
+            merged.append(held)
+        return merged
+
     # -- serialization --------------------------------------------------------------------------------------------
 
     def to_doc(self) -> dict[str, Any]:
@@ -796,9 +842,14 @@ _Flow = Generator[_Effect, Any, LoopResult]
 _T = TypeVar("_T")
 
 
-@dataclass
-class _Run:
-    """The state of one loop run (kept across confirm/clarify pauses)."""
+@dataclass(repr=False)
+class PausedRun:
+    """The state of one loop run, kept across confirm/clarify pauses (was the private ``_Run``). An Agent's run store
+    (:mod:`jevtools.runs`) keeps it while it waits for its reply; a durable store seals it and never keeps ``base``
+    or ``decisions`` (DECISIONS "§6.5 paused runs across processes").
+
+    ``repr`` shows ids and counts only: a run holds the user's turns, tool output and a handle with a secret slot's
+    real value."""
 
     base: Context
     messages: list[Turn]
@@ -808,15 +859,73 @@ class _Run:
     steps: list[LoopStep] = field(default_factory=list)
     decisions: list[Decision] = field(default_factory=list)
     outcomes: dict[str, str] = field(default_factory=dict)
-    """Call hash → status of its last execution (repeat detection)."""
+    """Keyed call tag → status of its last execution (repeat detection)."""
     contents: set[str] = field(default_factory=set)
+    """Keyed content tags of the observations seen (no-progress detection)."""
     stale: int = 0
     usage: LoopUsage = field(default_factory=LoopUsage)
     notes: list[str] = field(default_factory=list)
+    pending: Pending | None = None
+    """The handle of the card the run paused on (the router's own object; a durable store seals it)."""
+    agent: str = ""
+    """The pausing Agent's random token: a run another Agent paused is admitted fully (``Agent._admit``)."""
+    scope_tag: str | None = None
+    """``secret_tag(id_key, "run-scope", scope)`` of the scope it paused under; ``None`` without a scope."""
+    requester_tag: str = ""
+    """``secret_tag(id_key, "run-requester", base.requester_sha256)`` at the pause."""
+    host: dict[str, list[str]] = field(default_factory=dict)
+    """``{"trusted_tools": [...], "secret_fields": [...]}`` of the pausing context (a resumer may only narrow the one
+    and grow the other)."""
+    policy_sha256: str = ""
+    catalog_sha256: str = ""
+    call_tag: str | None = None
+    """Keyed tag of the pending's call (:func:`jevtools.runs.call_tag`): the run store claims a run's sibling cards
+    by it. ``None`` for a card with no call."""
+    entity_ids: list[str] = field(default_factory=list)
+    """The entities this run added or touched, in order."""
+    entity_snapshot: list[Entity] = field(default_factory=list)
+    """Copies of those entities, taken at the pause."""
+    restored: bool = False
+    """Read back from a durable store: ``base`` is a placeholder until the resuming Agent admits the run."""
+
+    @property
+    def pending_id(self) -> str:
+        """The id of the card the run paused on (empty before a pause)."""
+        return self.pending.pending_id if self.pending is not None else ""
+
+    def __repr__(self) -> str:
+        return (f"PausedRun(pending_id={self.pending_id!r}, step={self.step}, steps={len(self.steps)}, "
+                f"observations={len(self.observations)}, restored={self.restored})")  # fmt: skip
+
+    def touch(self, entities: Iterable[Entity]) -> None:
+        """Record the ids of entities this run added or touched (its snapshot holds only those)."""
+        for entity in entities:
+            if entity.id not in self.entity_ids:
+                self.entity_ids.append(entity.id)
 
 
-def _call_hash(call: ToolCall) -> str:
-    return sha256_of({"name": call.name, "arguments": jsonable(call.arguments)})
+_Run = PausedRun
+"""The private name the module's own code used before runs could be stored."""
+
+
+@dataclass(frozen=True)
+class _Who:
+    """Who a flow runs for: the ``scope`` passed to the router (when set) and the run store principal."""
+
+    scope: str | None
+    principal: str
+
+
+class _Held(Exception):
+    """An execution the run store held back (``loop.in_doubt`` or ``loop.store_error``): nothing ran."""
+
+    def __init__(self, rule: str, reason: str, note: str) -> None:
+        super().__init__(note)
+        self.rule, self.reason, self.note = rule, reason, note
+
+
+def _key_bytes(key: Any) -> bytes:
+    return key.encode("utf-8") if isinstance(key, str) else bytes(key)
 
 
 class Agent:
@@ -833,6 +942,13 @@ class Agent:
     same pending twice replays the first result. This also holds for concurrent calls (``asyncio.gather`` of two
     ``aresume``, two threads calling ``resume``): a pending or a key is claimed before anything runs, and a second
     caller waits for the first and then replays its result.
+
+    ``runs`` keeps the runs paused on a confirm/clarify (:class:`jevtools.runs.RunStore`). The default,
+    :class:`~jevtools.runs.InMemoryRunStore`, keeps them in this Agent, as before. A durable store (one that other
+    processes read) needs ``Router(id_key=...)``, the same in every process, and ``scope=`` on every :meth:`run`,
+    :meth:`resume` and :meth:`execute`; its execution ledger runs an idempotency key at most once per principal
+    across the Agents sharing it (DECISIONS "§6.5 paused runs across processes", "§6.5 idempotency across
+    processes").
     """
 
     def __init__(
@@ -844,6 +960,7 @@ class Agent:
         entities: EntityStore | None = None,
         revalidate: Callable[[ToolCall, Context], Sequence[str]] | None = None,
         preview_chars: int = PREVIEW_CHARS,
+        runs: RunStore | None = None,
     ) -> None:
         self.router = router
         self.executors = executors
@@ -853,7 +970,18 @@ class Agent:
         self.preview_chars = preview_chars
         self.executed: dict[str, LoopObservation] = {}
         """Observations by idempotency key of every call executed in this session."""
-        self._paused: dict[str, _Run] = {}
+        if runs is None:
+            from jevtools.runs import InMemoryRunStore
+
+            runs = InMemoryRunStore()
+        self.runs: RunStore = runs
+        """Where paused runs and executed keys are kept (:mod:`jevtools.runs`)."""
+        self._token = secrets.token_hex(16)
+        self._own: dict[str, PausedRun] = {}
+        """The live objects of the runs this Agent paused (at most :data:`LIVE_MAX`, oldest dropped first)."""
+        self._id_key = _key_bytes(getattr(router, "id_key", None) or ID_KEY)
+        if getattr(runs, "durable", False):
+            self._check_durable(runs)
         self._results: dict[str, LoopResult] = {}
         self._claims: dict[str, Future[None]] = {}
         """In-flight resumes (``resume:<pending id>``) and executions (``key:<idempotency key>``)."""
@@ -905,15 +1033,34 @@ class Agent:
 
     # -- drivers --------------------------------------------------------------------------------------------------
 
-    def execute(self, call: ToolCall, *, step: int | None = None, request: str = "") -> LoopObservation:
+    def execute(
+        self, call: ToolCall, *, step: int | None = None, request: str = "", context: Context | None = None,
+        scope: str | None = None,
+    ) -> LoopObservation:  # fmt: skip
         """Execute one call outside a run (drop-in hosts) with the loop's safety: an idempotency key that already
-        ran returns its observation without calling the executor again; read/idempotent tools retry automatically."""
-        return self._drive(self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request))[0]
+        ran returns its observation without calling the executor again; read/idempotent tools retry automatically.
+        ``context`` (default: the router's) and ``scope`` name the run store principal the key belongs to; with a
+        durable store, a key that is running elsewhere or may have run raises
+        :class:`~jevtools.errors.ExecutionInDoubt`, and a store failure before the call
+        :class:`~jevtools.errors.RunStoreError` (the executor is not called)."""
+        flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
+                             self._who(context, scope).principal)  # fmt: skip
+        try:
+            return self._drive(flow)[0]
+        except _Held as held:
+            raise _held_error(held) from None
 
-    async def aexecute(self, call: ToolCall, *, step: int | None = None, request: str = "") -> LoopObservation:
+    async def aexecute(
+        self, call: ToolCall, *, step: int | None = None, request: str = "", context: Context | None = None,
+        scope: str | None = None,
+    ) -> LoopObservation:  # fmt: skip
         """Async :meth:`execute`."""
-        flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request)
-        return (await self._adrive(flow))[0]
+        flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
+                             self._who(context, scope).principal)  # fmt: skip
+        try:
+            return (await self._adrive(flow))[0]
+        except _Held as held:
+            raise _held_error(held) from None
 
     def _drive(self, flow: Generator[_Effect, Any, _T]) -> _T:
         value: Any = None
@@ -1048,6 +1195,127 @@ class Agent:
             if callable(bind) and getattr(source, "bound", True) is False:
                 bind(self._source_call)
 
+    # -- the run store ------------------------------------------------------------------------------------------
+
+    def _check_durable(self, runs: Any) -> None:
+        """A durable run store's configuration checks (DECISIONS "§6.5 paused runs across processes"): an explicit
+        ``Router(id_key=...)``, a store key of its own, and the store bound to this ``id_key``."""
+        if getattr(self.router, "id_key", None) in (None, ID_KEY):
+            raise ConfigError("a durable run store needs Router(id_key=...): the process-random default gives every "
+                              "process other ids and principals")  # fmt: skip
+        uses_key = getattr(runs, "uses_key", None)
+        trace_key = getattr(self.router, "trace_key", None)
+        if callable(uses_key) and (uses_key(self._id_key) or (trace_key is not None and uses_key(trace_key))):
+            raise ConfigError("the run store's key must be its own, not the router's id_key or trace_key")
+        try:
+            runs.bind(secret_tag(self._id_key, "jevtools-run-store-binding"))
+        except RunStoreError:
+            raise ConfigError("this run store is bound to another id_key; every Agent sharing it needs the same "
+                              "Router(id_key=...)") from None  # fmt: skip
+
+    def _tag(self, kind: str, value: str | None) -> str | None:
+        return None if value is None else secret_tag(self._id_key, kind, value)
+
+    def _who(self, context: Context | None, scope: str | None) -> _Who:
+        """The flow's scope and principal; a durable store refuses a flow without ``scope`` before any effect."""
+        if scope is None and getattr(self.runs, "durable", False):
+            raise UsageError("a durable run store needs scope=: the principal the run belongs to")
+        from jevtools.runs import principal_tag
+
+        base = context or getattr(self.router, "context", None)
+        requester = base.requester_sha256 if base is not None else ""
+        return _Who(scope, principal_tag(self._id_key, requester, scope or ""))
+
+    def _call_tag(self, call: ToolCall) -> str:
+        """Keyed tag of ``(tool, arguments)`` for repeat detection (an unkeyed hash of a call with a secret would let
+        anyone holding the run check a guess)."""
+        return secret_tag(
+            self._id_key, "run-call", sha256_of({"name": call.name, "arguments": jsonable(call.arguments)})
+        )
+
+    def _content_tag(self, observation: Observation) -> str:
+        content = {"tool": observation.tool, "status": observation.status, "content": jsonable(observation.content)}
+        return secret_tag(self._id_key, "run-content", sha256_of(content))
+
+    def _keep_own(self, run: PausedRun) -> None:
+        with self._claims_lock:
+            self._own.pop(run.pending_id, None)
+            self._own[run.pending_id] = run
+            while len(self._own) > LIVE_MAX:
+                self._own.pop(next(iter(self._own)))
+
+    def _done_elsewhere(self, principal: str, key: str) -> bool:
+        """Whether the run store's ledger holds ``key`` as done for ``principal`` (another Agent ran it)."""
+        try:
+            return self.runs.executed(principal, key) is not None
+        except RunRecordError:
+            raise _Held(RULE_IN_DOUBT, "in_doubt", "the key's ledger row does not verify") from None
+        except RunStoreError:
+            raise _Held(RULE_STORE, "store", "the run store failed before the call") from None
+
+    def _admit(self, run: PausedRun, base: Context, scope: str | None, pending: Pending | str) -> None:
+        """Admit a run read from the store (inside its claim: a raise claims nothing). A run this Agent paused needs
+        its scope only; one another Agent paused (a restored run among them) also its requester, policy and catalog,
+        host settings no wider than the pausing Agent's, and the host's handle, if one is given, equal to the sealed
+        one (DECISIONS "§3.8.5 resume scope in the loop")."""
+        pending_id = run.pending_id
+        if run.scope_tag != self._tag("run-scope", scope):
+            raise PendingScopeError(f"{pending_id} was paused under another requester scope; resume it under that "
+                                    "scope", pending_id=pending_id)  # fmt: skip
+        if run.agent == self._token:
+            return
+        if run.requester_tag != self._tag("run-requester", base.requester_sha256):
+            raise PendingScopeError(f"{pending_id} was paused for a different requester (user profile or sources); "
+                                    "resume it with that requester's context", pending_id=pending_id)  # fmt: skip
+        if run.policy_sha256 != _digest(self.router, "policy") or run.catalog_sha256 != _digest(self.router, "catalog"):
+            raise RunAdmissionError(f"{pending_id} was paused under another policy or tool list",
+                                    pending_id=pending_id)  # fmt: skip
+        host_trusted, host_secret = set(run.host.get("trusted_tools", ())), set(run.host.get("secret_fields", ()))
+        if set(base.trusted_tools) - host_trusted:
+            raise RunAdmissionError(f"{pending_id}: the resuming context trusts a tool the pausing one did not",
+                                    pending_id=pending_id)  # fmt: skip
+        if host_secret - set(base.secret_fields):
+            raise RunAdmissionError(f"{pending_id}: the resuming context drops a secret field the pausing one hid",
+                                    pending_id=pending_id)  # fmt: skip
+        if isinstance(pending, Pending) and (
+            run.pending is None or pending.model_dump(mode="json") != run.pending.model_dump(mode="json")
+        ):
+            row = f"run:{pending_id}"
+            raise RunRecordError(f"{row}: handle", row_key=row, check="handle")
+
+    def _pause(self, run: PausedRun, decision: Decision, who: _Who) -> LoopResult:
+        """Keep a run paused on a confirm/clarify in the run store, with what admits it later (5.1)."""
+        from jevtools.runs import call_tag
+
+        pending = decision.pending
+        assert pending is not None
+        run.pending = pending
+        run.agent = self._token
+        run.scope_tag = self._tag("run-scope", who.scope)
+        run.requester_tag = secret_tag(self._id_key, "run-requester", run.base.requester_sha256)
+        run.host = {"trusted_tools": sorted(run.base.trusted_tools), "secret_fields": sorted(run.base.secret_fields)}
+        run.policy_sha256, run.catalog_sha256 = _digest(self.router, "policy"), _digest(self.router, "catalog")
+        run.call_tag = call_tag(self._id_key, who.principal, pending.call) if pending.call is not None else None
+        run.entity_snapshot = [e for i in run.entity_ids if (e := self.entities.get(i)) is not None]
+        run.restored = False
+        self._keep_own(run)
+        try:
+            stored = self.runs.put_run(who.principal, run)
+        except RunStoreError as exc:
+            self._own.pop(run.pending_id, None)
+            run.notes.append(f"run not stored: {type(exc).__name__}; nothing executed")
+            return self._result(run, Outcome.ESCALATE, RULE_STORE, "store")
+        if not stored:
+            self._own.pop(run.pending_id, None)
+            run.notes.append(f"pending {run.pending_id} was already claimed in the run store")
+            return self._result(run, Outcome.ESCALATE, RULE_STORE, "store")
+        return self._result(run, decision.outcome, decision.rule, _reason(decision), pending=pending,
+                            content=decision.content)  # fmt: skip
+
+    def _held(self, run: PausedRun, record: LoopStep, held: _Held) -> LoopResult:
+        run.steps.append(record.model_copy(update={"note": held.note}))
+        return self._result(run, Outcome.ESCALATE, held.rule, held.reason)
+
     # -- runs -----------------------------------------------------------------------------------------------------
 
     def _context(self, run: _Run) -> Context:
@@ -1055,20 +1323,23 @@ class Agent:
                                            "entities": self.entities})  # fmt: skip
 
     def _start(self, messages: str | Sequence[Message | Turn], context: Context | None, scope: str | None) -> _Flow:
+        who = self._who(context, scope)
         base = context or self.router.context
         turns = parse_messages(messages)
         run = _Run(base=base, messages=turns, observations=list(base.observations),
                    turn=sum(1 for t in turns if t.role == "user"))  # fmt: skip
         self._bind_sources(base)
         ctx = self._context(run)
-        self.entities.add_assistant_mentions(ctx, turn=run.turn)
-        return (yield from self._loop(run, scope))
+        run.touch(self.entities.add_assistant_mentions(ctx, turn=run.turn))
+        return (yield from self._loop(run, who))
 
     def _resume(
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None,
         scope: str | None,
     ) -> _Flow:  # fmt: skip
         pending_id = pending if isinstance(pending, str) else pending.pending_id
+        if scope is None and getattr(self.runs, "durable", False):
+            raise UsageError("a durable run store needs scope=: the principal the run belongs to")
         name = f"resume:{pending_id}"
         while True:  # claimed before the first effect, so a concurrent resume of the same pending waits and replays
             claim, mine = self._claim(name)
@@ -1079,26 +1350,90 @@ class Agent:
             if pending_id in self._results:
                 replay = self._results[pending_id]
                 return replay.model_copy(update={"notes": [*replay.notes, f"replayed resume of {pending_id}"]})
-            run = self._paused.pop(pending_id, None)
-            if run is None:  # e.g. a restarted process: rebuild the run from the pending handle
+            if selection is None and reply is None:  # before the run store's claim
+                raise UsageError("resume() needs a selection or a reply")
+            own = self._own.get(pending_id)
+            base = context or (own.base if own is not None else self.router.context)
+            who = self._who(base, scope)
+            from jevtools.runs import RunTaken  # runs imports this module: a lazy import
+
+            claimed = self.runs.claim_run(who.principal, pending_id,
+                                          lambda found: self._admit(found, base, scope, pending))  # fmt: skip
+            taken: RunClaim | None = None
+            if claimed is None:
+                if getattr(self.runs, "durable", False):
+                    # a str id is the caller's text: its length only (exception messages are records)
+                    known = pending_id if isinstance(pending, Pending) else None
+                    named = known or f"({len(pending_id)}-character id)"
+                    raise UnknownPendingError(f"no paused run {named} for this requester and scope (expired, evicted, "
+                                              "never stored, or paused under another context: pass that context)",
+                                              pending_id=known)  # fmt: skip
+                # e.g. a restarted process: rebuild the run from the pending handle
                 handle = pending if isinstance(pending, Pending) else self.router.pendings[pending_id]
-                base = context or self.router.context
                 turns = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
                 run = _Run(base=base, messages=turns, observations=list(base.observations),
                            turn=sum(1 for t in turns if t.role == "user"))  # fmt: skip
                 run.notes.append(f"resumed {pending_id} without its paused run")
-            elif context is not None:
-                run.base = context
-            self._bind_sources(run.base)
-            ctx = self._context(run)
-            yield _Refresh(ctx)
-            decision: Decision = yield _Resume(pending, selection, reply, ctx, scope)
+                resumed: Pending | str = pending
+            elif isinstance(claimed, RunTaken):  # claimed before, or a sibling card of its call was
+                raise PendingSpentError(f"pending {pending_id} was resumed, or another card of its call was, through "
+                                        "the run store", pending_id=pending_id)  # fmt: skip
+            else:
+                taken = claimed
+                run, resumed = self._claimed_run(taken, own, pending, context, base)
+            try:  # nothing has executed yet: a failure from here to the router's answer puts the run back
+                self._own.pop(pending_id, None)
+                self._bind_sources(run.base)
+                ctx = self._context(run)
+                yield _Refresh(ctx)
+                decision: Decision = yield _Resume(resumed, selection, reply, ctx, scope)
+            except BaseException as exc:
+                if taken is not None:
+                    self._release_run(who.principal, taken, own, exc)
+                raise
             self._account(run, decision)
-            result = yield from self._loop(run, scope, first=decision)
+            result = yield from self._loop(run, who, first=decision)
             self._results[pending_id] = result
             return result
         finally:
             self._release(name, claim)
+
+    def _claimed_run(
+        self, taken: RunClaim, own: PausedRun | None, pending: Pending | str, context: Context | None, base: Context
+    ) -> tuple[PausedRun, Pending | str]:
+        """The run a claim returned, readied to resume, and the handle the router resumes. This Agent's own run keeps
+        its live object (decisions, base); any other run resumes under the resumer's context, with its entity
+        snapshot merged (never raising trust) and the sealed handle (DECISIONS "§6.5 paused runs across
+        processes")."""
+        run = taken[0]
+        mine = run.agent == self._token
+        if mine and own is not None:
+            run = own
+        if mine and not run.restored:
+            if context is not None:
+                run.base = context
+        else:
+            run.base = base
+        if not mine:
+            self.entities.merge_restored(run.entity_snapshot, trusted_tools=base.trusted_tools)
+            if run.pending is not None:
+                run.pending.hide(Redactor.of(getattr(self.router, "catalog", None), base).secrets)
+            where = "from the run store" if run.restored else "from another Agent's run"
+            run.notes.append(f"restored {run.pending_id} {where} ({len(run.steps)} earlier steps)")
+        resumed: Pending | str = pending if mine or run.pending is None else run.pending
+        return run, resumed
+
+    def _release_run(self, principal: str, taken: RunClaim, own: PausedRun | None, exc: BaseException) -> None:
+        """Put a claimed run back after a failure before any executor ran (a router error, a cancellation)."""
+        try:
+            self.runs.release_run(principal, taken)
+        except RunStoreError as failed:  # the run stays claimed: fail closed
+            note = getattr(exc, "add_note", None)
+            if callable(note):
+                note(f"the run store could not put the run back ({type(failed).__name__}); it stays claimed")
+            return
+        if own is not None:
+            self._keep_own(own)
 
     def _account(self, run: _Run, decision: Decision) -> None:
         usage = decision.usage
@@ -1132,7 +1467,7 @@ class Agent:
         catalog = self.router.catalog
         return catalog.get(name) if name in catalog else None
 
-    def _loop(self, run: _Run, scope: str | None, first: Decision | None = None) -> _Flow:
+    def _loop(self, run: _Run, who: _Who, first: Decision | None = None) -> _Flow:
         """Steps until a stop: decide → act → (observe → remember → maybe done) → next step."""
         decision = first
         delayed = first is not None
@@ -1144,7 +1479,7 @@ class Agent:
                 run.step += 1
                 ctx = self._context(run)
                 yield _Refresh(ctx)
-                decision = yield _Decide(list(run.messages), ctx, scope)
+                decision = yield _Decide(list(run.messages), ctx, who.scope)
                 self._account(run, decision)
             record = LoopStep(step=max(run.step, 1), decision_id=decision.decision_id, outcome=decision.outcome.value,
                               rule=decision.rule, call=decision.call, rounds=decision.rounds,
@@ -1152,14 +1487,19 @@ class Agent:
             if decision.outcome is not Outcome.EXECUTE or not decision.tool_calls:
                 run.steps.append(record)
                 if decision.outcome in (Outcome.CONFIRM, Outcome.CLARIFY) and decision.pending is not None:
-                    self._paused[decision.pending.pending_id] = run
+                    return self._pause(run, decision, who)
                 return self._result(run, decision.outcome, decision.rule, _reason(decision),
                                     pending=decision.pending, content=decision.content)  # fmt: skip
             call = decision.tool_calls[0]
             tool = self._tool(call.name)
-            digest = _call_hash(call)
+            digest = self._call_tag(call)
             previous = run.outcomes.get(digest)
-            if previous == "ok" or call.idempotency_key in self.executed:
+            try:
+                repeat = previous == "ok" or call.idempotency_key in self.executed or \
+                    self._done_elsewhere(who.principal, call.idempotency_key)  # fmt: skip
+            except _Held as held:
+                return self._held(run, record, held)
+            if repeat:
                 run.steps.append(record.model_copy(update={"note": "repeat of an earlier step"}))
                 return self._result(run, Outcome.ESCALATE, RULE_REPEAT, "loop")
             if previous == "error" and not delayed and not _auto_retry(tool):
@@ -1174,7 +1514,11 @@ class Agent:
                     decision, delayed = None, False
                     continue
             step = max((o.step for o in self._context(run).all_observations()), default=0) + 1
-            observation, attempts = yield from self._execute(call, tool, step, self._context(run).request)
+            try:
+                observation, attempts = yield from self._execute(call, tool, step, self._context(run).request,
+                                                                 who.principal, run.notes)  # fmt: skip
+            except _Held as held:
+                return self._held(run, record, held)
             run.outcomes[digest] = observation.status
             run.observations.append(observation)
             run.usage.executions += 1
@@ -1182,12 +1526,11 @@ class Agent:
                         "observation": observation.step}  # fmt: skip
             run.steps.append(record.model_copy(update=executed))
             if observation.status == "ok":
-                self.entities.pin_call(call, tool, decision=decision, turn=run.turn, step=observation.step)
-            self.entities.add_observation(observation, turn=run.turn,
-                                          trusted=observation.tool in self._context(run).trusted_tools
-                                          and observation.vouches)  # fmt: skip
-            content_key = sha256_of({"tool": observation.tool, "status": observation.status,
-                                     "content": jsonable(observation.content)})  # fmt: skip
+                run.touch(self.entities.pin_call(call, tool, decision=decision, turn=run.turn, step=observation.step))
+            run.touch(self.entities.add_observation(observation, turn=run.turn,
+                                                    trusted=observation.tool in self._context(run).trusted_tools
+                                                    and observation.vouches))  # fmt: skip
+            content_key = self._content_tag(observation)
             run.stale = run.stale + 1 if content_key in run.contents else 0
             run.contents.add(content_key)
             if observation.status == "ok" and loop_done(decision.gates.get("done_after"), self.router.policy):
@@ -1197,31 +1540,60 @@ class Agent:
             decision, delayed = None, False
 
     def _execute(
-        self, call: ToolCall, tool: ToolSpec | None, step: int, request: str
-    ) -> Generator[_Effect, Any, tuple[LoopObservation, int]]:
+        self, call: ToolCall, tool: ToolSpec | None, step: int, request: str, principal: str,
+        notes: list[str] | None = None,
+    ) -> Generator[_Effect, Any, tuple[LoopObservation, int]]:  # fmt: skip
         """Run a call once (plus automatic retries for read/idempotent tools) and ingest its result; a key that
-        already ran returns its observation (0 attempts)."""
-        name = f"key:{call.idempotency_key}"
+        already ran returns its observation (0 attempts). The run store's ledger claims the key before the executor
+        runs and records it after (DECISIONS "§6.5 idempotency across processes"): a key running elsewhere, or whose
+        row does not verify, raises :class:`_Held` (``loop.in_doubt``), as a store failure before the call does
+        (``loop.store_error``); the executor is not called."""
+        key = call.idempotency_key
+        name = f"key:{key}"
         while True:  # the key is claimed before the executor runs: a concurrent run waits for its observation
             claim, mine = self._claim(name)
             if mine:
                 break
             yield _Wait(claim)
         try:
-            if call.idempotency_key in self.executed:
-                return self.executed[call.idempotency_key], 0
-            attempts = 0
-            retries = self.budget.max_retries if _auto_retry(tool) else 0
-            while True:
-                attempts += 1
-                result, error = yield _Invoke(call)
-                observation = ingest_observation(
-                    result, tool if tool is not None else call.name, step, arguments=call.redacted_arguments,
-                    call_id=call.id, request=request, error=error, preview_chars=self.preview_chars,
-                )  # fmt: skip
-                if observation.status == "ok" or attempts > retries:
-                    break
-            self.executed[call.idempotency_key] = observation
+            if key in self.executed:
+                return self.executed[key], 0
+            token = secrets.token_hex(16)
+            try:
+                entry = self.runs.begin_execution(principal, key, token, call.name)
+            except RunRecordError:
+                raise _Held(RULE_IN_DOUBT, "in_doubt", "the key's ledger row does not verify") from None
+            except RunStoreError:
+                raise _Held(RULE_STORE, "store", "the run store failed before the call") from None
+            if entry.state == "done" and isinstance(entry.observation, LoopObservation):
+                self.executed[key] = entry.observation
+                return entry.observation, 0
+            if entry.state != "claimed":
+                raise _Held(RULE_IN_DOUBT, "in_doubt", "the key is running elsewhere, or may have run")
+            try:
+                attempts = 0
+                retries = self.budget.max_retries if _auto_retry(tool) else 0
+                while True:
+                    attempts += 1
+                    result, error = yield _Invoke(call)
+                    observation = ingest_observation(
+                        result, tool if tool is not None else call.name, step, arguments=call.redacted_arguments,
+                        call_id=call.id, request=request, error=error, preview_chars=self.preview_chars,
+                    )  # fmt: skip
+                    if observation.status == "ok" or attempts > retries:
+                        break
+            except BaseException:  # interrupted while the executor may have run
+                try:
+                    self.runs.abort_execution(principal, key, token)
+                except RunStoreError:
+                    pass  # the row stays running: in doubt, never executed again
+                raise
+            try:
+                self.runs.finish_execution(principal, key, token, observation)
+            except RunStoreError:
+                if notes is not None:
+                    notes.append(f"execution of {key} not recorded in the run store; the key stays in doubt")
+            self.executed[key] = observation
             return observation, attempts
         finally:
             self._release(name, claim)
@@ -1241,6 +1613,18 @@ class Agent:
                           decisions=list(run.decisions), observations=list(run.observations), pending=pending,
                           usage=run.usage.model_copy(), entities=self.entities, content=content,
                           notes=list(run.notes))  # fmt: skip
+
+
+def _digest(router: Any, part: str) -> str:
+    """``router.policy.sha256`` / ``router.catalog.sha256`` (empty for a host router without one)."""
+    return str(getattr(getattr(router, part, None), "sha256", "") or "")
+
+
+def _held_error(held: _Held) -> RunStoreError:
+    """What :meth:`Agent.execute` raises for an execution the run store held back."""
+    if held.rule == RULE_IN_DOUBT:
+        return ExecutionInDoubt(held.note)
+    return RunStoreError(held.note)
 
 
 def _scoped(scope: str | None) -> dict[str, str]:
@@ -1267,6 +1651,7 @@ __all__ = [
     "IDEMPOTENCY_META_KEY",
     "PREVIEW_CHARS",
     "RULE_DONE",
+    "RULE_IN_DOUBT",
     "RULE_MAX_COST",
     "RULE_MAX_LLM_CALLS",
     "RULE_MAX_ROUNDS",
@@ -1275,6 +1660,7 @@ __all__ = [
     "RULE_REPEAT",
     "RULE_RETRY_CONFIRM",
     "RULE_REVALIDATE",
+    "RULE_STORE",
     "Agent",
     "Entity",
     "EntityStore",
@@ -1287,6 +1673,7 @@ __all__ = [
     "LoopUsage",
     "MissingExecutor",
     "ObservationItem",
+    "PausedRun",
     "accepts_keyword",
     "chunk_text",
     "ingest_observation",
