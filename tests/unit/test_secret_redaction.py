@@ -1500,7 +1500,7 @@ def test_the_feedback_row_of_a_rebuilt_card_holds_no_secret(secret: str, tmp_pat
     log = FeedbackLog(tmp_path / "f.jsonl", keep_arguments=True)
     for view, arguments in ((d, {"ticket": SECRET_MARKER}), (_rebuilt(d), {"ticket": SECRET_MARKER}),
                             (_rebuilt(d).model_copy(update={"trace": None}), {})):  # fmt: skip
-        record = log.add(view, "accepted")
+        record = log.add(view, "accepted", at=NOW)  # a fixed time: a wall-clock one can hold the secret's digits
         assert record is not None and record.arguments == arguments
     assert secret not in (tmp_path / "f.jsonl").read_text(encoding="utf-8")
 
