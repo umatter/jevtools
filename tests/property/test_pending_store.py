@@ -1,5 +1,6 @@
 """Property tests of the pending store (docs/SPEC.md §7.2.4; DECISIONS "§7.2.4 consumed pending cards", "§7.2.4 late
-twins", "§7.2.4 length of a card's key record", "§7.2.4 pending cards across processes").
+twins", "§7.2.4 length of a card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked
+before it is claimed").
 
 The §13 R2 router never gives two conversations one ``pending_id`` (the conversation enters the id), so the serve
 properties in ``test_proxy.py`` cannot reach the twins that share a ``pending_id`` across conversations. These drive
@@ -281,3 +282,108 @@ def test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound(
         evicted = [c for c in recent if c not in store]
         assert not evicted, evicted
         assert len(store) <= max_entries
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A str id is checked before it is claimed (DECISIONS "§7.2.4 a str id is checked before it is claimed")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class _Writes(P.InMemoryPendingStore):
+    """An in-memory store that records every key written or deleted while ``recording``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.recording = False
+        self.writes: list[str] = []
+
+    def put(self, key: str, pending: Pending) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().put(key, pending)
+
+    def delete(self, key: str) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().delete(key)
+
+
+FOREIGN = {
+    "profile": ({"name": "Mallory", "home_city": "Bern"}, None),
+    "principal": (None, "principal:mallory"),
+    "both": ({"name": "Mallory", "home_city": "Bern"}, "principal:mallory"),
+}
+"""How the requester probing the id differs from the card's: another user profile, another principal (a router scope,
+as ``jevtools serve`` passes it), or both."""
+
+
+@settings(max_examples=max(5, settings.default.max_examples // 3))  # type: ignore[union-attr]  # two routers each
+@given(
+    st.sampled_from(["live", "spent", "resuming"]),
+    st.booleans(),
+    st.sampled_from(sorted(FOREIGN)),
+    st.sampled_from(["b", "a"]),
+    st.sampled_from(["selection", "reply"]),
+    st.booleans(),
+)
+def test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing(
+    state: str, stored: bool, foreign: str, on: str, answer: str, is_async: bool
+) -> None:
+    """Requester X's card d (raised on worker A; ``stored``: through ``decide_turn``, so X's adapter holds it under X's
+    scope too) is live, spent (a free-text "yes" brought it back) or being resumed by X. Another requester resumes d by
+    its str id on a router that does not hold it (worker B, or A once A spent d), synchronously or not, by a click or
+    a reply. Whatever the combination, the refusal is the one an id never issued gets (``UnknownPendingError``, its
+    message, no ``pending_id``), nothing is written to the store or to the resuming router's claims, and X's card is
+    as it was: X can still resume it unless it was spent."""
+    import asyncio
+
+    from jevtools.demo.scenario import demo_router
+    from jevtools.errors import UnknownPendingError
+    from jevtools.router import Router
+    from tests.scenario import scripts
+    from tests.scenario.fixtures import scenario_messages
+    from tests.unit.test_critical_click import ARGS, MODEL, READ_AS_OK, LiveLike, reading
+
+    store = _Writes()
+    a, b = (demo_router(LiveLike(reading(READ_AS_OK), model=MODEL), id_key=b"k" * 32, pending_store=store)
+            for _ in range(2))  # fmt: skip
+    request = scenario_messages(scripts.R3_REQUEST)
+    own = a.context.with_messages(request)
+    d = P.decide_turn(a, request, context=own, store=store) if stored else a.decide(request)
+    assert d.pending is not None and d.pending_id
+    token = None
+    if state == "spent":
+        assert a.resume(d.pending, reply="sure, go ahead").rule == "P9.critical.click_required"
+    elif state == "resuming":
+        assert a._shared is not None
+        token, _ = a._shared.claim(d.pending_id, a._call_of[d.pending_id])
+    router: Router = a if on == "a" and state == "spent" else b  # a router that does not hold d
+    assert d.pending_id not in router.pendings
+    user, scope = FOREIGN[foreign]
+    context = own if user is None else own.model_copy(update={"user": user})
+    kwargs: dict[str, Any] = {answer: "ok" if answer == "selection" else "yes go ahead please"}
+    before = (dict(router.pendings), dict(router._spent), set(router._resuming))
+    note(f"{state} stored={stored} {foreign} on={on} {answer} async={is_async}")
+    raised: BaseException | None = None
+    store.recording = True
+    try:
+        if is_async:
+            asyncio.run(router.aresume(d.pending_id, context=context, scope=scope, **kwargs))
+        else:
+            router.resume(d.pending_id, context=context, scope=scope, **kwargs)
+    except KeyError as exc:
+        raised = exc
+    finally:
+        store.recording = False
+    assert isinstance(raised, UnknownPendingError) and type(raised) is UnknownPendingError, raised
+    assert str(raised) == str(UnknownPendingError(f"unknown pending id (a {len(d.pending_id)}-character id)"))
+    assert raised.pending_id is None
+    assert store.writes == [], store.writes
+    assert (dict(router.pendings), dict(router._spent), set(router._resuming)) == before
+    event(f"probed a {state} card")
+    if token is not None:
+        assert a._shared is not None
+        a._shared.release(d.pending_id, a._call_of[d.pending_id], token)
+    if state != "spent":
+        done = a.resume(d.pending, selection="ok")
+        assert done.tool_calls and done.tool_calls[0].arguments == ARGS

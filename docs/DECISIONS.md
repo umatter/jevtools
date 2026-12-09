@@ -894,7 +894,43 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   `Router._claimed` re-raises with the live card's id in the message only when `_refuse_scope` checked the spent
   card's handle (a `Pending` was passed, or the id is in `router.pendings`). The live id is not an attribute (no
   `replaced_by`): it is no authorization, and a host must not resume it on its own. The claim-before-scope order
-  itself (a foreign str id can briefly hold a `resuming` mark) is left to the pending-store work.
+  itself (a foreign str id could briefly hold a `resuming` mark) is closed by "§7.2.4 a str id is checked before it
+  is claimed": a str id the router never held now reaches the claim only when the store holds a card of it for the
+  resuming requester, so a refusal by the store is one its owner gets.
+- §7.2.4 a str id is checked before it is claimed (2026-12-09): `Router.resume`/`aresume` of a str id the router
+  never held claimed it (`Router._claimed`: in `Router._resuming`, and with a `pending_store` a `resuming` mark through
+  `SharedCards.claim`) before anything could check its scope, since `_refuse_scope` returned early for an id it held
+  no handle of. Whoever knew or guessed another requester's pending id could hold that card's claim while the
+  refusal ran (the owner's reply meanwhile was refused as being resumed) and read from the error type whether the
+  card was spent (`PendingSpentError`) or being resumed (`PendingClaimedError`), where the outcome was otherwise
+  `UnknownPendingError`. → `_refuse_scope` checks a str id before anything is claimed or marked. An id the router
+  holds is checked as before. For one it never held, the router reads, without claiming (one `get`, inside the
+  store's `atomic()`), the card its `pending_store` holds under the key the adapters store the resuming requester's
+  cards under (`pending_key(id, scope)`, where `scope` is the router scope the resume runs in, as `decide_turn` passes a
+  principal's, or else `pending_scope(router, context)`), and checks that card's handle as a held one
+  (`Router._stored_card`). With no store, no card under that key (another requester's card lives under another key
+  whatever its id), a mark, an expired card or one of another scope, the id is refused as an id never issued:
+  `UnknownPendingError` with the same message (`unknown pending id (a N-character id)`) and no `pending_id`, and
+  nothing is written to the store or the router's memory. Only then does the claim run, unchanged: one resume per id
+  across routers, sibling refusal, the spent refusal (naming the live card only for a handle the router held or was
+  passed), release on failure, and the adapters' late-twin rules (the adapters resume a `Pending` their own scoped
+  lookup found, never a str id, so `decide_turn`, `openai.complete`'s module store, `SqlitePendingStore`,
+  `InMemoryPendingStore` and the `jevtools serve` proxy path are unchanged). A str id found in the store still ends in
+  `UnknownPendingError` after its claim when the store raises nothing, as before: the store's card is not made
+  resumable by id (a host resumes the `Pending`). The check cannot go stale before the claim: the key is a hash of the
+  scope and the id, `remember` writes only a card of that scope under it, and a pending id names one handle, so a card
+  removed or replaced in between is still the same requester's. Consequences: a spent str id another worker raised,
+  resumed on a router that holds no card of it, is refused as unknown where it was refused as spent (as a router
+  without a store always refused its own spent ids); a guessed id is no longer an oracle. Residual: an id this router
+  holds for another requester is still refused as `PendingScopeError` (the scope check of a held handle, unchanged),
+  so a router says whether it holds an id; two requesters given one pending id by a router the scope did not reach
+  (the `pending_key` caveat) share its marks, as before. Tests:
+  `tests/adapters/test_pending_shared.py::test_another_requesters_str_id_is_refused_as_unknown_and_claims_nothing`,
+  `::test_another_requesters_str_id_is_no_oracle_while_its_owner_resumes`,
+  `::test_a_spent_id_from_another_worker_names_no_live_card` (now with the card stored),
+  `::test_every_store_access_runs_inside_the_stores_atomic_section` (the read too),
+  `tests/unit/test_critical_click.py::test_a_str_id_the_router_never_held_claims_nothing_in_its_memory`,
+  `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`.
 
 ### OpenAI (`adapters/openai.py`)
 

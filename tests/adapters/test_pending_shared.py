@@ -253,24 +253,130 @@ def test_two_workers_resuming_one_card_at_once_refuse_the_second() -> None:
 
 
 def test_a_spent_id_from_another_worker_names_no_live_card() -> None:
-    """Requester A's card is answered on worker A (a free-text "yes" brings it back under a new id). Worker B, handed
-    A's spent id as a str, cannot check its scope (it never held the handle): the refusal must not name the live card,
-    which may be another requester's (DECISIONS "§7.2.4 SharedCards.claim refusals"). A, resuming the handle it
-    holds and whose scope it checked, is told which card replaced it."""
+    """Requester X's card is answered on worker A (a free-text "yes" brings it back under a new id). Worker B, handed
+    X's spent id as a str, never held the handle; it reads the card X's adapter stored under X's scope (B refuses an id
+    it cannot place that way as unknown: "§7.2.4 a str id is checked before it is claimed"), so X learns the card was
+    answered, but the refusal must not name the live card (DECISIONS "§7.2.4 SharedCards.claim refusals"). A,
+    resuming the handle it holds and whose scope it checked, is told which card replaced it."""
     store = InMemoryPendingStore()
     a, b = worker(store), worker(store)
-    d = a.decide(scenario_messages(scripts.R3_REQUEST))
-    back = a.resume(d.pending_id or "", reply="sure, go ahead")
+    d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    assert d.pending is not None
+    back = a.resume(d.pending, reply="sure, go ahead")
     assert back.rule == "P9.critical.click_required" and back.pending_id
     with pytest.raises(PendingSpentError, match="was answered") as raised:
-        b.resume(d.pending_id or "", selection="ok")
+        b.resume(d.pending_id or "", selection="ok", context=ctx(b))
     assert back.pending_id not in str(raised.value) and back.pending_id not in repr(vars(raised.value))
     assert raised.value.pending_id == d.pending_id and isinstance(raised.value, KeyError)
-    assert d.pending is not None
     with pytest.raises(PendingSpentError) as own:
         a.resume(d.pending, selection="ok")
     assert back.pending_id in str(own.value)
     assert not hasattr(own.value, "replaced_by")  # the live id is not an attribute a host could resume on
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# a str id is checked before it is claimed (DECISIONS "§7.2.4 a str id is checked before it is claimed")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class _Writes(InMemoryPendingStore):
+    """An in-memory store that records every key written or deleted while ``recording``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.recording = False
+        self.writes: list[str] = []
+
+    def put(self, key: str, pending: Pending) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().put(key, pending)
+
+    def delete(self, key: str) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().delete(key)
+
+
+def _mallory(router: Router) -> Any:
+    """Another requester of the same router: another user profile, so another requester and pending scope."""
+    return ctx(router).model_copy(update={"user": {"name": "Mallory", "home_city": "Bern"}})
+
+
+def _refusal(router: Router, pending_id: str, **kwargs: Any) -> tuple[type[BaseException], str, Any, list[str]]:
+    """What a resume of ``pending_id`` raises (type, message, ``pending_id`` attribute) and the store keys it wrote."""
+    store = router.pending_store
+    store.recording, store.writes = True, []
+    try:
+        with pytest.raises(KeyError) as raised:
+            router.resume(pending_id, selection="ok", **kwargs)
+    finally:
+        store.recording = False
+    return type(raised.value), str(raised.value), getattr(raised.value, "pending_id", None), list(store.writes)
+
+
+def _never_issued(pending_id: str) -> str:
+    return "pnd_" + "0" * (len(pending_id) - 4)
+
+
+@pytest.mark.parametrize("state", ["live", "spent", "stored", "stored_spent"])
+def test_another_requesters_str_id_is_refused_as_unknown_and_claims_nothing(state: str) -> None:
+    """Requester X's card d, raised on worker A. Mallory, on worker B (which never held d), resumes d by its str id.
+    B used to claim d in the shared store before it could check the scope of an id it never held: a ``resuming`` mark
+    on X's card while the refusal ran (racing X's own reply), and the error said whether d was spent
+    (``PendingSpentError``) or being resumed. Now B checks first: Mallory's refusal is the refusal of an id never
+    issued (same type, message and attribute) and writes nothing to the store, whatever state d is in (``stored``:
+    X's adapter stored the card under X's scope, which B can read but Mallory's scope does not reach)."""
+    from jevtools.errors import UnknownPendingError
+
+    store = _Writes()
+    a, b = worker(store), worker(store)
+    if state.startswith("stored"):
+        d = decide_turn(a, REQUEST, context=ctx(a), store=store)
+    else:
+        d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    assert d.pending is not None and d.pending_id
+    if state.endswith("spent"):
+        back = a.resume(d.pending, reply="sure, go ahead")
+        assert back.rule == "P9.critical.click_required"
+    foreign = _refusal(b, d.pending_id, context=_mallory(b))
+    unknown = _refusal(b, _never_issued(d.pending_id), context=_mallory(b))
+    assert foreign == unknown
+    assert foreign[0] is UnknownPendingError and foreign[3] == []
+    if not state.endswith("spent"):
+        done = a.resume(d.pending_id, selection="ok")  # X's own click is untouched
+        assert done.tool_calls and done.tool_calls[0].arguments == ARGS
+
+
+def test_another_requesters_str_id_is_no_oracle_while_its_owner_resumes() -> None:
+    """While X's reply to d runs on worker A (claimed in the store), Mallory's resume of d's str id on worker B used to
+    be refused as ``PendingClaimedError`` ("being resumed"): now as an unknown id, and X's resume finishes."""
+    from jevtools.errors import UnknownPendingError
+
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    from tests.unit.test_critical_click import _drifting
+
+    store = _Writes()
+    a, b = worker(store, _drifting(hold)), worker(store)
+    d = a.decide(scenario_messages(scripts.R3_REQUEST))
+    assert d.pending_id
+    results: list[Any] = []
+    first = threading.Thread(target=lambda: results.append(a.resume(d.pending_id or "", reply="sure, go ahead")))
+    first.start()
+    assert started.wait(timeout=5)
+    try:
+        foreign = _refusal(b, d.pending_id, context=_mallory(b))
+        assert foreign == _refusal(b, _never_issued(d.pending_id), context=_mallory(b))
+        assert foreign[0] is UnknownPendingError and foreign[3] == []
+    finally:
+        release.set()
+        first.join(timeout=5)
+    assert len(results) == 1 and results[0].rule == "P9.critical.click_required"
 
 
 class _ScopeRaising(LiveLike):
@@ -365,6 +471,10 @@ def test_every_store_access_runs_inside_the_stores_atomic_section() -> None:
     again = decide_turn(b, shown, context=ctx(b), store=store)
     executed = _executed(a, _yes(shown, came_back), store) + _executed(b, _yes(shown, again), store)
     assert len(executed) == 1 and store.sections > 0 and store.depth == 0
+    for pending_id in (d.pending_id or "", "pnd_" + "0" * 16):  # a str id B never held: its card is read inside too
+        with pytest.raises(KeyError):
+            b.resume(pending_id, selection="ok", context=ctx(b))
+    assert store.depth == 0
 
 
 def test_a_twin_behind_another_conversation_is_late_however_far_the_clocks_disagree(

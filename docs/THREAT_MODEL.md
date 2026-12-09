@@ -609,7 +609,8 @@ In scope: `scope:principals`, `scope:serve-data`.
   `jevtools.adapters.pending.InMemoryPendingStore.put`, `jevtools.adapters.pending.InMemoryPendingStore.take`,
   `jevtools.adapters.pending.call_key`, `jevtools.adapters.pending.SharedPendingStore`,
   `jevtools.adapters.pending_sqlite.SqlitePendingStore`, `jevtools.marks.store_lock`, `jevtools.marks.SharedCards`,
-  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context),
+  `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context, and refuses a str id
+  it holds no card of for the resuming requester as an unknown id before anything is claimed),
   `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
   `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
   `jevtools.eval.tuning.tune` (`certify=None`), `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
@@ -641,6 +642,10 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending_shared.py::test_marks_past_max_entries_never_evict_a_card`,
   `tests/adapters/test_pending_shared.py::test_eviction_keeps_both_keys_of_the_card_just_stored`,
   `tests/adapters/test_pending_shared.py::test_a_twin_is_late_when_the_consuming_workers_clock_is_off`,
+  `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
+  `tests/adapters/test_pending_shared.py::test_another_requesters_str_id_is_refused_as_unknown_and_claims_nothing`,
+  `tests/adapters/test_pending_shared.py::test_another_requesters_str_id_is_no_oracle_while_its_owner_resumes`,
+  `tests/unit/test_critical_click.py::test_a_str_id_the_router_never_held_claims_nothing_in_its_memory`,
   `tests/adapters/test_pending_sqlite.py::test_the_sqlite_store_evicts_the_oldest_cards_and_never_a_young_mark`,
   `tests/adapters/test_pending_sqlite.py::test_two_processes_replying_to_one_card_at_once_resume_it_once`,
   `tests/adapters/test_pending_sqlite.py::test_a_reply_turn_sent_again_to_the_other_process_executes_once`,
@@ -660,6 +665,11 @@ In scope: `scope:principals`, `scope:serve-data`.
   - Without tokens there is no principal: any client that sends the same conversation, context and tools, or echoes
     a `pending_id`, can resume another client's card (SECURITY.md, known limitation).
   - A principal is a token name. Clients that share a token share their cards.
+  - A router asked to resume a str id it holds for another requester refuses it as `PendingScopeError`, and one it
+    does not hold (and holds no stored card of for the resuming requester) as an unknown id, so a host that passes
+    a client's pending id to `Router.resume` tells that client whether this router holds the id; it learns nothing of
+    whether another requester's card is spent or being resumed, and places no claim on it (DECISIONS "§7.2.4 a str id
+    is checked before it is claimed").
   - Workers in several processes get all of the above only from a store that implements
     `jevtools.adapters.pending.SharedPendingStore` (`atomic()` and `take`; `SqlitePendingStore` on one host). A
     store with `get`/`put`/`delete` only is atomic within one process: across processes two workers can still both
