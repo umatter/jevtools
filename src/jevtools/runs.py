@@ -31,6 +31,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -43,7 +44,7 @@ from pydantic import BaseModel
 from jevtools.candidates import Channel
 from jevtools.canonical import jsonable, sha256_of
 from jevtools.context import Context, Observation, Turn
-from jevtools.decision import Pending, ToolCall
+from jevtools.decision import PENDING_TTL, Pending, ToolCall
 from jevtools.errors import RunRecordError, RunStoreError
 from jevtools.loop import Entity, LoopObservation, LoopStep, LoopUsage, PausedRun
 from jevtools.redact import Redactor, secret_tag
@@ -152,25 +153,30 @@ class RunStore(Protocol):
 
 
 TAKEN_MAX = 10_000
-"""How many claimed ids an :class:`InMemoryRunStore` remembers (the newest; an older one reads as never stored)."""
+"""How many claimed ids an :class:`InMemoryRunStore` remembers once their cards have expired: a tombstone younger
+than :data:`~jevtools.decision.PENDING_TTL` is kept over the cap, since a card of its run may still be resumed."""
 
 
 @dataclass(frozen=True)
 class _Taken:
     """The tombstone of a claimed id in an :class:`InMemoryRunStore`: what admits a later claim (the claimed run
-    without its turns, observations and steps, :func:`_admission_view`; a spent sibling whole, which a release puts
-    back), the claim's token, and the id whose claim spent it (``None``: claimed itself; the claim carries the run)."""
+    without its turns, observations, steps and base context, :func:`_admission_view`; a spent sibling whole, which a
+    release puts back), the claim's token, the id whose claim spent it (``None``: claimed itself; the claim carries
+    the run) and when it was laid (the store's monotonic clock)."""
 
     run: PausedRun
     token: str
     spent_by: str | None
+    at: float = 0.0
 
 
 def _admission_view(run: PausedRun) -> PausedRun:
-    """``run`` as a tombstone keeps it: what ``Agent._admit`` reads (its tags, digests, host settings and handle),
-    without the turns, observations, steps and entities a remembered claim need not hold."""
-    return replace(run, messages=[], observations=[], steps=[], decisions=[], outcomes={}, contents=set(), notes=[],
-                   entity_ids=[], entity_snapshot=[], entities=None, catalog=None)  # fmt: skip
+    """``run`` as a tombstone keeps it: what ``Agent._admit`` reads (its tags, digests, host settings and handle,
+    whose state holds the conversation: admission compares the whole handle), without the base context, turns,
+    observations, steps and entities a remembered claim need not hold."""
+    return replace(run, base=Context(), messages=[], observations=[], steps=[], decisions=[], outcomes={},
+                   contents=set(), notes=[], entity_ids=[], entity_snapshot=[], entities=None,
+                   catalog=None)  # fmt: skip
 
 
 class InMemoryRunStore:
@@ -181,9 +187,10 @@ class InMemoryRunStore:
     another Agent is in doubt (not waited on). A claim leaves a tombstone, as a durable store's does, for the claimed
     id and every paused run showing the same call (``call_tag``): a later claim of one is admitted as the run was and
     then :class:`RunTaken`, so an Agent whose router still holds the card never rebuilds the run from it and runs its
-    reply again (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again"). The newest
-    ``taken_max`` (:data:`TAKEN_MAX`) claimed ids are remembered; pausing again under a claimed id replaces its
-    tombstone."""
+    reply again (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again"). A tombstone is
+    kept at least :data:`~jevtools.decision.PENDING_TTL`, as long as a card of its run can live, and beyond that
+    only while fewer than ``taken_max`` (:data:`TAKEN_MAX`) are kept (DECISIONS "§6.5 an in-memory tombstone outlives
+    its card"); pausing again under a claimed id replaces its tombstone."""
 
     durable = False
 
@@ -191,6 +198,7 @@ class InMemoryRunStore:
         self._runs: dict[str, PausedRun] = {}
         self._taken: OrderedDict[str, _Taken] = OrderedDict()
         self._taken_max = taken_max
+        self._clock: Callable[[], float] = time.monotonic
         self._ledger: dict[tuple[str, str], tuple[str, str, LoopObservation | None]] = {}
         self._lock = threading.Lock()
 
@@ -223,18 +231,20 @@ class InMemoryRunStore:
             admit(run)  # raises to refuse: the run stays
             token = secrets.token_hex(16)
             del self._runs[pending_id]
-            self._tombstone(pending_id, _Taken(_admission_view(run), token, None))
+            now = self._clock()
+            self._tombstone(pending_id, _Taken(_admission_view(run), token, None, now))
             if run.call_tag is not None:
                 for other, sibling in [(i, r) for i, r in self._runs.items() if r.call_tag == run.call_tag]:
                     del self._runs[other]
-                    self._tombstone(other, _Taken(sibling, token, pending_id))
+                    self._tombstone(other, _Taken(sibling, token, pending_id, now))
             return RunClaim(run, token)
 
     def _tombstone(self, pending_id: str, taken: _Taken) -> None:
         self._taken[pending_id] = taken
         self._taken.move_to_end(pending_id)
-        while len(self._taken) > self._taken_max:
-            self._taken.popitem(last=False)
+        expired = taken.at - PENDING_TTL.total_seconds()
+        while len(self._taken) > self._taken_max and next(iter(self._taken.values())).at < expired:
+            self._taken.popitem(last=False)  # only once no card of its run can be resumed: else it would run again
 
     def release_run(self, principal: str, claim: RunClaim) -> None:
         with self._lock:

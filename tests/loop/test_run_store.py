@@ -1377,3 +1377,45 @@ async def test_a_resume_whose_key_waiter_is_cancelled_keeps_its_result() -> None
     again = await two.aresume(pid, reply="Basel, please", scope="alice")
     assert again.outcome is Outcome.DONE and f"replayed resume of {pid}" in again.notes
     assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel"]
+
+
+def test_a_tombstone_outlives_the_card_however_many_ids_are_claimed_after_it() -> None:
+    """Review of op2/integrate (round 4): the in-memory store dropped its oldest tombstone once ``taken_max`` newer
+    ids were claimed, however young it was, so after Agent two resumed one's run and other users' claims pushed the
+    tombstone out, one's resume found no run, rebuilt it from its router's still-live card and ran the reply's call a
+    second time. A tombstone is kept while a card of its run can live (:data:`PENDING_TTL`); only older ones make room."""
+    store, ws, one, two = _shared_memory_pair()
+    store._taken_max = 2
+    clock = [1000.0]
+    store._clock = lambda: clock[0]
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    assert two.resume(pid, reply="Basel, please", scope="alice").outcome is Outcome.DONE
+    for who in ("bob", "carol"):
+        paused = two.run(WEATHER, scope=who)
+        assert paused.pending is not None
+        two.resume(paused.pending.pending_id, reply="Basel, please", scope=who)
+    with pytest.raises(PendingSpentError):
+        one.resume(pid, reply="Basel, please", scope="alice")
+    assert [c["city"] for c in ws.calls("get_weather")].count("Basel") == 3  # alice's, bob's and carol's, once each
+    assert len(store._taken) == 3  # over the cap while every tombstone is young
+    clock[0] += PENDING_TTL.total_seconds() + 1
+    paused = two.run(WEATHER, scope="dave")
+    assert paused.pending is not None
+    two.resume(paused.pending.pending_id, reply="Basel, please", scope="dave")
+    assert len(store._taken) == 2  # back to the cap: expired ones made room
+
+
+def test_a_claimed_runs_tombstone_keeps_no_conversation_or_context() -> None:
+    """Review of op2/integrate (round 4): the tombstone of a claimed run kept its base context (the caller's sources,
+    profile and observations, 526 KB in the review's case), which ``Agent._admit`` never reads, for up to
+    ``taken_max`` ids. It keeps what admission reads: the tags, digests, host settings and the handle."""
+    store, ws, one, _ = _shared_memory_pair()
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    assert one.resume(pid, reply="Basel, please", scope="alice").outcome is Outcome.DONE
+    tomb = store._taken[pid].run
+    assert tomb.base == Context() and tomb.messages == [] and tomb.observations == []
+    assert tomb.pending is not None and tomb.pending.pending_id == pid
