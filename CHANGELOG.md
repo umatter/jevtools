@@ -90,6 +90,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   "arguments_not_shown": N}`; the prompt's kind and option ids without text; the bottleneck slot only from the
   trace; a rebuilt handle's `repr` shows its id, kind, expiry and option ids only. A decision or handle the router
   built, and copies of it (`model_copy`, `copy.deepcopy`, pickle), print what they printed before.
+- A tool call rebuilt from a dump (`decision.call`, `decision.tool_calls`, a rebuilt pending handle's `call`) still
+  showed its profile secrets in `str`, `repr` and `redacted_arguments`, and so in the MCP adapter's `to_observation`.
+  A call without the view `ToolCall.build` gives it now prints `name(N argument(s) not shown)` and redacts to `{}`;
+  `to_observation` takes such a call's arguments from the trace. LangGraph's `confirm_node` showed a blank card for a
+  rebuilt decision and sent a click as the option id, which could bind a value whose text read like it ("Something
+  else" bound a value `other`); the rebuilt card's `AIMessage` now carries its requester prompt in
+  `additional_kwargs["jev_prompt"]`, so the human sees the card and a click is sent as the option text again.
 
 ## [0.4.0] - 2026-12-07
 

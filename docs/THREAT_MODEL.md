@@ -1172,8 +1172,8 @@ A critical card that a free-text reply brings back (I7) is such a record too; it
 it carry the real values. A decision or pending handle rebuilt from a dump (a JSON queue, LangGraph state, a shared
 pending store) has lost the record view the router gave it, so every record of it (`repr`, `str`, the field view,
 `explain()`, the redacted and the plain non-execute document, the adapters' metadata, a feedback row, `repr` of
-the handle) fails closed: values only as the trace recorded them, else not shown (DECISIONS "§3.10 / §14 a
-decision without its record view").
+the handle, `str` and `repr` of each rebuilt call, the MCP adapter's observation of it) fails closed: values only as
+the trace recorded them, else not shown (DECISIONS "§3.10 / §14 a decision without its record view").
 `tests/property/test_proxy.py::test_request_overrides_only_narrow_and_withheld_profile_fields_never_leave`,
 `tests/property/test_proxy.py::test_a_request_shareable_list_never_widens_the_operators`,
 `tests/property/test_secrets.py::test_no_secret_in_any_record_or_request`,

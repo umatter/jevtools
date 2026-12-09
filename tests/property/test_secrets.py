@@ -162,6 +162,13 @@ def _record_texts(d: Decision, *, requester: bool = True) -> dict[str, str]:
         texts["rebuilt LangChain response_metadata"] = canonical_str(to_ai_message(rebuilt).response_metadata)
     if d.call is not None:
         texts["str(call)"] = str(d.call)
+        # the rebuilt call too: it has lost its view (review of op2/records: str and repr printed its secrets)
+        texts["rebuilt str(call)"] = f"{rebuilt.call} {rebuilt.call!r} {rebuilt.tool_calls!r}"
+    if d.tool_calls:
+        from jevtools.adapters.mcp import to_observation
+
+        for name, view in (("MCP observation", d), ("rebuilt MCP observation", rebuilt)):
+            texts[name] = canonical_str(to_observation(view, {}, step=1).arguments)
     for name, view in (("feedback row", d), ("rebuilt feedback row", rebuilt)):
         record = FeedbackRecord.of(view, "accepted")
         if record is not None:

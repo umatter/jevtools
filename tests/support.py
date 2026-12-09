@@ -43,8 +43,9 @@ def record_texts(d: Any) -> dict[str, str]:
 
     The same records of the decision rebuilt from a dump (``Decision.model_validate(d.model_dump())``: a JSON queue,
     LangGraph state), with and without its trace, which has lost its record view, and ``repr`` of the pending handle
-    rebuilt alone (a shared pending store keeps cards as JSON), are under ``rebuilt …`` (DECISIONS "§3.10 / §14 a
-    decision without its record view"); so is the rebuilt document of an outcome other than execute (a record too)."""
+    rebuilt alone (a shared pending store keeps cards as JSON) and of its call, are under ``rebuilt …`` (DECISIONS
+    "§3.10 / §14 a decision without its record view"); so is the rebuilt document of an outcome other than execute (a
+    record too). Each view's records include ``str`` and ``repr`` of its calls."""
     from jevtools.canonical import canonical_str
     from jevtools.decision import Decision, Pending
     from jevtools.policy import Outcome
@@ -62,6 +63,10 @@ def record_texts(d: Any) -> dict[str, str]:
             "rich_repr": repr(list(view.__rich_repr__())),
             "explain": view.explain(),
             "pending": repr(view.pending),
+            # the calls themselves (str and repr are log forms; a rebuilt call fails closed, review of op2/records)
+            "call": f"{view.call} {view.call!r}",
+            "tool_calls": repr(view.tool_calls),
+            "pending call": f"{view.pending.call} {view.pending.call!r}" if view.pending is not None else "",
         }
 
     texts = {
@@ -75,5 +80,7 @@ def record_texts(d: Any) -> dict[str, str]:
         if view.outcome is not Outcome.EXECUTE:
             texts[f"{name} doc"] = canonical_str(view.to_doc())
     if d.pending is not None:
-        texts["rebuilt pending"] = repr(Pending.model_validate(d.pending.model_dump()))
+        handle = Pending.model_validate(d.pending.model_dump())
+        texts["rebuilt pending"] = repr(handle)
+        texts["rebuilt pending call"] = f"{handle.call} {handle.call!r}"
     return texts

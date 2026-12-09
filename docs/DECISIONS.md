@@ -133,10 +133,27 @@ behaviour and records it here. Format: `§section: issue → decision`.
   only in a call the record cannot show. The executable document (execute, not `redacted`) is unchanged.
   `Pending.hide` sets `Pending._hidden_known`; without it `repr` is `Pending(pending_id, kind, expires_at, options)`,
   the option ids sorted and `kind` `confirm` (an option confirms), `mark` (a pending store's mark) or `clarify`. A
-  feedback row of a rebuilt decision takes the trace's arguments, else none. LangChain's `confirm_node` sends a click
-  on an option whose text is `NOT_SHOWN` as the option id, which the resume matches. A decision built by hand has no
+  feedback row of a rebuilt decision takes the trace's arguments, else none. A decision built by hand has no
   record view either (`hide(())` gives it one). The router always calls both `hide`s, so its decisions, their
-  handles, and copies of them (`model_copy`, `copy.deepcopy`, pickle) print byte for byte what they did.
+  handles, and copies of them (`model_copy`, `copy.deepcopy`, pickle) print byte for byte what they did. Amended
+  (review of op2/records, 2026-12-09): the rebuilt call itself still printed its secrets (`str(decision.call)`,
+  `repr(decision.tool_calls)`, the call of a rebuilt `Pending`, `redacted_arguments` and with it the MCP adapter's
+  `to_observation`), guessable or not → `ToolCall._shown_known` (set by `ToolCall.build`, which the router always
+  uses; kept by copies; never serialized); without it `str` is `name(N argument(s) not shown)`, `repr` shows
+  `arguments={}` and `arguments_not_shown=N`, `redacted_arguments` is `{}` and `redacted()` holds no argument, and a
+  decision's records treat such a call as they treat a decision without its record view. `to_observation` takes an
+  emitted call's arguments from the trace (redacted when it was built) when the call has lost its view, else none;
+  the trace's own redaction starts from the secret paths for such a call (the redactor hides every profile secret
+  anyway). A `ToolCall` built by hand (the constructor, not `build`) has no view either. LangChain: `confirm_node`
+  showed the human a blank card (every text `NOT_SHOWN`) for a rebuilt decision and sent a click as the option id,
+  which the resume's click grammar (texts first) could read as a value option whose text reads like it (a click on
+  "Something else", id `other`, bound a value `other`) → `to_ai_message` of a decision without its record view puts
+  its prompt as the requester sees it (what `content` and `to_openai_message()["x_jev"]` show, no record) in
+  `additional_kwargs["jev_prompt"]`; `confirm_node` fills each text the metadata does not show from it (the prompt
+  text else from `content`), else a fixed option's fixed text (`other`, `change`, `cancel`, `yes`, `no`), and sends a
+  click as that text, as on a router-built card; only an option no part of the message names (a message stripped of
+  `additional_kwargs`) is sent as its id. The interrupt of a rebuilt card is then the requester's card; that of a
+  router-built card is unchanged (the record view, from the metadata), and so is its `AIMessage`.
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
