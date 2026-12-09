@@ -155,6 +155,27 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   rebuilt decision and sent a click as the option id, which could bind a value whose text read like it ("Something
   else" bound a value `other`); the rebuilt card's `AIMessage` now carries its requester prompt in
   `additional_kwargs["jev_prompt"]`, so the human sees the card and a click is sent as the option text again.
+- `Agent.execute` of a call rebuilt with `model_validate` or built by hand recorded an observation without
+  arguments, so a trusted lookup that only repeated an LLM-written value vouched for it and `Router.check` grounded
+  a write to it; the run store's ledger kept that observation. Such a call's observation keeps its arguments, with its
+  secret paths and every profile secret hidden (DECISIONS "§6.4 an executed call without its record view keeps its
+  arguments").
+- A stranger's `Agent.resume` of a pending id, arriving while the owner's resume of it ran on an Agent that did not
+  pause the run (claimed through a shared run store, or rebuilt from its handle), waited for the owner's and then got
+  the owner's whole result as a replay. The requester is checked again once the resume is claimed. With a durable
+  run store, refusing another requester and finding no run now give the same message, so the refusal does not tell
+  which ids the Agent issued (DECISIONS "§6.5 the requester check holds while a resume waits on the claim", "§6.5 a
+  durable Agent's requester refusal reads as its miss").
+- A run another Agent paused that paused again in the resuming Agent lost its own entity store once that Agent
+  dropped its live object, and its later steps wrote into the Agent-wide store other users' runs read. The stored run
+  now records that it has its own store (`own_entities` in the run body). A restored run that paused again also kept
+  its earlier steps' calls with no arguments; they keep their (redacted) arguments now (DECISIONS "§6.4 a foreign run
+  keeps its own entity store when it pauses again", "§6.5 a restored run stored again keeps its steps' arguments").
+- LangGraph's `confirm_node` showed the human a router-built card's record view, `‹secret›` in place of a guessable
+  profile secret the human had typed (telling them which value is the secret), and a click on a menu option shown as
+  `‹secret›` never matched, so that option could not be picked. Every card's `AIMessage` now carries the requester's
+  prompt in `additional_kwargs["jev_prompt"]`, which `confirm_node` shows; an option a stripped message shows only as
+  the marker is sent as its id (DECISIONS "§3.5.1 / §14 `confirm_node` shows the requester's card").
 
 ## [0.4.0] - 2026-12-07
 

@@ -56,6 +56,7 @@ from jevtools.errors import ConfigError, ToolChoiceError, unknown_name
 from jevtools.explain import NOT_SHOWN
 from jevtools.policy import Outcome
 from jevtools.prompts import OPTION_NO, OPTION_YES
+from jevtools.redact import SECRET_MARKER
 from jevtools.router import Router
 from jevtools.templates import OPTION_CANCEL, OPTION_CHANGE, SOMETHING_ELSE
 
@@ -153,13 +154,13 @@ def to_ai_message(decision: Decision, *, content: str | None = None) -> AIMessag
     """The ``AIMessage`` of a decision: ``tool_calls`` on execute, else the prompt or handoff text;
     ``response_metadata["jev"]`` is the native decision document, its secrets redacted
     (``Decision.to_doc(redacted=True)``: metadata is what checkpointers and tracing persist; the executable call is in
-    ``tool_calls``). The document of a decision without its record view (rebuilt from a dump) shows no prompt text, so
-    its prompt as the requester sees it (as ``content`` and ``to_openai_message()["x_jev"]`` do) goes in
-    ``additional_kwargs[REQUESTER_PROMPT_KEY]`` for :func:`confirm_node`."""
+    ``tool_calls``). That document is a record: it shows a hidden secret as the marker, and that of a decision without
+    its record view (rebuilt from a dump) no prompt text at all. So a card's prompt as the requester sees it (as
+    ``content`` and ``to_openai_message()["x_jev"]`` do, no record) goes in ``additional_kwargs[REQUESTER_PROMPT_KEY]``
+    for :func:`confirm_node` (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
     text = content if content is not None else (decision.prompt.text if decision.prompt else decision.content or "")
     tokens = decision.usage.jev_input_tokens
-    own = {REQUESTER_PROMPT_KEY: jsonable(decision.prompt)} \
-        if decision.prompt is not None and not decision._hidden_known else {}  # fmt: skip
+    own = {REQUESTER_PROMPT_KEY: jsonable(decision.prompt)} if decision.prompt is not None else {}
     return AIMessage(
         content="" if decision.tool_calls else text,
         additional_kwargs=own,
@@ -377,26 +378,37 @@ def _messages(state: Any) -> list[Any]:
     return list(getattr(state, "messages", []) or [])
 
 
+def _unshown(text: Any) -> bool:
+    """Whether a text of the metadata's prompt is not the requester's: not shown (a decision without its record view)
+    or holding the marker (a record hides a secret the requester may have typed)."""
+    return text == NOT_SHOWN or (isinstance(text, str) and SECRET_MARKER in text)
+
+
 def _shown_prompt(prompt: Mapping[str, Any], message: Any) -> dict[str, Any]:
-    """The prompt ``confirm_node`` shows: the metadata's; where a decision without its record view left a text not
-    shown (DECISIONS "§3.10 / §14 a decision without its record view"), the requester's own card from the message
-    (:data:`REQUESTER_PROMPT_KEY`, else its ``content`` for the prompt text), else a fixed option's fixed text."""
+    """The prompt ``confirm_node`` shows: the requester's own card from the message (:data:`REQUESTER_PROMPT_KEY`,
+    which :func:`to_ai_message` puts on every card), its texts by option id in place of the metadata's. The metadata is
+    a record: a secret the requester typed is the marker there, and showing it beside the value would tell them which
+    value is the secret (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"); a decision without its record
+    view shows no text at all. A message without it (stripped of ``additional_kwargs``) keeps the metadata's texts,
+    except one not shown or holding the marker: the prompt text from ``content``, a fixed option's fixed text, else
+    :data:`NOT_SHOWN` (sent as its id)."""
     options = [dict(o) for o in prompt.get("options") or [] if isinstance(o, Mapping)]
-    if prompt.get("text") != NOT_SHOWN and all(o.get("text") != NOT_SHOWN for o in options):
-        return dict(prompt)
     kwargs = getattr(message, "additional_kwargs", None)
     own = kwargs.get(REQUESTER_PROMPT_KEY) if isinstance(kwargs, Mapping) else None
     own = own if isinstance(own, Mapping) else {}
     texts = {o["id"]: o["text"] for o in own.get("options") or []
              if isinstance(o, Mapping) and isinstance(o.get("id"), str) and isinstance(o.get("text"), str)}  # fmt: skip
     text = prompt.get("text")
-    if text == NOT_SHOWN:
-        text = own["text"] if isinstance(own.get("text"), str) else _text(getattr(message, "content", None)) or text
+    if isinstance(own.get("text"), str):
+        text = own["text"]
+    elif _unshown(text):
+        text = _text(getattr(message, "content", None)) or NOT_SHOWN
     for option in options:
-        if option.get("text") == NOT_SHOWN:
-            oid = option.get("id")
-            option["text"] = texts.get(oid, _FIXED_OPTION_TEXTS.get(oid, NOT_SHOWN)) if isinstance(oid, str) else \
-                NOT_SHOWN  # fmt: skip
+        oid = option.get("id")
+        if isinstance(oid, str) and oid in texts:
+            option["text"] = texts[oid]
+        elif _unshown(option.get("text")):
+            option["text"] = _FIXED_OPTION_TEXTS.get(oid, NOT_SHOWN) if isinstance(oid, str) else NOT_SHOWN
     return {**prompt, "text": text, "options": options}
 
 
@@ -404,10 +416,11 @@ def _reply_text(answer: Any, options: Sequence[Mapping[str, Any]]) -> str:
     if isinstance(answer, Mapping):
         if "selection" in answer:
             selection = str(answer["selection"])
-            # an option whose text no part of the message holds (a stripped message of a rebuilt decision) is sent as
-            # its id; a fixed option (other, change, cancel) has its fixed text, so an id never stands for a value
-            # whose text reads like it (DECISIONS "§3.10 / §14 a decision without its record view")
-            return next((str(o["text"]) for o in options if o.get("id") == selection and o.get("text") != NOT_SHOWN),
+            # an option whose text no part of the message holds (a stripped message of a rebuilt decision), or whose
+            # text holds the marker (a value the requester does not see), is sent as its id; a fixed option (other,
+            # change, cancel) has its fixed text, so an id never stands for a value whose text reads like it
+            # (DECISIONS "§3.10 / §14 a decision without its record view")
+            return next((str(o["text"]) for o in options if o.get("id") == selection and not _unshown(o.get("text"))),
                         selection)  # fmt: skip
         if "reply" in answer:
             return str(answer["reply"])

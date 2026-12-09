@@ -204,6 +204,51 @@ def test_steps_are_stored_with_redacted_calls() -> None:
     assert "4821" not in json.dumps(body["run"]["steps"])
 
 
+def test_a_restored_runs_steps_keep_their_arguments_when_it_is_stored_again() -> None:
+    """Review of op2/integrate: a step call read back has no record view, and ``redacted()`` of such a call holds no
+    argument, so a restored run that paused again stored its earlier steps with ``arguments={}``: after the next
+    restore they printed ``0 argument(s) not shown`` and ``LoopResult.executed`` showed calls without arguments. A
+    step call without its view is stored as records keep it (its secret paths and the profile's secrets the marker),
+    so a second store keeps what the first stored."""
+    from jevtools.redact import SECRET_MARKER
+
+    run = _run()
+    unlock = ToolCall.build("unlock", {"pin": "4821", "door": "front"}, trace_id="tr_2", secret_paths=[["pin"]])
+    run.steps.append(LoopStep(step=2, outcome="execute", rule="P9", call=unlock, executed=True, status="ok"))
+    first = json.loads(json.dumps(run_document(run, principal=PRINCIPAL)))
+    back = run_from_document(first, "pnd_0001", principal=PRINCIPAL)
+    second = json.loads(json.dumps(run_document(back, principal=PRINCIPAL)))
+    assert second["run"]["steps"] == first["run"]["steps"]
+    again = run_from_document(second, "pnd_0001", principal=PRINCIPAL)
+    calls = [s.call for s in again.steps if s.call is not None]
+    assert [c.arguments for c in calls] == [{"to": "anna@example.com", "body": "late"},
+                                            {"pin": SECRET_MARKER, "door": "front"}]  # fmt: skip
+    assert [str(c) for c in calls] == ["send_email(2 argument(s) not shown)", "unlock(2 argument(s) not shown)"]
+
+
+def test_a_run_with_its_own_entity_store_is_stored_as_such() -> None:
+    """``own_entities`` says whether the run read and wrote its own entity store (a run another Agent paused), so the
+    Agent that stores it again resumes it with one even without its live object."""
+    run = _run()
+    assert run_from_document(_doc(), "pnd_0001", principal=PRINCIPAL).own_entities is False
+    run.entities = EntityStore()
+    body = json.loads(json.dumps(run_document(run, principal=PRINCIPAL)))
+    assert body["own_entities"] is True
+    back = run_from_document(body, "pnd_0001", principal=PRINCIPAL)
+    assert back.own_entities is True and back.entities is None  # the resuming Agent builds it from the snapshot
+    assert run_document(back, principal=PRINCIPAL)["own_entities"] is True
+
+
+def test_a_step_call_without_its_view_is_stored_without_a_profile_secret() -> None:
+    """A step call built by hand (a host router's decision) is stored with every profile secret the marker."""
+    run = _run()
+    run.base = Context(user={"name": "Sam", "bank_pin": "975310"})
+    hand = ToolCall(name="post_note", arguments={"text": "pin 975310", "to": "ops"}, id="c1", idempotency_key="k1")
+    run.steps.append(LoopStep(step=2, outcome="execute", rule="P9", call=hand, executed=True, status="ok"))
+    steps = run_document(run, principal=PRINCIPAL)["run"]["steps"]
+    assert "975310" not in json.dumps(steps) and steps[1]["call"]["arguments"]["to"] == "ops"
+
+
 # -- decode invariants under a valid MAC ----------------------------------------------------------------------------
 
 
@@ -243,6 +288,8 @@ def _edit(path: str, value: Any) -> dict[str, Any]:
         ("state", "claimed"),
         ("host", {"trusted_tools": []}),
         ("pending_call_shown", "not a mapping"),
+        ("own_entities", "yes"),
+        ("own_entities", None),
     ],
 )
 def test_a_sealed_record_breaking_a_decode_invariant_is_refused(path: str, value: Any) -> None:

@@ -1115,3 +1115,92 @@ def test_one_default_agent_runs_a_key_once_per_scope_as_its_docstring_says() -> 
     assert len(ws.calls("get_weather")) == 3
     doc = " ".join((Agent.__doc__ or "").split()) + " ".join((Agent.execute.__doc__ or "").split())
     assert "at most once per scope" in doc and "never executed again" not in doc
+
+
+def _clarify_twice(request: DecisionRequest) -> Mapping[str, Any]:
+    """:func:`weather_script`, but a reply that still cannot tell Basel from Geneva clarifies again."""
+    answers = dict(weather_script(request))
+    if "reply" in request.questions and len(observations_of(request)) == 1:
+        answers["get_weather.city"] = {"Basel": 0.5, "Geneva": 0.45, "NONE_OF_THESE": 0.05}
+    return answers
+
+
+def test_a_restored_run_that_pauses_again_keeps_its_earlier_calls() -> None:
+    """Review of op2/integrate: a restored run's step calls have no record view, and storing it again (a second
+    clarify) emptied their arguments, so a third Agent's ``LoopResult.executed`` showed ``get_weather({})`` for the
+    call that read Zurich's weather."""
+    store, ws, one, two = durable_pair(_clarify_twice)
+    third_router, _ = scenario_router(_clarify_twice, id_key=ID)
+    three = Agent(third_router, ws.executors(), runs=store)
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    second = two.resume(first.pending.pending_id, reply="hmm, one of them", scope="alice")
+    assert second.outcome is Outcome.CLARIFY and second.pending is not None
+    third = three.resume(second.pending.pending_id, reply="Basel, please", scope="alice")
+    zurich = {"city": "Zurich", "unit": "celsius"}
+    assert [(c.name, c.arguments) for c in third.executed][:1] == [("get_weather", zurich)]
+    assert third.steps[0].call is not None and third.steps[0].call.arguments == {"city": "Zurich", "unit": "celsius"}
+    assert str(third.steps[0].call) == "get_weather(2 argument(s) not shown)"
+
+
+def _three_cities(request: DecisionRequest) -> Mapping[str, Any]:
+    """Zurich, then Basel or Geneva (a clarify), then Lugano or Geneva (another clarify); a reply naming the city
+    resumes each, and the task is done after three results."""
+    seen = len(observations_of(request))
+    answers: dict[str, Any] = {
+        "tool": {"get_weather": 0.95, "NO_TOOL": 0.05},
+        "get_weather.city": {"Zurich": 0.95, "NONE_OF_THESE": 0.05},
+        "get_weather.unit": {"NOT_STATED": 0.95, "NONE_OF_THESE": 0.05},
+        "*.done_after": 0.1,
+        "search_web.query.accept.*": 0.1,
+    }
+    if seen == 1:
+        answers["get_weather.city"] = {"Basel": 0.5, "Geneva": 0.45, "NONE_OF_THESE": 0.05}
+    if seen == 2:
+        answers["get_weather.city"] = {"Lugano": 0.5, "Geneva": 0.45, "NONE_OF_THESE": 0.05}
+        answers["*.done_after"] = 0.9
+    if "reply" in request.questions:
+        answers["reply"] = {"OTHER": 0.9, "CANCEL": 0.1}
+        answers["get_weather.city"] = {"Basel" if seen == 1 else "Lugano": 0.97, "NONE_OF_THESE": 0.03}
+    if seen >= 3:
+        answers["tool"] = {"DONE": 0.95, "NO_TOOL": 0.05}
+    return answers
+
+
+def _resumed_twice_in_two(pair: tuple[SealedRunStore, Workspace, Agent, Agent], *, evicted: bool) -> None:
+    store, ws, one, two = pair
+    first = one.run("What's the weather in Zurich, then in Basel or Geneva, then in Lugano or Geneva?", scope="alice")
+    assert first.pending is not None
+    mid = two.resume(first.pending.pending_id, reply="Basel, please", scope="alice")
+    assert mid.outcome is Outcome.CLARIFY and mid.pending is not None and len(two.entities) == 0
+    if evicted:
+        two._own.clear()  # what LIVE_MAX more paused runs in two do
+    done = two.resume(mid.pending.pending_id, reply="Lugano, please", scope="alice")
+    assert done.outcome is Outcome.DONE
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel", "Lugano"]
+    assert len(two.entities) == 0
+    assert {e.value for e in done.entities} >= {"Zurich", "Basel", "Lugano"}
+    seen: list[list[Any]] = []
+    real = two.router.decide
+
+    def spy(messages: Any, **kw: Any) -> Decision:
+        seen.append([e.value for e in kw["context"].entities])
+        return real(messages, **kw)
+
+    two.router.decide = spy  # type: ignore[method-assign]
+    two.run("What's the weather?", scope="bob", context=_other_requester(two))
+    assert seen and seen[0] == []
+
+
+def test_a_foreign_run_that_pauses_again_keeps_its_own_entity_store() -> None:
+    """A run another Agent paused, resumed in Agent two, paused there again and resumed by two: its own entity store
+    throughout, and two's store (which bob's runs read) never written."""
+    _resumed_twice_in_two(durable_pair(_three_cities), evicted=False)
+
+
+def test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped() -> None:
+    """Review of op2/integrate: once the foreign run paused again in Agent two and two dropped its live object
+    (``LIVE_MAX``), the next resume took it for one of two's own runs: its later steps wrote into two's Agent-wide
+    store, which bob's runs read, and its snapshot was lost. The stored run says it had its own store
+    (``own_entities``), and it resumes with one again."""
+    _resumed_twice_in_two(durable_pair(_three_cities), evicted=True)

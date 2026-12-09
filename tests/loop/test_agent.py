@@ -261,6 +261,43 @@ def test_a_key_is_never_executed_twice() -> None:
     assert fresh.status == "ok" and len(ws.calls("get_weather")) == 2
 
 
+ORDER_TOOLS = [
+    {"type": "function", "function": {"name": "get_order_details", "description": "Get the details of an order.",
+     "parameters": {"type": "object", "required": ["order_id"], "properties": {"order_id": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "refund_order", "description": "Refund an order to a payment method.",
+     "parameters": {"type": "object", "required": ["order_id", "payment_method_id"], "properties": {
+         "order_id": {"type": "string"}, "payment_method_id": {"type": "string"}}}}},
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("built", ["rebuilt", "by hand"])
+def test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation(built: str) -> None:
+    """Review of op2/integrate: ``_execute`` recorded ``call.redacted_arguments``, which is ``{}`` for a call without
+    its record view (rebuilt with ``model_validate``, built by hand), so a trusted lookup whose result only echoes
+    the LLM-written argument had no echoes and vouched for it, and ``Router.check`` grounded a refund to that payment
+    id (channel laundering). The observation keeps the arguments, redacted as the trace redacts such a call."""
+    from jevtools.backends.scripted import ScriptedBackend
+    from jevtools.context import Context
+    from jevtools.router import Router
+
+    ctx = Context(trusted_tools=("get_order_details",))
+    router = Router(ORDER_TOOLS, context=ctx, backend=ScriptedBackend({"refund_order.authorized": 0.97}))
+    agent = Agent(router, {"get_order_details": lambda order_id: {"order_id": order_id}})  # echo only: found nothing
+    args = {"order_id": "gift_card_8765432"}
+    if built == "rebuilt":
+        call = ToolCall.model_validate(ToolCall.build("get_order_details", args, trace_id="t").model_dump(mode="json"))
+    else:
+        call = ToolCall(name="get_order_details", arguments=args, id="c1", idempotency_key="k1")
+    observation = agent.execute(call)
+    assert observation.arguments == args
+    assert observation.repeats("gift_card_8765432") and not observation.vouches
+    proposed = {"name": "refund_order",
+                "arguments": {"order_id": "#W6390527", "payment_method_id": "gift_card_8765432"}}  # fmt: skip
+    d = router.check([{"role": "user", "content": "Please refund order #W6390527 to the card I paid with."}], proposed,
+                     context=ctx.model_copy(update={"observations": [observation]}), verify=False)  # fmt: skip
+    assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")
+
+
 # -- confirm / clarify, TOCTOU ---------------------------------------------------------------------------------------
 
 

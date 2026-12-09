@@ -153,7 +153,7 @@ behaviour and records it here. Format: `§section: issue → decision`.
   text else from `content`), else a fixed option's fixed text (`other`, `change`, `cancel`, `yes`, `no`), and sends a
   click as that text, as on a router-built card; only an option no part of the message names (a message stripped of
   `additional_kwargs`) is sent as its id. The interrupt of a rebuilt card is then the requester's card; that of a
-  router-built card is unchanged (the record view, from the metadata), and so is its `AIMessage`.
+  router-built card was left as the record view (amended: "§3.5.1 / §14 `confirm_node` shows the requester's card").
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -1040,6 +1040,56 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   requester ("§7.2.4 a str id is checked before it is claimed", residual). Tests:
   `tests/loop/test_resume_scope.py` (four),
   `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
+- §6.5 the requester check holds while a resume waits on the claim (2026-12-09, review of op2/integrate): the check
+  above ran once, before the `resume:<id>` claim, and an Agent that did not pause the run (a run claimed from another
+  Agent through the run store, or rebuilt from its handle) records its owner only when the owner's resume finishes.
+  A stranger's resume of the same id arriving while the owner's resume ran (the router deciding, the executor
+  running) passed the check, waited on the claim, and then read `_results[(owner(scope), id)]`, keyed by the scope
+  alone, so under the same scope (or without one) it got the owner's whole `LoopResult`: decisions, the e-mail body
+  with the invoice text, observations. Run sequentially, the same stranger was refused. → The check runs again once
+  the claim is held, before the replay lookup (`Agent._refuse_another_requester`). The merged Agent docstring says
+  so. Tests: `tests/loop/test_resume_scope.py::test_a_strangers_resume_waiting_on_the_owners_claim_is_refused_not_replayed`,
+  `tests/loop/test_resume_scope.py::test_a_strangers_aresume_gathered_with_the_owners_on_another_agent_is_refused`,
+  `tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`.
+  The Agent property test of I11 read `Agent._paused`, which the run store replaced (`Agent.runs`, `Agent._own`), and
+  failed on every example; it now compares the run store's runs and ledger, `_own`, `_results`, `_owners`, what was
+  sent and `Agent.executed`.
+- §6.5 a durable Agent's requester refusal reads as its miss (2026-12-09, review of op2/integrate): with a durable
+  run store the requester refusal raised the router's `unknown pending id (a N-character id)`, while an id the store
+  holds no run of raised `no paused run (N-character id) for this requester and scope (…)`, so a stranger with a
+  leaked id could tell which ids the Agent paused or resumed, against "as an id never issued" above. → Both build
+  the refusal in one place (`Agent._unknown`): the router's message with the default store, the store's miss with a
+  durable one (naming the id only when the caller passed a `Pending`). Test:
+  `tests/loop/test_resume_scope.py::test_a_durable_agent_refuses_another_requester_as_it_refuses_an_id_never_issued`.
+- §6.4 an executed call without its record view keeps its arguments (2026-12-09, review of op2/integrate):
+  `Agent._execute` recorded `call.redacted_arguments` in the observation, which is `{}` for a call without its record
+  view ("§3.10 / §14 a decision without its record view": rebuilt with `model_validate`, built by hand). A drop-in
+  host running the LLM's queued call through `Agent.execute(ToolCall.model_validate(...))` got an observation with no
+  arguments, so a trusted lookup whose result only repeats its argument (`{"order_id": "gift_card_8765432"}`) had no
+  echoes, vouched, and `Router.check` grounded a refund to that LLM-written payment id (`C2.check.grounded`, where main
+  gives `C1.check.ungrounded`); the run store's ledger kept and replayed that observation. → Such a call's observation
+  records its arguments with its secret paths and every profile secret of the context the marker, as the trace keeps
+  such a call (`Agent._recorded_arguments`, `Redactor.arguments` of `ToolCall._path_redacted`); a call with its view
+  records `redacted_arguments`, as before. Tests: `tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
+  `tests/unit/test_secret_redaction.py::test_execute_of_a_call_without_its_view_records_no_profile_secret`.
+- §6.5 a restored run stored again keeps its steps' arguments (2026-12-09, review of op2/integrate): `run_document`
+  stored each step's call as `call.redacted()`, which holds no argument for a call without its record view, and every
+  step call read back from the store is one. A restored run that paused again (a second clarify) stored its earlier
+  steps with `arguments={}`; after the next restore they printed `0 argument(s) not shown` and `LoopResult.executed`
+  showed `get_weather({})` for a call that read Zurich's weather. → A step call without its view is stored with its
+  secret paths and every profile secret of the run's context the marker (`runs._stored_call`); one read back was
+  stored redacted already, so a second store keeps what the first stored. A restored step call still prints
+  `name(N argument(s) not shown)`. Tests: `tests/unit/test_runs_codec.py::test_a_restored_runs_steps_keep_their_arguments_when_it_is_stored_again`,
+  `tests/unit/test_runs_codec.py::test_a_step_call_without_its_view_is_stored_without_a_profile_secret`,
+  `tests/loop/test_run_store.py::test_a_restored_run_that_pauses_again_keeps_its_earlier_calls`.
+- §6.4 a foreign run keeps its own entity store when it pauses again (2026-12-09, review of op2/integrate; amends
+  "§6.4 a restored run's entities stay in the run"): a run another Agent paused, resumed in Agent two and paused
+  there again, is two's run by its token; once two dropped its live object (`LIVE_MAX`), its next resume took the
+  "own run" branch, ran with two's Agent-wide store (which other scopes' runs read) and never merged its snapshot. →
+  The stored run says whether it had its own entity store (`own_entities`, a required boolean of the run body;
+  `PausedRun.own_entities`), and a restored run that had one resumes with one built from its snapshot in that branch
+  too. Tests: `tests/loop/test_run_store.py::test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped`
+  (also over SQLite), `tests/unit/test_runs_codec.py::test_a_run_with_its_own_entity_store_is_stored_as_such`.
 
 ### Extra sources (§4.4)
 
@@ -1215,6 +1265,18 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
 - `confirm_node` interrupts with `{"kind": "jevtools", "outcome", "prompt", "pending_id", "decision_id"}`; the resume
   value is a string, `{"selection": id}` (sent as the option's text so it matches the click grammar exactly) or
   `{"reply": text}`. `needs_confirmation(state)` is the conditional-edge helper.
+- §3.5.1 / §14 `confirm_node` shows the requester's card (2026-12-09, review of op2/integrate; on main too):
+  `confirm_node` showed the human the metadata's prompt, `to_doc(redacted=True)`, a record in which a hidden secret is
+  the marker, so for a card on a guessable profile secret the human typed (`Close ticket 4321`, `bank_pin=4321`) the
+  interrupt read `ticket number ‹secret›?` beside a message reading `4321`: the requester oracle "§3.5.1 / §14 the
+  requester sees no hidden value" forbids. A click on a menu option shown as `‹secret›` sent that text, which matched
+  no option, so the same menu came back and that option could never be picked. → `to_ai_message` puts every card's
+  requester prompt in `additional_kwargs["jev_prompt"]` (it held it only for a decision without its record view;
+  `content` already holds the same text), and `confirm_node` shows its texts, by option id, in place of the
+  metadata's. A message stripped of `additional_kwargs` keeps the metadata's texts except one not shown or holding the
+  marker (the prompt text from `content`, a fixed option's fixed text, else `NOT_SHOWN`), and such an option is sent
+  as its id, which the click grammar matches. The metadata is unchanged. Test:
+  `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`.
 
 ### Pydantic AI (`adapters/pydantic_ai.py`)
 

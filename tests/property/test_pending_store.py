@@ -418,6 +418,15 @@ def _clean_r6() -> tuple[tuple[Any, ...], list[dict[str, Any]]]:
     return _r6_shape(agent.resume(first.pending, selection="ok", context=scenario_context())), list(ws.sent)
 
 
+def _agent_state(agent: Any, ws: Any) -> tuple[Any, ...]:
+    """What a stranger's resume must leave as it was: the run store's paused runs and ledger (the default
+    :class:`~jevtools.runs.InMemoryRunStore`), the Agent's live runs, finished resumes and owners, what was sent and
+    executed."""
+    store = agent.runs
+    return (dict(store._runs), dict(store._ledger), dict(agent._own), dict(agent._results), dict(agent._owners),
+            len(ws.sent), dict(agent.executed))  # fmt: skip
+
+
 @settings(max_examples=max(5, settings.default.max_examples // 3))  # type: ignore[union-attr]  # an R6 agent each
 @given(st.sampled_from(["paused", "finished"]), st.sampled_from(sorted(STRANGERS)), st.booleans(), st.booleans())
 def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
@@ -451,7 +460,7 @@ def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
     assert first.pending is not None
     pid = first.pending.pending_id
     done = resume(agent, first.pending, owner) if stage == "finished" else None
-    before = (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed))
+    before = _agent_state(agent, ws)
     note(f"{stage} {stranger} by_handle={by_handle} async={is_async}")
     raised: BaseException | None = None
     try:
@@ -460,7 +469,7 @@ def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
         raised = exc
     assert type(raised) is UnknownPendingError, raised
     assert (str(raised), raised.pending_id) == (str(UnknownPendingError.for_id("x" * len(pid))), None)
-    assert (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed)) == before
+    assert _agent_state(agent, ws) == before
     after = resume(agent, pid, owner)
     assert ws.sent == clean_sent
     if done is None:
@@ -468,3 +477,78 @@ def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
     else:
         assert _r6_shape(done) == clean and after.decisions == done.decisions
         assert after.notes == [*done.notes, f"replayed resume of {pid}"]
+
+
+@settings(max_examples=max(4, settings.default.max_examples // 6))  # type: ignore[union-attr]  # two R6 agents each
+@given(st.sampled_from(["handle", "store"]), st.sampled_from(sorted(STRANGERS)), st.booleans())
+def test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result(
+    via: str, stranger: str, by_handle: bool
+) -> None:
+    """The owner's R6 run is resumed through an Agent that did not pause it (``handle``: a second Agent over the
+    router, which rebuilds the run from its card; ``store``: a second Agent over a shared run store, under one scope),
+    and a stranger's ``aresume`` of the same card arrives while the owner's executor runs, so it waits on the owner's
+    claim. The stranger is refused as an id never issued, gets nothing of the owner's run, and the mail goes once
+    (review of op2/integrate: the requester check ran only before the claim, and the Agent recorded the owner only
+    when the owner's resume finished, so the stranger replayed it)."""
+    import asyncio
+    import threading
+
+    from jevtools.errors import UnknownPendingError
+    from jevtools.loop import Agent
+    from jevtools.runs import InMemoryRunStore
+    from tests.loop.support import Workspace, r6_messages, r6_script
+    from tests.scenario.fixtures import scenario_context, scenario_router
+
+    owner = scenario_context()
+    other = owner.model_copy(update={"user": {**owner.user, **STRANGERS[stranger]}})
+    store = InMemoryRunStore()
+    scope = "alice" if via == "store" else None
+    router, _ = scenario_router(r6_script(), context=owner)
+    ws = Workspace()
+    first = Agent(router, ws.executors(), runs=store).run(r6_messages(), context=owner, scope=scope)
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    executors = dict(ws.executors())
+    send = executors["send_email"]
+    waiting = threading.Event()
+
+    async def scenario() -> tuple[Any, Any]:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_send(**kw: Any) -> Any:
+            entered.set()
+            await release.wait()
+            return send(**kw)
+
+        executors["send_email"] = slow_send
+        agent = Agent(router, executors, runs=store if via == "store" else None)
+        claim = agent._claim
+
+        def spy(name: str) -> Any:
+            held, mine = claim(name)
+            if not mine:
+                waiting.set()
+            return held, mine
+
+        agent._claim = spy  # type: ignore[method-assign]
+        own = asyncio.ensure_future(agent.aresume(first.pending, selection="ok", context=owner, scope=scope))
+        await asyncio.wait_for(entered.wait(), 10)
+        theirs = asyncio.ensure_future(
+            agent.aresume(first.pending if by_handle else pid, selection="ok", context=other, scope=scope)
+        )
+        for _ in range(1000):
+            if waiting.is_set():
+                break
+            await asyncio.sleep(0.001)
+        release.set()
+        results = await asyncio.gather(own, theirs, return_exceptions=True)
+        return results[0], results[1]
+
+    note(f"{via} {stranger} by_handle={by_handle}")
+    done, refused = asyncio.run(scenario())
+    assert waiting.is_set()
+    assert not isinstance(done, BaseException) and done.outcome.value == "done", done
+    assert type(refused) is UnknownPendingError, refused
+    assert (str(refused), refused.pending_id) == (str(UnknownPendingError.for_id("x" * len(pid))), None)
+    assert len(ws.sent) == 1
+    event(f"via {via}")
