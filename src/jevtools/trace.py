@@ -286,8 +286,10 @@ def redacted_binding(binding: Mapping[str, Any], redactor: Redactor, tool: ToolS
 
 def _redacted_call(call: ToolCall, redactor: Redactor) -> ToolCall:
     """The call as the trace keeps it: its own secret paths (or the outward view it was built with), else the
-    catalog's (a call built without them), and every profile secret the marker."""
-    return call.model_copy(update={"arguments": redactor.arguments(call.name, call.redacted_arguments)})
+    catalog's (a call built without them), and every profile secret the marker. A call without its view (rebuilt
+    from a dump) starts from its secret paths: the redactor hides every profile secret on its own."""
+    shown = call.redacted_arguments if call._shown_known else call._path_redacted()
+    return call.model_copy(update={"arguments": redactor.arguments(call.name, shown)})
 
 
 def composition_doc(comp: Composition | None) -> dict[str, Any] | None:

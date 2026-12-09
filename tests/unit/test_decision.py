@@ -99,7 +99,7 @@ def r5_decision() -> Decision:
         pending=pending,
         rounds=1,
         usage=DecisionUsage(jev_calls=1, jev_input_tokens=1715, llm_calls=0, cost_usd=0.000072),
-    )
+    ).hide(())  # built by hand with no profile secret: its record view, as the router gives it
 
 
 def test_native_document_key_order_and_rounding() -> None:

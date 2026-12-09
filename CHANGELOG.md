@@ -128,6 +128,21 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - The decision log's line shows a check refusal's bottleneck as the other records do, with every profile secret as
   `‹secret›`, rather than as the requester's view keeps it (a guessable secret as written); it no longer relies on
   the line's scrub to hide it.
+- A decision rebuilt with `model_validate(model_dump())` (a JSON queue, LangGraph state) lost the record view the
+  router gave it, so its `to_doc(redacted=True)` (the adapters' message metadata), the plain document of a rebuilt
+  card or refusal and a feedback row of it showed a profile secret in the call, guessable or not, and a guessable
+  one in the prompt; `repr` of a rebuilt pending handle (a shared pending store keeps cards as JSON) showed its
+  call's. Those records now fail closed: each call as the trace recorded it, else as `{"name", "arguments": {},
+  "arguments_not_shown": N}`; the prompt's kind and option ids without text; the bottleneck slot only from the
+  trace; a rebuilt handle's `repr` shows its id, kind, expiry and option ids only. A decision or handle the router
+  built, and copies of it (`model_copy`, `copy.deepcopy`, pickle), print what they printed before.
+- A tool call rebuilt from a dump (`decision.call`, `decision.tool_calls`, a rebuilt pending handle's `call`) still
+  showed its profile secrets in `str`, `repr` and `redacted_arguments`, and so in the MCP adapter's `to_observation`.
+  A call without the view `ToolCall.build` gives it now prints `name(N argument(s) not shown)` and redacts to `{}`;
+  `to_observation` takes such a call's arguments from the trace. LangGraph's `confirm_node` showed a blank card for a
+  rebuilt decision and sent a click as the option id, which could bind a value whose text read like it ("Something
+  else" bound a value `other`); the rebuilt card's `AIMessage` now carries its requester prompt in
+  `additional_kwargs["jev_prompt"]`, so the human sees the card and a click is sent as the option text again.
 
 ## [0.4.0] - 2026-12-07
 

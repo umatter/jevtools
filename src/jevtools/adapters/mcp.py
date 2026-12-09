@@ -71,8 +71,10 @@ def to_observation(decision: Decision, result: Any, *, step: int, index: int = 0
     Keywords (``request`` for the preview ranking, ``emits``, ``output_schema``, ``preview_chars``…) go to
     ``ingest_observation``."""
     call = _call(decision, index)
-    return ingest_observation(result, call.name, step, arguments=jsonable(call.redacted_arguments), call_id=call.id,
-                              **kw)  # fmt: skip
+    # the observation is a record: a call rebuilt from a dump has lost its view, so its arguments come from the trace
+    # (DECISIONS "§3.10 / §14 a decision without its record view")
+    return ingest_observation(result, call.name, step, arguments=jsonable(decision._call_record_arguments(call)),
+                              call_id=call.id, **kw)  # fmt: skip
 
 
 __all__ = [

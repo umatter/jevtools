@@ -18,6 +18,7 @@ import pytest
 
 import jevtools as jt
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.canonical import canonical_str
 from jevtools.cli import main as cli_main
 from jevtools.errors import JevtoolsError, PendingError, TraceStoreError, UsageError
 from jevtools.explain import explain_trace
@@ -256,6 +257,19 @@ def test_a_decision_rebuilt_from_its_stored_trace_explains_the_bottleneck_from_t
     assert record["bottleneck"] == {"slot": SECRET_MARKER, "shape": "undeclared"}
     for text in (str(rebuilt), repr(rebuilt), rebuilt.explain()):
         assert PASSWORD not in text
+    # the record documents too (DECISIONS "§3.10 / §14 a decision without its record view"): the bottleneck and the
+    # call from the trace; without it the call's keys (the proposer's, a profile secret among them) are not shown
+    from jevtools.decision import ARGUMENTS_NOT_SHOWN
+    from jevtools.explain import NOT_SHOWN
+
+    for doc in (rebuilt.to_doc(redacted=True), rebuilt.to_doc()):
+        assert PASSWORD not in canonical_str(doc)
+        assert doc["bottleneck"] == {"slot": SECRET_MARKER, "shape": "undeclared"}
+        assert doc["call"] == {"name": "post_note", "arguments": back.call["arguments"]}
+    bare = rebuilt.model_copy(update={"trace": None}).to_doc(redacted=True)
+    assert bare["bottleneck"] == {"slot": NOT_SHOWN, "shape": "undeclared"}
+    assert bare["call"] == {"name": "post_note", "arguments": {}, ARGUMENTS_NOT_SHOWN: 2}
+    assert PASSWORD not in canonical_str(bare)
 
 
 def test_router_with_a_store_keeps_the_typed_check_errors(tmp_path: Path) -> None:
