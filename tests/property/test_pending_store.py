@@ -451,7 +451,11 @@ def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
     assert first.pending is not None
     pid = first.pending.pending_id
     done = resume(agent, first.pending, owner) if stage == "finished" else None
-    before = (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed))
+
+    def paused() -> tuple[dict[str, Any], dict[str, Any]]:  # the run store's paused runs and the agent's live ones
+        return dict(agent.runs._runs), dict(agent._own)  # type: ignore[attr-defined]
+
+    before = (paused(), dict(agent._results), len(ws.sent), len(agent.executed))
     note(f"{stage} {stranger} by_handle={by_handle} async={is_async}")
     raised: BaseException | None = None
     try:
@@ -460,7 +464,7 @@ def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
         raised = exc
     assert type(raised) is UnknownPendingError, raised
     assert (str(raised), raised.pending_id) == (str(UnknownPendingError.for_id("x" * len(pid))), None)
-    assert (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed)) == before
+    assert (paused(), dict(agent._results), len(ws.sent), len(agent.executed)) == before
     after = resume(agent, pid, owner)
     assert ws.sent == clean_sent
     if done is None:
