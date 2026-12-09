@@ -658,6 +658,10 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending_sqlite.py::test_another_processs_flood_of_cards_never_evicts_a_young_mark`,
   `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`,
   `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
+  `tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`,
+  `tests/loop/test_resume_scope.py::test_a_strangers_resume_waiting_on_the_owners_claim_is_refused_not_replayed`,
+  `tests/loop/test_resume_scope.py::test_a_strangers_aresume_gathered_with_the_owners_on_another_agent_is_refused`,
+  `tests/loop/test_resume_scope.py::test_a_durable_agent_refuses_another_requester_as_it_refuses_an_id_never_issued`,
   `tests/loop/test_resume_scope.py::test_a_finished_resume_is_replayed_only_for_its_requester`,
   `tests/loop/test_resume_scope.py::test_another_requesters_resume_leaves_the_paused_run_alone`,
   `tests/loop/test_resume_scope.py::test_another_requesters_aresume_leaves_the_paused_run_alone`,
@@ -1200,7 +1204,8 @@ an Agent resumes a run only for its requester").** A card is resumed only by the
 raised it, by any route; another principal's card is never replaced or consumed, and a resume of its str id by
 another requester on a router that does not hold it is refused as an unknown id, before anything is claimed or
 written; an `Agent` refuses another requester's resume of a run it holds the same way, paused or finished, before it
-replays the run's result or takes the paused run; a consumed card, and
+replays the run's result or takes the paused run, also when that resume waited on the owner's concurrent one, and
+with a durable run store as it refuses an id it holds no run of; a consumed card, and
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
@@ -1215,7 +1220,8 @@ exceeds four.
 `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
 `tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
 `tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
-`tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
+`tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
+`tests/property/test_pending_store.py::test_a_strangers_resume_waiting_on_the_owners_never_gets_the_owners_result`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in
@@ -1364,7 +1370,9 @@ its call included; only for its principal (requester and scope), policy and cata
 and `secret_fields` no narrower than when it paused, and only with its sealed handle; a refusal claims nothing, and a
 failure before any executor ran puts the run and its siblings back. A restored entity never lowers the distrust of
 one the resumer holds, a `registry` origin from a tool the resumer does not trust comes in as `tool_output`, and a
-restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read.
+restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read,
+also after it pauses again there and that Agent drops its live object. An observation of an executed call keeps the
+call's arguments (secrets hidden) however the call was built, so an echo of an LLM-written argument never vouches.
 An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
 passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
 observation or finished resume.
@@ -1373,7 +1381,9 @@ observation or finished resume.
 `tests/property/test_run_store.py::test_a_restored_run_resumes_only_with_its_sealed_handle`,
 `tests/property/test_run_store.py::test_an_execution_key_runs_at_most_once_across_agents`,
 `tests/property/test_run_store.py::test_a_run_resumes_at_most_once_and_only_for_its_principal`,
-`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`; through the SQLite store with
+`tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
+`tests/loop/test_run_store.py::test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped`,
+`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`; through the SQLite store with
 Agents in real processes, `tests/adapters/test_runs_sqlite.py::test_two_processes_resuming_one_run_resume_it_once`
 and `tests/adapters/test_runs_sqlite.py::test_two_processes_executing_one_key_execute_it_once`.
 

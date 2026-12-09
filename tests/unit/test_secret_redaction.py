@@ -650,6 +650,22 @@ def test_a_late_default_copying_a_secret_leaf_of_a_sibling_is_secret() -> None:
         assert report.ok, report.failures
 
 
+@pytest.mark.parametrize("built", ["rebuilt", "by hand"])
+def test_execute_of_a_call_without_its_view_records_no_profile_secret(built: str) -> None:
+    """Review of op2/integrate: the observation of a call without its record view keeps its arguments (an echo needs
+    them), with every secret path and every profile secret the marker, as the trace keeps such a call."""
+    router, _ = _router()
+    agent = Agent(router, {"post_update": lambda **kw: {"posted": True}})
+    real = {**REAL, "channel": "ops"}
+    if built == "rebuilt":
+        call = ToolCall.model_validate(ToolCall.build("post_update", real, trace_id="t").model_dump(mode="json"))
+    else:
+        call = ToolCall(name="post_update", arguments=real, id="c1", idempotency_key="k1")
+    observation = agent.execute(call)
+    assert observation.arguments["channel"] == "ops"
+    assert _leaks(canonical_str(observation.arguments)) == [] and _leaks(repr(observation)) == []
+
+
 TWO_PASSWORDS = "Sign me in to the portal, my password is alpha-pw-1 (if that fails try beta-pw-2)"
 
 
@@ -1565,7 +1581,6 @@ def test_langchain_click_and_interrupt_of_a_rebuilt_card() -> None:
     original = to_ai_message(d)
     message = to_ai_message(_rebuilt(d))
     assert PIN not in canonical_str(message.response_metadata)
-    assert original.additional_kwargs == {}  # the router's card: its message is unchanged
     asked: list[Any] = []
 
     def interrupt(request: Any) -> Any:
@@ -1579,7 +1594,46 @@ def test_langchain_click_and_interrupt_of_a_rebuilt_card() -> None:
     assert asked[-1]["prompt"]["text"] == message.content  # what the message shows the requester already
     routed = confirm_node({"messages": [original]}, interrupt=interrupt)
     assert routed["messages"][0].content == "Close"
-    assert PIN not in canonical_str(asked[-1])  # the router's card: its record view, as before
+    assert asked[-1]["prompt"]["text"] == original.content  # the router's card: the requester's too (below)
+
+
+def test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card() -> None:
+    """Review of op2/integrate (on main too): ``confirm_node`` showed the human the record view of a router-built
+    card, ``ticket number ‹secret›?`` where the message's text (which the human typed) reads ``4321``, so the human
+    learned which value they wrote is the operator's PIN (DECISIONS "§3.5.1 / §14 the requester sees no hidden
+    value"), and a click on a menu option shown as ``‹secret›`` sent that marker, which matched no option: the same
+    menu came back forever. ``to_ai_message`` puts every card's requester view in ``additional_kwargs``, and
+    ``confirm_node`` shows that; an option whose text a message stripped of it shows as the marker is sent as its
+    id."""
+    pytest.importorskip("langchain_core")
+    from jevtools.adapters.langchain import REQUESTER_PROMPT_KEY, confirm_node, to_ai_message
+
+    d = _ticket_decision(PIN, "always")
+    assert d.prompt is not None and PIN in d.prompt.text
+    message = to_ai_message(d)
+    assert PIN not in canonical_str(message.response_metadata)  # the record: unchanged
+    asked: list[Any] = []
+    update = confirm_node({"messages": [message]}, interrupt=lambda q: asked.append(q) or {"selection": "ok"})
+    assert asked[-1]["prompt"]["text"] == d.prompt.text == message.content
+    assert SECRET_MARKER not in canonical_str(asked[-1]) and update["messages"][0].content == "Close"
+
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {"1180": 0.5, SECRET_MARKER: 0.5}}
+    router, _ = _router(copy.deepcopy(_CLOSE_TICKET), script=script)
+    menu = router.decide(f"Close ticket 1180 or {PIN}")
+    assert menu.outcome is Outcome.CLARIFY and menu.prompt is not None and menu.pending is not None
+    option = next(o for o in menu.prompt.options if o.text == PIN)
+    stripped = to_ai_message(menu)
+    stripped.additional_kwargs.pop(REQUESTER_PROMPT_KEY)
+    for shown in (to_ai_message(menu), stripped):
+        asked.clear()
+        update = confirm_node({"messages": [shown]}, interrupt=lambda q: asked.append(q) or {"selection": option.id})
+        reply = update["messages"][0].content
+        assert reply == (PIN if shown is not stripped else option.id)
+        if shown is not stripped:
+            assert {o["id"]: o["text"] for o in asked[-1]["prompt"]["options"]}[option.id] == PIN
+        done = router.resume(menu.pending.model_copy(), reply=reply)
+        assert done.outcome is not Outcome.CLARIFY and done.call is not None, (done.outcome, done.rule)
+        assert done.call.arguments == {"ticket": PIN}
 
 
 def test_langchain_click_on_something_else_of_a_rebuilt_menu() -> None:

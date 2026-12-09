@@ -891,6 +891,10 @@ class PausedRun:
     """The run's own entity store when another Agent paused it: its snapshot only, never merged into the resuming
     Agent's store, which the runs of every other principal read (DECISIONS "§6.4 entity store across processes").
     ``None``: the run reads and writes its Agent's store."""
+    own_entities: bool = False
+    """Read back from a durable store: the run had its own entity store (:attr:`entities`) when it was stored, so it
+    resumes with one again, also in the Agent that stored it once that Agent no longer holds its live object
+    (DECISIONS "§6.4 a restored run's entities stay in the run")."""
 
     @property
     def pending_id(self) -> str:
@@ -963,7 +967,8 @@ class Agent:
     An agent may serve several requesters (``run(..., context=…)``): a run paused on a card, and the result of its
     resume, belong to the requester of the context it ran under (``Context.requester_sha256``). A resume that passes
     another requester's context is refused as an id never issued (:class:`~jevtools.errors.UnknownPendingError`,
-    the message the router gives), before anything is claimed, replayed or taken from the paused runs.
+    the message the router gives, or with a durable store the store's), before anything is replayed or taken from the
+    paused runs, also when it waited on the owner's concurrent resume.
     """
 
     def __init__(
@@ -1067,7 +1072,7 @@ class Agent:
         :class:`~jevtools.errors.ExecutionInDoubt`, and a store failure before the call
         :class:`~jevtools.errors.RunStoreError` (the executor is not called)."""
         flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
-                             self._who(context, scope).owner)  # fmt: skip
+                             self._who(context, scope).owner, context=context)  # fmt: skip
         try:
             return self._drive(flow)[0]
         except _Held as held:
@@ -1079,7 +1084,7 @@ class Agent:
     ) -> LoopObservation:  # fmt: skip
         """Async :meth:`execute`."""
         flow = self._execute(call, self._tool(call.name), step or len(self.executed) + 1, request,
-                             self._who(context, scope).owner)  # fmt: skip
+                             self._who(context, scope).owner, context=context)  # fmt: skip
         try:
             return (await self._adrive(flow))[0]
         except _Held as held:
@@ -1403,11 +1408,7 @@ class Agent:
         pending_id = pending if isinstance(pending, str) else pending.pending_id
         if scope is None and getattr(self.runs, "durable", False):
             raise UsageError("a durable run store needs scope=: the principal the run belongs to")
-        owner = self._owners.get(pending_id)
-        if owner is not None and context is not None and context.requester_sha256 != owner:
-            # another requester's run (paused or finished): refused before it is claimed, replayed or popped, and
-            # as an id never issued, so the refusal does not say whether this agent holds the id
-            raise UnknownPendingError.for_id(pending_id)
+        self._refuse_another_requester(pending, pending_id, context)
         name = f"resume:{pending_id}"
         while True:  # claimed before the first effect, so a concurrent resume of the same pending waits and replays
             claim, mine = self._claim(name)
@@ -1415,6 +1416,9 @@ class Agent:
                 break
             yield _Wait(claim)
         try:
+            # again once the claim is held: a resume that waited on another's claim may find its owner recorded now
+            # (an Agent that did not pause the run records the owner when the owner's resume finishes)
+            self._refuse_another_requester(pending, pending_id, context)
             replay = self._results.get((self._owner(scope), pending_id))
             if replay is not None:  # only to the scope that resumed it: another finds no run (below)
                 return replay.model_copy(update={"notes": [*replay.notes, f"replayed resume of {pending_id}"]})
@@ -1430,12 +1434,7 @@ class Agent:
             taken: RunClaim | None = None
             if claimed is None:
                 if getattr(self.runs, "durable", False):
-                    # a str id is the caller's text: its length only (exception messages are records)
-                    known = pending_id if isinstance(pending, Pending) else None
-                    named = known or f"({len(pending_id)}-character id)"
-                    raise UnknownPendingError(f"no paused run {named} for this requester and scope (expired, evicted, "
-                                              "never stored, or paused under another context: pass that context)",
-                                              pending_id=known)  # fmt: skip
+                    raise self._unknown(pending, pending_id)
                 # e.g. a restarted process: rebuild the run from the pending handle
                 handle = pending if isinstance(pending, Pending) else self.router.pendings.get(pending_id)
                 if handle is None:
@@ -1469,6 +1468,27 @@ class Agent:
         finally:
             self._release(name, claim)
 
+    def _unknown(self, pending: Pending | str, pending_id: str) -> UnknownPendingError:
+        """The refusal of an id this Agent finds no run of: the router's (``unknown pending id``) with the default
+        store; with a durable store, the store's miss (``no paused run``). A str id is the caller's text, so only its
+        length is named (exception messages are records)."""
+        if not getattr(self.runs, "durable", False):
+            return UnknownPendingError.for_id(pending_id)
+        known = pending_id if isinstance(pending, Pending) else None
+        named = known or f"({len(pending_id)}-character id)"
+        return UnknownPendingError(f"no paused run {named} for this requester and scope (expired, evicted, never "
+                                   "stored, or paused under another context: pass that context)",
+                                   pending_id=known)  # fmt: skip
+
+    def _refuse_another_requester(self, pending: Pending | str, pending_id: str, context: Context | None) -> None:
+        """Refuse a resume that passes another requester's context than the one the run paused or was resumed for,
+        before anything is claimed, replayed or taken, and as an id this Agent finds no run of (:meth:`_unknown`), so
+        the refusal does not say whether this Agent holds the id (DECISIONS "§6.5 an Agent resumes a run only for its
+        requester")."""
+        owner = self._owners.get(pending_id)
+        if owner is not None and context is not None and context.requester_sha256 != owner:
+            raise self._unknown(pending, pending_id)
+
     def _claimed_run(
         self, taken: RunClaim, own: PausedRun | None, pending: Pending | str, context: Context | None, base: Context
     ) -> tuple[PausedRun, Pending | str]:
@@ -1487,11 +1507,12 @@ class Agent:
                 run.base = context
         elif mine:
             run.base = base
+            if run.own_entities:  # a foreign run this Agent paused again, its live object dropped (LIVE_MAX)
+                run.entities = _snapshot_store(run, base)
         else:
             run = _copied(run)
             run.base = base
-            run.entities = EntityStore()
-            run.entities.merge_restored(run.entity_snapshot, trusted_tools=base.trusted_tools)
+            run.entities = _snapshot_store(run, base)
             if run.pending is not None:
                 hidden = Redactor.of(getattr(self.router, "catalog", None), base).secrets
                 run.pending = run.pending.model_copy().hide(hidden)
@@ -1600,8 +1621,9 @@ class Agent:
                     continue
             step = max((o.step for o in self._context(run).all_observations()), default=0) + 1
             try:
-                observation, attempts = yield from self._execute(call, tool, step, self._context(run).request,
-                                                                 who.owner, run.notes)  # fmt: skip
+                ctx = self._context(run)
+                observation, attempts = yield from self._execute(call, tool, step, ctx.request, who.owner, run.notes,
+                                                                 context=ctx)  # fmt: skip
             except _Held as held:
                 return self._held(run, record, held)
             run.outcomes[digest] = observation.status
@@ -1627,15 +1649,16 @@ class Agent:
 
     def _execute(
         self, call: ToolCall, tool: ToolSpec | None, step: int, request: str, owner: str,
-        notes: list[str] | None = None,
+        notes: list[str] | None = None, *, context: Context | None = None,
     ) -> Generator[_Effect, Any, tuple[LoopObservation, int]]:  # fmt: skip
         """Run a call once (plus automatic retries for read/idempotent tools) and ingest its result; a key that
         already ran for ``owner`` (:meth:`_owner`) returns its observation (0 attempts). The run store's ledger
         claims the key before the executor runs and records it after (DECISIONS "§6.5 idempotency across
         processes"): a key running elsewhere, or whose row does not verify, raises :class:`_Held`
         (``loop.in_doubt``), as a store failure before the call does (``loop.store_error``); the executor is not
-        called."""
+        called. The observation records the call's arguments as records keep them (:meth:`_recorded_arguments`)."""
         key = call.idempotency_key
+        arguments = self._recorded_arguments(call, context)
         name = f"key:{key}"
         while True:  # the key is claimed before the executor runs: a concurrent run waits for its observation
             claim, mine = self._claim(name)
@@ -1665,7 +1688,7 @@ class Agent:
                     attempts += 1
                     result, error = yield _Invoke(call)
                     observation = ingest_observation(
-                        result, tool if tool is not None else call.name, step, arguments=call.redacted_arguments,
+                        result, tool if tool is not None else call.name, step, arguments=arguments,
                         call_id=call.id, request=request, error=error, preview_chars=self.preview_chars,
                     )  # fmt: skip
                     if observation.status == "ok" or attempts > retries:
@@ -1685,6 +1708,18 @@ class Agent:
             return observation, attempts
         finally:
             self._release(name, claim)
+
+    def _recorded_arguments(self, call: ToolCall, context: Context | None) -> dict[str, Any]:
+        """``call``'s arguments as its observation records them: its :attr:`ToolCall.redacted_arguments` when it has
+        its record view; else (rebuilt with ``model_validate``, built by hand) its arguments with its secret paths and
+        every profile secret of ``context`` (default the router's) the marker, as the trace keeps such a call. Never
+        ``{}`` for a call with arguments: an echo is detected against them, and a lookup that only repeats an
+        LLM-written value must not vouch for it (DECISIONS "§6.4 an executed call without its record view keeps its
+        arguments")."""
+        if call._shown_known:
+            return call.redacted_arguments
+        base = context if context is not None else getattr(self.router, "context", None)
+        return Redactor.of(getattr(self.router, "catalog", None), base).arguments(call.name, call._path_redacted())
 
     def _result(
         self,
@@ -1710,6 +1745,14 @@ def _copied(run: PausedRun) -> PausedRun:
                    usage=run.usage.model_copy(), notes=list(run.notes), entity_ids=list(run.entity_ids),
                    entity_snapshot=list(run.entity_snapshot),
                    host={k: list(v) for k, v in run.host.items()})  # fmt: skip
+
+
+def _snapshot_store(run: PausedRun, base: Context) -> EntityStore:
+    """A restored run's own entity store: its snapshot merged with ``merge_restored`` (never raising trust; a registry
+    entity of a tool ``base`` does not trust comes in as ``tool_output``), never the resuming Agent's store."""
+    entities = EntityStore()
+    entities.merge_restored(run.entity_snapshot, trusted_tools=base.trusted_tools)
+    return entities
 
 
 def _digest(router: Any, part: str) -> str:

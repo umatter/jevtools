@@ -45,7 +45,7 @@ from jevtools.context import Context, Observation, Turn
 from jevtools.decision import Pending, ToolCall
 from jevtools.errors import RunRecordError, RunStoreError
 from jevtools.loop import Entity, LoopObservation, LoopStep, LoopUsage, PausedRun
-from jevtools.redact import secret_tag
+from jevtools.redact import Redactor, secret_tag
 
 RUN_FORMAT = "jevtools/runs/1"
 """The format every sealed row names (and its MAC binds)."""
@@ -455,6 +455,17 @@ def _decode(where: str, check: str) -> RunRecordError:
     return RunRecordError(message, row_key=where, check=f"decode {check}")
 
 
+def _stored_call(call: ToolCall, base: Context) -> ToolCall:
+    """A step's call as a stored run keeps it: :meth:`ToolCall.redacted` when the call has its record view; else (a
+    step read back from the store, already stored redacted; a host router's call built by hand) its arguments with its
+    secret paths and every profile secret of ``base`` the marker, as the trace keeps such a call. ``redacted()`` of
+    such a call holds no argument, so a restored run that paused again would store its earlier steps empty
+    (DECISIONS "§6.5 a restored run stored again keeps its steps' arguments")."""
+    if call._shown_known:
+        return call.redacted()
+    return call.model_copy(update={"arguments": Redactor.of(None, base).arguments(call.name, call._path_redacted())})
+
+
 def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
     """The body a durable store seals for a paused run (``state = "paused"``). Not stored: the base context (only
     keyed tags of its requester and scope), earlier decisions and callables. ``steps`` keep their calls redacted.
@@ -474,8 +485,8 @@ def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
         if _OBSERVATION_CLASSES.get(name) is not type(observation):
             raise RunStoreError(f"run {pid} does not round-trip: {part} class")
         observations.append({"class": name, "doc": _dump(observation, part, pid)})
-    steps = [_dump(s.model_copy(update={"call": s.call.redacted()}) if s.call is not None else s, f"step {s.step}", pid)
-             for s in run.steps]  # fmt: skip
+    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base)}) if s.call is not None else s,
+                   f"step {s.step}", pid) for s in run.steps]  # fmt: skip
     shown = getattr(pending.call, "_shown", None) if pending.call is not None else None
     body: dict[str, Any] = {
         "state": "paused",
@@ -507,6 +518,7 @@ def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
         },
         "entity_ids": list(run.entity_ids),
         "entities": [_dump(e, f"entity {i}", pid) for i, e in enumerate(run.entity_snapshot)],
+        "own_entities": run.entities is not None or run.own_entities,
     }
     try:
         trip = _json_trip(body)
@@ -615,6 +627,9 @@ def run_from_document(doc: Mapping[str, Any], pending_id: str, *, principal: str
     host = doc.get("host")
     if not isinstance(host, Mapping) or set(host) != {"trusted_tools", "secret_fields"}:
         raise _decode(where, "host")
+    own_entities = doc.get("own_entities")
+    if not isinstance(own_entities, bool):
+        raise _decode(where, "own_entities")
     return PausedRun(
         base=Context(),
         messages=messages,
@@ -641,6 +656,7 @@ def run_from_document(doc: Mapping[str, Any], pending_id: str, *, principal: str
         entity_ids=entity_ids,
         entity_snapshot=entities,
         restored=True,
+        own_entities=own_entities,
     )
 
 
