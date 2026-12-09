@@ -142,7 +142,9 @@ behaviour and records it here. Format: `§section: issue → decision`.
   uses; kept by copies; never serialized); without it `str` is `name(N argument(s) not shown)`, `repr` shows
   `arguments={}` and `arguments_not_shown=N`, `redacted_arguments` is `{}` and `redacted()` holds no argument, and a
   decision's records treat such a call as they treat a decision without its record view. `to_observation` takes an
-  emitted call's arguments from the trace (redacted when it was built) when the call has lost its view, else none;
+  emitted call's arguments from the trace (redacted when it was built) when the call has lost its view, else none
+  (amended: "§6.4 the MCP observation of a call without its record view keeps its arguments too": else the call's
+  own, hidden with the host's `context=`, and without it a `UsageError`);
   the trace's own redaction starts from the secret paths for such a call (the redactor hides every profile secret
   anyway). A `ToolCall` built by hand (the constructor, not `build`) has no view either. LangChain: `confirm_node`
   showed the human a blank card (every text `NOT_SHOWN`) for a rebuilt decision and sent a click as the option id,
@@ -1072,6 +1074,21 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   such a call (`Agent._recorded_arguments`, `Redactor.arguments` of `ToolCall._path_redacted`); a call with its view
   records `redacted_arguments`, as before. Tests: `tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
   `tests/unit/test_secret_redaction.py::test_execute_of_a_call_without_its_view_records_no_profile_secret`.
+- §6.4 the MCP observation of a call without its record view keeps its arguments too (2026-12-09, review of
+  op2/integrate, round 3; amends "§3.10 / §14 a decision without its record view" and the entry above): the entry above
+  fixed `Agent._execute` only. `adapters.mcp.to_observation` took the arguments from
+  `Decision._call_record_arguments`, which returned `{}` for a call of a decision rebuilt from a dump whose trace is
+  gone (`Decision.trace` is optional) and for every emitted call other than `decision.call`; a host that kept the
+  checked lookup as a dump, ran it over MCP and built its observation got no echoes, the echo-only result vouched,
+  and `Router.check` grounded the refund (`C2.check.grounded`, live `C1.check.ungrounded`). → `to_observation` takes
+  `catalog=` and `context=`. Such a call's arguments come from the trace as before; else from the call, with its
+  secret paths, the catalog's secret slots and every profile secret of `context` (and of the decision's record view,
+  when it kept one) the marker, as `Agent.execute` records it. A call nothing could hide the profile secrets of (no
+  record view, no trace of it, no `context`) raises `UsageError` naming `context=`: `{}` launders, the call's
+  arguments in clear would put a profile secret in a record. Tests:
+  `tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`,
+  `tests/unit/test_secret_redaction.py::test_the_mcp_observation_of_a_rebuilt_call_without_its_trace_hides_secrets_with_the_context`,
+  `tests/unit/test_secret_redaction.py::test_the_calls_of_a_rebuilt_decision_print_no_secret`.
 - §6.5 a restored run stored again keeps its steps' arguments (2026-12-09, review of op2/integrate): `run_document`
   stored each step's call as `call.redacted()`, which holds no argument for a call without its record view, and every
   step call read back from the store is one. A restored run that paused again (a second clarify) stored its earlier

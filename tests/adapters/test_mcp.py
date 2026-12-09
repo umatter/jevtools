@@ -162,3 +162,34 @@ def test_result_content_is_the_observation_content() -> None:
     for result in ({"content": [], "isError": False, "is_error": True}, {"content": [], "isError": True},
                    {"content": [], "isError": False}):  # fmt: skip
         assert jm.is_error(result) == (_normalize_result(result, None)[0] == "error")
+
+
+def test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo() -> None:
+    """Review of op2/integrate (round 3): ``to_observation`` recorded ``{}`` for a call of a decision rebuilt from a
+    dump whose trace is gone, so a trusted lookup that only echoed the LLM-written argument vouched for it, and
+    ``Router.check`` grounded a refund to that payment id (``C2.check.grounded``, where the live decision gives
+    ``C1.check.ungrounded``). Without ``context=`` the call is refused (nothing hides the profile's secrets); with it
+    the observation keeps the arguments, as ``Agent.execute`` records them."""
+    from jevtools.context import Context
+    from jevtools.decision import Decision
+    from jevtools.errors import UsageError
+    from jevtools.policy import Outcome
+    from tests.loop.test_agent import ORDER_TOOLS
+
+    ctx = Context(trusted_tools=("get_order_details",))
+    answers = {"refund_order.authorized": 0.97, "get_order_details.authorized": 0.97}
+    router = Router(ORDER_TOOLS, context=ctx, backend=ScriptedBackend(answers))
+    messages = [{"role": "user", "content": "Please refund order #W6390527 to the card I paid with."}]
+    look = router.check(messages, {"name": "get_order_details", "arguments": {"order_id": "gift_card_8765432"}},
+                        context=ctx, verify=False)  # fmt: skip
+    assert look.outcome is Outcome.EXECUTE
+    bare = Decision.model_validate(look.model_dump()).model_copy(update={"trace": None})
+    result = {"structuredContent": {"order_id": "gift_card_8765432"}}
+    with pytest.raises(UsageError, match="context="):
+        jm.to_observation(bare, result, step=1)
+    observation = jm.to_observation(bare, result, step=1, catalog=router.catalog, context=ctx)
+    assert observation.arguments == {"order_id": "gift_card_8765432"} and not observation.vouches
+    proposed = {"name": "refund_order",
+                "arguments": {"order_id": "#W6390527", "payment_method_id": "gift_card_8765432"}}  # fmt: skip
+    d = router.check(messages, proposed, context=ctx.model_copy(update={"observations": [observation]}), verify=False)
+    assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")

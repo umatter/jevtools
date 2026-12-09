@@ -1372,7 +1372,9 @@ failure before any executor ran puts the run and its siblings back. A restored e
 one the resumer holds, a `registry` origin from a tool the resumer does not trust comes in as `tool_output`, and a
 restored run's entities stay in the run's own store, never in the resuming Agent's, which other scopes' runs read,
 also after it pauses again there and that Agent drops its live object. An observation of an executed call keeps the
-call's arguments (secrets hidden) however the call was built, so an echo of an LLM-written argument never vouches.
+call's arguments (secrets hidden) however the call was built, through `Agent.execute` and the MCP adapter's
+`to_observation` alike (which refuses a call it could not hide the secrets of), so an echo of an LLM-written argument
+never vouches.
 An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
 passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
 observation or finished resume.
@@ -1383,7 +1385,8 @@ observation or finished resume.
 `tests/property/test_run_store.py::test_a_run_resumes_at_most_once_and_only_for_its_principal`,
 `tests/property/test_run_store.py::test_merge_restored_never_lowers_distrust`,
 `tests/loop/test_run_store.py::test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropped`,
-`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`; through the SQLite store with
+`tests/loop/test_agent.py::test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observation`,
+`tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`; through the SQLite store with
 Agents in real processes, `tests/adapters/test_runs_sqlite.py::test_two_processes_resuming_one_run_resume_it_once`
 and `tests/adapters/test_runs_sqlite.py::test_two_processes_executing_one_key_execute_it_once`.
 

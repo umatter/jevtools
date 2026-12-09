@@ -489,8 +489,8 @@ def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
         if _OBSERVATION_CLASSES.get(name) is not type(observation):
             raise RunStoreError(f"run {pid} does not round-trip: {part} class")
         observations.append({"class": name, "doc": _dump(observation, part, pid)})
-    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base, run.catalog)}) if s.call is not None else s,
-                   f"step {s.step}", pid) for s in run.steps]  # fmt: skip
+    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base, run.catalog)})
+                   if s.call is not None else s, f"step {s.step}", pid) for s in run.steps]  # fmt: skip
     shown = getattr(pending.call, "_shown", None) if pending.call is not None else None
     body: dict[str, Any] = {
         "state": "paused",

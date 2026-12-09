@@ -181,6 +181,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   store hid it without the router's catalog, while the observation of the same call hid it. The pausing Agent now
   hands the store its catalog (`PausedRun.catalog`, never stored) (DECISIONS "§6.5 a stored step call hides what its
   observation hides").
+- The MCP adapter's `to_observation` still recorded no arguments for a call of a decision rebuilt from a dump whose
+  trace is gone, and for any emitted call other than `decision.call`, so a trusted lookup that only repeated an
+  LLM-written value vouched for it and `Router.check` grounded a write to it. `to_observation` now takes `catalog=`
+  and `context=` and keeps such a call's arguments with every secret hidden; without `context=` it raises
+  `UsageError` rather than record nothing (DECISIONS "§6.4 the MCP observation of a call without its record view
+  keeps its arguments too").
 
 ## [0.4.0] - 2026-12-07
 

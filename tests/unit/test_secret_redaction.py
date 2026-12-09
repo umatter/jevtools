@@ -21,7 +21,7 @@ from jevtools.canonical import canonical_str
 from jevtools.cli import explain
 from jevtools.context import Context
 from jevtools.decision import Decision, Pending, PendingAction, Prompt, ToolCall, idempotency_key
-from jevtools.errors import PendingScopeError
+from jevtools.errors import PendingScopeError, UsageError
 from jevtools.feedback import FeedbackLog, FeedbackRecord
 from jevtools.loop import Agent, LoopBudget
 from jevtools.policy import Outcome
@@ -1563,8 +1563,10 @@ def test_the_calls_of_a_rebuilt_decision_print_no_secret(secret: str, confirm: s
             original = to_observation(d, {"ok": True}, step=1)
             assert original.arguments == {"ticket": SECRET_MARKER}
             assert to_observation(rebuilt, {"ok": True}, step=1).arguments == original.arguments  # from the trace
-            bare = to_observation(rebuilt.model_copy(update={"trace": None}), {"ok": True}, step=1)
-            assert bare.arguments == {} and secret not in repr(bare)
+            # without the trace nothing hides the profile's secrets: refused, rather than an observation with no
+            # arguments, whose echo would vouch (review of op2/integrate, round 3)
+            with pytest.raises(UsageError, match="context="):
+                to_observation(rebuilt.model_copy(update={"trace": None}), {"ok": True}, step=1)
     assert str(d.call) == f"close_ticket(ticket='{SECRET_MARKER}')"  # the original is untouched
 
 
@@ -1809,3 +1811,26 @@ def test_a_secret_slot_bound_from_a_tool_result_verifies_and_a_forged_label_fail
     for name, edit in forgeries.items():
         report = verify(_forged_doc(d.trace, edit), catalog=router.catalog, policy=router.policy)
         assert "secrets" in {c.name for c in report.failures}, (name, report.checks)
+
+
+@pytest.mark.parametrize("secret", [PIN])  # an API key in the ticket is capped to a card: no execute
+def test_the_mcp_observation_of_a_rebuilt_call_without_its_trace_hides_secrets_with_the_context(secret: str) -> None:
+    """Review of op2/integrate (round 3): ``to_observation`` recorded ``{}`` for a call of a rebuilt decision without
+    its trace (and for any emitted call other than ``decision.call``), so a trusted lookup that only echoed an
+    LLM-written argument vouched for it. With ``context=`` (and ``catalog=``) such a call's observation keeps its
+    arguments, every profile secret the marker, as ``Agent.execute`` records it; a decision that kept its record view
+    hides them with its own hidden secrets."""
+    from jevtools.adapters.mcp import to_observation
+
+    tool = copy.deepcopy(_CLOSE_TICKET)
+    del tool["function"]["x-jev"]["confirm"]
+    script = {**_CLOSE_TICKET_SCRIPT, "close_ticket.ticket": {SECRET_MARKER: 0.97, secret: 0.97}}
+    router, _ = _router(tool, script=script)
+    d = router.decide(f"Close ticket {secret} please")
+    assert d.outcome is Outcome.EXECUTE
+    bare = _rebuilt(d).model_copy(update={"trace": None})
+    observation = to_observation(bare, {"ok": True}, step=1, catalog=router.catalog, context=router.context)
+    assert observation.arguments == {"ticket": SECRET_MARKER} and secret not in repr(observation)
+    hand = ToolCall(name="close_ticket", arguments={"ticket": secret}, id=d.tool_calls[0].id, idempotency_key="k")
+    viewed = d.model_copy(update={"tool_calls": [hand], "call": hand})  # the record view of d, a call without one
+    assert to_observation(viewed, {"ok": True}, step=1).arguments == {"ticket": SECRET_MARKER}
