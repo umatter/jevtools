@@ -1155,10 +1155,23 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   (`Observation._real_echoes`, set by `context._with_call_arguments`; never dumped, documented or stored, so no record
   gains a value). An observation without them (read back from a run store or a dump) whose record hides a part of a
   value (a string or key holding the marker and more) vouches for nothing and repeats whatever it holds
-  (`Observation._masked`): what the call was made with is not known. One whose record hides only whole values (a
-  secret slot) reads as before. Tests:
+  (`Observation._masked`): what the call was made with is not known. One whose record hides a whole value does too
+  (round 5, below). Tests:
   `tests/loop/test_agent.py::test_execute_echo_of_an_argument_holding_a_profile_secret_never_vouches`,
   `tests/adapters/test_mcp.py::test_a_lookup_echoing_an_argument_that_holds_a_profile_secret_never_vouches`.
+- §6.4 a read-back record hiding a whole value vouches for nothing (2026-12-09, review of op2/integrate, round 5;
+  also on main): round 4 masked an observation read back without the real arguments only when its record hid a
+  *part* of a value, and read one hiding only whole values (`{"card": "‹secret›"}`) as before, as if a whole marker
+  were always a secret slot whose value the LLM did not write. It may be what the LLM wrote into a catalog secret
+  slot, or an LLM-written argument equal to a profile secret (`order_id="777"` with the CVV `777`, recorded
+  `{"order_id": "‹secret›"}`). The Agent that ran the call held the real arguments and got `C1.check.ungrounded` for
+  `refund_order(payment_method_id=<that value>)` after a trusted lookup that only echoed it; the same observation
+  restored from a run (`runs.observation_from_document`) or replayed from the ledger to another Agent sharing the
+  store vouched, and the refund was grounded (`C2.check.grounded`). → An observation without the real arguments
+  whose record holds the marker anywhere, whole or beside other text, vouches for nothing and repeats whatever it
+  holds (`context._hides_a_value`). A trusted lookup with a secret slot that found real data no longer vouches for it
+  once read back from a store; the Agent that ran it still does. Test:
+  `tests/loop/test_agent.py::test_a_read_back_echo_of_an_argument_its_record_hides_whole_never_vouches`.
 - §6.5 a cancelled waiter cancels only itself (2026-12-09, review of op2/integrate, round 4; the mechanism on main
   too): a coroutine waiting for a claim (`key:<K>`, `resume:<P>`) another flow of the same Agent held waited on
   `asyncio.wrap_future(claim)`; cancelling that wrapper (a client gone) cancelled the holder's claim future too. Every
