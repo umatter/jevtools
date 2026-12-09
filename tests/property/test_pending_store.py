@@ -1,17 +1,20 @@
 """Property tests of the pending store (docs/SPEC.md §7.2.4; DECISIONS "§7.2.4 consumed pending cards", "§7.2.4 late
-twins", "§7.2.4 length of a card's key record", "§7.2.4 pending cards across processes").
+twins", "§7.2.4 length of a card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked
+before it is claimed", "§6.5 an Agent resumes a run only for its requester").
 
 The §13 R2 router never gives two conversations one ``pending_id`` (the conversation enters the id), so the serve
 properties in ``test_proxy.py`` cannot reach the twins that share a ``pending_id`` across conversations. These drive
 ``adapters.pending`` directly, with ``pending_id``s drawn from a small pool so that they collide: asks that return at
 once, asks still deciding (``ask_mark`` taken, ``remember`` later) and replies by prefix or by ``pending_id``, under the
-store's lock as ``decide_turn`` runs them.
+store's lock as ``decide_turn`` runs them. The last property drives a :class:`~jevtools.loop.Agent` over the §13 R6
+router, whose resumes of its own runs never reach a router's refusal.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from typing import Any
 
 from hypothesis import event, given, note, settings
@@ -281,3 +284,187 @@ def test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound(
         evicted = [c for c in recent if c not in store]
         assert not evicted, evicted
         assert len(store) <= max_entries
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A str id is checked before it is claimed (DECISIONS "§7.2.4 a str id is checked before it is claimed")
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class _Writes(P.InMemoryPendingStore):
+    """An in-memory store that records every key written or deleted while ``recording``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.recording = False
+        self.writes: list[str] = []
+
+    def put(self, key: str, pending: Pending) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().put(key, pending)
+
+    def delete(self, key: str) -> None:
+        if self.recording:
+            self.writes.append(key)
+        super().delete(key)
+
+
+FOREIGN = {
+    "profile": ({"name": "Mallory", "home_city": "Bern"}, None),
+    "principal": (None, "principal:mallory"),
+    "both": ({"name": "Mallory", "home_city": "Bern"}, "principal:mallory"),
+}
+"""How the requester probing the id differs from the card's: another user profile, another principal (a router scope,
+as ``jevtools serve`` passes it), or both."""
+
+
+@settings(max_examples=max(5, settings.default.max_examples // 3))  # type: ignore[union-attr]  # two routers each
+@given(
+    st.sampled_from(["live", "spent", "resuming"]),
+    st.booleans(),
+    st.sampled_from(sorted(FOREIGN)),
+    st.sampled_from(["b", "a"]),
+    st.sampled_from(["selection", "reply"]),
+    st.booleans(),
+)
+def test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing(
+    state: str, stored: bool, foreign: str, on: str, answer: str, is_async: bool
+) -> None:
+    """Requester X's card d (raised on worker A; ``stored``: through ``decide_turn``, so X's adapter holds it under X's
+    scope too) is live, spent (a free-text "yes" brought it back) or being resumed by X. Another requester resumes d by
+    its str id on a router that does not hold it (worker B, or A once A spent d), synchronously or not, by a click or
+    a reply. Whatever the combination, the refusal is the one an id never issued gets (``UnknownPendingError``, its
+    message, no ``pending_id``), nothing is written to the store or to the resuming router's claims, and X's card is
+    as it was: X can still resume it unless it was spent."""
+    import asyncio
+
+    from jevtools.demo.scenario import demo_router
+    from jevtools.errors import UnknownPendingError
+    from jevtools.router import Router
+    from tests.scenario import scripts
+    from tests.scenario.fixtures import scenario_messages
+    from tests.unit.test_critical_click import ARGS, MODEL, READ_AS_OK, LiveLike, reading
+
+    store = _Writes()
+    a, b = (demo_router(LiveLike(reading(READ_AS_OK), model=MODEL), id_key=b"k" * 32, pending_store=store)
+            for _ in range(2))  # fmt: skip
+    request = scenario_messages(scripts.R3_REQUEST)
+    own = a.context.with_messages(request)
+    d = P.decide_turn(a, request, context=own, store=store) if stored else a.decide(request)
+    assert d.pending is not None and d.pending_id
+    token = None
+    if state == "spent":
+        assert a.resume(d.pending, reply="sure, go ahead").rule == "P9.critical.click_required"
+    elif state == "resuming":
+        assert a._shared is not None
+        token, _ = a._shared.claim(d.pending_id, a._call_of[d.pending_id])
+    router: Router = a if on == "a" and state == "spent" else b  # a router that does not hold d
+    assert d.pending_id not in router.pendings
+    user, scope = FOREIGN[foreign]
+    context = own if user is None else own.model_copy(update={"user": user})
+    kwargs: dict[str, Any] = {answer: "ok" if answer == "selection" else "yes go ahead please"}
+    before = (dict(router.pendings), dict(router._spent), set(router._resuming))
+    note(f"{state} stored={stored} {foreign} on={on} {answer} async={is_async}")
+    raised: BaseException | None = None
+    store.recording = True
+    try:
+        if is_async:
+            asyncio.run(router.aresume(d.pending_id, context=context, scope=scope, **kwargs))
+        else:
+            router.resume(d.pending_id, context=context, scope=scope, **kwargs)
+    except KeyError as exc:
+        raised = exc
+    finally:
+        store.recording = False
+    assert isinstance(raised, UnknownPendingError) and type(raised) is UnknownPendingError, raised
+    assert str(raised) == str(UnknownPendingError(f"unknown pending id (a {len(d.pending_id)}-character id)"))
+    assert raised.pending_id is None
+    assert store.writes == [], store.writes
+    assert (dict(router.pendings), dict(router._spent), set(router._resuming)) == before
+    event(f"probed a {state} card")
+    if token is not None:
+        assert a._shared is not None
+        a._shared.release(d.pending_id, a._call_of[d.pending_id], token)
+    if state != "spent":
+        done = a.resume(d.pending, selection="ok")
+        assert done.tool_calls and done.tool_calls[0].arguments == ARGS
+
+
+STRANGERS = {
+    "name": {"name": "Mallory"},
+    "email": {"email": "mallory@evil.example"},
+    "both": {"name": "Mallory", "email": "mallory@evil.example"},
+    "extra field": {"home_city": "Bern"},
+}
+"""How the requester probing an :class:`~jevtools.loop.Agent`'s run differs from its owner: the user profile only (so
+``Context.requester_sha256`` differs while the sources and the clock are the owner's)."""
+
+
+def _r6_shape(result: Any) -> tuple[Any, ...]:
+    return (result.outcome, [s.decision_id for s in result.steps], [o.tool for o in result.observations],
+            result.usage.rounds, result.usage.executions, result.notes)  # fmt: skip
+
+
+@cache
+def _clean_r6() -> tuple[tuple[Any, ...], list[dict[str, Any]]]:
+    """The owner's R6 run resumed with a click on an agent nobody else touched: its shape and the mail it sent."""
+    from tests.loop.support import r6_agent, r6_messages, r6_script
+    from tests.scenario.fixtures import scenario_context
+
+    agent, _, _, ws = r6_agent(r6_script())
+    first = agent.run(r6_messages(), context=scenario_context())
+    assert first.pending is not None
+    return _r6_shape(agent.resume(first.pending, selection="ok", context=scenario_context())), list(ws.sent)
+
+
+@settings(max_examples=max(5, settings.default.max_examples // 3))  # type: ignore[union-attr]  # an R6 agent each
+@given(st.sampled_from(["paused", "finished"]), st.sampled_from(sorted(STRANGERS)), st.booleans(), st.booleans())
+def test_an_agent_never_resumes_nor_replays_a_run_for_another_requester(
+    stage: str, stranger: str, by_handle: bool, is_async: bool
+) -> None:
+    """An Agent serving several requesters holds the owner's R6 run, paused on its confirm card or finished (the
+    owner clicked ok). Another requester resumes it by str id or by handle, synchronously or not. Whatever the
+    combination, the refusal is the one an id never issued gets (``UnknownPendingError``, its message, no
+    ``pending_id``), nothing of the owner's run is returned, nothing is executed, the agent's paused runs and results
+    are as they were, and the owner's own resume (or its replay) is the one an agent nobody else touched gives
+    (DECISIONS "§6.5 an Agent resumes a run only for its requester")."""
+    import asyncio
+
+    from jevtools.errors import UnknownPendingError
+    from jevtools.loop import Agent, LoopResult
+    from tests.loop.support import r6_agent, r6_messages, r6_script
+    from tests.scenario.fixtures import scenario_context
+
+    owner = scenario_context()
+    other = owner.model_copy(update={"user": {**owner.user, **STRANGERS[stranger]}})
+    assert other.requester_sha256 != owner.requester_sha256
+
+    def resume(agent: Agent, pending: Pending | str, context: Any) -> LoopResult:
+        if is_async:
+            return asyncio.run(agent.aresume(pending, selection="ok", context=context))
+        return agent.resume(pending, selection="ok", context=context)
+
+    clean, clean_sent = _clean_r6()
+    agent, _, _, ws = r6_agent(r6_script())
+    first = agent.run(r6_messages(), context=owner)
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    done = resume(agent, first.pending, owner) if stage == "finished" else None
+    before = (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed))
+    note(f"{stage} {stranger} by_handle={by_handle} async={is_async}")
+    raised: BaseException | None = None
+    try:
+        resume(agent, first.pending if by_handle else pid, other)
+    except KeyError as exc:
+        raised = exc
+    assert type(raised) is UnknownPendingError, raised
+    assert (str(raised), raised.pending_id) == (str(UnknownPendingError.for_id("x" * len(pid))), None)
+    assert (dict(agent._paused), dict(agent._results), len(ws.sent), len(agent.executed)) == before
+    after = resume(agent, pid, owner)
+    assert ws.sent == clean_sent
+    if done is None:
+        assert _r6_shape(after) == clean
+    else:
+        assert _r6_shape(done) == clean and after.decisions == done.decisions
+        assert after.notes == [*done.notes, f"replayed resume of {pid}"]

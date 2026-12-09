@@ -959,6 +959,11 @@ class Agent:
     :meth:`resume` and :meth:`execute`; its execution ledger runs an idempotency key at most once per scope
     across the Agents sharing it (DECISIONS "§6.5 paused runs across processes", "§6.5 idempotency across
     processes").
+
+    An agent may serve several requesters (``run(..., context=…)``): a run paused on a card, and the result of its
+    resume, belong to the requester of the context it ran under (``Context.requester_sha256``). A resume that passes
+    another requester's context is refused as an id never issued (:class:`~jevtools.errors.UnknownPendingError`,
+    the message the router gives), before anything is claimed, replayed or taken from the paused runs.
     """
 
     def __init__(
@@ -996,6 +1001,8 @@ class Agent:
             self._check_durable(runs)
         self._results: dict[tuple[str, str], LoopResult] = {}
         """Finished resumes by ``(owner, pending id)``: replayed to the scope that resumed them only."""
+        self._owners: dict[str, str] = {}
+        """The requester (``Context.requester_sha256``) of the run each pending id paused or was resumed for."""
         self._claims: dict[str, Future[None]] = {}
         """In-flight resumes (``resume:<pending id>``) and executions (``key:<idempotency key>``)."""
         self._claims_lock = threading.Lock()
@@ -1029,7 +1036,9 @@ class Agent:
     ) -> LoopResult:
         """Continue a run paused on a confirm/clarify: ``selection`` is a click, ``reply`` free text. ``context``
         replaces the host context (fresh sources for the TOCTOU check). Resuming the same pending again replays
-        the first result: nothing is executed twice. ``scope``: the one the run was paused under (:meth:`run`)."""
+        the first result: nothing is executed twice. ``scope``: the one the run was paused under (:meth:`run`).
+        A ``context`` of another requester than the run's, and an id never issued, raise
+        :class:`~jevtools.errors.UnknownPendingError` (a ``KeyError``), one refusal for both."""
         return self._drive(self._resume(pending, selection, reply, context, scope))
 
     async def aresume(
@@ -1394,6 +1403,11 @@ class Agent:
         pending_id = pending if isinstance(pending, str) else pending.pending_id
         if scope is None and getattr(self.runs, "durable", False):
             raise UsageError("a durable run store needs scope=: the principal the run belongs to")
+        owner = self._owners.get(pending_id)
+        if owner is not None and context is not None and context.requester_sha256 != owner:
+            # another requester's run (paused or finished): refused before it is claimed, replayed or popped, and
+            # as an id never issued, so the refusal does not say whether this agent holds the id
+            raise UnknownPendingError.for_id(pending_id)
         name = f"resume:{pending_id}"
         while True:  # claimed before the first effect, so a concurrent resume of the same pending waits and replays
             claim, mine = self._claim(name)
@@ -1423,7 +1437,9 @@ class Agent:
                                               "never stored, or paused under another context: pass that context)",
                                               pending_id=known)  # fmt: skip
                 # e.g. a restarted process: rebuild the run from the pending handle
-                handle = pending if isinstance(pending, Pending) else self.router.pendings[pending_id]
+                handle = pending if isinstance(pending, Pending) else self.router.pendings.get(pending_id)
+                if handle is None:
+                    raise UnknownPendingError.for_id(pending_id)  # as the router refuses it
                 turns = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
                 run = _Run(base=base, messages=turns, observations=list(base.observations),
                            turn=sum(1 for t in turns if t.role == "user"))  # fmt: skip
@@ -1447,6 +1463,7 @@ class Agent:
                 raise
             self._account(run, decision)
             result = yield from self._loop(run, who, first=decision)
+            self._owners.setdefault(pending_id, run.base.requester_sha256)  # a run rebuilt from its handle
             self._results[(who.owner, pending_id)] = result
             return result
         finally:
@@ -1554,6 +1571,7 @@ class Agent:
             if decision.outcome is not Outcome.EXECUTE or not decision.tool_calls:
                 run.steps.append(record)
                 if decision.outcome in (Outcome.CONFIRM, Outcome.CLARIFY) and decision.pending is not None:
+                    self._owners[decision.pending.pending_id] = run.base.requester_sha256
                     return self._pause(run, decision, who)
                 return self._result(run, decision.outcome, decision.rule, _reason(decision),
                                     pending=decision.pending, content=decision.content)  # fmt: skip

@@ -82,19 +82,29 @@ def test_a_scoped_card_replied_to_after_a_restart_compiles_a_fresh_turn(tmp_path
 
 def test_a_card_registered_after_the_first_scope_check_is_refused_on_the_handle_resumed() -> None:
     """The check looked a str id up before the claim and found nothing; ``_resume_flow`` read it again after a
-    concurrent decide had registered Alice's card, and resumed it for Bob with no check at all."""
+    concurrent decide had registered Alice's card, and resumed it for Bob with no check at all. Since a str id the
+    router does not hold is refused before the claim (DECISIONS "§7.2.4 a str id is checked before it is claimed"),
+    the claim, inside which the concurrent decide ran, is never reached: Bob's resume is refused as an unknown id and
+    nothing races it. Once Alice's card is registered, Bob's resume is refused on the handle, as before."""
     probe = worker()
     pid = str(probe.decide(REQUEST, context=r3_context(probe)).pending_id)
     router = worker()
     claimed = router._claimed
+    entered: list[str] = []
 
     @contextmanager
     def racing(pending: Any, context: Any = None) -> Any:
+        entered.append(str(pending))
         with claimed(pending, context):
             assert str(router.decide(REQUEST, context=r3_context(router)).pending_id) == pid  # another thread
             yield
 
     router._claimed = racing  # type: ignore[method-assign]
+    with pytest.raises(jt.UnknownPendingError):
+        router.resume(pid, selection="ok", context=r3_context(router), scope="bob")
+    assert entered == [] and pid not in router.pendings
+    router._claimed = claimed  # type: ignore[method-assign]
+    assert str(router.decide(REQUEST, context=r3_context(router)).pending_id) == pid  # Alice's card, registered
     with pytest.raises(jt.PendingScopeError):
         router.resume(pid, selection="ok", context=r3_context(router), scope="bob")
 

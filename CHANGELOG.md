@@ -113,6 +113,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   so is `Guard`'s refusal reason for it.
 - A resume of a spent pending id from another worker sharing the pending store named the live card that replaced it,
   which could be another requester's. It now does so only after checking the handle's scope.
+- `Router.resume` of a str pending id the router never held claimed the id before checking its scope, so whoever
+  knew or guessed another requester's id could hold that card's claim while the refusal ran (refusing its owner's
+  reply meanwhile) and tell from the error whether the card was spent or being resumed. Such an id is now checked
+  first, against the card the pending store holds for the resuming requester, and is otherwise refused exactly as an
+  unknown id is (`UnknownPendingError`, same message), before anything is claimed or written. One consequence: a
+  spent id resumed on a worker that holds no card of it now raises `UnknownPendingError`, not `PendingSpentError`.
+- `Agent.resume` replayed a finished resume, and took a paused run out of its memory, before the router checked who
+  was resuming. With an agent serving several requesters, another requester holding a leaked or guessed pending id
+  got the owner's whole `LoopResult` (call arguments, observations), or made the owner's click run without its paused
+  run (earlier steps lost, budget caps restarted). A resume with another requester's context is now refused first,
+  as an id never issued (`UnknownPendingError`, the router's message), and an id never issued raises that error
+  instead of a bare `KeyError`.
 - `jevtools serve` refuses to start when the trace key equals the id key, the feedback key or a bearer token, or
   either is a prefix of the other. As in 0.4.0, the feedback key is loaded (and an unset one refused) only when
   `feedback_log` is set.

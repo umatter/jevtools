@@ -166,7 +166,12 @@ def test_a_run_round_trips_in_type_and_value() -> None:
     body = run_document(run, principal=PRINCIPAL)
     back = run_from_document(json.loads(json.dumps(body)), "pnd_0001", principal=PRINCIPAL)
     assert back.restored and back.messages == run.messages and back.observations == run.observations
-    assert back.entity_snapshot == run.entity_snapshot and back.pending == run.pending
+    assert back.entity_snapshot == run.entity_snapshot
+    # the handle field by field: ``==`` also compares private attributes, and a restored handle has no record view
+    # until the resuming Agent hides its secrets (DECISIONS "§3.10 / §14 the record documents of a decision without
+    # its record view")
+    assert back.pending is not None and run.pending is not None
+    assert type(back.pending) is Pending and back.pending.model_dump() == run.pending.model_dump()
     assert type(back.observations[0]) is type(run.observations[0])
     assert (back.turn, back.step, back.outcomes, back.contents) == (1, 1, {"tag1": "ok"}, {"tag2"})
     assert "decisions" not in json.dumps(body) and "requester_sha256" not in json.dumps(body)

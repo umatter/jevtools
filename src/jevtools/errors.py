@@ -134,6 +134,13 @@ class PendingError(JevtoolsError):
 class UnknownPendingError(PendingError, _KeyMessage):
     """The pending id names no card this router holds (expired and forgotten, never raised, or answered)."""
 
+    @classmethod
+    def for_id(cls, pending: object) -> UnknownPendingError:
+        """The refusal of an id never issued, the same for every id of one length: the id is the caller's text, so
+        the message gives its length only (exception messages are records) and ``pending_id`` is ``None``."""
+        size = f"a {len(pending)}-character id" if isinstance(pending, str) else f"a {type(pending).__name__}"
+        return cls(f"unknown pending id ({size})")
+
 
 class PendingSpentError(PendingError, _KeyMessage):
     """The card was answered, or another card of its call was: one call keeps one live card. The message names the
