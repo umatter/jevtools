@@ -1098,8 +1098,9 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   tombstoned id is admitted as the run was (another requester `UnknownPendingError`, above) and then `RunTaken`, so
   the Agent raises `PendingSpentError` and never rebuilds the run. `release_run` puts back the run and the siblings
   of that claim's token only (a forged or stale release changes nothing). The newest `TAKEN_MAX` (10,000) claimed ids
-  are remembered (`InMemoryRunStore(taken_max=)`); an older one reads as never stored again. Pausing again under a
-  claimed id replaces its tombstone, so a default Agent pauses and resumes as before. Tests:
+  are remembered (`InMemoryRunStore(taken_max=)`); an older one reads as never stored again (amended the same day by
+  "§6.5 an in-memory tombstone outlives its card": a tombstone younger than `PENDING_TTL` is kept over the cap).
+  Pausing again under a claimed id replaces its tombstone, so a default Agent pauses and resumes as before. Tests:
   `tests/loop/test_run_store.py::test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again`,
   `tests/loop/test_run_store.py::test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued`,
   `tests/loop/test_run_store.py::test_the_in_memory_store_tombstones_a_claimed_run_and_its_siblings_and_release_reverts_them`.
@@ -1125,10 +1126,64 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   secret paths, the catalog's secret slots and every profile secret of `context` (and of the decision's record view,
   when it kept one) the marker, as `Agent.execute` records it. A call nothing could hide the profile secrets of (no
   record view, no trace of it, no `context`) raises `UsageError` naming `context=`: `{}` launders, the call's
-  arguments in clear would put a profile secret in a record. Tests:
+  arguments in clear would put a profile secret in a record (amended the same day by "§6.4 an observation without its
+  call's view needs the catalog": `catalog=` is required too). Tests:
   `tests/adapters/test_mcp.py::test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for_its_echo`,
   `tests/unit/test_secret_redaction.py::test_the_mcp_observation_of_a_rebuilt_call_without_its_trace_hides_secrets_with_the_context`,
   `tests/unit/test_secret_redaction.py::test_the_calls_of_a_rebuilt_decision_print_no_secret`.
+- §6.4 an observation without its call's view needs the catalog (2026-12-09, review of op2/integrate, round 4; amends
+  the entry above): `to_observation(context=)` without `catalog=` of a call with neither its record view nor its trace
+  hid the context's profile secrets but not a catalog-declared secret slot filled from a nested profile field under a
+  name that is no secret name (`door` with `default_from: user.office.door`), so the door code went into the
+  observation's arguments, a record, in clear; the `UsageError` named `catalog=` only in parentheses. Before round 3
+  the same path recorded `{}` (laundering, no leak). It is the defect "§6.5 a stored step call hides what its
+  observation hides" fixed in `runs._stored_call`. → `Decision._call_record_arguments` falls back to the call itself
+  only with both `context` and `catalog` (or the decision's record view); else `None`, and `to_observation` raises
+  `UsageError` naming both. Test:
+  `tests/adapters/test_mcp.py::test_the_observation_of_a_viewless_call_from_context_alone_is_refused`.
+- §6.4 echoes are read from the real arguments (2026-12-09, review of op2/integrate, round 4; on main for router-built
+  calls): echo detection (`Observation.echoes`, `repeats`, `only_echoes`, `vouches`) read the observation's recorded
+  `arguments`, which hide every profile secret, also as a whole token inside an LLM-written value (`scrub`;
+  `MIN_SECRET_TEXT` is 3, so a CVV counts). With the profile's CVV `777`, `get_order_details(order_id=
+  "credit_card_777")` was recorded `{"order_id": "credit_card_‹secret›"}`; the trusted tool's echo `credit_card_777`
+  matched no echo, the lookup vouched, and `Router.check` grounded `refund_order(payment_method_id="credit_card_777")`
+  (`C2.check.grounded`; `C1.check.ungrounded` without the CVV). Every route that records from a `ToolCall` did it:
+  the router-built call's `redacted_arguments`, `Agent._recorded_arguments`, `Decision._call_record_arguments`; a
+  `role: tool` message (`Context.all_observations`) records the raw arguments and was not affected, so the two routes
+  disagreed on the same evidence. → The record is unchanged; echoes are detected against the call's real arguments,
+  which `Agent._execute` and `adapters.mcp.to_observation` hold on the observation in memory
+  (`Observation._real_echoes`, set by `context._with_call_arguments`; never dumped, documented or stored, so no record
+  gains a value). An observation without them (read back from a run store or a dump) whose record hides a part of a
+  value (a string or key holding the marker and more) vouches for nothing and repeats whatever it holds
+  (`Observation._masked`): what the call was made with is not known. One whose record hides only whole values (a
+  secret slot) reads as before. Tests:
+  `tests/loop/test_agent.py::test_execute_echo_of_an_argument_holding_a_profile_secret_never_vouches`,
+  `tests/adapters/test_mcp.py::test_a_lookup_echoing_an_argument_that_holds_a_profile_secret_never_vouches`.
+- §6.5 a cancelled waiter cancels only itself (2026-12-09, review of op2/integrate, round 4; the mechanism on main
+  too): a coroutine waiting for a claim (`key:<K>`, `resume:<P>`) another flow of the same Agent held waited on
+  `asyncio.wrap_future(claim)`; cancelling that wrapper (a client gone) cancelled the holder's claim future too. Every
+  other waiter woke with `CancelledError` while the holder still ran, and the holder's `_release` raised
+  `InvalidStateError` from `set_result` after its executor had run and `finish_execution` had recorded it, in place
+  of its result: `_results` was never written, and with the run store's claim already spent a retry was
+  `PendingSpentError` on every Agent, so the result of a step that ran could never be replayed (200 gathered
+  iterations: 45 to 51 such losses). → `_aperform` waits on `asyncio.shield(asyncio.wrap_future(claim))`, and
+  `_release` sets the result only on a claim that is not cancelled (`set_running_or_notify_cancel`). Nothing ran
+  twice before or after. Tests:
+  `tests/loop/test_run_store.py::test_a_cancelled_waiter_leaves_the_holders_claim_and_the_other_waiters_alone`,
+  `tests/loop/test_run_store.py::test_a_resume_whose_key_waiter_is_cancelled_keeps_its_result`.
+- §6.5 an in-memory tombstone outlives its card (2026-12-09, review of op2/integrate, round 4; amends "§6.5 a run
+  claimed from a shared in-memory store never resumes again"): tombstones were evicted by count, so once
+  `taken_max` newer ids were claimed a young tombstone was dropped, `claim_run` returned `None`, and an Agent whose
+  router still held the card (alive for `PENDING_TTL`, 15 minutes) rebuilt the run and ran the reply's call again,
+  the defect the tombstone was added for. Each tombstone also kept the claimed run's base context (the caller's
+  sources, profile and observations: 526 KB of 540 KB in the review's case), which `Agent._admit` never reads. → A
+  tombstone records when it was laid (the store's monotonic clock) and is dropped over the cap only once it is older
+  than `PENDING_TTL`, when no card of its run can be resumed; younger ones are kept over the cap (memory grows with
+  the claims of the last 15 minutes rather than a run executing twice). The admission view keeps a placeholder
+  `Context()` for `base`; it keeps the handle whole, its state's conversation included, since admission compares the
+  whole handle (13 KB in the same case). Spent siblings stay whole, as a release puts them back. Tests:
+  `tests/loop/test_run_store.py::test_a_tombstone_outlives_the_card_however_many_ids_are_claimed_after_it`,
+  `tests/loop/test_run_store.py::test_a_claimed_runs_tombstone_keeps_no_conversation_or_context`.
 - §6.5 a restored run stored again keeps its steps' arguments (2026-12-09, review of op2/integrate): `run_document`
   stored each step's call as `call.redacted()`, which holds no argument for a call without its record view, and every
   step call read back from the store is one. A restored run that paused again (a second clarify) stored its earlier
@@ -1367,6 +1422,21 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   `tests/unit/test_secret_redaction.py::test_a_persisted_langchain_menu_message_does_not_label_the_secret_the_requester_typed`,
   `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`,
   `tests/unit/test_secret_redaction.py::test_pydantic_ai_hosts_render_and_click_the_requesters_menu`.
+- §3.5.1 / §14 a persisted interrupt labels no secret (2026-12-09, review of op2/integrate, round 4; amends the entry
+  above): `confirm_node` interrupted with the requester's card, and LangGraph persists an interrupt's value in the
+  thread's checkpoint (`pending_writes` `__interrupt__`) beside the message, so for the menu of `Close ticket 1180 or
+  4321` the checkpoint read option `pick:ticket:1` as `4321` in the interrupt and as `‹secret›` in the message's
+  record: the pairing the entry above removed from the message. → In the interrupt, a text the record shows as the
+  marker is never the requester's (`_requester.requester_prompt(beside_record=True)`): it reads as in a process that
+  does not hold the card (the prompt text from `content`, a fixed option's fixed text, else `NOT_SHOWN`), and a
+  click on such an option is sent as its id, which the resume reads. Texts the record shows, or hides only for want
+  of its record view (a rebuilt decision, which labels nothing), are still the requester's. A LangGraph host thus no
+  longer shows the requester the text of a menu option holding a profile secret they typed; it shows `NOT_SHOWN`.
+  `content`, the requester's card text, is unchanged (the user's own message in the same checkpoint names the values
+  anyway). Pydantic AI's `requester_prompt` is a host call whose result is not persisted by the adapter, and is
+  unchanged. Tests:
+  `tests/unit/test_secret_redaction.py::test_a_langgraph_checkpoint_does_not_label_the_secret_the_requester_typed`,
+  `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`.
 
 ### Pydantic AI (`adapters/pydantic_ai.py`)
 

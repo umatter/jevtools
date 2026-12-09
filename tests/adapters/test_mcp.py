@@ -215,7 +215,8 @@ def test_the_observation_of_a_viewless_call_from_context_alone_is_refused() -> N
     decided = router.decide("Unlock my office door please")
     call = ToolCall(name="unlock", arguments={"door": "731942", "note": "opened 731942"}, id="c1", idempotency_key="k1")
     bare = Decision.model_validate(decided.model_dump()).model_copy(
-        update={"trace": None, "tool_calls": [call], "call": call})
+        update={"trace": None, "tool_calls": [call], "call": call}
+    )
     assert not bare._hidden_known
     result = {"structuredContent": {"ok": True}}
     with pytest.raises(UsageError, match="catalog="):

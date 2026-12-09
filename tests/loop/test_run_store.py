@@ -1383,7 +1383,8 @@ def test_a_tombstone_outlives_the_card_however_many_ids_are_claimed_after_it() -
     """Review of op2/integrate (round 4): the in-memory store dropped its oldest tombstone once ``taken_max`` newer
     ids were claimed, however young it was, so after Agent two resumed one's run and other users' claims pushed the
     tombstone out, one's resume found no run, rebuilt it from its router's still-live card and ran the reply's call a
-    second time. A tombstone is kept while a card of its run can live (:data:`PENDING_TTL`); only older ones make room."""
+    second time. A tombstone is kept while a card of its run can live (:data:`PENDING_TTL`); only older ones make
+    room."""
     store, ws, one, two = _shared_memory_pair()
     store._taken_max = 2
     clock = [1000.0]

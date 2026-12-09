@@ -20,9 +20,9 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from jevtools.canonical import jsonable
+from jevtools.context import _with_call_arguments
 from jevtools.decision import Decision, ToolCall
 from jevtools.errors import NotExecutableError, UsageError
-from jevtools.context import _with_call_arguments
 from jevtools.loop import IDEMPOTENCY_META_KEY, LoopObservation, ingest_observation, mcp_is_error
 from jevtools.sources.toolsource import result_data
 
