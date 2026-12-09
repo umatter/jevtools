@@ -104,7 +104,8 @@ src/jevtools/
                          scope= (the requester beyond the context) mixed into ids and call marks, recorded as a
                          keyed tag in a card's handle; a resume under another scope: PendingScopeError
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, PausedRun, ingest_observation (§6)
-  runs.py                RunStore protocol (paused runs, the execution ledger), InMemoryRunStore (the default), the
+  runs.py                RunStore protocol (paused runs, the execution ledger), InMemoryRunStore (the default;
+                         tombstones claimed ids and their sibling cards, as a durable store does), the
                          sealed-record codec durable stores share: seal_record/open_record (HMAC before parsing),
                          run_document (fidelity check)/run_from_document (decode invariants), principal, owner and
                          call tags
@@ -161,7 +162,7 @@ src/jevtools/
     openai.py            complete/acomplete, wrap, error mapping (§7.2.1, §7.2.2)
     anthropic.py         tool_use emitter, Anthropic tool ingest (§3.10)
     langchain.py         JevChatModel, confirm_node (§7.2.3)
-    pydantic_ai.py       JevModel (§7.2.5)
+    pydantic_ai.py       JevModel, requester_prompt/option_reply (§7.2.5)
     mcp.py               call_decision, result → observation (§7.1)
     pending.py           PendingStore protocol, InMemoryPendingStore, prefix-hash matching (§7.2.4); both keys
                          (pending_key, prefix_key) carry the requester's pending_scope (passed to the router as
@@ -170,8 +171,11 @@ src/jevtools/
                          cards of one call linked by call_key (HMAC under id_key); SharedPendingStore: atomic()
     pending_sqlite.py    SqlitePendingStore: the reference shared store (one SQLite file, several processes)
     runs_sqlite.py       SqliteRunStore: paused runs, sibling-card claims and the execution ledger in one SQLite file
-                         (sealed rows verified before they are read; cipher= or plaintext=True; owner-only file)
+                         (sealed rows verified before they are read; cipher= or plaintext=True; creates its file
+                         owner-only)
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
+    _requester.py        a card as its requester sees it, kept in process memory (never in a message, which is a
+                         record) for confirm_node and requester_prompt
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;
                          FrontDoor middleware (Host allow-list, bearer tokens whose name scopes pending cards, the
