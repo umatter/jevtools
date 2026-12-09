@@ -713,6 +713,28 @@ def test_execute_replays_a_key_done_elsewhere_for_the_same_principal_only() -> N
     assert len(ws.calls("get_weather")) == 2 and other.status == "ok"
 
 
+def _replays_only_to_its_principal(agent: Agent, ws: Workspace) -> None:
+    alice = agent.execute(_weather_call("idem_shared0000002"), scope="alice")
+    bob = agent.execute(_weather_call("idem_shared0000002", city="Bern"), scope="bob")  # the same key, by hand
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Bern"]  # bob's own execution
+    assert "Bern" in str(bob.content) and "Zurich" not in str(bob.content)  # never alice's observation
+    again = agent.execute(_weather_call("idem_shared0000002"), scope="alice")
+    assert again.content == alice.content and len(ws.calls("get_weather")) == 2  # alice's replay, not bob's
+
+
+def test_an_agent_replays_a_key_only_to_the_principal_that_ran_it_in_a_durable_store() -> None:
+    """The property test of I17 found it: ``Agent.executed`` replayed one principal's observation to another that
+    reused the key (DECISIONS "§6.5 idempotency across processes")."""
+    store, ws, one, _ = durable_pair(weather_script)
+    _replays_only_to_its_principal(one, ws)
+
+
+def test_an_agent_replays_a_key_only_to_the_principal_that_ran_it_in_memory() -> None:
+    ws = Workspace()
+    router, _ = scenario_router(weather_script)
+    _replays_only_to_its_principal(Agent(router, ws.executors()), ws)
+
+
 def test_an_interrupted_execution_stays_in_doubt_in_a_durable_store() -> None:
     store, ws, one, two = durable_pair(weather_script)
     calls: list[str] = []

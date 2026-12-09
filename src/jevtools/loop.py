@@ -970,6 +970,8 @@ class Agent:
         self.preview_chars = preview_chars
         self.executed: dict[str, LoopObservation] = {}
         """Observations by idempotency key of every call executed in this session."""
+        self._executed_by: dict[str, str] = {}
+        """The principal each observation in :attr:`executed` belongs to: a key is replayed from there only to it."""
         if runs is None:
             from jevtools.runs import InMemoryRunStore
 
@@ -1244,6 +1246,20 @@ class Agent:
             while len(self._own) > LIVE_MAX:
                 self._own.pop(next(iter(self._own)))
 
+    def _executed_for(self, key: str, principal: str) -> LoopObservation | None:
+        """The observation :attr:`executed` holds for ``key`` when it belongs to ``principal`` (or to no recorded
+        principal: an entry the host put there), else ``None``: another principal that reuses a key gets its own
+        ledger entry and execution, never this one's result (DECISIONS "§6.5 idempotency across processes")."""
+        held = self.executed.get(key)
+        if held is None:
+            return None
+        owner = self._executed_by.get(key)
+        return held if owner is None or owner == principal else None
+
+    def _remember(self, key: str, principal: str, observation: LoopObservation) -> None:
+        self.executed[key] = observation
+        self._executed_by[key] = principal
+
     def _done_elsewhere(self, principal: str, key: str) -> bool:
         """Whether the run store's ledger holds ``key`` as done for ``principal`` (another Agent ran it)."""
         try:
@@ -1495,7 +1511,7 @@ class Agent:
             digest = self._call_tag(call)
             previous = run.outcomes.get(digest)
             try:
-                repeat = previous == "ok" or call.idempotency_key in self.executed or \
+                repeat = previous == "ok" or self._executed_for(call.idempotency_key, who.principal) is not None or \
                     self._done_elsewhere(who.principal, call.idempotency_key)  # fmt: skip
             except _Held as held:
                 return self._held(run, record, held)
@@ -1556,8 +1572,9 @@ class Agent:
                 break
             yield _Wait(claim)
         try:
-            if key in self.executed:
-                return self.executed[key], 0
+            held = self._executed_for(key, principal)
+            if held is not None:
+                return held, 0
             token = secrets.token_hex(16)
             try:
                 entry = self.runs.begin_execution(principal, key, token, call.name)
@@ -1566,7 +1583,7 @@ class Agent:
             except RunStoreError:
                 raise _Held(RULE_STORE, "store", "the run store failed before the call") from None
             if entry.state == "done" and isinstance(entry.observation, LoopObservation):
-                self.executed[key] = entry.observation
+                self._remember(key, principal, entry.observation)
                 return entry.observation, 0
             if entry.state != "claimed":
                 raise _Held(RULE_IN_DOUBT, "in_doubt", "the key is running elsewhere, or may have run")
@@ -1593,7 +1610,7 @@ class Agent:
             except RunStoreError:
                 if notes is not None:
                     notes.append(f"execution of {key} not recorded in the run store; the key stays in doubt")
-            self.executed[key] = observation
+            self._remember(key, principal, observation)
             return observation, attempts
         finally:
             self._release(name, claim)
