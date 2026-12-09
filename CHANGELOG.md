@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Added
 
 - `Decision.explain()` and `Trace.explain()`: the account `jevtools explain` prints, now in code (`jevtools.explain`).
@@ -52,8 +54,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
   (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
   paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
-  file is on an encrypted disk; the store creates its file owner-only (a file that already exists keeps its mode, so
-  create it owner-only yourself) (DECISIONS "§6.5 the SQLite run store").
+  file is on an encrypted disk; the store creates its file owner-only and refuses an existing file (or a `-journal`,
+  `-wal` or `-shm` file left beside it) that is a symlink, not a regular file, another user's or readable or writable
+  by group or others (DECISIONS "§6.5 the SQLite run store", "… refuses an open file").
 
 ### Changed
 
@@ -974,7 +977,8 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/umatter/jevtools/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/umatter/jevtools/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/umatter/jevtools/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/umatter/jevtools/compare/v0.1.0...v0.2.0

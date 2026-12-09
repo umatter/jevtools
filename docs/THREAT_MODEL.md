@@ -2,8 +2,8 @@
 
 This document is for a security reviewer, or an adopter deciding whether to put jevtools between an LLM-facing
 application and tools that act on the world. It says what jevtools protects, whom it trusts, which attackers it
-stops and how, which tests check each claim, and what is left. It describes the code as of 0.4.0 (CHANGELOG
-"[0.4.0]"). [SECURITY.md](../SECURITY.md) is the reporting policy. Where this document and [SPEC.md](SPEC.md)
+stops and how, which tests check each claim, and what is left. It describes the code as of 0.5.0 (CHANGELOG
+"[0.5.0]"). [SECURITY.md](../SECURITY.md) is the reporting policy. Where this document and [SPEC.md](SPEC.md)
 differ, SPEC.md is normative; [DECISIONS.md](DECISIONS.md) records every rule below in more detail.
 
 Every test node id, source path and `jevtools.…` name in this file is checked by `tests/docs/test_threat_model.py`:

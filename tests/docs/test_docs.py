@@ -33,6 +33,12 @@ def readme() -> str:
     return README.read_text(encoding="utf-8")
 
 
+def _changelog_section(version: str) -> str:
+    """The CHANGELOG section of ``version`` (a release's own section, so new [Unreleased] entries leave it alone)."""
+    sections = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## [")[1:]
+    return next(s for s in sections if s.startswith(f"{version}]"))
+
+
 def intro() -> str:
     """The README text before "How it works", whitespace-normalized."""
     return " ".join(readme().split("## How it works", 1)[0].split())
@@ -170,8 +176,8 @@ def test_the_request_id_claims_name_a_line_only_where_one_is_written() -> None:
     with TestClient(app, base_url="http://localhost") as client:
         answer = client.get("/v1/models")
     assert answer.headers["x-request-id"].startswith("req_") and lines == []  # an id, no line
-    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## [", 2)[1]  # [Unreleased]
-    for name, text in (("README.md", readme()), ("CHANGELOG.md [Unreleased]", changelog)):
+    changelog = _changelog_section("0.5.0")  # the release that made the claim
+    for name, text in (("README.md", readme()), ("CHANGELOG.md [0.5.0]", changelog)):
         flat = " ".join(text.split())
         claims = [s for s in re.split(r"(?<=[.;])\s+", flat) if "x-request-id" in s and re.search(r"nam\w+ its line", s)]
         assert claims, name
@@ -193,19 +199,24 @@ def _decision_entry(title: str) -> str:
 
 
 def test_the_changelog_says_the_sqlite_run_store_creates_its_file_owner_only(tmp_path: Path) -> None:
-    """Review of op2/integrate (round 3): the CHANGELOG said "the file is owner-only", but ``SqliteRunStore`` applies
-    ``0o600`` only to a file it creates; a path the host made beforehand keeps its mode. The docs say "created"."""
+    """Review of op2/integrate (round 3): the CHANGELOG said "the file is owner-only", but ``SqliteRunStore`` applied
+    ``0o600`` only to a file it created. Since 0.5.0 it refuses an existing file open to group or others (and never
+    chmods it); the CHANGELOG says both."""
     import stat
 
     from jevtools.adapters.runs_sqlite import SqliteRunStore
+    from jevtools.errors import ConfigError
 
     path = tmp_path / "runs.db"
     path.touch(mode=0o644)
     os.chmod(path, 0o644)
-    SqliteRunStore(path, key=b"k" * 32, plaintext=True).bind("tag")
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644  # an existing file keeps its mode
-    changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## [", 2)[1].split())
+    if hasattr(os, "geteuid"):
+        with pytest.raises(ConfigError):
+            SqliteRunStore(path, key=b"k" * 32, plaintext=True)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644  # refused, never chmodded
+    changelog = " ".join(_changelog_section("0.5.0").split())
     assert "the file is owner-only" not in changelog and "creates its file owner-only" in changelog
+    assert "refuses an existing file" in changelog
 
 
 def test_the_run_store_errors_staying_out_of_the_top_level_is_a_recorded_decision() -> None:

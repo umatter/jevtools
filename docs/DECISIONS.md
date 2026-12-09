@@ -935,7 +935,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   is UTF-8 encoded); a store without `cipher=` (anything with `encrypt`/`decrypt`, e.g. Fernet) needs an explicit
   `plaintext=True`, and both together are refused (`ConfigError`), because SECURITY.md requires persisted handles to
   be encrypted at rest and the rows hold handles, user turns and tool output; the file is created owner-only either
-  way. Every method is one `BEGIN IMMEDIATE` transaction on a per-thread connection; a SQLite failure (a lock held
+  way, and an existing file open to group or others is refused (below, "the SQLite run store refuses an open file").
+  Every method is one `BEGIN IMMEDIATE` transaction on a per-thread connection; a SQLite failure (a lock held
   past `timeout`) is a `RunStoreError`, never a bare `sqlite3` error. Deadlines: a paused run `ttl` (24 h) after it was
   put; a tombstone (claimed or sibling) no earlier than the paused row's and at least `ttl` after the claim; a running
   ledger row and the binding row never; a done row `executed_ttl` (7 days) after it finished. Every write
@@ -1024,6 +1025,19 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   pin two documented properties no test reached: editing a row's `principal` and `call_tag` columns hides no sibling
   from a claim, and a stale release (a first claim released again after a second claim took the run) puts nothing
   back.
+- §6.5 the SQLite run store refuses an open file (2026-12-09, before 0.5.0): the store created its file owner-only but
+  opened an existing one whatever its mode, so a 0644 file (made by hand, or copied) left every row, handles, user
+  turns and tool output, readable by every local user, with only the docs to say so → `SqliteRunStore` refuses
+  (`ConfigError`, "chmod 600 it, or choose another path") an existing file that is a symlink, not a regular file,
+  another user's or readable or writable by group or others, as the proxy's decision log refuses its file
+  (`[serve.log] decisions`, §7.2.4), and never chmods it. A `-journal`, `-wal` or `-shm` file left beside it is held
+  to the same rules (review of 0.5.0): SQLite reuses a leftover WAL as it finds it, so after `chmod 600` on the
+  database alone a 0644 WAL left by a crash still took every new row; one SQLite creates itself gets the database
+  file's mode. A new file is created with `O_EXCL` and `O_NOFOLLOW`, so a dangling symlink at the path is refused, not
+  followed. On a platform without POSIX owners (Windows) only the symlink and regular-file checks apply. SQLite then
+  opens the file by path: whoever can write the directory could still swap it after the check, which the store cannot
+  prevent (keep it in a directory only the service user writes). `SqlitePendingStore` keeps its existing behaviour (an
+  existing file keeps its mode).
 - §6.5 an Agent resumes a run only for its requester (2026-12-09): `Agent.resume`/`aresume` looked a pending id up in
   the agent's own memory before the router saw the resume. An id whose resume had finished returned the stored
   `LoopResult` at once, and an id with a paused run took that run out of `_paused` and only then reached

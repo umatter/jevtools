@@ -136,6 +136,69 @@ def test_the_store_file_is_owner_only(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(tmp_path / "runs.db").st_mode) & 0o077 == 0  # rows hold secrets: owner only
 
 
+_POSIX_OWNER = hasattr(os, "geteuid")
+
+
+@pytest.mark.skipif(not _POSIX_OWNER, reason="file modes and owners are POSIX")
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o620, 0o602, 0o660], ids=oct)
+def test_an_existing_file_open_to_group_or_others_is_refused(tmp_path: Path, mode: int) -> None:
+    """DECISIONS "§6.5 the SQLite run store": an existing file kept its mode, so a 0644 file left every row (handles,
+    user turns, tool output) readable by every local user. The store refuses it, as the decision log does, and never
+    chmods an operator's file."""
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path, key=STORE_KEY, plaintext=True)  # a valid store file, then opened to group or others
+    os.chmod(path, mode)
+    with pytest.raises(ConfigError, match="readable or writable by group or others"):
+        SqliteRunStore(path, key=STORE_KEY, plaintext=True)
+    assert stat.S_IMODE(os.stat(path).st_mode) == mode  # untouched
+
+
+@pytest.mark.skipif(not _POSIX_OWNER, reason="file modes and owners are POSIX")
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_a_leftover_sqlite_file_open_to_group_or_others_is_refused(tmp_path: Path, suffix: str) -> None:
+    """Review of 0.5.0: only the database file was checked, but SQLite reuses a leftover WAL (or journal) as it finds
+    it, so after ``chmod 600 runs.db`` a 0644 ``runs.db-wal`` left by a crash still received every new row."""
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path, key=STORE_KEY, plaintext=True)
+    sidecar = tmp_path / f"runs.db{suffix}"
+    sidecar.write_bytes(b"\0" * 4096)  # non-empty: SQLite gives an empty leftover the database's mode by itself
+    os.chmod(sidecar, 0o644)
+    with pytest.raises(ConfigError, match=rf"runs\.db{suffix} is readable or writable by group or others"):
+        SqliteRunStore(path, key=STORE_KEY, plaintext=True)
+    assert stat.S_IMODE(os.stat(sidecar).st_mode) == 0o644  # untouched
+    sidecar.write_bytes(b"")
+    os.chmod(sidecar, 0o600)
+    SqliteRunStore(path, key=STORE_KEY, plaintext=True)  # an owner-only leftover is SQLite's to recover
+
+
+@pytest.mark.skipif(not _POSIX_OWNER, reason="file modes and owners are POSIX")
+def test_an_existing_owner_only_file_is_opened(tmp_path: Path) -> None:
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path, key=STORE_KEY, plaintext=True)
+    os.chmod(path, 0o400 | 0o200)
+    SqliteRunStore(path, key=STORE_KEY, plaintext=True)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_a_symlinked_store_file_is_refused(tmp_path: Path) -> None:
+    target = tmp_path / "real.db"
+    SqliteRunStore(target, key=STORE_KEY, plaintext=True)
+    (tmp_path / "runs.db").symlink_to(target)
+    with pytest.raises(ConfigError, match="is a symlink"):
+        SqliteRunStore(tmp_path / "runs.db", key=STORE_KEY, plaintext=True)
+    (tmp_path / "dangling.db").symlink_to(tmp_path / "nowhere.db")  # not followed to create a file either
+    with pytest.raises(ConfigError, match="is a symlink"):
+        SqliteRunStore(tmp_path / "dangling.db", key=STORE_KEY, plaintext=True)
+    assert not (tmp_path / "nowhere.db").exists()
+
+
+def test_a_store_path_that_is_not_a_regular_file_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "runs.db").mkdir()
+    with pytest.raises(ConfigError, match="is not a regular file"):
+        SqliteRunStore(tmp_path / "runs.db", key=STORE_KEY, plaintext=True)
+
+
 def test_the_binding_row_refuses_another_id_key_tag(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.bind("tag-one")

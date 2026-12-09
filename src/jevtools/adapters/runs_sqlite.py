@@ -37,6 +37,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import stat
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -174,8 +175,7 @@ class SqliteRunStore:
         self._cipher = cipher
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._local = threading.local()
-        if not self.path.exists():
-            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))  # rows hold secrets: owner only
+        _prepare_file(self.path)  # rows hold secrets: created owner-only, an open file refused
         with self._atomic() as db:
             for statement in _SCHEMA.split(";"):
                 db.execute(statement)
@@ -487,3 +487,52 @@ class SqliteRunStore:
 
 
 __all__ = ["MIN_KEY_BYTES", "RunCipher", "SqliteRunStore"]
+
+
+_POSIX_OWNER = hasattr(os, "geteuid")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+_SIDECARS = ("-journal", "-wal", "-shm")
+"""SQLite's files beside the database: a rollback journal and a WAL hold row bytes too, and whoever can write the
+WAL index (``-shm``) can corrupt what a reader sees."""
+
+
+def _prepare_file(path: Path) -> None:
+    """Create the store file owner-only (``O_EXCL``, a symlink not followed), or refuse
+    (:class:`~jevtools.errors.ConfigError`) an existing one that is a symlink, not a regular file, another user's or
+    open to group or others, as the decision log refuses its file; a ``-journal``, ``-wal`` or ``-shm`` file left
+    beside it is held to the same rules (SQLite reuses a leftover one as it finds it). The store never chmods an
+    operator's file."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _NOFOLLOW | _CLOEXEC, 0o600))
+            info = None
+        except FileExistsError:  # created meanwhile (another process, or a symlink planted): check what is there
+            info = os.lstat(path)
+    if info is not None:
+        _refuse_unsafe(path, info, "the run store")
+    for suffix in _SIDECARS:
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            _refuse_unsafe(sidecar, os.lstat(sidecar), "the run store's SQLite file")
+        except FileNotFoundError:
+            continue
+
+
+def _refuse_unsafe(path: Path, info: os.stat_result, what: str) -> None:
+    problem = None
+    if stat.S_ISLNK(info.st_mode):
+        problem = "is a symlink"
+    elif not stat.S_ISREG(info.st_mode):
+        problem = "is not a regular file"
+    elif _POSIX_OWNER and info.st_uid != os.geteuid():
+        problem = "is not owned by this user"
+    elif _POSIX_OWNER and info.st_mode & 0o077:
+        problem = "is readable or writable by group or others"
+    if problem is not None:
+        raise ConfigError(f"{what} {path} {problem}: its rows hold card handles, user turns and tool output "
+                          "(chmod 600 it, or choose another path)")  # fmt: skip
