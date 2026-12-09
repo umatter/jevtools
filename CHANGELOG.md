@@ -52,7 +52,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   and `scope=` on every run, resume and `execute`. Paused runs wait 24 hours (`ttl`), done keys are remembered 7 days
   (`executed_ttl`), keys whose execution was interrupted stay in doubt and are listed by `in_doubt()`, the oldest
   paused runs go past `max_entries`. Rows are encrypted with `cipher=` (Fernet-like) unless `plaintext=True` says the
-  file is on an encrypted disk; the file is owner-only (DECISIONS "§6.5 the SQLite run store").
+  file is on an encrypted disk; the store creates its file owner-only (a file that already exists keeps its mode, so
+  create it owner-only yourself) (DECISIONS "§6.5 the SQLite run store").
 
 ### Changed
 

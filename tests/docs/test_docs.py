@@ -177,3 +177,51 @@ def test_the_request_id_claims_name_a_line_only_where_one_is_written() -> None:
         assert claims, name
         for sentence in claims:
             assert "chat completion" in sentence and not re.search(r"\bEvery answer\b", sentence), (name, sentence)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the run store's documented claims
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _decision_entry(title: str) -> str:
+    """The flattened text of the DECISIONS entry whose title starts with ``title`` (up to the next entry)."""
+    text = (ROOT / "docs" / "DECISIONS.md").read_text(encoding="utf-8")
+    start = text.index(f"- {title} (")
+    end = text.find("\n- ", start + 1)
+    return " ".join(text[start : end if end != -1 else None].split())
+
+
+def test_the_changelog_says_the_sqlite_run_store_creates_its_file_owner_only(tmp_path: Path) -> None:
+    """Review of op2/integrate (round 3): the CHANGELOG said "the file is owner-only", but ``SqliteRunStore`` applies
+    ``0o600`` only to a file it creates; a path the host made beforehand keeps its mode. The docs say "created"."""
+    import stat
+
+    from jevtools.adapters.runs_sqlite import SqliteRunStore
+
+    path = tmp_path / "runs.db"
+    path.touch(mode=0o644)
+    os.chmod(path, 0o644)
+    SqliteRunStore(path, key=b"k" * 32, plaintext=True).bind("tag")
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644  # an existing file keeps its mode
+    changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## [", 2)[1].split())
+    assert "the file is owner-only" not in changelog and "creates its file owner-only" in changelog
+
+
+def test_the_run_store_errors_staying_out_of_the_top_level_is_a_recorded_decision() -> None:
+    """Review of op2/integrate (round 3): ``tests/unit/test_errors.py`` says DECISIONS "§6.5 paused runs across
+    processes" keeps the run store's errors out of ``jevtools``' top level, against the ``TraceStoreError`` convention,
+    and that entry said nothing about it."""
+    names = ("RunStoreError", "RunRecordError", "ExecutionInDoubt", "RunAdmissionError")
+    assert not any(hasattr(jt, name) for name in names) and hasattr(jt, "TraceStoreError")
+    entry = _decision_entry("§6.5 paused runs across processes")
+    assert "not re-exported" in entry and all(name in entry for name in names)
+
+
+def test_the_idempotency_entry_names_the_scope_as_the_owner() -> None:
+    """Review of op2/integrate (round 3): DECISIONS "§6.5 idempotency across processes" still said
+    ``execute(context=, scope=)`` names the principal, which includes the requester, while the ledger's owner is the
+    scope alone (``owner_tag``), whatever context each call passes."""
+    entry = _decision_entry("§6.5 idempotency across processes")
+    assert "names the principal" not in entry and "for the same principal is a repeat" not in entry
+    assert "for the same owner (the scope) is a repeat" in entry

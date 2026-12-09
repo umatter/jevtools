@@ -901,8 +901,12 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   usage, step count and notes continue the paused run; its `decisions` start at the restore; its entity snapshot
   is merged (below); its pending hides the resumer's profile secrets in `repr`. A pause the store refuses (it fails,
   the run does not round-trip, a tombstone holds the id) escalates `loop.store_error` (reason `store`) with no
-  pending. Part 2 (the same day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run
-  store").
+  pending. The run store's errors (`RunStoreError`, `RunRecordError`, `ExecutionInDoubt`, `RunAdmissionError`) are
+  `jevtools.errors` names, not re-exported from `jevtools` as `TraceStoreError` is: they belong to the opt-in run
+  store, whose host imports `jevtools.runs` or a store adapter anyway, none propagates out of a backend call, and
+  `RunAdmissionError` and `ExecutionInDoubt` are caught as the `PendingScopeError` and `RunStoreError` they subclass
+  (recorded in round 3 of the review of op2/integrate; `tests/unit/test_errors.py` cites this entry). Part 2 (the same
+  day) adds the reference durable store, `SqliteRunStore` (below, "§6.5 the SQLite run store").
 - §6.5 idempotency across processes (2026-12-09; amends "§6.5 idempotency is per `Agent`"): the session spans every
   Agent sharing a durable store, per scope (the owner, below). Execution is at-most-once: `Agent._execute` claims the key in the
   store's ledger (`begin_execution`, a random token) before the executor runs and records it done
@@ -910,8 +914,10 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   store keeps the row running) or whose row does not verify is *in doubt* and never executed again automatically:
   the loop escalates `loop.in_doubt` (reason `in_doubt`), `Agent.execute` raises `ExecutionInDoubt`. A store error
   before the call escalates `loop.store_error` (`Agent.execute`: `RunStoreError`); one after it leaves a note and the
-  key in doubt. A key done elsewhere for the same principal is a repeat (`loop.repeat`), and `Agent.execute` replays
-  its observation; `execute(context=, scope=)` names the principal. `InMemoryRunStore`'s ledger forgets an
+  key in doubt. A key done elsewhere for the same owner (the scope) is a repeat (`loop.repeat`), and `Agent.execute`
+  replays its observation; `execute(scope=)` names the owner, and `context=` only the request's profile (amended,
+  review of op2/integrate, round 3: this said `execute(context=, scope=)` named the run principal, which includes the
+  requester; the ledger is keyed by the owner, below). `InMemoryRunStore`'s ledger forgets an
   interrupted key, so with the default store a key may run again after an interruption, as before. The run's
   repeat and no-progress hashes are keyed (`secret_tag(id_key, "run-call" | "run-content", ...)`): an unkeyed hash of
   a call or result holding a secret would let a reader of a stored run check a guess. `Agent.executed` keeps its
