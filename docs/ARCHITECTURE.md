@@ -105,7 +105,8 @@ src/jevtools/
                          keyed tag in a card's handle; a resume under another scope: PendingScopeError
   loop.py                Agent, LoopBudget, LoopResult, EntityStore, PausedRun, ingest_observation (§6)
   runs.py                RunStore protocol (paused runs, the execution ledger), InMemoryRunStore (the default;
-                         tombstones claimed ids and their sibling cards, as a durable store does), the
+                         tombstones claimed ids and their sibling cards, as a durable store does, for at least
+                         PENDING_TTL), the
                          sealed-record codec durable stores share: seal_record/open_record (HMAC before parsing),
                          run_document (fidelity check)/run_from_document (decode invariants), principal, owner and
                          call tags
@@ -175,7 +176,8 @@ src/jevtools/
                          owner-only)
     _router.py           per-request router derivation; context overrides (shareable only narrows; allow-list)
     _requester.py        a card as its requester sees it, kept in process memory (never in a message, which is a
-                         record) for confirm_node and requester_prompt
+                         record) for confirm_node (no text the record hides: an interrupt is persisted) and
+                         requester_prompt
   serve/
     app.py               create_app: the OpenAI-compatible proxy (§7.2.4); test doubles capped at confirm unless dev;
                          FrontDoor middleware (Host allow-list, bearer tokens whose name scopes pending cards, the

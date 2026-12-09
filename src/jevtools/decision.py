@@ -523,15 +523,17 @@ class Decision(BaseModel):
         with its id), the trace's (redacted when it was built); else its arguments with its secret paths, ``catalog``'s
         secret slots and every profile secret of ``context`` and of this decision's record view the marker, as
         ``Agent.execute`` records such a call. ``None`` when nothing could hide its profile secrets (a decision without
-        its record view, no trace of the call, no ``context``): ``{}`` would let a lookup that only echoed an
-        LLM-written argument vouch for it (DECISIONS "§6.4 an executed call without its record view keeps its
-        arguments")."""
+        its record view, no trace of the call, no ``context`` or no ``catalog``): ``{}`` would let a lookup that only
+        echoed an LLM-written argument vouch for it (DECISIONS "§6.4 an executed call without its record view keeps
+        its arguments"), and without the catalog a secret slot filled from a nested profile field, under a name that
+        is no secret name, would stay in clear (DECISIONS "§6.4 an observation without its call's view needs the
+        catalog")."""
         if call._shown_known:
             return call.redacted_arguments
         recorded = self._traced_call() if self.call is not None and call.id == self.call.id else None
         if recorded is not None:
             return dict(jsonable(recorded["arguments"]))
-        if context is None and not self._hidden_known:
+        if not self._hidden_known and (context is None or catalog is None):
             return None
         from jevtools.redact import Redactor
 

@@ -41,7 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from jevtools._compat import run_sync
 from jevtools.candidates import Channel, value_key
 from jevtools.canonical import canonical_str, jsonable, sha256_hex, sha256_of
-from jevtools.context import Context, Message, Observation, Turn, parse_messages
+from jevtools.context import Context, Message, Observation, Turn, _with_call_arguments, parse_messages
 from jevtools.decision import Decision, Pending, ToolCall
 from jevtools.errors import (
     AsyncContextError,
@@ -1148,7 +1148,8 @@ class Agent:
         with self._claims_lock:
             if self._claims.get(name) is claim:
                 del self._claims[name]
-        claim.set_result(None)
+        if claim.set_running_or_notify_cancel():  # False: cancelled, which no waiter does (_aperform shields it)
+            claim.set_result(None)
 
     def _perform(self, effect: _Effect) -> Any:
         if isinstance(effect, _Wait):
@@ -1181,7 +1182,10 @@ class Agent:
 
     async def _aperform(self, effect: _Effect) -> Any:
         if isinstance(effect, _Wait):
-            await asyncio.wrap_future(effect.claim)
+            # shielded: cancelling a waiter must not cancel the holder's claim, which wakes every other waiter with
+            # CancelledError and makes the holder's release fail after its call ran (DECISIONS "§6.5 a cancelled
+            # waiter cancels only itself")
+            await asyncio.shield(asyncio.wrap_future(effect.claim))
             return None
         if isinstance(effect, _Decide):
             return await self.router.adecide(effect.messages, context=effect.context, mode="loop",
@@ -1698,10 +1702,10 @@ class Agent:
                 while True:
                     attempts += 1
                     result, error = yield _Invoke(call)
-                    observation = ingest_observation(
+                    observation = _with_call_arguments(ingest_observation(
                         result, tool if tool is not None else call.name, step, arguments=arguments,
                         call_id=call.id, request=request, error=error, preview_chars=self.preview_chars,
-                    )  # fmt: skip
+                    ), call.arguments)  # fmt: skip
                     if observation.status == "ok" or attempts > retries:
                         break
             except BaseException:  # interrupted while the executor may have run
@@ -1724,9 +1728,10 @@ class Agent:
         """``call``'s arguments as its observation records them: its :attr:`ToolCall.redacted_arguments` when it has
         its record view; else (rebuilt with ``model_validate``, built by hand) its arguments with its secret paths and
         every profile secret of ``context`` (default the router's) the marker, as the trace keeps such a call. Never
-        ``{}`` for a call with arguments: an echo is detected against them, and a lookup that only repeats an
-        LLM-written value must not vouch for it (DECISIONS "§6.4 an executed call without its record view keeps its
-        arguments")."""
+        ``{}`` for a call with arguments: a lookup that only repeats an LLM-written value must not vouch for it
+        (DECISIONS "§6.4 an executed call without its record view keeps its arguments"). Echoes are detected against
+        the call's real arguments, which the observation holds in memory beside this record (DECISIONS "§6.4 echoes
+        are read from the real arguments")."""
         if call._shown_known:
             return call.redacted_arguments
         base = context if context is not None else getattr(self.router, "context", None)

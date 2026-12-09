@@ -200,6 +200,29 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `PendingScopeError` naming the id, where an id never issued raises `UnknownPendingError`; it now gets the same
   refusal as an id never issued (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again",
   "§6.5 a shared in-memory store refuses another requester as an id never issued").
+- `to_observation(context=)` without `catalog=` of a call with neither its record view nor its trace put a
+  catalog-declared secret slot filled from a nested profile field (a slot whose name is no secret name) in clear into
+  the observation's arguments. Such a call now needs `catalog=` too, or `to_observation` raises `UsageError` (DECISIONS
+  "§6.4 an observation without its call's view needs the catalog").
+- A trusted lookup that only repeated an LLM-written argument vouched for it when the argument held a profile secret
+  as a token (`credit_card_777` with the profile CVV `777`): the observation records the argument as
+  `credit_card_‹secret›`, echoes were detected against that record, and the result's echo matched nothing, so
+  `Router.check` grounded a write to the value (also on 0.4.0 for router-built calls). Echoes are now detected against
+  the call's real arguments, which the Agent's and the MCP adapter's observations hold in memory (never in a record);
+  an observation read back without them, whose record hides a part of a value, vouches for nothing (DECISIONS "§6.4
+  echoes are read from the real arguments").
+- Cancelling an `aresume`/`aexecute` that waited on another flow's claim of the same pending or key cancelled that
+  claim too: the other waiters got `CancelledError`, and the flow holding it raised `InvalidStateError` after its call
+  had run, losing its result for good once a run store had spent the run (also on 0.4.0, without the run store). A
+  waiter is now cancelled alone (DECISIONS "§6.5 a cancelled waiter cancels only itself").
+- `InMemoryRunStore` dropped a claimed id's tombstone once `taken_max` newer ids were claimed, however young, so an
+  Agent whose router still held the card could resume the run again and run its reply's call twice; a tombstone now
+  lives at least `PENDING_TTL`, over the cap if need be. A tombstone no longer keeps the claimed run's base context
+  (DECISIONS "§6.5 an in-memory tombstone outlives its card").
+- LangGraph keeps an interrupt's value in the thread's checkpoint beside the message, and `confirm_node`'s interrupt
+  held the requester's text of a menu option the message's record shows as `‹secret›`, so the checkpoint said which
+  value is the profile secret. In the interrupt such an option now reads `(not shown)` and a click on it is sent as
+  its id (DECISIONS "§3.5.1 / §14 a persisted interrupt labels no secret").
 
 ## [0.4.0] - 2026-12-07
 
