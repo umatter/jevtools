@@ -194,7 +194,7 @@ class Observation(BaseModel):
     profile secret the marker (:func:`_with_call_arguments`): an echo is detected against what the call was made with,
     never against the record, where ``gift_card_8765432`` reads ``gift_card_‹secret›`` and the result's echo of it
     would match nothing. Held in memory only (no dump, document or run store keeps it); ``None`` on an observation read
-    back without it, which vouches for nothing when its record hides a part of an argument (:meth:`_masked`)."""
+    back without it, which vouches for nothing when its record hides an argument or a part of one (:meth:`_masked`)."""
     _unlinked: bool = PrivateAttr(default=False)
     """A ``role: tool`` message tied to no call the conversation holds (no ``tool_call_id``, or one no earlier call
     has): what the call was made with is unknown, so the result vouches for nothing (:attr:`vouches`)."""
@@ -229,11 +229,12 @@ class Observation(BaseModel):
         return found
 
     def _masked(self) -> bool:
-        """Whether the recorded ``arguments`` hide a part of a value (a string or key holding the marker and more,
-        ``gift_card_‹secret›``) and the real arguments' echoes are not held (:attr:`_real_echoes`): what the call was
-        made with is then not known, so the result vouches for nothing and repeats whatever it holds (DECISIONS "§6.4
-        echoes are read from the real arguments")."""
-        masked: bool = self._memoized("masked", lambda: self._real_echoes is None and _hides_a_part(self.arguments))
+        """Whether the recorded ``arguments`` hide a value or a part of one (a string or key holding the marker:
+        ``‹secret›``, ``gift_card_‹secret›``) and the real arguments' echoes are not held (:attr:`_real_echoes`): what
+        the call was made with is then not known, so the result vouches for nothing and repeats whatever it holds
+        (DECISIONS "§6.4 echoes are read from the real arguments", "§6.4 a read-back record hiding a whole value
+        vouches for nothing")."""
+        masked: bool = self._memoized("masked", lambda: self._real_echoes is None and _hides_a_value(self.arguments))
         return masked
 
     @property
@@ -1298,9 +1299,11 @@ def _with_call_arguments(observation: _O, arguments: Any) -> _O:
     return observation
 
 
-def _hides_a_part(arguments: Any) -> bool:
-    """Whether a string or key of ``arguments`` holds :data:`~jevtools.redact.SECRET_MARKER` beside other text (a
-    record that hides a part of a value: what the value was is not known)."""
+def _hides_a_value(arguments: Any) -> bool:
+    """Whether a string or key of ``arguments`` holds :data:`~jevtools.redact.SECRET_MARKER`, whole or beside other
+    text (iterative): a record that hides a value, or a part of one, so what the call was made with is not known. A
+    whole marker is no proof that the LLM did not write the value: it may be an LLM-written argument equal to a profile
+    secret, or what it wrote into a catalog secret slot."""
     from jevtools.redact import SECRET_MARKER
 
     stack = [arguments]
@@ -1311,7 +1314,7 @@ def _hides_a_part(arguments: Any) -> bool:
             stack.extend(k for k in value if isinstance(k, str))
         elif isinstance(value, (list, tuple)):
             stack.extend(value)
-        elif isinstance(value, str) and SECRET_MARKER in value and value != SECRET_MARKER:
+        elif isinstance(value, str) and SECRET_MARKER in value:
             return True
     return False
 

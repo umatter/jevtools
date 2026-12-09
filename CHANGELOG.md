@@ -209,8 +209,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `credit_card_‹secret›`, echoes were detected against that record, and the result's echo matched nothing, so
   `Router.check` grounded a write to the value (also on 0.4.0 for router-built calls). Echoes are now detected against
   the call's real arguments, which the Agent's and the MCP adapter's observations hold in memory (never in a record);
-  an observation read back without them, whose record hides a part of a value, vouches for nothing (DECISIONS "§6.4
-  echoes are read from the real arguments").
+  an observation read back without them (a restored run, a ledger replay), whose record hides a value or a part of
+  one, vouches for nothing, also when the hidden value is a whole argument: an LLM-written argument equal to a profile
+  secret, or one written into a catalog secret slot (DECISIONS "§6.4 echoes are read from the real arguments", "§6.4 a
+  read-back record hiding a whole value vouches for nothing").
 - Cancelling an `aresume`/`aexecute` that waited on another flow's claim of the same pending or key cancelled that
   claim too: the other waiters got `CancelledError`, and the flow holding it raised `InvalidStateError` after its call
   had run, losing its result for good once a run store had spent the run (also on 0.4.0, without the run store). A

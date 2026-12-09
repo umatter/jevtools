@@ -1382,8 +1382,9 @@ also after it pauses again there and that Agent drops its live object. An observ
 call's arguments (secrets hidden) however the call was built, through `Agent.execute` and the MCP adapter's
 `to_observation` alike (which refuses a call it could not hide the secrets of, without the router's catalog
 included), and echoes are detected against the call's real arguments, held in memory, never against that record
-(an observation read back without them, whose record hides a part of a value, vouches for nothing), so an echo of an
-LLM-written argument never vouches, also when the argument holds a profile secret. A cancelled resume or `execute`
+(an observation read back without them, a restored run's or a ledger replay's, whose record hides a value or a part
+of one, vouches for nothing), so an echo of an LLM-written argument never vouches, also when the argument holds or
+equals a profile secret or fills a secret slot. A cancelled resume or `execute`
 waiting on another's claim cancels only itself: the holder's result is kept and replayed.
 An idempotency key reaches an executor at most once per scope while its ledger row lives, whatever context each call
 passes, a key whose row is running or does not verify never does, and no scope is handed another scope's
