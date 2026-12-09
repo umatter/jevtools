@@ -927,9 +927,7 @@ class Router:
 
     @staticmethod
     def _unknown(pending: object) -> UnknownPendingError:
-        # the id is the caller's text: its length only (exception messages are records)
-        size = f"a {len(pending)}-character id" if isinstance(pending, str) else f"a {type(pending).__name__}"
-        return UnknownPendingError(f"unknown pending id ({size})")
+        return UnknownPendingError.for_id(pending)
 
     @contextmanager
     def _claimed(self, pending: Pending | str, context: Context | None = None) -> Iterator[None]:

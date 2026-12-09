@@ -611,6 +611,8 @@ In scope: `scope:principals`, `scope:serve-data`.
   `jevtools.adapters.pending_sqlite.SqlitePendingStore`, `jevtools.marks.store_lock`, `jevtools.marks.SharedCards`,
   `jevtools.router.Router.resume` (raises `PendingScopeError` for another requester's context, and refuses a str id
   it holds no card of for the resuming requester as an unknown id before anything is claimed),
+  `jevtools.loop.Agent.resume` (refuses another requester's context for a run it paused or resumed as an id never
+  issued, before anything is claimed, replayed or taken from its paused runs),
   `jevtools.serve.app.ServedFeedbackLog`, `jevtools.feedback.FeedbackLog.add`, `jevtools.feedback.sign_row`,
   `jevtools.feedback.unsigned_rows`, `jevtools.feedback.replayed_rows`, `jevtools.feedback.FeedbackLog.report`,
   `jevtools.eval.tuning.tune` (`certify=None`), `jevtools.serve.config.FrontDoorConfig.load_feedback_key`.
@@ -652,6 +654,11 @@ In scope: `scope:principals`, `scope:serve-data`.
   `tests/adapters/test_pending_sqlite.py::test_a_kept_handle_answered_in_the_other_process_is_refused`,
   `tests/adapters/test_pending_sqlite.py::test_another_processs_flood_of_cards_never_evicts_a_young_mark`,
   `tests/unit/test_trust_followups.py::test_resume_refuses_another_requesters_context`,
+  `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`,
+  `tests/loop/test_resume_scope.py::test_a_finished_resume_is_replayed_only_for_its_requester`,
+  `tests/loop/test_resume_scope.py::test_another_requesters_resume_leaves_the_paused_run_alone`,
+  `tests/loop/test_resume_scope.py::test_another_requesters_aresume_leaves_the_paused_run_alone`,
+  `tests/loop/test_resume_scope.py::test_a_never_issued_id_is_refused_as_the_router_refuses_it`,
   `tests/property/test_fail_closed.py::test_feedback_rows_certify_only_as_the_host_signed_them`,
   `tests/serve/test_fail_closed_edges.py::test_the_proxy_writes_and_signs_the_feedback_row_of_the_card_it_served`,
   `tests/serve/test_fail_closed_edges.py::test_a_feedback_key_variable_that_holds_no_key_stops_the_proxy`,
@@ -670,6 +677,10 @@ In scope: `scope:principals`, `scope:serve-data`.
     a client's pending id to `Router.resume` tells that client whether this router holds the id; it learns nothing of
     whether another requester's card is spent or being resumed, and places no claim on it (DECISIONS "§7.2.4 a str id
     is checked before it is claimed").
+  - An `Agent` refuses another requester's resume of a run it holds (paused or finished) as an id never issued, but
+    one it does not hold (another `Agent`, a restarted process) goes to `Router.resume`, with the refusals above. A
+    resume that passes no context runs as the run's own requester, as `Router.resume` does: a host that resumes for
+    several requesters passes each one's context (DECISIONS "§6.5 an Agent resumes a run only for its requester").
   - Workers in several processes get all of the above only from a store that implements
     `jevtools.adapters.pending.SharedPendingStore` (`atomic()` and `take`; `SqlitePendingStore` on one host). A
     store with `get`/`put`/`delete` only is atomic within one process: across processes two workers can still both
@@ -1136,10 +1147,12 @@ error is its own is answered with its own status and is never forwarded.
 
 **I11 (pending cards are per principal and single use; DECISIONS "Proxy hardening and request limits", "§7.2.4
 consumption marks outlive the store's ttl", "§7.2.4 late twins behind another conversation", "§7.2.4 length of a
-card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked before it is claimed").** A
-card is resumed only by the principal (and context scope) that raised it, by any route; another principal's card is
-never replaced or consumed, and a resume of its str id by another requester on a router that does not hold it is
-refused as an unknown id, before anything is claimed or written; a consumed card, and
+card's key record", "§7.2.4 pending cards across processes", "§7.2.4 a str id is checked before it is claimed", "§6.5
+an Agent resumes a run only for its requester").** A card is resumed only by the principal (and context scope) that
+raised it, by any route; another principal's card is never replaced or consumed, and a resume of its str id by
+another requester on a router that does not hold it is refused as an unknown id, before anything is claimed or
+written; an `Agent` refuses another requester's resume of a run it holds the same way, paused or finished, before it
+replays the run's result or takes the paused run; a consumed card, and
 every twin of it (a card it replaced at one of its keys, transitively) and every other card of its call, is never
 resumed again; a twin whose ask returns after the reply consumed its card, a card with its `pending_id` or a card of
 its call, behind any conversation, is not stored, also when the store's `ttl` is shorter than the twin's Jev call and
@@ -1153,7 +1166,8 @@ exceeds four.
 `tests/property/test_pending_store.py::test_a_reply_consumes_the_twins_of_its_card_and_no_record_grows`,
 `tests/property/test_pending_store.py::test_a_reply_consumes_every_card_of_its_call_and_late_twins_are_caught_while_the_clocks_agree`,
 `tests/property/test_pending_store.py::test_eviction_never_drops_a_young_mark_nor_a_card_within_the_bound`,
-`tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`.
+`tests/property/test_pending_store.py::test_a_str_id_of_another_requesters_card_is_refused_as_unknown_and_writes_nothing`,
+`tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
 
 **I12 (requests narrow, secrets stay home; DECISIONS "§3.5.1 / §14 secrets never leave the host", "§7.2.4 request
 context overrides", "§7.2.4 profile reads by request tools").** A request may set only the context fields in

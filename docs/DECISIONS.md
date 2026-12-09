@@ -775,7 +775,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `ToolCall`; an MCP `ClientSession`-like executor (has `call_tool`, is not callable) receives
   `meta={"jevtools/idempotency_key": key}` when its `call_tool` accepts `meta`. `jevtools.adapters.mcp` uses the
   same constant, result helpers and `ingest_observation` (merge: one implementation of MCP result handling).
-  (Amended for concurrent resumes: Review fixes, "§6.5 concurrent resumes and executions".)
+  (Amended for concurrent resumes: Review fixes, "§6.5 concurrent resumes and executions"; replays only for the
+  run's own requester: "§6.5 an Agent resumes a run only for its requester".)
 - §6.5 retries: `LoopBudget.max_retries` (1) automatic retries, only for read-tier or `idempotent: true` tools; an
   exception and an MCP `isError: true` result are both failures; the last attempt's observation is kept.
 - §6.5 TOCTOU: the router revalidates every resumed decision against the context the Agent passes
@@ -810,6 +811,30 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   free-text resume round (and a recompile after expiry) keeps loop semantics, so it asks `done_after` even before
   the first observation exists, and the confirmed execution can end the run without one more round. Turn-mode
   pendings are unchanged.
+- §6.5 an Agent resumes a run only for its requester (2026-12-09): `Agent.resume`/`aresume` looked a pending id up in
+  the agent's own memory before the router saw the resume. An id whose resume had finished returned the stored
+  `LoopResult` at once, and an id with a paused run took that run out of `_paused` and only then reached
+  `Router.resume`, whose scope check (`_refuse_scope`) runs first there. An agent serving several requesters
+  (`run(..., context=…)`) therefore gave whoever passed another requester's context and a leaked or guessed id the
+  owner's whole result (its decisions, the call arguments, an e-mail body with the invoice text, the observations);
+  on a live card the router refused that requester, but the owner's paused run was already gone, so the owner's
+  click rebuilt the run from the handle ("resumed … without its paused run"): the earlier steps and observations
+  were lost and the budget caps counted from zero. An id never issued raised a bare `KeyError` from
+  `router.pendings[...]`, where a foreign live id raised `PendingScopeError` and a finished one returned a result, so
+  the outcome said which ids the agent held. → The agent records the requester (`Context.requester_sha256`) of the
+  run each pending id paused (`Agent._owners`; a run rebuilt from its handle records it when its resume finishes). A
+  resume that passes a `context` of another requester than the one recorded for its id (by str id or by handle) is
+  refused first, before the resume is claimed, a result replayed or a paused run taken, and as an id never issued:
+  `UnknownPendingError` (a `KeyError`) with the router's message for an id of that length (`unknown pending id (a N-
+  character id)`, now built by `UnknownPendingError.for_id`, which `Router._unknown` uses too) and no `pending_id`.
+  An id the agent holds no run of and the router holds no card of raises the same error rather than a bare
+  `KeyError`. The owner's resume and replays are unchanged. Not changed: a resume without a `context` runs as the
+  run's own requester (its context, as `Router.resume` without one uses the deciding context), so a host resuming for
+  several requesters passes each one's context; a pending the agent holds no run of (another `Agent`, a restarted
+  process) goes to `Router.resume` with its refusals, `PendingScopeError` for a card the router holds for another
+  requester ("§7.2.4 a str id is checked before it is claimed", residual). Tests:
+  `tests/loop/test_resume_scope.py` (four),
+  `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
 
 ### Extra sources (§4.4)
 

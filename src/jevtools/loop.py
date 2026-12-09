@@ -42,7 +42,7 @@ from jevtools.candidates import Channel, value_key
 from jevtools.canonical import canonical_str, jsonable, sha256_hex, sha256_of
 from jevtools.context import Context, Message, Observation, Turn, parse_messages
 from jevtools.decision import Decision, Pending, ToolCall
-from jevtools.errors import AsyncContextError, JevtoolsError
+from jevtools.errors import AsyncContextError, JevtoolsError, UnknownPendingError
 from jevtools.extract.base import SourceText
 from jevtools.extract.catalogs import currencies
 from jevtools.extract.money import SYMBOLS as MONEY_SYMBOLS
@@ -831,6 +831,11 @@ class Agent:
     same pending twice replays the first result. This also holds for concurrent calls (``asyncio.gather`` of two
     ``aresume``, two threads calling ``resume``): a pending or a key is claimed before anything runs, and a second
     caller waits for the first and then replays its result.
+
+    An agent may serve several requesters (``run(..., context=…)``): a run paused on a card, and the result of its
+    resume, belong to the requester of the context it ran under (``Context.requester_sha256``). A resume that passes
+    another requester's context is refused as an id never issued (:class:`~jevtools.errors.UnknownPendingError`,
+    the message the router gives), before anything is claimed, replayed or taken from the paused runs.
     """
 
     def __init__(
@@ -853,6 +858,8 @@ class Agent:
         """Observations by idempotency key of every call executed in this session."""
         self._paused: dict[str, _Run] = {}
         self._results: dict[str, LoopResult] = {}
+        self._owners: dict[str, str] = {}
+        """The requester (``Context.requester_sha256``) of the run each pending id paused or was resumed for."""
         self._claims: dict[str, Future[None]] = {}
         """In-flight resumes (``resume:<pending id>``) and executions (``key:<idempotency key>``)."""
         self._claims_lock = threading.Lock()
@@ -877,7 +884,8 @@ class Agent:
     ) -> LoopResult:
         """Continue a run paused on a confirm/clarify: ``selection`` is a click, ``reply`` free text. ``context``
         replaces the host context (fresh sources for the TOCTOU check). Resuming the same pending again replays
-        the first result: nothing is executed twice."""
+        the first result: nothing is executed twice. A ``context`` of another requester than the run's, and an id
+        never issued, raise :class:`~jevtools.errors.UnknownPendingError` (a ``KeyError``), one refusal for both."""
         return self._drive(self._resume(pending, selection, reply, context))
 
     async def aresume(
@@ -1055,6 +1063,11 @@ class Agent:
         self, pending: Pending | str, selection: str | None, reply: str | None, context: Context | None
     ) -> _Flow:
         pending_id = pending if isinstance(pending, str) else pending.pending_id
+        owner = self._owners.get(pending_id)
+        if owner is not None and context is not None and context.requester_sha256 != owner:
+            # another requester's run (paused or finished): refused before it is claimed, replayed or popped, and
+            # as an id never issued, so the refusal does not say whether this agent holds the id
+            raise UnknownPendingError.for_id(pending_id)
         name = f"resume:{pending_id}"
         while True:  # claimed before the first effect, so a concurrent resume of the same pending waits and replays
             claim, mine = self._claim(name)
@@ -1067,7 +1080,9 @@ class Agent:
                 return replay.model_copy(update={"notes": [*replay.notes, f"replayed resume of {pending_id}"]})
             run = self._paused.pop(pending_id, None)
             if run is None:  # e.g. a restarted process: rebuild the run from the pending handle
-                handle = pending if isinstance(pending, Pending) else self.router.pendings[pending_id]
+                handle = pending if isinstance(pending, Pending) else self.router.pendings.get(pending_id)
+                if handle is None:
+                    raise UnknownPendingError.for_id(pending_id)  # as the router refuses it
                 base = context or self.router.context
                 turns = [Turn.model_validate(m) for m in handle.state.get("messages", [])]
                 run = _Run(base=base, messages=turns, observations=list(base.observations),
@@ -1081,6 +1096,7 @@ class Agent:
             decision: Decision = yield _Resume(pending, selection, reply, ctx)
             self._account(run, decision)
             result = yield from self._loop(run, first=decision)
+            self._owners.setdefault(pending_id, run.base.requester_sha256)  # a run rebuilt from its handle
             self._results[pending_id] = result
             return result
         finally:
@@ -1138,6 +1154,7 @@ class Agent:
             if decision.outcome is not Outcome.EXECUTE or not decision.tool_calls:
                 run.steps.append(record)
                 if decision.outcome in (Outcome.CONFIRM, Outcome.CLARIFY) and decision.pending is not None:
+                    self._owners[decision.pending.pending_id] = run.base.requester_sha256
                     self._paused[decision.pending.pending_id] = run
                 return self._result(run, decision.outcome, decision.rule, _reason(decision),
                                     pending=decision.pending, content=decision.content)  # fmt: skip
