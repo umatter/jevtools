@@ -155,7 +155,8 @@ behaviour and records it here. Format: `§section: issue → decision`.
   text else from `content`), else a fixed option's fixed text (`other`, `change`, `cancel`, `yes`, `no`), and sends a
   click as that text, as on a router-built card; only an option no part of the message names (a message stripped of
   `additional_kwargs`) is sent as its id. The interrupt of a rebuilt card is then the requester's card; that of a
-  router-built card was left as the record view (amended: "§3.5.1 / §14 `confirm_node` shows the requester's card").
+  router-built card was left as the record view (amended: "§3.5.1 / §14 `confirm_node` shows the requester's card";
+  amended again: "§3.5.1 / §14 the requester's card stays out of the message", which keeps it in process memory).
 
 ## Engine (plan, decode, confidence, policy, prompts, trace, backends, router)
 
@@ -1338,6 +1339,28 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   marker (the prompt text from `content`, a fixed option's fixed text, else `NOT_SHOWN`), and such an option is sent
   as its id, which the click grammar matches. The metadata is unchanged. Test:
   `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`.
+  (Amended the same day by the entry below: the requester's card is no longer in the message.)
+- §3.5.1 / §14 the requester's card stays out of the message (2026-12-09, review of op2/integrate, round 3; amends
+  the entry above and "§3.10 / §14 a decision without its record view"): with every card's requester prompt in
+  `additional_kwargs["jev_prompt"]` beside the record in `response_metadata`, the persisted `AIMessage` of the menu
+  of `Close ticket 1180 or 4321` read option `pick:ticket:1` as `4321` in one field and `‹secret›` in the other
+  (the `slots` alternatives too): checkpointers and tracing keep both, so the stored message told its reader which
+  value is the operator's PIN, a reader of a trace that hides run inputs included. Before op2 a menu's message held no
+  option text but the record's. The public `REQUESTER_PROMPT_KEY` also still said it was set only on rebuilt
+  decisions. → `to_ai_message` writes no `additional_kwargs` (as on main) and keeps the requester's card in process
+  memory instead (`jevtools.adapters._requester`, the newest `PROMPTS_MAX` = 4,096 cards by `(decision_id,
+  pending_id)`, used only when its option ids are the record's); `confirm_node` shows it. In a process that does not
+  hold it (another worker, a restart), the card is the record's with every text it hides replaced (the prompt text
+  by `content`, a fixed option by its fixed text, else `NOT_SHOWN`), and a click on such an option is sent as its id,
+  which the resume reads. `REQUESTER_PROMPT_KEY` is gone (it was never released). The same holds for Pydantic AI
+  (pre-existing: its responses carried only the record view of a menu's options, so a host rendering them showed
+  `1180 / ‹secret›` to a user who typed `1180 or 4321`, and a click sent as the text sent the marker):
+  `jevtools.adapters.pydantic_ai.requester_prompt(response)` is the card as its requester sees it, from the same
+  memory, and `option_reply(prompt, option_id)` the text a click sends; the response keeps the record only. Content
+  still holds a card's requester text, as on main. Tests:
+  `tests/unit/test_secret_redaction.py::test_a_persisted_langchain_menu_message_does_not_label_the_secret_the_requester_typed`,
+  `tests/unit/test_secret_redaction.py::test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card`,
+  `tests/unit/test_secret_redaction.py::test_pydantic_ai_hosts_render_and_click_the_requesters_menu`.
 
 ### Pydantic AI (`adapters/pydantic_ai.py`)
 
@@ -1348,7 +1371,9 @@ Every adapter test runs on scripted answers; nothing there is evidence about Jev
   this request.", a fixed template, configurable), a finished loop (`done`, or `NO_TOOL` right after a tool result)
   answers with the last tool result (the receipt). A `text_model` receives the request without function tools.
 - Non-tool `RetryPromptPart`s (output-validation feedback) are dropped: framework feedback is not the user's words.
-  `provider_details["jev"]` holds the native decision; its `pending_id` is echoed as `x_jev` on conversion.
+  `provider_details["jev"]` holds the native decision; its `pending_id` is echoed as `x_jev` on conversion. It is a
+  record: a host renders a card from `requester_prompt(response)` ("§3.5.1 / §14 the requester's card stays out of
+  the message").
 
 ### compat (§7.4)
 

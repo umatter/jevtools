@@ -47,32 +47,17 @@ try:
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError("jevtools.adapters.langchain needs langchain-core: pip install 'jevtools[langchain]'") from exc
 
+from jevtools.adapters import _requester
 from jevtools.adapters._router import as_output_tool, merge_context, router_for
 from jevtools.adapters.pending import InMemoryPendingStore, PendingStore, adecide_turn, decide_turn
-from jevtools.canonical import jsonable
 from jevtools.context import Context
 from jevtools.decision import Decision
 from jevtools.errors import ConfigError, ToolChoiceError, unknown_name
-from jevtools.explain import NOT_SHOWN
 from jevtools.policy import Outcome
-from jevtools.prompts import OPTION_NO, OPTION_YES
-from jevtools.redact import SECRET_MARKER
 from jevtools.router import Router
-from jevtools.templates import OPTION_CANCEL, OPTION_CHANGE, SOMETHING_ELSE
 
 CONFIG_KEY = "jev_context"
 """``config["configurable"][CONFIG_KEY]`` carries a per-call context."""
-
-REQUESTER_PROMPT_KEY = "jev_prompt"
-"""``AIMessage.additional_kwargs`` key of the prompt as the requester sees it (``{"kind", "text", "options"}``), set
-only on the message of a decision without its record view (rebuilt from a dump), whose ``response_metadata`` prompt
-is not shown: :func:`confirm_node` shows the human that card and sends a click as its option text (DECISIONS "§3.10 /
-§14 a decision without its record view")."""
-
-_FIXED_OPTION_TEXTS = {"change": OPTION_CHANGE, "cancel": OPTION_CANCEL, "other": SOMETHING_ELSE, "yes": OPTION_YES,
-                       "no": OPTION_NO}  # fmt: skip
-"""The options whose text is the same on every prompt, by id: a click on one is sent as its text even when neither the
-metadata nor the message holds it."""
 
 _CALL_CONTEXT: contextvars.ContextVar[Any] = contextvars.ContextVar("jevtools_langchain_context", default=None)
 
@@ -155,15 +140,15 @@ def to_ai_message(decision: Decision, *, content: str | None = None) -> AIMessag
     ``response_metadata["jev"]`` is the native decision document, its secrets redacted
     (``Decision.to_doc(redacted=True)``: metadata is what checkpointers and tracing persist; the executable call is in
     ``tool_calls``). That document is a record: it shows a hidden secret as the marker, and that of a decision without
-    its record view (rebuilt from a dump) no prompt text at all. So a card's prompt as the requester sees it (as
-    ``content`` and ``to_openai_message()["x_jev"]`` do, no record) goes in ``additional_kwargs[REQUESTER_PROMPT_KEY]``
-    for :func:`confirm_node` (DECISIONS "§3.5.1 / §14 the requester sees no hidden value")."""
+    its record view (rebuilt from a dump) no prompt text at all. A card's prompt as the requester sees it (as
+    ``content`` and ``to_openai_message()["x_jev"]`` do, no record) is kept in process memory for :func:`confirm_node`,
+    never in the message: beside the record, it would tell whoever reads the persisted message which value the record
+    hides (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message")."""
     text = content if content is not None else (decision.prompt.text if decision.prompt else decision.content or "")
     tokens = decision.usage.jev_input_tokens
-    own = {REQUESTER_PROMPT_KEY: jsonable(decision.prompt)} if decision.prompt is not None else {}
+    _requester.remember(decision)
     return AIMessage(
         content="" if decision.tool_calls else text,
-        additional_kwargs=own,
         tool_calls=[
             {"name": c.name, "args": dict(c.arguments), "id": c.id, "type": "tool_call"} for c in decision.tool_calls
         ],
@@ -378,55 +363,6 @@ def _messages(state: Any) -> list[Any]:
     return list(getattr(state, "messages", []) or [])
 
 
-def _unshown(text: Any) -> bool:
-    """Whether a text of the metadata's prompt is not the requester's: not shown (a decision without its record view)
-    or holding the marker (a record hides a secret the requester may have typed)."""
-    return text == NOT_SHOWN or (isinstance(text, str) and SECRET_MARKER in text)
-
-
-def _shown_prompt(prompt: Mapping[str, Any], message: Any) -> dict[str, Any]:
-    """The prompt ``confirm_node`` shows: the requester's own card from the message (:data:`REQUESTER_PROMPT_KEY`,
-    which :func:`to_ai_message` puts on every card), its texts by option id in place of the metadata's. The metadata is
-    a record: a secret the requester typed is the marker there, and showing it beside the value would tell them which
-    value is the secret (DECISIONS "§3.5.1 / §14 the requester sees no hidden value"); a decision without its record
-    view shows no text at all. A message without it (stripped of ``additional_kwargs``) keeps the metadata's texts,
-    except one not shown or holding the marker: the prompt text from ``content``, a fixed option's fixed text, else
-    :data:`NOT_SHOWN` (sent as its id)."""
-    options = [dict(o) for o in prompt.get("options") or [] if isinstance(o, Mapping)]
-    kwargs = getattr(message, "additional_kwargs", None)
-    own = kwargs.get(REQUESTER_PROMPT_KEY) if isinstance(kwargs, Mapping) else None
-    own = own if isinstance(own, Mapping) else {}
-    texts = {o["id"]: o["text"] for o in own.get("options") or []
-             if isinstance(o, Mapping) and isinstance(o.get("id"), str) and isinstance(o.get("text"), str)}  # fmt: skip
-    text = prompt.get("text")
-    if isinstance(own.get("text"), str):
-        text = own["text"]
-    elif _unshown(text):
-        text = _text(getattr(message, "content", None)) or NOT_SHOWN
-    for option in options:
-        oid = option.get("id")
-        if isinstance(oid, str) and oid in texts:
-            option["text"] = texts[oid]
-        elif _unshown(option.get("text")):
-            option["text"] = _FIXED_OPTION_TEXTS.get(oid, NOT_SHOWN) if isinstance(oid, str) else NOT_SHOWN
-    return {**prompt, "text": text, "options": options}
-
-
-def _reply_text(answer: Any, options: Sequence[Mapping[str, Any]]) -> str:
-    if isinstance(answer, Mapping):
-        if "selection" in answer:
-            selection = str(answer["selection"])
-            # an option whose text no part of the message holds (a stripped message of a rebuilt decision), or whose
-            # text holds the marker (a value the requester does not see), is sent as its id; a fixed option (other,
-            # change, cancel) has its fixed text, so an id never stands for a value whose text reads like it
-            # (DECISIONS "§3.10 / §14 a decision without its record view")
-            return next((str(o["text"]) for o in options if o.get("id") == selection and not _unshown(o.get("text"))),
-                        selection)  # fmt: skip
-        if "reply" in answer:
-            return str(answer["reply"])
-    return str(answer)
-
-
 def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt: Callable[[Any], Any] | None = None
                  ) -> dict[str, Any]:  # fmt: skip
     """LangGraph node: when the last ``AIMessage`` is a CONFIRM/CLARIFY, ``interrupt()`` with
@@ -435,16 +371,23 @@ def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt:
     Resume the graph with ``Command(resume=…)``: a string (the user's reply), ``{"selection": "<option id>"}`` (a
     click, sent as the option text so it matches exactly) or ``{"reply": "…"}``. The node returns the reply as a
     ``HumanMessage``; routing it back to the model resumes the pending prompt (no Jev call for a click).
+
+    The prompt is the card as its requester sees it, which :func:`to_ai_message` keeps in process memory (never in the
+    message). In a process that does not hold it, an option the record hides reads ``(not shown)`` and a click on it
+    is sent as its id (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message").
     """
     messages = _messages(state)
     jev = pending_prompt(messages[-1]) if messages else None
     if jev is None:
         return {}
     ask = interrupt if interrupt is not None else _langgraph_interrupt()
-    prompt = _shown_prompt(jev["prompt"], messages[-1])
+    # the requester's card, never the record: the record shows a secret the requester typed as the marker, which
+    # beside the value would tell them which value is the secret (DECISIONS "§3.5.1 / §14 the requester sees no
+    # hidden value"); a decision without its record view shows no text at all
+    prompt = _requester.requester_prompt(jev, _text(getattr(messages[-1], "content", None)))
     answer = ask({"kind": "jevtools", "outcome": jev["outcome"], "prompt": prompt, "pending_id": jev.get("pending_id"),
                   "decision_id": jev.get("decision_id")})  # fmt: skip
-    return {"messages": [HumanMessage(content=_reply_text(answer, prompt.get("options") or []))]}
+    return {"messages": [HumanMessage(content=_requester.reply_text(answer, prompt.get("options") or []))]}
 
 
 def _langgraph_interrupt(caller: str = "confirm_node") -> Callable[[Any], Any]:
@@ -550,7 +493,6 @@ __all__ = [
     "CONFIG_KEY",
     "JevChatModel",
     "PendingStore",
-    "REQUESTER_PROMPT_KEY",
     "confirm_node",
     "needs_confirmation",
     "pending_prompt",
