@@ -176,6 +176,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   `‹secret›` never matched, so that option could not be picked. Every card's `AIMessage` now carries the requester's
   prompt in `additional_kwargs["jev_prompt"]`, which `confirm_node` shows; an option a stripped message shows only as
   the marker is sent as its id (DECISIONS "§3.5.1 / §14 `confirm_node` shows the requester's card").
+- A durable run store stored a step call without its record view (a host router's hand-built call) with a secret
+  slot's value in clear when the slot's name is no secret name and its value comes from a nested profile field: the
+  store hid it without the router's catalog, while the observation of the same call hid it. The pausing Agent now
+  hands the store its catalog (`PausedRun.catalog`, never stored) (DECISIONS "§6.5 a stored step call hides what its
+  observation hides").
 
 ## [0.4.0] - 2026-12-07
 

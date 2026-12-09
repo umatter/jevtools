@@ -1204,3 +1204,19 @@ def test_a_foreign_run_keeps_its_own_entity_store_after_its_live_object_is_dropp
     store, which bob's runs read, and its snapshot was lost. The stored run says it had its own store
     (``own_entities``), and it resumes with one again."""
     _resumed_twice_in_two(durable_pair(_three_cities), evicted=True)
+
+
+def test_the_pausing_agent_hands_its_routers_catalog_to_the_store() -> None:
+    """Review of op2/integrate (round 3): the store hides a step call without its record view with the router's
+    catalog (``PausedRun.catalog``, never stored), as the Agent's observation of that call does."""
+    store, _, one, _ = durable_pair(weather_script)
+    seen: list[Any] = []
+    real = store.put_run
+
+    def spy(principal: str, run: PausedRun) -> bool:
+        seen.append(run.catalog)
+        return real(principal, run)
+
+    store.put_run = spy  # type: ignore[method-assign]
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None and seen == [one.router.catalog] and seen[0] is not None

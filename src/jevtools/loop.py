@@ -895,6 +895,10 @@ class PausedRun:
     """Read back from a durable store: the run had its own entity store (:attr:`entities`) when it was stored, so it
     resumes with one again, also in the Agent that stored it once that Agent no longer holds its live object
     (DECISIONS "§6.4 a restored run's entities stay in the run")."""
+    catalog: Any = None
+    """The pausing router's catalog (set at the pause, never stored): a durable store hides the secrets of a step call
+    without its record view with it, as the Agent's observation of that call does (DECISIONS "§6.5 a stored step call
+    hides what its observation hides"). ``None``: secret paths and profile secrets only."""
 
     @property
     def pending_id(self) -> str:
@@ -1358,6 +1362,7 @@ class Agent:
         run.requester_tag = secret_tag(self._id_key, "run-requester", run.base.requester_sha256)
         run.host = {"trusted_tools": sorted(run.base.trusted_tools), "secret_fields": sorted(run.base.secret_fields)}
         run.policy_sha256, run.catalog_sha256 = _digest(self.router, "policy"), _digest(self.router, "catalog")
+        run.catalog = getattr(self.router, "catalog", None)
         run.call_tag = call_tag(self._id_key, who.principal, pending.call) if pending.call is not None else None
         entities = self._entities(run)
         run.entity_snapshot = [e for i in run.entity_ids if (e := entities.get(i)) is not None]

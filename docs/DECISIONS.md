@@ -1082,6 +1082,17 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `name(N argument(s) not shown)`. Tests: `tests/unit/test_runs_codec.py::test_a_restored_runs_steps_keep_their_arguments_when_it_is_stored_again`,
   `tests/unit/test_runs_codec.py::test_a_step_call_without_its_view_is_stored_without_a_profile_secret`,
   `tests/loop/test_run_store.py::test_a_restored_run_that_pauses_again_keeps_its_earlier_calls`.
+- §6.5 a stored step call hides what its observation hides (2026-12-09, review of op2/integrate, round 3; amends
+  the entry above): `runs._stored_call` built its redactor without the catalog (`Redactor.of(None, base)`), so a step
+  call without its record view (a host router's hand-built or rebuilt call) was stored with a catalog-declared secret
+  in clear when the slot's name is no secret name and its value comes from a nested profile field (`door` with
+  `default_from: user.office.door`): the sealed row's `run.steps` held the door code, and so did the restored
+  `LoopResult.executed`, while the observation of the same call in the same row hid it (`Agent._recorded_arguments`
+  passes the router's catalog). → The pausing Agent sets `PausedRun.catalog` to its router's catalog (never stored;
+  `None` after a restore until the next pause sets it), and `run_document` hides such a call with it, so a stored step
+  call and its observation hide the same values. Tests:
+  `tests/unit/test_runs_codec.py::test_a_step_call_without_its_view_hides_a_catalog_declared_secret`,
+  `tests/loop/test_run_store.py::test_the_pausing_agent_hands_its_routers_catalog_to_the_store`.
 - §6.4 a foreign run keeps its own entity store when it pauses again (2026-12-09, review of op2/integrate; amends
   "§6.4 a restored run's entities stay in the run"): a run another Agent paused, resumed in Agent two and paused
   there again, is two's run by its token; once two dropped its live object (`LIVE_MAX`), its next resume took the

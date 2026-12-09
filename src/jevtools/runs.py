@@ -455,15 +455,19 @@ def _decode(where: str, check: str) -> RunRecordError:
     return RunRecordError(message, row_key=where, check=f"decode {check}")
 
 
-def _stored_call(call: ToolCall, base: Context) -> ToolCall:
+def _stored_call(call: ToolCall, base: Context, catalog: Any = None) -> ToolCall:
     """A step's call as a stored run keeps it: :meth:`ToolCall.redacted` when the call has its record view; else (a
     step read back from the store, already stored redacted; a host router's call built by hand) its arguments with its
-    secret paths and every profile secret of ``base`` the marker, as the trace keeps such a call. ``redacted()`` of
-    such a call holds no argument, so a restored run that paused again would store its earlier steps empty
-    (DECISIONS "§6.5 a restored run stored again keeps its steps' arguments")."""
+    secret paths, the catalog's secret slots and every profile secret of ``base`` the marker, as the Agent's
+    observation of the call records it (``Agent._recorded_arguments``). ``redacted()`` of such a call holds no
+    argument, so a restored run that paused again would store its earlier steps empty (DECISIONS "§6.5 a restored run
+    stored again keeps its steps' arguments"); without ``catalog`` a secret slot whose name is no secret name, filled
+    from a nested profile field, stayed in clear (DECISIONS "§6.5 a stored step call hides what its observation
+    hides")."""
     if call._shown_known:
         return call.redacted()
-    return call.model_copy(update={"arguments": Redactor.of(None, base).arguments(call.name, call._path_redacted())})
+    hidden = Redactor.of(catalog, base).arguments(call.name, call._path_redacted())
+    return call.model_copy(update={"arguments": hidden})
 
 
 def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
@@ -485,7 +489,7 @@ def run_document(run: PausedRun, *, principal: str) -> dict[str, Any]:
         if _OBSERVATION_CLASSES.get(name) is not type(observation):
             raise RunStoreError(f"run {pid} does not round-trip: {part} class")
         observations.append({"class": name, "doc": _dump(observation, part, pid)})
-    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base)}) if s.call is not None else s,
+    steps = [_dump(s.model_copy(update={"call": _stored_call(s.call, run.base, run.catalog)}) if s.call is not None else s,
                    f"step {s.step}", pid) for s in run.steps]  # fmt: skip
     shown = getattr(pending.call, "_shown", None) if pending.call is not None else None
     body: dict[str, Any] = {
