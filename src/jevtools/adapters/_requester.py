@@ -86,11 +86,20 @@ def unshown(text: Any) -> bool:
     return text == NOT_SHOWN or (isinstance(text, str) and SECRET_MARKER in text)
 
 
-def requester_prompt(doc: Mapping[str, Any], content: Any = None) -> dict[str, Any]:
+def _marked(text: Any) -> bool:
+    return isinstance(text, str) and SECRET_MARKER in text
+
+
+def requester_prompt(doc: Mapping[str, Any], content: Any = None, *, beside_record: bool = False) -> dict[str, Any]:
     """The prompt of the decision document ``doc`` (a record) as its requester sees it: the card :func:`remember`
     kept, its texts by option id, when its options are the record's; else the record's texts, each one it hides
     replaced by ``content`` (the message's text, the requester's) for the prompt's text, a fixed option's fixed text,
-    else :data:`~jevtools.explain.NOT_SHOWN` (:func:`reply_text` sends such an option as its id)."""
+    else :data:`~jevtools.explain.NOT_SHOWN` (:func:`reply_text` sends such an option as its id).
+
+    ``beside_record``: the prompt is persisted beside the record (LangGraph keeps an interrupt's value in the thread's
+    checkpoint), so a text the record shows as the marker is never the requester's there, which would say which value
+    the record hides; it reads as if the card were not held (DECISIONS "§3.5.1 / §14 a persisted interrupt labels no
+    secret")."""
     prompt = doc.get("prompt") if isinstance(doc.get("prompt"), Mapping) else {}
     assert isinstance(prompt, Mapping)
     options = [dict(o) for o in prompt.get("options") or [] if isinstance(o, Mapping)]
@@ -100,13 +109,13 @@ def requester_prompt(doc: Mapping[str, Any], content: Any = None) -> dict[str, A
     if set(texts) != {o.get("id") for o in options}:  # another card under these ids: not this one's view
         own, texts = {}, {}
     text = prompt.get("text")
-    if isinstance(own.get("text"), str):
+    if isinstance(own.get("text"), str) and not (beside_record and _marked(text)):
         text = own["text"]
     elif unshown(text):
         text = (content if isinstance(content, str) else "") or NOT_SHOWN
     for option in options:
         oid = option.get("id")
-        if isinstance(oid, str) and oid in texts:
+        if isinstance(oid, str) and oid in texts and not (beside_record and _marked(option.get("text"))):
             option["text"] = texts[oid]
         elif unshown(option.get("text")):
             option["text"] = FIXED_OPTION_TEXTS.get(oid, NOT_SHOWN) if isinstance(oid, str) else NOT_SHOWN

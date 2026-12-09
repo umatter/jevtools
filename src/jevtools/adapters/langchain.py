@@ -374,7 +374,10 @@ def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt:
 
     The prompt is the card as its requester sees it, which :func:`to_ai_message` keeps in process memory (never in the
     message). In a process that does not hold it, an option the record hides reads ``(not shown)`` and a click on it
-    is sent as its id (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message").
+    is sent as its id (DECISIONS "§3.5.1 / §14 the requester's card stays out of the message"). LangGraph persists the
+    interrupt's value in the thread's checkpoint beside the message, so a text the record shows as the marker reads
+    ``(not shown)`` there too, and a click on it is sent as its id (DECISIONS "§3.5.1 / §14 a persisted interrupt labels
+    no secret").
     """
     messages = _messages(state)
     jev = pending_prompt(messages[-1]) if messages else None
@@ -383,8 +386,9 @@ def confirm_node(state: Any, config: RunnableConfig | None = None, *, interrupt:
     ask = interrupt if interrupt is not None else _langgraph_interrupt()
     # the requester's card, never the record: the record shows a secret the requester typed as the marker, which
     # beside the value would tell them which value is the secret (DECISIONS "§3.5.1 / §14 the requester sees no
-    # hidden value"); a decision without its record view shows no text at all
-    prompt = _requester.requester_prompt(jev, _text(getattr(messages[-1], "content", None)))
+    # hidden value"); a decision without its record view shows no text at all. The checkpoint keeps the interrupt
+    # beside the record, so no text the record hides is the requester's here (beside_record)
+    prompt = _requester.requester_prompt(jev, _text(getattr(messages[-1], "content", None)), beside_record=True)
     answer = ask({"kind": "jevtools", "outcome": jev["outcome"], "prompt": prompt, "pending_id": jev.get("pending_id"),
                   "decision_id": jev.get("decision_id")})  # fmt: skip
     return {"messages": [HumanMessage(content=_requester.reply_text(answer, prompt.get("options") or []))]}

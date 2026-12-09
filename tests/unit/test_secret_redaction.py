@@ -1645,7 +1645,9 @@ def test_langchain_interrupt_of_a_router_built_card_is_the_requesters_card() -> 
         update = confirm_node({"messages": [shown]}, interrupt=lambda q: asked.append(q) or {"selection": option.id})
         reply = update["messages"][0].content
         texts = {o["id"]: o["text"] for o in asked[-1]["prompt"]["options"]}
-        assert (reply, texts[option.id]) == ((option.id, NOT_SHOWN) if elsewhere else (PIN, PIN))
+        # never the requester's text of an option the record hides: LangGraph persists the interrupt beside the
+        # record (review of op2/integrate, round 4)
+        assert (reply, texts[option.id]) == (option.id, NOT_SHOWN)
         assert SECRET_MARKER not in canonical_str(asked[-1])
         done = router.resume(menu.pending.model_copy(), reply=reply)
         assert done.outcome is not Outcome.CLARIFY and done.call is not None, (done.outcome, done.rule)
@@ -1668,6 +1670,45 @@ def test_a_persisted_langchain_menu_message_does_not_label_the_secret_the_reques
     persisted = canonical_str({k: v for k, v in message.model_dump().items() if k != "content"})
     assert PIN not in persisted and SECRET_MARKER in persisted  # the record hides it; nothing beside it shows it
     assert PIN not in str(message.content)
+
+
+def test_a_langgraph_checkpoint_does_not_label_the_secret_the_requester_typed() -> None:
+    """Review of op2/integrate (round 4): ``confirm_node`` interrupted with the requester's card, and LangGraph
+    persists an interrupt's value in the thread's checkpoint beside the message, so for the menu of ``Close ticket
+    1180 or 4321`` the checkpoint read option ``pick:ticket:1`` as ``4321`` in the interrupt and as ``‹secret›`` in the
+    message's record: it told its reader which value is the operator's PIN. The interrupt shows no option text the
+    record hides (it reads as not shown, and a click on it is sent as its id, which the resume reads)."""
+    pytest.importorskip("langgraph")
+    from typing import Annotated, TypedDict
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.graph.message import add_messages
+
+    from jevtools.adapters.langchain import confirm_node, to_ai_message
+
+    router, menu, option = _pin_menu()
+
+    State = TypedDict("State", {"messages": Annotated[list, add_messages]})  # type: ignore[misc]  # noqa: UP013
+
+    graph = StateGraph(State)
+    graph.add_node("model", lambda state: {"messages": [to_ai_message(menu)]})
+    graph.add_node("confirm", confirm_node)
+    graph.add_edge(START, "model")
+    graph.add_edge("model", "confirm")
+    graph.add_edge("confirm", END)
+    saver = InMemorySaver()
+    config: Any = {"configurable": {"thread_id": "t1"}}
+    graph.compile(checkpointer=saver).invoke({"messages": [("user", f"Close ticket 1180 or {PIN}")]}, config)
+    checkpoint = saver.get_tuple(config)
+    assert checkpoint is not None
+    interrupts = [w[2] for w in checkpoint.pending_writes or [] if w[1] == "__interrupt__"]
+    assert interrupts
+    value = interrupts[0][0].value if isinstance(interrupts[0], (list, tuple)) else interrupts[0].value
+    texts = {o["id"]: o["text"] for o in value["prompt"]["options"]}
+    assert texts[option.id] == NOT_SHOWN and PIN not in canonical_str(value["prompt"]["options"])
+    done = router.resume(menu.pending.model_copy(), reply=option.id)  # a click on it, sent as its id
+    assert done.call is not None and done.call.arguments == {"ticket": PIN}
 
 
 def test_pydantic_ai_hosts_render_and_click_the_requesters_menu() -> None:
