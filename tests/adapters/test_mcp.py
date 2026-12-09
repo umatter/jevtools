@@ -193,3 +193,65 @@ def test_the_observation_of_a_rebuilt_lookup_without_its_trace_never_vouches_for
                 "arguments": {"order_id": "#W6390527", "payment_method_id": "gift_card_8765432"}}  # fmt: skip
     d = router.check(messages, proposed, context=ctx.model_copy(update={"observations": [observation]}), verify=False)
     assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")
+
+
+def test_the_observation_of_a_viewless_call_from_context_alone_is_refused() -> None:
+    """Review of op2/integrate (round 4): ``to_observation(context=)`` of a call with neither its record view nor its
+    trace hid the context's profile secrets but not a catalog-declared secret slot filled from a nested profile field
+    (``default_from: user.office.door``, a slot whose name is no secret name), so the door code went into the
+    observation's arguments, a record, in clear. Such a call needs the router's ``catalog=`` too, or it is refused."""
+    from jevtools.context import Context
+    from jevtools.decision import Decision, ToolCall
+    from jevtools.errors import UsageError
+    from jevtools.redact import SECRET_MARKER
+
+    props = {"door": {"type": "string", "description": "Door",
+                      "x-jev": {"kind": "secret", "default_from": "user.office.door"}},
+             "note": {"type": "string", "description": "Note"}}  # fmt: skip
+    tool = {"type": "function", "function": {"name": "unlock", "description": "Unlock a door.",
+            "parameters": {"type": "object", "required": ["door"], "properties": props}}}  # fmt: skip
+    ctx = Context(user={"name": "Sam", "office": {"door": "731942"}})
+    router = Router([tool], context=ctx, backend=ScriptedBackend({}))
+    decided = router.decide("Unlock my office door please")
+    call = ToolCall(name="unlock", arguments={"door": "731942", "note": "opened 731942"}, id="c1", idempotency_key="k1")
+    bare = Decision.model_validate(decided.model_dump()).model_copy(
+        update={"trace": None, "tool_calls": [call], "call": call})
+    assert not bare._hidden_known
+    result = {"structuredContent": {"ok": True}}
+    with pytest.raises(UsageError, match="catalog="):
+        jm.to_observation(bare, result, step=1, context=ctx)
+    observation = jm.to_observation(bare, result, step=1, context=ctx, catalog=router.catalog)
+    assert observation.arguments == {"door": SECRET_MARKER, "note": f"opened {SECRET_MARKER}"}
+    assert "731942" not in json.dumps(observation.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("route", ["router-built", "rebuilt"])
+def test_a_lookup_echoing_an_argument_that_holds_a_profile_secret_never_vouches(route: str) -> None:
+    """Review of op2/integrate (round 4; the router-built route on main too): an observation's recorded arguments hide
+    every profile secret, also as a token inside an LLM-written value (``gift_card_8765432`` with the profile PIN
+    ``8765432`` is recorded ``gift_card_‹secret›``), and echoes were detected against that record: the trusted lookup's
+    echo ``gift_card_8765432`` no longer matched it, so it vouched, and ``Router.check`` grounded a refund to that
+    payment id (``C2.check.grounded``, where the same request without the PIN gives ``C1.check.ungrounded``). Echoes
+    are detected against the call's real arguments, held in memory beside the record."""
+    from jevtools.context import Context
+    from jevtools.decision import Decision
+    from jevtools.policy import Outcome
+    from jevtools.redact import SECRET_MARKER
+    from tests.loop.test_agent import ORDER_TOOLS
+
+    ctx = Context(trusted_tools=("get_order_details",), user={"pin": "8765432"})
+    answers = {"refund_order.authorized": 0.97, "get_order_details.authorized": 0.97}
+    router = Router(ORDER_TOOLS, context=ctx, backend=ScriptedBackend(answers))
+    messages = [{"role": "user", "content": "Please refund order #W6390527 to the card I paid with."}]
+    look = router.check(messages, {"name": "get_order_details", "arguments": {"order_id": "gift_card_8765432"}},
+                        context=ctx, verify=False)  # fmt: skip
+    assert look.outcome is Outcome.EXECUTE
+    if route == "rebuilt":
+        look = Decision.model_validate(look.model_dump()).model_copy(update={"trace": None})
+    result = {"structuredContent": {"order_id": "gift_card_8765432"}}
+    observation = jm.to_observation(look, result, step=1, catalog=router.catalog, context=ctx)
+    assert observation.arguments == {"order_id": f"gift_card_{SECRET_MARKER}"} and not observation.vouches
+    proposed = {"name": "refund_order",
+                "arguments": {"order_id": "#W6390527", "payment_method_id": "gift_card_8765432"}}  # fmt: skip
+    d = router.check(messages, proposed, context=ctx.model_copy(update={"observations": [observation]}), verify=False)
+    assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")

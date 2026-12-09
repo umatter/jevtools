@@ -298,6 +298,42 @@ def test_execute_of_a_call_without_its_view_keeps_its_arguments_in_the_observati
     assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")
 
 
+@pytest.mark.parametrize("built", ["rebuilt", "by hand"])
+def test_execute_echo_of_an_argument_holding_a_profile_secret_never_vouches(built: str) -> None:
+    """Review of op2/integrate (round 4): the observation records the call's arguments with every profile secret the
+    marker, also as a token inside an LLM-written value (``credit_card_777`` with the profile CVV ``777`` is recorded
+    ``credit_card_‹secret›``), and echoes were detected against that record, so the trusted lookup's echo
+    ``credit_card_777`` matched nothing, it vouched, and ``Router.check`` grounded a refund to that payment id
+    (``C2.check.grounded``; ``C1.check.ungrounded`` without the CVV). Echoes are detected against the real arguments,
+    held in memory; an observation read back from a run store without them, whose record hides a part of an argument,
+    vouches for nothing."""
+    from jevtools.backends.scripted import ScriptedBackend
+    from jevtools.context import Context
+    from jevtools.redact import SECRET_MARKER
+    from jevtools.router import Router
+    from jevtools.runs import observation_document, observation_from_document
+
+    ctx = Context(trusted_tools=("get_order_details",), user={"card": {"cvv": "777"}})
+    router = Router(ORDER_TOOLS, context=ctx, backend=ScriptedBackend({"refund_order.authorized": 0.97}))
+    agent = Agent(router, {"get_order_details": lambda order_id: {"order_id": order_id}})  # echo only: found nothing
+    args = {"order_id": "credit_card_777"}
+    if built == "rebuilt":
+        call = ToolCall.model_validate(ToolCall.build("get_order_details", args, trace_id="t").model_dump(mode="json"))
+    else:
+        call = ToolCall(name="get_order_details", arguments=args, id="c1", idempotency_key="k1")
+    observation = agent.execute(call)
+    assert observation.arguments == {"order_id": f"credit_card_{SECRET_MARKER}"}
+    restored = observation_from_document(observation_document(observation))
+    assert restored.arguments == observation.arguments
+    proposed = {"name": "refund_order",
+                "arguments": {"order_id": "#W6390527", "payment_method_id": "credit_card_777"}}  # fmt: skip
+    for seen in (observation, restored):
+        assert seen.repeats("credit_card_777") and not seen.vouches
+        d = router.check([{"role": "user", "content": "Please refund order #W6390527 to the card I paid with."}],
+                         proposed, context=ctx.model_copy(update={"observations": [seen]}), verify=False)  # fmt: skip
+        assert (d.outcome, d.rule) == (Outcome.CLARIFY, "C1.check.ungrounded")
+
+
 # -- confirm / clarify, TOCTOU ---------------------------------------------------------------------------------------
 
 
