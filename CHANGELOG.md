@@ -187,6 +187,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   and `context=` and keeps such a call's arguments with every secret hidden; without `context=` it raises
   `UsageError` rather than record nothing (DECISIONS "§6.4 the MCP observation of a call without its record view
   keeps its arguments too").
+- Agents sharing one `InMemoryRunStore` could resume one run twice: once Agent two had resumed Agent one's run, one's
+  resume of the same id found no run, rebuilt it from its router's live card and ran the reply's call again (a
+  confirm card's send too), and a stranger holding the handle could do the same after the owner's resume. The store
+  now keeps a tombstone of each claimed id and of the sibling cards of its call, as a durable store does, so a second
+  resume is `PendingSpentError`. A stranger's resume of a run another Agent sharing the store paused raised
+  `PendingScopeError` naming the id, where an id never issued raises `UnknownPendingError`; it now gets the same
+  refusal as an id never issued (DECISIONS "§6.5 a run claimed from a shared in-memory store never resumes again",
+  "§6.5 a shared in-memory store refuses another requester as an id never issued").
 
 ## [0.4.0] - 2026-12-07
 

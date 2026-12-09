@@ -861,9 +861,10 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   records the scope's keyed tag on the paused run and refuses another scope itself, inside the run store's claim, so
   nothing is claimed; a durable run store requires `scope=` on every `run`, `resume` and `execute`, a `UsageError`
   before any effect. A run *another* Agent paused (restored from a durable store, or paused by another Agent sharing
-  an in-memory store) is admitted only for the same scope, requester (a keyed tag of `requester_sha256`), policy and
-  catalog digests, with `trusted_tools` no wider and `secret_fields` no narrower than the pausing context's
-  (`RunAdmissionError`, a `PendingScopeError`), and only with its sealed handle: a `Pending` the host passes must
+  an in-memory store) is admitted only for the same scope (`PendingScopeError`), requester (a keyed tag of `requester_sha256`;
+  `PendingScopeError`, amended: "§6.5 a shared in-memory store refuses another requester as an id never issued"),
+  policy and catalog digests, with `trusted_tools` no wider and `secret_fields` no narrower than the pausing context's
+  (these last `RunAdmissionError`, a `PendingScopeError`), and only with its sealed handle: a `Pending` the host passes must
   equal the stored one field for field (`model_dump(mode="json")`), else `RunRecordError`. It resumes under the
   resumer's context, never the pausing Agent's base.)
 - §6.5 paused runs across processes (2026-12-09; roadmap item 4, piece C, part 1): a paused run lived in
@@ -1038,7 +1039,8 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   `KeyError`. The owner's resume and replays are unchanged. Not changed: a resume without a `context` runs as the
   run's own requester (its context, as `Router.resume` without one uses the deciding context), so a host resuming for
   several requesters passes each one's context; a pending the agent holds no run of (another `Agent`, a restarted
-  process) goes to `Router.resume` with its refusals, `PendingScopeError` for a card the router holds for another
+  process) goes to `Router.resume` with its refusals (amended: unless the run store holds or handed over its run, "§6.5
+  a shared in-memory store refuses another requester as an id never issued"), `PendingScopeError` for a card the router holds for another
   requester ("§7.2.4 a str id is checked before it is claimed", residual). Tests:
   `tests/loop/test_resume_scope.py` (four),
   `tests/property/test_pending_store.py::test_an_agent_never_resumes_nor_replays_a_run_for_another_requester`.
@@ -1063,6 +1065,37 @@ The simulator is a lexical test double. Nothing below is evidence about Jev's ac
   the refusal in one place (`Agent._unknown`): the router's message with the default store, the store's miss with a
   durable one (naming the id only when the caller passed a `Pending`). Test:
   `tests/loop/test_resume_scope.py::test_a_durable_agent_refuses_another_requester_as_it_refuses_an_id_never_issued`.
+- §6.5 a shared in-memory store refuses another requester as an id never issued (2026-12-09, review of
+  op2/integrate, round 3): the requester refusal above acts only on an id this Agent recorded an owner for. Agents
+  sharing one `InMemoryRunStore` (documented, and tested) do not record each other's runs, so a stranger's resume on
+  the Agent that did not pause the run reached the store's claim, keyed by pending id alone, and `_admit` raised
+  `PendingScopeError` naming the id (`was paused for a different requester`, or `under another requester scope` when
+  the stranger also passed another scope), where an id never issued raises `UnknownPendingError` (`unknown pending
+  id (a 20-character id)`): a stranger with leaked ids could tell which are live paused runs, against `Agent.resume`'s
+  "one refusal for both". → `_admit` checks the requester of a run another Agent paused first, before its scope, and
+  refuses it with `Agent._unknown` (the router's message, no `pending_id`; a durable store's miss with a durable
+  store). Another scope of the same requester is still `PendingScopeError`, the policy, catalog and host checks still
+  `RunAdmissionError`. The I11 entries and the `Agent.resume` docstring hold for this route too. Tests:
+  `tests/loop/test_run_store.py::test_a_stranger_on_an_agent_sharing_the_in_memory_store_is_refused_as_an_id_never_issued`,
+  `tests/loop/test_run_store.py::test_a_foreign_run_in_a_shared_in_memory_store_is_admitted_fully`.
+- §6.5 a run claimed from a shared in-memory store never resumes again (2026-12-09, review of op2/integrate, round 3):
+  `InMemoryRunStore.claim_run` deleted a claimed run and remembered nothing, so a later claim of the id returned
+  `None`, the answer for an id never stored, and `Agent._resume` took a non-durable `None` for a restarted process
+  and rebuilt the run from `router.pendings` or the handle. With two Agents over two routers sharing the store, after
+  Agent two resumed the run Agent one's router still held the live card: one's resume of the same id ran the reply's
+  call again under a new idempotency key (100 of 100 threaded iterations; a confirm card's send twice, sequentially),
+  and once the owner's resume had taken the run, a stranger's resume on another Agent with the handle was rebuilt
+  under the stranger's context, past admission. On main the second Agent failed (`KeyError`) and the step ran once.
+  → The in-memory store tombstones a claimed id and every paused run of the same `call_tag` (a durable store's
+  sibling rule), keeping what admission reads (`_admission_view`; a spent sibling whole); a later claim of a
+  tombstoned id is admitted as the run was (another requester `UnknownPendingError`, above) and then `RunTaken`, so
+  the Agent raises `PendingSpentError` and never rebuilds the run. `release_run` puts back the run and the siblings
+  of that claim's token only (a forged or stale release changes nothing). The newest `TAKEN_MAX` (10,000) claimed ids
+  are remembered (`InMemoryRunStore(taken_max=)`); an older one reads as never stored again. Pausing again under a
+  claimed id replaces its tombstone, so a default Agent pauses and resumes as before. Tests:
+  `tests/loop/test_run_store.py::test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again`,
+  `tests/loop/test_run_store.py::test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued`,
+  `tests/loop/test_run_store.py::test_the_in_memory_store_tombstones_a_claimed_run_and_its_siblings_and_release_reverts_them`.
 - §6.4 an executed call without its record view keeps its arguments (2026-12-09, review of op2/integrate):
   `Agent._execute` recorded `call.redacted_arguments` in the observation, which is `{}` for a call without its record
   view ("§3.10 / §14 a decision without its record view": rebuilt with `model_validate`, built by hand). A drop-in

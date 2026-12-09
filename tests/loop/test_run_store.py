@@ -39,6 +39,7 @@ from jevtools.runs import (
     InMemoryRunStore,
     RunClaim,
     RunStore,
+    RunTaken,
     execution_row_key,
     owner_tag,
     principal_tag,
@@ -433,7 +434,7 @@ def test_a_foreign_run_in_a_shared_in_memory_store_is_admitted_fully() -> None:
     first = one.run(WEATHER)
     assert first.pending is not None
     pid = first.pending.pending_id
-    with pytest.raises(PendingScopeError):
+    with pytest.raises(UnknownPendingError):  # as an id never issued (review of op2/integrate, round 3)
         two.resume(pid, reply="Basel, please", context=_other_requester(two))
     wider = two.router.context.model_copy(update={"trusted_tools": ("get_weather",)})
     with pytest.raises(RunAdmissionError):
@@ -1220,3 +1221,97 @@ def test_the_pausing_agent_hands_its_routers_catalog_to_the_store() -> None:
     store.put_run = spy  # type: ignore[method-assign]
     first = one.run(WEATHER, scope="alice")
     assert first.pending is not None and seen == [one.router.catalog] and seen[0] is not None
+
+
+def _refusal(call: Any) -> tuple[type[BaseException], str, str | None]:
+    with pytest.raises(UnknownPendingError) as raised:
+        call()
+    return type(raised.value), str(raised.value), raised.value.pending_id
+
+
+@pytest.mark.parametrize("scope", ["alice", "bob", None])
+def test_a_stranger_on_an_agent_sharing_the_in_memory_store_is_refused_as_an_id_never_issued(
+    scope: str | None,
+) -> None:
+    """Review of op2/integrate (round 3): Agent two shares an ``InMemoryRunStore`` with Agent one and recorded no owner
+    for one's run, so a stranger's resume reached ``_admit``, which raised ``PendingScopeError`` naming the id (``was
+    paused for a different requester``, or ``under another requester scope`` for another scope), where an id never
+    issued raises ``UnknownPendingError``: the refusal told a stranger with leaked ids which ones are live. The
+    requester of a run another Agent paused is checked first, and refused as an id never issued, under any scope."""
+    store, ws, one, two = _shared_memory_pair()
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    stranger = _other_requester(two)
+    never = "pnd_" + "0" * (len(pid) - 4)
+    refused = _refusal(lambda: two.resume(pid, reply="Basel, please", context=stranger, scope=scope))
+    assert refused == _refusal(lambda: two.resume(never, reply="Basel, please", context=stranger, scope=scope))
+    assert pid not in refused[1] and refused[2] is None
+    assert len(store) == 1 and len(ws.calls("get_weather")) == 1  # the refusal left the run
+    assert one.resume(pid, reply="Basel, please", scope="alice").outcome is Outcome.DONE
+
+
+@pytest.mark.parametrize("by", ["str", "handle"])
+def test_a_run_another_agent_resumed_through_the_shared_in_memory_store_never_resumes_again(by: str) -> None:
+    """Review of op2/integrate (round 3): the in-memory store forgot a run once claimed, so after Agent two resumed
+    one's run, one's resume of the same id found no run, took it for a restarted process and rebuilt the run from its
+    own router's live card: the reply's call ran a second time (and a confirm card's send twice). The store keeps a
+    tombstone of every claimed id, as a durable store does: the second resume is ``PendingSpentError``."""
+    store, ws, one, two = _shared_memory_pair()
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    assert two.resume(pid, reply="Basel, please", scope="alice").outcome is Outcome.DONE
+    with pytest.raises(PendingSpentError):
+        one.resume(pid if by == "str" else first.pending, reply="Basel, please", scope="alice")
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel"] and len(store) == 0
+
+
+def test_a_stranger_after_the_owners_resume_on_the_shared_in_memory_store_is_refused_as_an_id_never_issued() -> None:
+    """Review of op2/integrate (round 3): once the owner's resume took the run out of the shared store, a stranger's
+    resume with the handle on another Agent was rebuilt from the handle under the stranger's context, past admission,
+    and the reply's call ran again. The tombstone is admitted like the run: another requester is refused as an id never
+    issued, and nothing runs."""
+    store, ws, one, two = _shared_memory_pair()
+    first = one.run(WEATHER, scope="alice")
+    assert first.pending is not None
+    pid = first.pending.pending_id
+    assert one.resume(first.pending, reply="Basel, please", scope="alice").outcome is Outcome.DONE
+    stranger = _other_requester(two)
+    refused = _refusal(lambda: two.resume(first.pending, reply="Basel, please", scope="alice", context=stranger))
+    assert refused == (UnknownPendingError, str(UnknownPendingError.for_id(pid)), None)
+    assert [c["city"] for c in ws.calls("get_weather")] == ["Zurich", "Basel"]
+
+
+def test_the_in_memory_store_tombstones_a_claimed_run_and_its_siblings_and_release_reverts_them() -> None:
+    """The in-memory store's claims behave as a durable store's: a claimed id and every paused run showing the same
+    call (``call_tag``) are spent for the claim's lifetime, a release by the claim's token puts them back, a forged or
+    stale release changes nothing, and pausing again under a claimed id replaces its tombstone (as before stores)."""
+    from tests.adapters.test_runs_sqlite import _run as tagged_run
+
+    store = InMemoryRunStore()
+    for pid, tag in [("pnd_a", "ct"), ("pnd_b", "ct"), ("pnd_c", "another-call")]:
+        assert store.put_run("p", tagged_run(pid, tag))
+    claim = store.claim_run("p", "pnd_a", lambda run: None)
+    assert isinstance(claim, RunClaim) and len(store) == 1
+    assert store.claim_run("p", "pnd_a", lambda run: None) == RunTaken("pnd_a")
+    assert store.claim_run("p", "pnd_b", lambda run: None) == RunTaken("pnd_b", spent_by="pnd_a")
+    refused: list[str] = []
+
+    def refuse(run: PausedRun) -> None:
+        refused.append(run.pending_id)
+        raise PendingScopeError("refused")
+
+    with pytest.raises(PendingScopeError):  # a tombstone is admitted as the run was
+        store.claim_run("p", "pnd_b", refuse)
+    assert refused == ["pnd_b"]
+    store.release_run("p", RunClaim(claim.run, "a-forged-token"))
+    assert len(store) == 1
+    store.release_run("p", claim)
+    assert len(store) == 3
+    store.release_run("p", claim)  # again: nothing
+    sibling = store.claim_run("p", "pnd_b", lambda run: None)
+    assert isinstance(sibling, RunClaim)
+    assert store.claim_run("p", "pnd_a", lambda run: None) == RunTaken("pnd_a", spent_by="pnd_b")
+    assert store.put_run("p", tagged_run("pnd_a", "ct"))  # paused again under that id: resumable again
+    assert isinstance(store.claim_run("p", "pnd_a", lambda run: None), RunClaim)
