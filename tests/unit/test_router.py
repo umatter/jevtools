@@ -597,7 +597,9 @@ def test_a_two_stage_trace_verifies_with_its_context(tool_answer: dict[str, floa
                 "city": {"type": "string"}, "unit": {"type": "string", "enum": ["c", "f"]}}}}}  # fmt: skip
 
     script = {"tool": tool_answer, "get_weather_3.city": "Paris", "get_weather_3.unit": "c"}
-    r = Router([weather(i) for i in range(20)], backend=ScriptedBackend(script))
+    now = datetime(2026, 12, 4, 9, 0, 59, tzinfo=timezone.utc)  # fixed: the Ballot shows the minute (§3.5.1), so a
+    # wall clock that turned a minute between decide and compile (or verify) made their Ballots differ (flaky in CI)
+    r = Router([weather(i) for i in range(20)], backend=ScriptedBackend(script), context=jt.Context(now=now))
     message = "What's the weather in Paris in Celsius?"
     d = r.decide(message)
     assert d.trace.rounds[0].ballot_sha256 == first_stage(r.compile(message), r.round_limits()).sha256
