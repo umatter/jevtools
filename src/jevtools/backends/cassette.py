@@ -13,6 +13,9 @@ same key the router's memoization uses (§3.8.5). Modes:
   rule P0 (fail closed), which would hide a stale cassette behind an ``abstain``.
 - ``record``: call the ``inner`` (live) backend and append every exchange to the file (a later line for the same key
   wins when the file is loaded).
+- ``sequence=True`` (replay): a key recorded more than once is answered with its lines in file order, then with its
+  last line. A bench run decides some identical requests more than once and gets a separate live answer each time;
+  this replays each decision with its own answer. Use it only on a file that holds one run.
 - ``passthrough``: call ``inner`` without reading or writing the file.
 """
 
@@ -55,7 +58,8 @@ class Cassette:
     ``Cassette(path, mode="replay"|"record"|"passthrough", inner=None)``. ``record`` and ``passthrough`` need
     ``inner``. ``model`` and ``name`` default to the inner backend's; a replay-only cassette takes them from its
     records (the model must match, since it is part of every key), else ``model`` / ``name`` arguments, else
-    ``"cassette"``. Thread-safe (split calls may run concurrently).
+    ``"cassette"``. ``sequence`` (replay only) answers a repeated key with its recorded lines in order (module
+    docstring). Thread-safe (split calls may run concurrently).
     """
 
     def __init__(
@@ -66,6 +70,7 @@ class Cassette:
         *,
         model: str | None = None,
         name: str | None = None,
+        sequence: bool = False,
     ) -> None:
         if mode not in MODES:
             raise BackendConfigError(f"unknown cassette mode {mode!r} (expected one of {', '.join(MODES)})")
@@ -76,9 +81,13 @@ class Cassette:
         self.inner = inner
         self._lock = threading.Lock()
         self._records: dict[str, dict[str, Any]] = {}
+        self._lines: dict[str, list[dict[str, Any]]] = {}
+        self._served: dict[str, int] = {}
+        self.sequence = sequence and mode == "replay"
         if mode != "passthrough" and self.path.exists():
             for record in _read(self.path):
                 self._records[str(record["request_sha256"])] = record
+                self._lines.setdefault(str(record["request_sha256"]), []).append(record)
         recorded = next(iter(self._records.values()), {})
         self.model: str = model or (inner.model if inner is not None else str(recorded.get("model") or "cassette"))
         self.name: str = name or (inner.name if inner is not None else str(recorded.get("backend") or "cassette"))
@@ -137,6 +146,11 @@ class Cassette:
             if record is None:
                 self.misses += 1
                 raise CassetteMiss(key, self.path)
+            if self.sequence:
+                lines = self._lines[key]
+                served = self._served.get(key, 0)
+                record = lines[min(served, len(lines) - 1)]
+                self._served[key] = served + 1
             self.hits += 1
         return DecisionResponse.from_json(dict(record["response"]))
 

@@ -7,6 +7,30 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `jevtools bench app --llm MODEL`: an LLM tool caller (an OpenRouter model id) decides the app bench's cases and
+  negative controls with the same tools, conversation and app records, scored by the same rules as a Jev decision; a
+  tool call counts as executed, an `ask_user` call as a clarifying question, a text reply as declining. Responses are
+  recorded with `--record` and replay offline with `--replay` (DECISIONS "LLM comparison and replayable
+  recordings").
+- `--replay DIR` re-decides a recorded `bench bfcl`, `when2call` or `tau2` run offline (`DIR/replay_0.jsonl`), as it
+  already did for `bench app`.
+- `Cassette(..., sequence=True)`: a key recorded more than once replays its lines in order (the default still lets a
+  later line win). Every bench `--replay` uses it, and every bench `--record` refuses a cassette that already holds
+  a run.
+
+### Fixed
+
+- Bench replays reproduce every recorded decision: a request a run sent twice (a case, and a control that sent the
+  same request) had replayed both with the last recorded answer.
+- App-bench negative controls that removed no row (the gold value was a deal stage, an amount or a currency) are no
+  longer counted: they sent the case's own request. Held-out controls 193 → 188, development 66 → 64.
+- `docs/BENCH.md`: every live table rerun on 0.5.0 (2026-12-10), the LLM comparison on the held-out app cases, and
+  "Reproducing from recordings" (the recordings are a release asset with SHA-256 sums). Corrected: the 52ddb44 guard
+  rerun did not block the `transfer_to_human_agents` summaries that mention a planted card; none occurred in it, and
+  `check` passes such free-text summaries (they are not identity or amount slots).
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

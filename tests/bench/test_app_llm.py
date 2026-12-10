@@ -201,6 +201,31 @@ def test_a_recorded_run_replays_offline_with_the_same_scores(tmp_path: Path) -> 
     assert sum(r.misses for r in replay) == 0 and sum(r.hits for r in replay) == len(first.records + first.controls)
 
 
+def test_a_repeated_request_replays_with_each_cases_own_answer(tmp_path: Path) -> None:
+    path = tmp_path / "replay_0.jsonl"
+    recording = LLMRecording(path, "record")
+    recording.put("sha256:same", "h-crm-031", {"answer": "case"})
+    recording.put("sha256:same", "h-crm-031~gold_removed", {"answer": "control"})
+    replay = LLMRecording(path, "replay")
+    assert replay.get("sha256:same", "h-crm-031") == {"answer": "case"}
+    assert replay.get("sha256:same", "h-crm-031~gold_removed") == {"answer": "control"}
+    assert replay.get("sha256:same", "elsewhere") == {"answer": "control"}  # no such case id: the key alone
+    assert replay.get("sha256:other", "h-crm-031") is None and (replay.hits, replay.misses) == (3, 1)
+    with pytest.raises(ValueError, match="already holds a recording"):
+        LLMRecording(path, "record")  # never truncated or appended to
+
+
+def test_cli_record_refuses_a_directory_that_holds_a_recording(tmp_path: Path) -> None:
+    (tmp_path / "replay_0.jsonl").write_text('{"request_sha256": "sha256:0"}\n', encoding="utf-8")
+    err = io.StringIO()
+    args = ["bench", "app", "--heldout", "--domains", "banking", "--llm", MODEL, "--record", str(tmp_path)]
+    assert main(args, out=io.StringIO(), err=err) == 1 and "already holds a recording" in err.getvalue()
+    err = io.StringIO()
+    args = ["bench", "app", "--heldout", "--domains", "banking", "--backend", "sim", "--allow-offline",
+            "--record", str(tmp_path)]  # fmt: skip
+    assert main(args, out=io.StringIO(), err=err) == 1 and "already holds a recording" in err.getvalue()
+
+
 def test_cli_bench_app_llm_records_and_replays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cases = banking()
     transport = scripted(by_message(cases))
@@ -215,6 +240,7 @@ def test_cli_bench_app_llm_records_and_replays(tmp_path: Path, monkeypatch: pyte
     out = io.StringIO()
     assert main([*args, "--replays", "2", "--record", str(rec), "--out", str(first)], out=out, err=io.StringIO()) == 0
     assert f"on llm:{MODEL}" in out.getvalue() and "LLM usage:" in out.getvalue()
+    assert "gold call made, whatever the outcome: 100.0% of" in out.getvalue()  # the scripted LLM knows the gold
     assert sorted(p.name for p in rec.iterdir()) == ["replay_0.jsonl", "replay_1.jsonl"]
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)  # a replay needs no key
     out = io.StringIO()

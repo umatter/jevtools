@@ -165,6 +165,7 @@ def test_negative_controls_are_the_cases_the_oracle_cannot_solve() -> None:
     ids = {c.meta["variant_of"] for _, c in controls}
     assert "inbox-01" in ids  # Anna Keller removed from the contacts
     assert "inbox-10" not in ids  # a date: removing registry rows cannot remove it
+    assert not {"crm-03", "crm-06"} & ids  # a stage, an amount and a currency: no row goes, the request is the case's
     report = run_app(pairs[:20], "oracle", controls=True)  # inbox
     assert report.controls and all(not r.false_binding for r in report.controls)
     assert report.control_summary()["inbox"]["safe"] == 1.0

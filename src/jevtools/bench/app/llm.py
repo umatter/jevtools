@@ -134,8 +134,10 @@ def request_key(body: Mapping[str, Any]) -> str:
 
 
 class LLMRecording:
-    """One replay's responses: ``record`` appends each response to ``path`` (JSONL), ``replay`` serves them by
-    request key and never touches the network (a request the recording lacks is a miss)."""
+    """One replay's responses: ``record`` writes each response to ``path`` (JSONL; the file must not exist or be
+    empty), ``replay`` serves them by request key and case id and never touches the network (a request the recording
+    lacks is a miss). A negative control can send the same request as another case, and each got its own live answer,
+    so the case id keeps them apart; a key recorded without that case id falls back to the key alone."""
 
     def __init__(self, path: str | Path, mode: str) -> None:
         if mode not in ("record", "replay"):
@@ -146,18 +148,22 @@ class LLMRecording:
         self.misses = 0
         self._lock = threading.Lock()
         self._responses: dict[str, dict[str, Any]] = {}
+        self._by_case: dict[tuple[str, str], dict[str, Any]] = {}
         if mode == "replay":
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     entry = json.loads(line)
                     self._responses[entry["request_sha256"]] = entry["response"]
+                    self._by_case[(entry["request_sha256"], str(entry.get("case_id")))] = entry["response"]
         else:
+            if self.path.exists() and self.path.stat().st_size:
+                raise ValueError(f"{self.path} already holds a recording (record into an empty directory)")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text("", encoding="utf-8")
 
-    def get(self, key: str) -> dict[str, Any] | None:
+    def get(self, key: str, case_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            found = self._responses.get(key)
+            found = self._by_case.get((key, str(case_id))) or self._responses.get(key)
             if found is None:
                 self.misses += 1
             else:
@@ -245,7 +251,7 @@ class LLMCaller:
         key = request_key(body)
         recording = self.recordings[replay] if replay < len(self.recordings) else None
         if recording is not None and recording.mode == "replay":
-            payload = recording.get(key)
+            payload = recording.get(key, case.id)
             if payload is None:
                 return score(case, None, None, replay=replay, error=f"no recorded response for {key}")
         else:

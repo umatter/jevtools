@@ -807,7 +807,16 @@ def _replay_or_backend(args: argparse.Namespace, err: TextIO) -> Any:
     if not path.is_file():
         print(f"jevtools bench: no cassette at {path}", file=err)
         return None
-    return Cassette(path, mode="replay")
+    return Cassette(path, mode="replay", sequence=True)
+
+
+def _recording_free(paths: Sequence[Path], err: TextIO) -> bool:
+    """``--record``: a recording holds one run, so a cassette that already has lines is refused, not appended to
+    (a replay answers a repeated request with its lines in order, which an appended run would shift)."""
+    taken = [p for p in paths if p.exists() and p.stat().st_size]
+    if taken:
+        print(f"jevtools bench: {taken[0]} already holds a recording; record into an empty directory", file=err)
+    return not taken
 
 
 def _replay_note(args: argparse.Namespace, backend: Any, out: TextIO) -> None:
@@ -840,7 +849,7 @@ def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         if not files:
             print(f"jevtools bench: no replay_*.jsonl cassettes in {args.replay}", file=err)
             return 1
-        backend = [Cassette(f, mode="replay") for f in files]
+        backend = [Cassette(f, mode="replay", sequence=True) for f in files]
     else:
         backend = _bench_backend(args.backend, args.allow_offline, err)
         if backend is None:
@@ -849,8 +858,10 @@ def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             if backend == "oracle":
                 print("jevtools bench: --record needs a Jev backend, not the oracle", file=err)
                 return 1
-            backend = [Cassette(Path(args.record) / f"replay_{i}.jsonl", mode="record", inner=backend)
-                       for i in range(args.replays)]  # fmt: skip
+            paths = [Path(args.record) / f"replay_{i}.jsonl" for i in range(args.replays)]
+            if not _recording_free(paths, err):
+                return 1
+            backend = [Cassette(p, mode="record", inner=backend) for p in paths]
     try:
         cases = [(name, case) for name in names for case in load_domain(name, args.dir)]
     except FileNotFoundError as exc:
@@ -915,7 +926,10 @@ def _bench_app_llm(args: argparse.Namespace, names: tuple[str, ...], out: TextIO
         recordings = [LLMRecording(f, "replay") for f in files]
         args.replays = len(files)
     elif args.record:
-        recordings = [LLMRecording(Path(args.record) / f"replay_{i}.jsonl", "record") for i in range(args.replays)]
+        paths = [Path(args.record) / f"replay_{i}.jsonl" for i in range(args.replays)]
+        if not _recording_free(paths, err):
+            return 1
+        recordings = [LLMRecording(p, "record") for p in paths]
     try:
         cases = [(name, case) for name in names for case in load_domain(name, args.dir)]
         caller = LLMCaller(args.llm, recordings=recordings)
@@ -937,6 +951,12 @@ def _bench_app_llm(args: argparse.Namespace, names: tuple[str, ...], out: TextIO
     if failed:
         print(f"warning: {failed} request(s) failed after retries; they count as misses above and are excluded from "
               "the control safety rate", file=out)  # fmt: skip
+    calls = {"execute", "confirm"}
+    wanting = [r.record for r in report.records if calls & set(r.record.outcomes_ok)]
+    if wanting:
+        made = sum(r.call_match and r.outcome in calls for r in wanting)
+        print(f"gold call made, whatever the outcome: {made / len(wanting):.1%} of {len(wanting)} decisions that want"
+              " a call (an LLM has no confirmation card)", file=out)  # fmt: skip
     if recordings and recordings[0].mode == "replay":
         print(f"replayed {len(recordings)} recording(s): {sum(r.hits for r in recordings)} hits, "
               f"{sum(r.misses for r in recordings)} misses", file=out)  # fmt: skip
@@ -969,6 +989,8 @@ def _cmd_bench_when2call(args: argparse.Namespace, out: TextIO, err: TextIO) -> 
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
+        if not _recording_free([Path(args.record) / "replay_0.jsonl"], err):
+            return 1
         backend = Cassette(Path(args.record) / "replay_0.jsonl", mode="record", inner=backend)
     cases = when2call.load(path, per_category=args.limit)
     risk = None if args.risk == "infer" else args.risk
@@ -1018,6 +1040,8 @@ def _cmd_bench_tau2(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
+        if not _recording_free([Path(args.record) / "replay_0.jsonl"], err):
+            return 1
         backend = Cassette(Path(args.record) / "replay_0.jsonl", mode="record", inner=backend)
     report = tau2.run_tau2(cases, tools, backend, trust=args.trust, retries=2 if live else 0,
                            escalator=_bench_escalator(args),
@@ -1075,6 +1099,8 @@ def _cmd_bench(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
+        if not _recording_free([Path(args.record) / "replay_0.jsonl"], err):
+            return 1
         backend = Cassette(Path(args.record) / "replay_0.jsonl", mode="record", inner=backend)
     report = run_bfcl(cases, backend, risk=risk, progress=progress, retries=2 if live else 0,
                       escalator=_bench_escalator(args),

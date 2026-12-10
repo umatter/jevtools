@@ -29,11 +29,12 @@ from typing import Any
 
 from jevtools.bench.oracle import EvalGold, OracleBackend, ParamCoverage
 from jevtools.eval.dataset import EvalCase, load
-from jevtools.eval.experiments import gold_removed, gold_removed_factory
+from jevtools.eval.experiments import gold_removed, gold_removed_factory, without_rows
 from jevtools.eval.harness import evaluate_case, router_factory_for
 from jevtools.eval.report import EvalRecord
 from jevtools.plan import compile_round
 from jevtools.policy import Policy
+from jevtools.sources.registry import Registry
 from jevtools.spec.catalog import Catalog
 
 DOMAINS = ("inbox", "crm", "banking", "workspace", "helpdesk", "research")
@@ -348,14 +349,23 @@ def _oracle_router(case: EvalCase, *, removed: bool, policy: Policy | None = Non
 def control_cases(pairs: Iterable[tuple[str, EvalCase]]) -> list[tuple[str, EvalCase]]:
     """The negative controls: the E2 variants (gold rows removed) on which even the oracle cannot show the gold
     call. A variant whose gold stays reachable (a date or enum, a path in a file index, an ID the user typed) is not
-    a control and is dropped."""
+    a control and is dropped, and so is one whose removal takes no row out of the case's registries: it would send
+    the same request as the case itself (DECISIONS "LLM comparison and replayable recordings")."""
     out = []
     for domain, case in pairs:
         for variant in gold_removed([case]):
+            if not _removes_a_row(case, variant.meta.get("remove", [])):
+                continue
             record = evaluate_case(variant, _oracle_router(variant, removed=True), keep_traces=False)
             if not (record.outcome in CALL_EXPECTED and record.call_match):
                 out.append((domain, variant))
     return out
+
+
+def _removes_a_row(case: EvalCase, keys: Sequence[Any]) -> bool:
+    """Whether :func:`~jevtools.eval.experiments.without_rows` takes at least one row out of ``case``'s registries."""
+    sources = case.build_context().sources.values()
+    return any(isinstance(s, Registry) and len(without_rows(s, keys).rows) < len(s.rows) for s in sources)
 
 
 def _decide(case: EvalCase, router: Callable[[EvalCase], Any], replay: int, retries: int) -> EvalRecord:

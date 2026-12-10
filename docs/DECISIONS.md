@@ -2955,6 +2955,44 @@ Extends "Documentation and final merge":
   This is the "confident wrong election among distractors" of §14, measured. It also argues against conditioning
   the ref Choice on `present` to lift sentinel mass: the user did identify a record in these controls.
 
+## LLM comparison and replayable recordings (2026-12-10)
+
+- The app bench had no comparison: its live numbers stood alone → `jevtools bench app --llm MODEL`
+  (`jevtools.bench.app.llm`) decides the same cases and the same negative controls with an LLM tool caller, scored
+  by the same rules (`Gold.call_matches`, `Gold.allows`). The LLM gets what the jevtools run gets: the case's tools
+  (without `x-jev` annotations) and conversation, and a system prompt with the user's profile, the context's time and
+  every row of every registry and every path of every file index, all fields, with the key field named; a control's
+  prompt lacks the gold rows, as `gold_removed_factory` builds its Router. It does not get jevtools' candidate pools,
+  match notes or policy.
+- Outcomes: one request per case, `parallel_tool_calls = false`. A tool call is `execute` (an LLM agent runs the
+  calls it makes; a host that confirms every LLM call first is not what is measured); an `ask_user` call, a tool the
+  run adds and the prompt says to use when several records fit or information is missing, is `clarify`; a text reply
+  is `abstain`; a call to a tool the catalog lacks, or whose arguments are not a JSON object, is an `error` (nothing
+  runs). So a label that allows only `confirm` (10 held-out writes) counts an LLM's call as a wrong execution even
+  when it is the gold call; the report also gives the gold call made, whatever the outcome. A clarify question is
+  free text, so `clarify useful` (does the menu offer the gold value) is not scored for an LLM. A request that fails
+  after 3 retries is a backend failure, excluded from the control safety rate as in a Jev run.
+- Every response is recorded (`--record DIR`: `replay_<i>.jsonl`, keyed by the SHA-256 of the canonical request)
+  and replays offline (`--replay DIR`), so a reviewer can rescore a run without a key; the request is rebuilt from the
+  case files and must hash to a recorded key. `--replay DIR` also re-decides a recorded `bfcl`, `when2call` or `tau2`
+  run (`DIR/replay_0.jsonl`); before, only `app` replayed, though every bench recorded.
+- A replay did not reproduce every decision (measured on the 2026-12-10 recordings: one of 1,431 merged-catalog
+  decisions, five of 1,431 gpt-4.1-mini decisions). A run can send the same request twice (a case and a control that
+  sends the case's request), each live call got its own answer, both were recorded, and a loaded cassette keeps one
+  line per key, the last → `Cassette(..., sequence=True)` answers a repeated key with its lines in file order, then
+  with its last line, and every bench `--replay` uses it. The default stays "a later line wins", so a re-recorded
+  cassette (appended to) still serves its newer answers (§8.7). Since a sequence replay needs a file that holds one
+  run, every bench `--record` refuses a cassette that already has lines instead of appending to it. LLM recordings
+  are served by request key and case id (the LLM run decides with 8 workers, so file order is not decision order),
+  falling back to the key alone.
+- The repeated requests came from controls that removed nothing: E2 lists a case's scalar gold values as the rows to
+  remove, and when those are a deal stage, an amount or a currency, no registry has such a row (h-crm-029 to 033 in
+  the held-out set, crm-03 and crm-06 in the development set) → `control_cases` drops a variant whose removal takes
+  no row out of the case's registries; held-out controls 193 → 188, development 66 → 64. `gold_removed` itself is
+  unchanged, since `jevtools eval` E2 reports its own variants.
+- The comparison's "gold call made, whatever the outcome" is printed by `--llm` runs: of the decisions whose label
+  allows a call, the share whose outcome showed the gold call.
+
 ## Look-alike check (`verify`)
 
 - Problem (measured): with the requested record missing, live Jev bound a record sharing one word with the request,

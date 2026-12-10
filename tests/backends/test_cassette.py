@@ -96,6 +96,20 @@ def test_a_later_recording_wins(tmp_path: Path) -> None:
     assert len(path.read_text().splitlines()) == 2 and len(Cassette(path)) == 1
 
 
+def test_sequence_replays_a_repeated_request_with_its_own_answers_in_order(tmp_path: Path) -> None:
+    path = tmp_path / "calls.jsonl"
+    for choice in ("send_email", "NO_TOOL"):
+        Cassette(path, "record", ScriptedBackend({"tool": choice}, model="lexical-simulator")).decide(REQUEST)
+    Cassette(path, "record", ScriptedBackend({"tool": "NO_TOOL"}, model="lexical-simulator")).decide(OTHER)
+    replay = Cassette(path, sequence=True)
+    picks = [replay.decide(REQUEST).answers["tool"].choice for _ in range(3)]  # type: ignore[union-attr]
+    assert picks == ["send_email", "NO_TOOL", "NO_TOOL"]  # in file order, then the last line
+    assert replay.decide(OTHER).answers["tool"].choice == "NO_TOOL"  # type: ignore[union-attr]
+    assert (replay.hits, replay.misses, len(replay)) == (4, 0, 2)
+    plain = Cassette(path)  # the default still lets a later recording win
+    assert plain.decide(REQUEST).answers["tool"].choice == "NO_TOOL"  # type: ignore[union-attr]
+
+
 def test_configuration_errors(tmp_path: Path) -> None:
     with pytest.raises(BackendConfigError):
         Cassette(tmp_path / "x.jsonl", "record")  # no inner backend
