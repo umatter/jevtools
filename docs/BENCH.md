@@ -110,7 +110,8 @@ the same request more than once and get a different live answer each time, so a 
 request with its recorded answers in order (`Cassette(..., sequence=True)`), and `--record` refuses a cassette that
 already holds a run. The LLM runs were recorded the same way (`LLMRecording`, keyed by the request body and the case
 id), so their scoring can be checked offline too. The
-recordings of 2026-12-10 are a release asset, `jevtools-bench-recordings-2026-12-10.tar.gz`, with a `SHA256SUMS` file:
+recordings of 2026-12-10 are an asset of the [v0.5.1 release](https://github.com/umatter/jevtools/releases/tag/v0.5.1),
+`jevtools-bench-recordings-2026-12-10.tar.gz`, with a `SHA256SUMS` file:
 
 ```bash
 tar -xzf jevtools-bench-recordings-2026-12-10.tar.gz && cd jevtools-bench-recordings-2026-12-10 && sha256sum -c SHA256SUMS
@@ -122,7 +123,7 @@ jevtools bench bfcl --replay rec/jev_bfcl                                       
 jevtools bench when2call --replay rec/jev_when2call                                           # needs the When2Call data (--download)
 ```
 
-Each command reproduces every decision of its live run (checked on 2026-12-10; it needs a jevtools newer than 0.5.0,
+Each command reproduces every decision of its live run (checked on 2026-12-10; it needs jevtools 0.5.1 or later,
 for `--llm` and the in-order replay). The app reports in the archive
 still hold the five controls the bench now drops, so their control counts are 579 where a replay shows 564. Add `--policy F` to
 re-decide the same answers under other thresholds, or run the replay after a decoding change to see what it moves at no

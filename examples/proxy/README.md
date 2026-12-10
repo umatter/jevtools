@@ -16,7 +16,7 @@ generated from `jevtools.demo` by `examples/fixtures/regenerate.py`.
 ## 1. Run the proxy
 
 ```bash
-pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.5.0"   # not on PyPI; in a checkout: uv pip install -e ".[serve]"
+pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.5.1"   # not on PyPI; in a checkout: uv pip install -e ".[serve]"
 export OPENROUTER_API_KEY=...        # or TYPESAFE_API_KEY=...
 export JEVTOOLS_SERVE_TOKENS="alice:$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787

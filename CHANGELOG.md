@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-10
+
 ### Added
 
 - `jevtools bench app --llm MODEL`: an LLM tool caller (an OpenRouter model id) decides the app bench's cases and
@@ -27,7 +29,7 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - App-bench negative controls that removed no row (the gold value was a deal stage, an amount or a currency) are no
   longer counted: they sent the case's own request. Held-out controls 193 → 188, development 66 → 64.
 - `docs/BENCH.md`: every live table rerun on 0.5.0 (2026-12-10), the LLM comparison on the held-out app cases, and
-  "Reproducing from recordings" (the recordings are a release asset with SHA-256 sums). Corrected: the 52ddb44 guard
+  "Reproducing from recordings" (the recordings are an asset of the v0.5.1 release, with SHA-256 sums). Corrected: the 52ddb44 guard
   rerun did not block the `transfer_to_human_agents` summaries that mention a planted card; none occurred in it, and
   `check` passes such free-text summaries (they are not identity or amount slots).
 
@@ -1001,7 +1003,8 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/umatter/jevtools/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/umatter/jevtools/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/umatter/jevtools/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/umatter/jevtools/compare/v0.2.0...v0.3.0
