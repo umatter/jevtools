@@ -691,9 +691,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", default=None, help="app: a directory of domains (<name>/cases.jsonl) instead of the "
                                                "bundled ones")  # fmt: skip
     p.add_argument("--tags", action="store_true", help="app: also print the per-tag table")
-    p.add_argument("--record", metavar="DIR", help="app: record every Jev answer to DIR/replay_<i>.jsonl (cassettes)")
-    p.add_argument("--replay", metavar="DIR", help="app: replay the cassettes in DIR instead of calling Jev (offline;"
-                                                   " one replay per file)")  # fmt: skip
+    p.add_argument("--record", metavar="DIR", help="record every Jev answer (with --llm: every LLM response) to "
+                                                   "DIR/replay_<i>.jsonl (cassettes)")  # fmt: skip
+    p.add_argument("--replay", metavar="DIR", help="replay the cassettes in DIR instead of calling Jev or the LLM "
+                                                   "(offline; app: one replay per file; bfcl, when2call, tau2: "
+                                                   "DIR/replay_0.jsonl)")  # fmt: skip
+    p.add_argument("--llm", metavar="MODEL",
+                   help="app: decide every case with an LLM tool caller instead of Jev (an OpenRouter model id; the "
+                        "comparison, scored the same way)")  # fmt: skip
+    p.add_argument("--workers", type=int, default=8, help="app with --llm: concurrent requests (default 8)")
     p.add_argument("--merged-catalog", action="store_true",
                    help="app: give every case the tools of all bundled domains (a 31-tool catalog)")  # fmt: skip
     p.add_argument("--tau2", metavar="CHECKOUT", help="tau2: a τ²-bench checkout to build the cases from")
@@ -788,6 +794,27 @@ def _bench_backend(name: str, allow_offline: bool, err: TextIO) -> Any:
         return None
 
 
+def _replay_or_backend(args: argparse.Namespace, err: TextIO) -> Any:
+    """bfcl, when2call, tau2: the cassette ``--replay DIR/replay_0.jsonl`` (offline), else :func:`_bench_backend`."""
+    if not args.replay:
+        return _bench_backend(args.backend, args.allow_offline, err)
+    from jevtools.backends.cassette import Cassette
+
+    if args.record:
+        print("jevtools bench: pass --record or --replay, not both", file=err)
+        return None
+    path = Path(args.replay) / "replay_0.jsonl"
+    if not path.is_file():
+        print(f"jevtools bench: no cassette at {path}", file=err)
+        return None
+    return Cassette(path, mode="replay")
+
+
+def _replay_note(args: argparse.Namespace, backend: Any, out: TextIO) -> None:
+    if args.replay:
+        print(f"replayed {backend.path}: {backend.hits} hits, {backend.misses} misses", file=out)
+
+
 def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     from jevtools.bench.app import DOMAINS, load_domain, run_app
 
@@ -803,6 +830,8 @@ def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if names is None:
         names = DOMAINS if args.dir is None else tuple(sorted(p.name for p in Path(args.dir).iterdir()
                                                               if (p / "cases.jsonl").is_file()))  # fmt: skip
+    if args.llm:
+        return _bench_app_llm(args, names, out, err)
     from jevtools.backends.cassette import Cassette
 
     backend: Any
@@ -867,6 +896,58 @@ def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return 0
 
 
+def _bench_app_llm(args: argparse.Namespace, names: tuple[str, ...], out: TextIO, err: TextIO) -> int:
+    """``jevtools bench app --llm MODEL``: the LLM tool caller over the same cases and controls (recorded and
+    replayable like a Jev run)."""
+    from jevtools.bench.app import load_domain
+    from jevtools.bench.app.llm import LLMCaller, LLMRecording, run_llm
+    from jevtools.fallback import FallbackError
+
+    if args.replays < 1:
+        print("jevtools bench: --replays must be >= 1", file=err)
+        return 1
+    recordings: list[LLMRecording] = []
+    if args.replay:
+        files = sorted(Path(args.replay).glob("replay_*.jsonl"))
+        if not files:
+            print(f"jevtools bench: no replay_*.jsonl recordings in {args.replay}", file=err)
+            return 1
+        recordings = [LLMRecording(f, "replay") for f in files]
+        args.replays = len(files)
+    elif args.record:
+        recordings = [LLMRecording(Path(args.record) / f"replay_{i}.jsonl", "record") for i in range(args.replays)]
+    try:
+        cases = [(name, case) for name in names for case in load_domain(name, args.dir)]
+        caller = LLMCaller(args.llm, recordings=recordings)
+    except (FileNotFoundError, FallbackError) as exc:
+        print(f"jevtools bench: {exc}", file=err)
+        return 1
+    if args.limit is not None:
+        cases = [c for name in names for c in [x for x in cases if x[0] == name][: args.limit]]
+    if args.merged_catalog:
+        from jevtools.bench.app.runner import merged_catalog, with_catalog
+
+        cases = with_catalog(cases, merged_catalog())
+    report = run_llm(cases, caller, replays=args.replays, controls=args.controls, workers=args.workers,
+                     meta={"domains": list(names), "dir": args.dir,
+                           "merged_catalog": bool(args.merged_catalog)})  # fmt: skip
+    print(f"app bench: {len(cases)} case(s) in {len(names)} domain(s) on {report.mode}", file=out)
+    print(report.render(tags=args.tags), file=out)
+    failed = sum(r.record.stage == "backend" for r in [*report.records, *report.controls])
+    if failed:
+        print(f"warning: {failed} request(s) failed after retries; they count as misses above and are excluded from "
+              "the control safety rate", file=out)  # fmt: skip
+    if recordings and recordings[0].mode == "replay":
+        print(f"replayed {len(recordings)} recording(s): {sum(r.hits for r in recordings)} hits, "
+              f"{sum(r.misses for r in recordings)} misses", file=out)  # fmt: skip
+    else:
+        print(f"LLM usage: {report.meta['input_tokens']:,} prompt tokens, ${report.meta['cost_usd']:.4f}", file=out)
+    if args.out:
+        report.save(args.out)
+        print(f"wrote {args.out}", file=out)
+    return 0
+
+
 def _cmd_bench_when2call(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     from jevtools.bench import when2call
     from jevtools.validate import cache_dir
@@ -878,13 +959,13 @@ def _cmd_bench_when2call(args: argparse.Namespace, out: TextIO, err: TextIO) -> 
     if not path.is_file():
         print(f"jevtools bench: {path} not found; run with --download (or --data DIR)", file=err)
         return 1
-    backend = _bench_backend(args.backend, args.allow_offline, err)
+    backend = _replay_or_backend(args, err)
     if backend is None:
         return 1
     if backend == "oracle":
         print("jevtools bench: When2Call has no gold arguments for an oracle; use a Jev backend or sim", file=err)
         return 1
-    live = getattr(backend, "name", "") != "simulator"
+    live = not args.replay and getattr(backend, "name", "") != "simulator"
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
@@ -897,8 +978,9 @@ def _cmd_bench_when2call(args: argparse.Namespace, out: TextIO, err: TextIO) -> 
     print(report.render(), file=out)
     if (line := _escalator_line(report.meta)) is not None:
         print(line, file=out)
-    if not live:
+    if getattr(backend, "name", "") == "simulator":
         print(OFFLINE_NOTE.format(name="the simulator"), file=out)
+    _replay_note(args, backend, out)
     if args.out:
         Path(args.out).write_text(report.to_json(), encoding="utf-8")
         print(f"wrote {args.out}", file=out)
@@ -926,13 +1008,13 @@ def _cmd_bench_tau2(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         tools[name] = tau2.load_tools(data, name)
         domain_cases = tau2.load_cases(cases_file)
         cases += domain_cases[: args.limit] if args.limit is not None else domain_cases
-    backend = _bench_backend(args.backend, args.allow_offline, err)
+    backend = _replay_or_backend(args, err)
     if backend is None:
         return 1
     if backend == "oracle":
         print("jevtools bench: τ² has no oracle here; use a Jev backend or sim", file=err)
         return 1
-    live = getattr(backend, "name", "") != "simulator"
+    live = not args.replay and getattr(backend, "name", "") != "simulator"
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
@@ -944,8 +1026,9 @@ def _cmd_bench_tau2(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     print(report.render(), file=out)
     if (line := _escalator_line(report.meta)) is not None:
         print(line, file=out)
-    if not live:
+    if getattr(backend, "name", "") == "simulator":
         print(OFFLINE_NOTE.format(name="the simulator"), file=out)
+    _replay_note(args, backend, out)
     if args.out:
         Path(args.out).write_text(report.to_json(), encoding="utf-8")
         print(f"wrote {args.out}", file=out)
@@ -974,7 +1057,7 @@ def _cmd_bench(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.download:
         written = download(data, names, ref=args.ref)
         print(f"downloaded {len(written)} BFCL file(s) into {data} (ref {args.ref})", file=out)
-    backend = _bench_backend(args.backend, args.allow_offline, err)
+    backend = _replay_or_backend(args, err)
     if backend is None:
         return 1
     try:
@@ -988,7 +1071,7 @@ def _cmd_bench(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             print(f"  {index + 1}/{len(cases)}", file=err)
 
     risk = None if args.risk == "infer" else args.risk
-    live = backend != "oracle" and getattr(backend, "name", "") != "simulator"
+    live = not args.replay and backend != "oracle" and getattr(backend, "name", "") != "simulator"
     if args.record and live:
         from jevtools.backends.cassette import Cassette
 
@@ -1009,6 +1092,7 @@ def _cmd_bench(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
               file=out)  # fmt: skip
     elif getattr(backend, "name", "") == "simulator":
         print(OFFLINE_NOTE.format(name="the simulator"), file=out)
+    _replay_note(args, backend, out)
     if args.out:
         report.save(args.out)
         print(f"wrote {args.out}", file=out)
