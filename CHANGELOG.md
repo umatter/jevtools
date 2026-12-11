@@ -13,6 +13,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   checked against the standard perft counts) as a `jt.Registry` and Jev elects one, so no illegal move can be played.
   An impossible command plays nothing and an ambiguous one comes back as a card naming the other move. By default it
   replays a live recording of its game (`examples/fixtures/chess.cassette.jsonl`, 2026-12-11) offline.
+- `examples/chess_web/`: example 09 in the browser, a board you talk to (speech or typing) over a local stdlib server
+  on 127.0.0.1 that refuses POSTs from other origins. It shows what Jev did with the words (the move, the question or
+  the refusal) and its top candidates; `?autoplay` plays the recorded game, for screen recordings. `--compare MODEL` shows
+  what an LLM writes for the same words beside Jev's answer.
+- `examples/chess_llm.py`: Jev against an LLM on 160 templated chess commands (clear, ambiguous, impossible), the LLM
+  either writing the move from the board or choosing from the legal moves. The live run of 2026-12-11 is in
+  `docs/BENCH.md` "Voice chess" and its recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`, which a test
+  replays to the published numbers.
 
 ## [0.5.1] - 2026-12-10
 

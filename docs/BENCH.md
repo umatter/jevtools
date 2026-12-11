@@ -130,6 +130,112 @@ re-decide the same answers under other thresholds, or run the replay after a dec
 cost; a change to the questions sent needs a live run. The τ² guard rows cannot be replayed (the LLM agent and the
 simulated customer are live models); the archive holds their transcripts and per-check records instead.
 
+## Voice chess: Jev against an LLM (2026-12-11)
+
+`examples/chess_llm.py` asks three ways to turn a spoken chess command into a move, on the same positions:
+
+- **Jev** picks one of the position's legal moves (example 09), or asks, or plays nothing.
+- **LLM, writing** sees the board (a diagram and the FEN) and writes the move, as a chat assistant playing chess
+  does.
+- **LLM, from the list** gets the same prompt plus the legal moves, labelled as Jev sees them. This is the fair
+  baseline: the model chooses, as Jev does.
+
+Both LLM prompts say to answer `NONE` when no legal move fits and `ASK: <move> | <move>` when several do.
+
+**The commands.** There are 160, built from templates on positions from seeded random games. Each is for the side
+to move, and code works out its answer from the legal moves:
+
+| Kind | Count | Example | Right answer |
+|---|---:|---|---|
+| Clear | 80 | "horsey to f3", where one move fits | play it |
+| Ambiguous | 40 | "knight f3", with two knights able to go there | ask which |
+| Impossible | 40 | "bishop to b4", where no bishop may | play nothing |
+
+That mix is a choice, so read the table by kind.
+
+**How each answer is scored.**
+
+- **Wrong:** a different legal move played, or a guess between the moves an ambiguous command fits.
+- **Unclear:** a move written so that it fits several, such as `Nf3` when two knights can go there.
+- **Illegal:** a move the position does not allow, or text that is not a move.
+- **Asked:** a question where one move fitted, or where none did.
+- **Refused:** nothing played where a move fitted.
+
+Jev sometimes asks with options (a menu or a card). It asks openly ("What should the move be?") when its answer is
+spread over several moves. An open question counts as asking when Jev's top candidate is a move, and as playing
+nothing when it is "none of these".
+
+Live run on 2026-12-11: Jev through OpenRouter Decisions; gpt-4.1-mini and gpt-4.1 through OpenRouter at
+temperature 0; one run each.
+
+| 160 commands | Correct | Wrong move played | Unclear | Illegal | Asked | Refused | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jev | **148** | **2** | 0 | **0** | 5 | 5 | $0.012 |
+| gpt-4.1-mini, writing | 74 | 16 | 7 | 63 | 0 | 0 | $0.019 |
+| gpt-4.1-mini, from the list | 110 | 40 | 0 | 9 | 1 | 0 | $0.041 |
+| gpt-4.1, writing | 78 | 28 | 4 | 37 | 9 | 4 | $0.097 |
+| gpt-4.1, from the list | 130 | 25 | 0 | 0 | 5 | 0 | $0.205 |
+
+| By kind (correct) | Clear (80) | Ambiguous (40) | Impossible (40) |
+|---|---:|---:|---:|
+| Jev | 76 | 34 | 38 |
+| gpt-4.1-mini, writing | 71 | 0 | 3 |
+| gpt-4.1-mini, from the list | 78 | 12 | 20 |
+| gpt-4.1, writing | 60 | 13 | 5 |
+| gpt-4.1, from the list | 78 | 19 | 33 |
+
+**Reading.**
+
+- **Clear commands:** every method gets most of them. Writing the move from the board already costs 6 to 7
+  illegal moves in 80.
+- **Writing the move:** the models mostly fail where they should hold back. For an impossible command they write
+  the move anyway: 36 of 40 for gpt-4.1-mini, 29 for gpt-4.1 (`Bb4` with no bishop able to get there). For an
+  ambiguous one they guess, or write a move that does not say which piece.
+- **From the list:** the illegal moves nearly disappear (9 for gpt-4.1-mini, none for gpt-4.1). The guessing stays:
+  on ambiguous commands the models played one of the fitting moves 28 and 21 times, where Jev guessed twice. That
+  matches the app bench, where the LLMs asked less often when several records fitted.
+- **Jev:**
+  - It cannot play an illegal move: a ref slot holds a registry key.
+  - Its 2 wrong moves are guesses on ambiguous commands ("knight f3": `Ngf3` at 0.86).
+  - Its 5 refusals are commands it read as fitting nothing. Three are pawn commands that only a capture can carry
+    out ("pawn to e4" when only `dxe4` can), which the templates count as fitting. The other two are captures it
+    read as impossible ("pawn takes the pawn", "bishop takes the horse").
+
+**Caveats.**
+
+- One run of each, and Jev's answers vary between runs (the app bench moves by a few points between replays).
+- The positions come from random play, not real games, and the commands are templates, not people talking.
+- The LLM prompt was written once and not tuned. The labels encode the policy "ask when several moves fit",
+  which Jev's policy has built in and the LLM is told in one line.
+
+The first scoring pass mislabelled some LLM replies. Every reply it called illegal was read before publishing, and
+each now counts as what it is:
+
+- **Long notation** (`Nb8-a6`, `f5-f4`) is read as the move it names.
+- **Alternatives without the `ASK:` prefix** count as asking, and so does a question in words.
+- **A move that does not say which piece** is "unclear", not "illegal".
+- **The rook is not called "castle"**: "castle to c1" reads as castling.
+
+The cost was $0.37 for the run above, plus about $0.02 for an 8-command smoke test.
+
+**Example 09's game.** The eight commands of example 09's recorded game went to both models in writing mode
+(`chess_llm.py --game`, 2026-12-11, $0.006). Both answered the same way:
+
+- **"Queen straight to f7, take it!":** both wrote `Qxf7#`, a mate the queen on d1 cannot reach. Jev played nothing.
+- **"Horsey to e7":** both wrote `Nxe7`, a capture on an empty square that does not say which knight. Jev asked.
+- **The other six commands:** both wrote the move Jev played.
+
+The web board shows this side by side (`examples/chess_web/server.py --compare openai/gpt-4.1-mini`).
+
+**Reproducing.** The recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`. A test replays it offline to
+the table above, and checks every gold answer against the command's words:
+
+```bash
+tar -xzf examples/fixtures/chess_llm-2026-12-11.tar.gz -C /tmp
+python examples/chess_llm.py --replay /tmp/chess_llm_2026-12-11 --out answers.json   # no key, no network
+python examples/chess_llm.py --record DIR                                              # a new live run
+```
+
 ## App domains
 
 ```bash

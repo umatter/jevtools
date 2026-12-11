@@ -111,7 +111,8 @@ def make_backend(kind: str, record: Path | None) -> Backend:
 class Result:
     said: str
     outcome: str
-    """``played``, ``menu``, ``nothing`` or ``card``."""
+    """``played``, ``menu``, ``card``, ``question`` (an open question: several moves could fit) or ``nothing`` (no
+    legal move fits)."""
     move: _chess.Move | None = None
     san: str | None = None
     menu: tuple[str, ...] = ()
@@ -141,9 +142,13 @@ def play_turn(board: _chess.Board, backend: Backend, turn: Turn, *, details: boo
         result.decision = d
     elif d.prompt is not None:
         say(f"  Jev  : {d.prompt.text}")
+        if d.slots.get("move") is not None and d.slots["move"].value is not None:
+            result.outcome = "question"  # moves fit, none clearly: it asks the player to say which
     if not d.tool_calls:
         if result.outcome == "nothing":
             say("  board: no legal move fits that; nothing was played")
+        elif result.outcome == "question":
+            say("  board: several moves could fit; nothing was played yet")
         return board, result
     move = board.find(str(d.tool_calls[0].arguments["move"]))
     assert move is not None, "a ref slot only ever holds a registry key, so the move is legal"  # bind, don't write

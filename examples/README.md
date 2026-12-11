@@ -37,6 +37,8 @@ The demo world is `jevtools.demo`, with synthetic contacts, accounts, 3,000 work
 | `07_openai_dropin.py` | R1, R2 | `jt.openai.complete` with a plain OpenAI tools list, `role: tool` messages, and a confirm card over a stateless client |
 | `08_bring_your_own_tools.py` | — | your own domain (a support desk): `@jt.tool` + `Annotated` markers, `jt.Registry` sources, `jt.hints` for a tool you do not own |
 | `09_voice_chess.py` | — | a game: the legal moves (`_chess.py`, checked by perft) as a `jt.Registry`; a sloppy command binds to one; an impossible one plays nothing; an ambiguous one gets a card naming the other knight; a named `tool_choice` |
+| `chess_web/` | — | example 09 in the browser: `python examples/chess_web/server.py`, then talk (Chrome's speech recognition, which sends audio to Google) or type; shows the move played, the question asked or the refusal, and Jev's top candidates; `?autoplay` plays the recorded game for a screen recording; `--compare openai/gpt-4.1-mini` shows what that model writes for the same words beside Jev's answer (recorded answers in `fixtures/chess_game_llm/`) |
+| `chess_llm.py` | — | Jev against an LLM on 160 spoken chess commands (clear, ambiguous, impossible): the LLM writing the move from the board, or choosing from the legal moves; `--record DIR` live, `--replay DIR` offline; results in docs/BENCH.md "Voice chess" |
 | `proxy/` | §7.2.4, §7.3 | `jevtools serve` with a `jevtools.toml`; an OpenAI SDK client; the R `ellmer` snippet |
 
 **Example 09 replays a live recording.** Its default backend, `replay`, is not scripted: it replays
