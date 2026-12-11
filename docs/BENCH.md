@@ -236,6 +236,101 @@ python examples/chess_llm.py --replay /tmp/chess_llm_2026-12-11 --out answers.js
 python examples/chess_llm.py --record DIR                                              # a new live run
 ```
 
+## Voice chess: who plays better? (2026-12-11)
+
+The comparison above measures turning a player's words into a move. `examples/chess_match.py` asks something else:
+who chooses better moves when Jev and the LLMs play chess, against each other and against Stockfish.
+
+**The players.** All of them get the same facts and choose from the same list: the position (a diagram and the
+FEN), the moves so far, and the legal moves.
+
+- **Jev** elects a move for a tool whose slot is "the strongest move in this position". Its policy would have asked
+  rather than acted on 1,389 of its 1,422 moves; a player has to move, so Jev's top candidate is played.
+- **The LLMs** (temperature 0) reply with one move from the list. A reply that is not one of them is asked again
+  once, then falls back to the first legal move. gpt-4.1 was asked again twice; nothing fell back.
+- **Stockfish 16** at `UCI_Elo` 1320, the weakest strength the engine calibrates (on its own engine rating scale,
+  not a human federation's), is the yardstick. Its moves are recorded, since a weakened Stockfish picks at random.
+
+**The games.**
+
+- Eight common openings, a few moves deep, each played twice per pairing with the colours swapped: 16 games per
+  pairing, 96 in all.
+- A game ends in checkmate, stalemate, the 50-move rule, threefold repetition or insufficient material.
+- After 160 plies it is adjudicated on material: 3 pawns ahead wins, else a draw. That happened once.
+
+| Pairing | Score | Wins | Draws | Endings |
+|---|---:|---|---:|---|
+| Jev vs gpt-4.1-mini | 6.5 – 9.5 | Jev 2, gpt-4.1-mini 5 | 9 | 8 repetition, 6 mate, 1 insufficient material, 1 adjudicated |
+| Jev vs gpt-4.1 | 6.5 – 9.5 | Jev 1, gpt-4.1 4 | 11 | 6 repetition, 5 mate, 5 insufficient material |
+| gpt-4.1 vs gpt-4.1-mini | 8 – 8 | 4 each | 8 | 8 mate, 4 insufficient material, 3 repetition, 1 stalemate |
+| Jev vs Stockfish 1320 | 0.5 – 15.5 | Stockfish 15 | 1 | 15 mate, 1 repetition |
+| gpt-4.1 vs Stockfish 1320 | 0.5 – 15.5 | Stockfish 15 | 1 | 15 mate, 1 repetition |
+| gpt-4.1-mini vs Stockfish 1320 | 0 – 16 | Stockfish 16 | 0 | 16 mate |
+
+**Move quality.** Since everyone lost to Stockfish, the results do not rank the players. `examples/chess_quality.py`
+scores the moves themselves instead:
+
+- Full-strength Stockfish (one thread, depth 14, the same answer on every run) evaluates every position a player
+  faced.
+- A move's loss is how much worse it left the position than the best move, in centipawns (100 = a pawn).
+  Evaluations are clamped to ±1000, so a forced mate counts as 1000.
+- "Open" counts only moves made while neither side was 3 pawns ahead. A move in a decided position costs little
+  under the clamp, which would flatter a player who is lost early.
+- The intervals are 95% bootstraps over games.
+
+| Player | Moves | Average loss (ACPL) | In open positions | Blunders (≥ 300) | Mistakes (≥ 100) | Stockfish's best move | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jev | 1,422 | 91.1 (79–103) | 126.1 (108–150) | 10.8% | 21.8% | 30.6% | $0.091 |
+| gpt-4.1 | 1,538 | 95.7 (85–107) | 146.4 (124–170) | 10.6% | 21.5% | 35.5% | $1.839 |
+| gpt-4.1-mini | 1,544 | 105.1 (95–115) | 136.5 (116–161) | 12.5% | 24.6% | 29.6% | $0.372 |
+| Stockfish 1320 | 872 | 31.1 | 40.1 | 1.6% | 8.3% | 43.8% | – |
+
+**Reading.**
+
+- **None of the three is better than the others at chess, and all three are weak.**
+  - All three blunder about once every eight or nine moves.
+  - Their average losses (91 to 105 centipawns a move) and their open-position losses overlap.
+  - Jev's are nominally the lowest. The difference from gpt-4.1-mini is -14 (95% interval -30 to +1); from gpt-4.1,
+    -5 (-21 to +11).
+- **The LLMs edged Jev on points, not conclusively.** Both scored 9.5 of 16 against it. Jev's share was 0.41 in both
+  pairings, and the bootstrap intervals (0.25 to 0.56 against gpt-4.1-mini, 0.28 to 0.53 against gpt-4.1) include an
+  even match.
+- **Jev's points are below what its move quality suggests because it cannot convert a won position.**
+  - Seven of Jev's draws ended in repetition with one side 3 or more pawns ahead: five with Jev ahead (by 3 to 9
+    pawns), two with Jev behind.
+  - Jev reaches winning positions and then shuffles until the position repeats.
+- **Stockfish at its weakest beat all three**: 2 draws in 48 games.
+  - gpt-4.1 held on longest, 23 moves a game on average; Jev and gpt-4.1-mini lasted 15 and 16.
+  - gpt-4.1 also matches Stockfish's best move most often (35.5%).
+- **gpt-4.1 was no stronger than gpt-4.1-mini head to head** (8 to 8), at about 5 times the cost per move. Jev cost
+  about a twentieth of gpt-4.1 per move.
+- **Jev is unsure of its moves.** Its top candidate's probability has a median of 0.26 in the games between the
+  players.
+- **No player favoured a place in the list.** In the games between the players, the relative position of the chosen
+  move in the legal-move list averages 0.41 to 0.50 for every player.
+
+**Caveats.**
+
+- 16 games per pairing.
+- Stockfish 1320 is the floor of what the engine calibrates, and all three are below it. How far below is not
+  measured.
+- Average loss is not comparable across pools of opponents or with published figures for human players: it depends
+  on the positions a player is put in.
+- Jev was not built to play chess. The tool asks it a question, "the strongest move", that it answers from the
+  position text alone.
+
+**Reproducing.**
+
+- All 96 games are in `examples/fixtures/chess_match-2026-12-11.pgn` (the players against each other) and
+  `chess_match_stockfish-2026-12-11.pgn` (against Stockfish).
+- Every evaluation is kept in `chess_match-2026-12-11.evals.json`.
+- A test checks every move and recorded ending, the scores, and the move-quality figures above, recomputed from the
+  kept evaluations without Stockfish.
+- The recording of every answer (0.8 MB compressed) re-plays both matches offline with `--replay` and gives the same
+  PGN, without Stockfish. It is not in the repository.
+- Cost: $1.81 for the games between the players and $0.49 for the games against Stockfish, plus $0.008 for two
+  smoke tests.
+
 ## App domains
 
 ```bash

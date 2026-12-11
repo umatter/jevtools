@@ -21,6 +21,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   either writing the move from the board or choosing from the legal moves. The live run of 2026-12-11 is in
   `docs/BENCH.md` "Voice chess" and its recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`, which a test
   replays to the published numbers.
+- `examples/chess_match.py`: Jev, LLMs and Stockfish at a set strength play chess against each other, each choosing
+  from the legal moves, from common openings with the colours swapped; `examples/chess_quality.py` scores every move
+  with full-strength Stockfish. The 96 games of 2026-12-11 ($2.30), with every evaluation kept, are in
+  `examples/fixtures/chess_match*-2026-12-11.*` and `docs/BENCH.md`.
 
 ## [0.5.1] - 2026-12-10
 
