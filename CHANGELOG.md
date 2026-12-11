@@ -7,6 +7,13 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `examples/09_voice_chess.py`: say a chess move however you like; code lists the legal moves (`examples/_chess.py`,
+  checked against the standard perft counts) as a `jt.Registry` and Jev elects one, so no illegal move can be played.
+  An impossible command plays nothing and an ambiguous one comes back as a card naming the other move. By default it
+  replays a live recording of its game (`examples/fixtures/chess.cassette.jsonl`, 2026-12-11) offline.
+
 ## [0.5.1] - 2026-12-10
 
 ### Added

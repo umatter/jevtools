@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from jevtools.backends.scripted import ScriptedBackend
+from jevtools.backends.simulator import LexicalSimulator
 from jevtools.decision import Decision
 from jevtools.demo import scenario, scripts
 from jevtools.policy import Outcome
@@ -63,7 +64,7 @@ def executed(d: Decision) -> bool:
 def test_every_example_is_listed() -> None:
     assert NAMES == ["01_quickstart_weather", "02_email_contacts", "03_transfer_confirm", "04_file_shortlist_widen",
                      "05_calendar_temporal", "06_agent_loop_invoice", "07_openai_dropin",
-                     "08_bring_your_own_tools"]  # fmt: skip
+                     "08_bring_your_own_tools", "09_voice_chess"]  # fmt: skip
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -200,6 +201,46 @@ def test_08_bring_your_own_tools() -> None:
     assert assign.tool_calls[0].arguments == {"ticket_id": "T-1042", "assignee": "priya.nair"}
     assert executed(priority) and priority.tool_calls[0].arguments == {"ticket_id": "T-1043", "priority": "urgent"}
     assert executed(search) and search.tool_calls[0].arguments == {"query": "clear a paper jam"}
+
+
+def test_09_voice_chess_replays_the_recorded_game(capsys: pytest.CaptureFixture[str]) -> None:
+    """Jev's live answers (``fixtures/chess.cassette.jsonl``) replayed: every command binds to a legal move, the
+    impossible one plays nothing, the ambiguous one asks which knight, and the game ends in mate."""
+    results = load("09").main([])
+    played = [(r.outcome, r.san) for r in results]
+    assert played == [("played", "e4"), ("played", "e5"), ("played", "Bc4"), ("played", "Nc6"), ("nothing", None),
+                      ("played", "Qh5"), ("card", "Nge7"), ("played", "Qxf7#")]  # fmt: skip
+    refused = results[4].decision
+    assert refused is not None and refused.tool_calls == [] and refused.outcome is not Outcome.EXECUTE
+    assert any("Nce7" in option for option in results[6].menu)  # the other knight is offered
+    out = capsys.readouterr().out
+    assert "checkmate: White wins" in out and "no network" in out
+
+
+def test_09_voice_chess_plays_only_legal_moves_in_sim_mode() -> None:
+    chess = load_file(EXAMPLES / "_chess.py", "examples_chess_09")
+    board = chess.Board()
+    for result in load("09").main(["--backend", "sim"]):
+        if result.move is not None:
+            assert result.move in board.legal
+            board = board.push(result.move)
+        d = result.decision
+        assert d is not None and bool(d.tool_calls) == (d.outcome is Outcome.EXECUTE)
+
+
+def test_09_voice_chess_record_refuses_a_file_that_holds_a_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example = load("09")
+    with pytest.raises(SystemExit):
+        example.main(["--backend", "replay", "--record", str(tmp_path / "new.jsonl")])  # --record needs live
+    monkeypatch.setattr(example._show, "backend", lambda kind, name: LexicalSimulator())  # a "live" backend, no key
+    taken = tmp_path / "game.jsonl"
+    taken.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="already holds a recording"):
+        example.make_backend("live", taken)
+    assert taken.read_text(encoding="utf-8") == "{}\n"
+    assert example.make_backend("live", tmp_path / "fresh.jsonl").mode == "record"
 
 
 # --------------------------------------------------------------------------------------------------------------------
