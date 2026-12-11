@@ -11,6 +11,10 @@ those); ``live`` asks Jev and needs ``TYPESAFE_API_KEY`` or ``OPENROUTER_API_KEY
 double. It listens on 127.0.0.1 only, and refuses a POST sent from another origin (a web page elsewhere cannot spend
 your key). Chrome's speech recognition sends the audio to Google; type instead if that matters.
 
+``--compare top`` shows, beside it, what Jev's answer alone would do: play the most probable legal move, always, as
+the public Jev game demos do. It reads the same answers (no extra call), so it shows only what the policy adds: where
+jevtools asks or plays nothing, the top pick plays a move anyway.
+
 ``--compare openai/gpt-4.1-mini`` also asks that model to write the move for the same words on the same board (as
 ``examples/chess_llm.py`` does) and shows what it wrote beside Jev's answer; the board follows Jev. With ``replay``
 its answers come from ``examples/fixtures/chess_game_llm/`` (recorded for gpt-4.1-mini and gpt-4.1).
@@ -62,6 +66,8 @@ import chess_llm  # noqa: E402
 
 GAME_LLM = EXAMPLES / "fixtures" / "chess_game_llm"
 """Recorded LLM answers to the recorded game's commands (``chess_llm.py --game``)."""
+TOP = "top"
+"""``--compare top``: Jev's top pick beside jevtools' decision, from the same answers."""
 MAX_WORDS = 400
 """Longest command accepted, in characters."""
 
@@ -69,10 +75,12 @@ MAX_WORDS = 400
 class Game:
     """One game: the board, the moves played, and the router of a question that waits for a click."""
 
-    def __init__(self, backend: Backend, backend_name: str, compare: chess_llm.LLMAnswers | None = None) -> None:
+    def __init__(self, backend: Backend, backend_name: str, compare: chess_llm.LLMAnswers | None = None,
+                 top: bool = False) -> None:  # fmt: skip
         self.backend = backend
         self.backend_name = backend_name
         self.compare = compare
+        self.top = top
         self.lock = threading.Lock()
         self.reset()
 
@@ -90,7 +98,10 @@ class Game:
             "squares": b.squares, "white_to_move": b.white, "history": self.history,
             "last": list(self.last) if self.last else None, "outcome": b.outcome(), "check": b.is_check(),
             "backend": self.backend_name,
-            "compare": self.compare.model.split("/")[-1] if self.compare else None,
+            "compare": self.compare.model.split("/")[-1] if self.compare else TOP if self.top else None,
+            "compare_title": (f"{self.compare.model.split('/')[-1]} writes the move" if self.compare
+                              else "Jev's top pick, always played" if self.top else None),
+            "jev_title": "Jev with jevtools" if self.top else "Jev picks from the legal moves",
             "script": [{"said": t.said, "click": t.click} for t in voice.GAME] if self.backend_name == "replay" else [],
         }  # fmt: skip
 
@@ -108,7 +119,10 @@ class Game:
             d = router.decide(text, tool_choice=voice.PLAY)
         except Exception as exc:  # a replay miss or a backend outage: nothing is played
             return {"kind": "error", "message": _failure(exc, self.backend_name), "state": self.state(), "llm": llm}
-        return self._answer(text, board, router, d) | {"llm": llm}
+        answer = self._answer(text, board, router, d)
+        if self.top:
+            llm = _top_pick(board, d, answer)
+        return answer | {"llm": llm}
 
     def _llm(self, board: _chess.Board, text: str) -> dict[str, Any] | None:
         """What the comparison LLM writes for the same words on the same board (it plays nothing: the board
@@ -157,6 +171,26 @@ class Game:
             answer.update(kind="nothing", message="No legal move fits that. Nothing was played.")
         answer["state"] = self.state()
         return answer
+
+
+def _top_pick(board: _chess.Board, d: jt.Decision, answer: Mapping[str, Any]) -> dict[str, Any]:
+    """What Jev's answer alone would do: play the most probable legal move it ranked (``chess_llm.JevAnswers.top``),
+    and how that differs from what jevtools did with the same answer."""
+    report = d.slots.get("move")
+    ranked = ([report.value] + [a.value for a in report.alternatives]) if report is not None else []
+    move = next((m for v in ranked if v is not None and (m := board.find(str(v))) is not None), None)
+    if move is None:  # Jev ranked no legal move; a demo would still play one, which is not known here
+        return {"model": TOP, "wrote": "some move", "outcome": "flag", "san": None, "meaning": "Played anyway."}
+    row = board.describe(move)
+    words = str(row["label"]).split(": ", 1)[-1]
+    if answer["kind"] == "played":
+        same = answer["move"]["san"] == row["san"]
+        meaning, outcome = (words, "played") if same else (f"{words}. A different move.", "flag")
+    elif answer["kind"] == "asks":
+        meaning, outcome = f"{words}. Played without asking.", "flag"
+    else:
+        meaning, outcome = f"{words}. Played anyway.", "flag"
+    return {"model": TOP, "wrote": row["san"], "outcome": outcome, "san": row["san"], "meaning": meaning}
 
 
 def _option_text(board: _chess.Board, option: jt.decision.PromptOption, proposed: Any) -> str:
@@ -243,11 +277,11 @@ def make_server(backend_name: str = "replay", port: int = 8765, compare: str | N
     """The server for one game on 127.0.0.1 (``port=0`` picks a free one); ``compare``: an LLM (OpenRouter model id)
     that writes the move for the same words, shown beside Jev's answer (recorded answers with ``replay``)."""
     llm = None
-    if compare is not None:
+    if compare is not None and compare != TOP:
         short = compare.split("/")[-1]
         recording = LLMRecording(GAME_LLM / f"llm_{short}_game.jsonl", "replay") if backend_name == "replay" else None
         llm = chess_llm.LLMAnswers(compare, False, recording)
-    game = Game(voice.make_backend(backend_name, None), backend_name, llm)
+    game = Game(voice.make_backend(backend_name, None), backend_name, llm, top=compare == TOP)
     handler = type("GameHandler", (Handler,), {"game": game})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
@@ -256,7 +290,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").strip().splitlines()[0])
     parser.add_argument("--backend", choices=("replay", "live", "sim"), default="replay")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--compare", metavar="MODEL", help="an LLM that writes the move too, e.g. openai/gpt-4.1-mini")
+    parser.add_argument(
+        "--compare",
+        metavar="MODEL|top",
+        help="beside Jev: 'top' (Jev's top pick, always played) or an LLM, e.g. openai/gpt-4.1-mini",
+    )
     args = parser.parse_args(argv)
     server = make_server(args.backend, args.port, args.compare)
     print(f"voice chess ({args.backend}): http://127.0.0.1:{server.server_address[1]}/  (Ctrl-C stops it)")

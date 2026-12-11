@@ -83,6 +83,8 @@
   .llm .wrote { font: 800 1.5em/1.05 var(--caption); color: var(--chalk); overflow-wrap: anywhere; }
   .llm .meaning { color: var(--mute); }
   .llm.illegal .meaning, .llm.unclear .meaning { color: var(--flag); font-weight: 600; }
+  .llm.flag .wrote, .llm.flag .meaning { color: var(--flag); }
+  .llm.flag .meaning { font-weight: 600; }
   .llm.illegal .wrote { text-decoration: line-through; text-decoration-color: var(--flag); text-decoration-thickness: 0.08em; }
 
   /* -- the board ------------------------------------------------------------------------------------------------- */
@@ -254,7 +256,8 @@ function drawTurn() {
   $("answers").classList.toggle("split", split);
   $("jev-name").hidden = !split;
   $("llm-col").hidden = !split;
-  if (split) $("llm-name").textContent = `${state.compare} writes the move`;
+  if (split) $("llm-name").textContent = state.compare_title || `${state.compare} writes the move`;
+  $("jev-name").textContent = state.jev_title || "Jev picks from the legal moves";
 }
 
 function showLLM(llm) {

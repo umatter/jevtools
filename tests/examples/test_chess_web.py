@@ -117,3 +117,32 @@ def test_compare_shows_what_the_llm_wrote_beside_jevs_answer(monkeypatch: pytest
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_compare_top_shows_what_jevs_answer_alone_would_play(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--compare top``: the same answers, decided by "play the most probable legal move" (the public demos' rule)."""
+    for variable in ("TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "JEVTOOLS_BACKEND"):
+        monkeypatch.delenv(variable, raising=False)
+    server = _load().make_server("replay", 0, compare="top")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/state", timeout=10) as answer:
+            state = json.loads(answer.read())
+        assert (state["compare"], state["compare_title"], state["jev_title"]) == (
+            "top", "Jev's top pick, always played", "Jev with jevtools")  # fmt: skip
+        seen = []
+        for turn in state["script"]:
+            a = _post(base, "/api/say", {"text": turn["said"]})
+            seen.append((a["kind"], a["llm"]["wrote"], a["llm"]["outcome"]))
+            if a["kind"] == "asks":
+                a = _post(base, "/api/click", {"option": "ok"})
+        assert seen[4] == ("nothing", "Bxf7+", "flag")  # "Queen straight to f7": the bishop takes f7 instead
+        assert seen[6] == ("asks", "Nge7", "flag")  # "Horsey to e7": one knight, without asking which
+        agree = [s for i, s in enumerate(seen) if i not in (4, 6)]
+        assert all(kind == "played" and outcome == "played" for kind, _, outcome in agree)
+        assert a["state"]["history"][-1] == "Qxf7#"  # the board followed jevtools
+    finally:
+        server.shutdown()
+        server.server_close()
