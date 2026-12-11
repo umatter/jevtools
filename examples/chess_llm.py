@@ -35,6 +35,7 @@ import json
 import random
 import re
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -351,6 +352,43 @@ class JevAnswers:
     def __init__(self, backend: Backend) -> None:
         self.voice = self.load_example()
         self.backend = backend
+        self._decisions: dict[str, Any] = {}
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def decide(self, case: Case) -> Any:
+        """The router's decision on the case, made once: the policy and the top-answer rule read the same answers."""
+        with self._guard:
+            lock = self._locks.setdefault(case.id, threading.Lock())
+        with lock:
+            if case.id not in self._decisions:
+                board = _chess.Board(case.fen)
+                router = self.voice.make_router(board, self.backend)
+                try:
+                    self._decisions[case.id] = router.decide(case.said, tool_choice=self.voice.PLAY)
+                except Exception as exc:  # a replay miss or an outage: nothing is played, counted as a failure
+                    self._decisions[case.id] = exc
+            return self._decisions[case.id]
+
+    def top(self, case: Case) -> Answer:
+        """What the public Jev game demos do with the same answers: play the most probable legal move, always.
+
+        They ask one Choice over the legal moves and play its top option, with no way to ask or to decline. Here that
+        rule reads the candidates Jev ranked for the router's question; when Jev ranked no legal move at all (it put
+        its mass on "none of these"), such a demo would still have played one, and which one is not known: it is
+        counted as played, which is wrong for any command but a clear one."""
+        d = self.decide(case)
+        if isinstance(d, Exception):
+            return Answer("nothing", error=f"{type(d).__name__}: {d}")
+        cost = float(d.usage.cost_usd or 0.0)
+        board = _chess.Board(case.fen)
+        report = d.slots.get("move")
+        ranked = ([report.value] + [a.value for a in report.alternatives]) if report is not None else []
+        for value in ranked:
+            move = board.find(str(value)) if value is not None else None
+            if move is not None:
+                return Answer("played", san=board.san(move), cost=cost)
+        return Answer("played", text="a move the answers do not name", cost=cost)
 
     @staticmethod
     def load_example() -> Any:
@@ -366,11 +404,9 @@ class JevAnswers:
 
     def __call__(self, case: Case) -> Answer:
         board = _chess.Board(case.fen)
-        router = self.voice.make_router(board, self.backend)
-        try:
-            d = router.decide(case.said, tool_choice=self.voice.PLAY)
-        except Exception as exc:  # a replay miss or an outage: nothing is played, and it is counted as a failure
-            return Answer("nothing", error=f"{type(exc).__name__}: {exc}")
+        d = self.decide(case)
+        if isinstance(d, Exception):
+            return Answer("nothing", error=f"{type(d).__name__}: {d}")
         cost = float(d.usage.cost_usd or 0.0)
         if d.tool_calls:
             move = board.find(str(d.tool_calls[0].arguments["move"]))
@@ -490,7 +526,8 @@ def main(argv: Sequence[str] | None = None) -> list[Scored]:
         jev: Backend = Cassette(directory / "jev.jsonl", mode="record", inner=jt.backends.auto())
     else:
         jev = Cassette(directory / "jev.jsonl", mode="replay", sequence=True)
-    methods: dict[str, Callable[[Case], Answer]] = {"Jev": JevAnswers(jev)}
+    jev_answers = JevAnswers(jev)
+    methods: dict[str, Callable[[Case], Answer]] = {"Jev": jev_answers, "Jev, top answer": jev_answers.top}
     for model in models:
         short = model.split("/")[-1]
         for with_list, label in ((False, "writes"), (True, "from list")):

@@ -105,6 +105,7 @@ def test_verdicts(cl: ModuleType) -> None:
 
 BENCH = {
     "Jev": {"correct": 148, "wrong": 2, "asked": 5, "refused": 5},
+    "Jev, top answer": {"correct": 79, "wrong": 81},
     "gpt-4.1-mini writes": {"correct": 74, "wrong": 16, "unclear": 7, "illegal": 63},
     "gpt-4.1-mini from list": {"correct": 110, "wrong": 40, "illegal": 9, "asked": 1},
     "gpt-4.1 writes": {"correct": 78, "wrong": 28, "unclear": 4, "illegal": 37, "asked": 9, "refused": 4},
@@ -130,6 +131,14 @@ def test_the_recorded_run_replays_to_the_published_numbers(
     jev = [s for s in scored if s.method == "Jev"]
     assert all(s.verdict != "illegal" for s in jev)
     assert "160 commands: 80 clear, 40 ambiguous, 40 impossible" in capsys.readouterr().out
+    # the top-answer rule reads the same answers: it guesses on ambiguous commands, moves something on impossible ones
+    top = {s.case.id: s for s in scored if s.method == "Jev, top answer"}
+    ambiguous = [s for s in top.values() if s.case.kind == "ambiguous"]
+    assert sum(s.answer.san in s.case.gold for s in ambiguous) == 37
+    assert all(s.answer.outcome == "played" for s in top.values())
+    assert (top["c010"].case.said, top["c010"].answer.san) == ("queen to h5", "Bg5")
+    assert (top["c039"].case.said, top["c039"].answer.san) == ("rook h8", "Qxc8+")
+    assert sum(s.answer.cost for s in top.values()) == sum(s.answer.cost for s in jev)
 
 
 def test_the_game_recording_replays(cl: ModuleType, monkeypatch: pytest.MonkeyPatch,

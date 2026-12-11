@@ -135,6 +135,9 @@ simulated customer are live models); the archive holds their transcripts and per
 `examples/chess_llm.py` asks three ways to turn a spoken chess command into a move, on the same positions:
 
 - **Jev** picks one of the position's legal moves (example 09), or asks, or plays nothing.
+- **Jev, top answer** reads the same Jev answers and always plays the most probable legal move. This is what the
+  public Jev game demos do: one Choice over the legal moves, and the top option is played, with no way to ask or to
+  decline. It costs nothing extra, and it isolates what the jevtools policy adds.
 - **LLM, writing** sees the board (a diagram and the FEN) and writes the move, as a chat assistant playing chess
   does.
 - **LLM, from the list** gets the same prompt plus the legal moves, labelled as Jev sees them. This is the fair
@@ -171,6 +174,7 @@ temperature 0; one run each.
 | 160 commands | Correct | Wrong move played | Unclear | Illegal | Asked | Refused | Cost |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Jev | **148** | **2** | 0 | **0** | 5 | 5 | $0.012 |
+| Jev, top answer (same answers) | 79 | 81 | 0 | 0 | 0 | 0 | (same) |
 | gpt-4.1-mini, writing | 74 | 16 | 7 | 63 | 0 | 0 | $0.019 |
 | gpt-4.1-mini, from the list | 110 | 40 | 0 | 9 | 1 | 0 | $0.041 |
 | gpt-4.1, writing | 78 | 28 | 4 | 37 | 9 | 4 | $0.097 |
@@ -179,6 +183,7 @@ temperature 0; one run each.
 | By kind (correct) | Clear (80) | Ambiguous (40) | Impossible (40) |
 |---|---:|---:|---:|
 | Jev | 76 | 34 | 38 |
+| Jev, top answer (same answers) | 79 | 0 | 0 |
 | gpt-4.1-mini, writing | 71 | 0 | 3 |
 | gpt-4.1-mini, from the list | 78 | 12 | 20 |
 | gpt-4.1, writing | 60 | 13 | 5 |
@@ -201,8 +206,22 @@ temperature 0; one run each.
     out ("pawn to e4" when only `dxe4` can), which the templates count as fitting. The other two are captures it
     read as impossible ("pawn takes the pawn", "bishop takes the horse").
 
+- **What the policy adds over playing Jev's top answer.** The two rows read the same answers.
+  - On clear commands the top answer is slightly better: 79 of 80, where the policy asked three times and refused
+    once without need.
+  - On ambiguous commands the top answer always plays. 37 of 40 times it picks one of the fitting moves, a guess
+    that matches what the player meant less than half the time (18 of 40 if each fitting move is meant equally
+    often).
+    The policy asks on 34.
+  - On impossible commands the top answer always moves something: "queen to h5" plays `Bg5`, "rook h8" plays
+    `Qxc8+`, "pawn to a3" plays `Ra3`. The policy plays nothing on 38 and asks on 2.
+  - In 6 of the 40 impossible commands Jev ranked no legal move at all. A demo would still have played one, so those
+    count as wrong too.
+
 **Caveats.**
 
+- The top-answer row emulates a public demo's decision rule on jevtools' own question, not a demo's own prompt.
+  Leaving out the "none of these" option a demo does not have would not change which legal move ranks first.
 - One run of each, and Jev's answers vary between runs (the app bench moves by a few points between replays).
 - The positions come from random play, not real games, and the commands are templates, not people talking.
 - The LLM prompt was written once and not tuned. The labels encode the policy "ask when several moves fit",

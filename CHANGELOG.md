@@ -21,6 +21,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   either writing the move from the board or choosing from the legal moves. The live run of 2026-12-11 is in
   `docs/BENCH.md` "Voice chess" and its recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`, which a test
   replays to the published numbers.
+- `examples/chess_llm.py`: a "Jev, top answer" method that plays the most probable legal move from the same Jev
+  answers, as the public Jev game demos do; on the recorded run it guesses on 40 of 40 ambiguous and moves on 40 of
+  40 impossible commands, where the policy asks or plays nothing (`docs/BENCH.md`).
 - `examples/chess_match.py`: Jev, LLMs and Stockfish at a set strength play chess against each other, each choosing
   from the legal moves, from common openings with the colours swapped; `examples/chess_quality.py` scores every move
   with full-strength Stockfish. The 96 games of 2026-12-11 ($2.30), with every evaluation kept, are in
