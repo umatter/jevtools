@@ -652,7 +652,9 @@ def test_a_forged_option_value_fails_ballot_rebuild_in_either_stage(tools: int) 
             script[q.qid] = 0.99
         elif q.options:
             script[q.qid] = {q.options[0].label: 0.99, "NOT_STATED": 0.01}
-    r = Router(catalog, backend=ScriptedBackend(script))
+    now = datetime(2026, 12, 4, 9, 0, 59, tzinfo=timezone.utc)  # fixed: the Ballot shows the minute (§3.5.1), so a
+    # wall clock that turned a minute between decide and context_for made their Ballots differ (flaky in CI)
+    r = Router(catalog, backend=ScriptedBackend(script), context=jt.Context(now=now))
     d = r.decide(message)
     assert d.outcome is Outcome.EXECUTE and d.call is not None and d.call.arguments["to"] == "bob@example.com"
     assert len(d.trace.rounds) == (2 if tools > 4 else 1)

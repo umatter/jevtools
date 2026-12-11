@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talk to the board</title>
+<style>
+  :root {
+    --hall: #1b2a41;        /* the tournament hall at night */
+    --hall-deep: #142033;
+    --light: #d9e2dc;       /* light squares */
+    --dark: #6e8f95;        /* dark squares */
+    --chalk: #f5f7f4;       /* the caption, white pieces */
+    --mute: #9fb0c3;        /* secondary text */
+    --jev: #f2c14e;         /* everything Jev decides, and only that */
+    --ink: #1d2b3a;         /* black pieces */
+    --flag: #ef8f74;        /* a move the position does not allow */
+    --caption: "Fira Sans Compressed", "Fira Sans Extra Condensed", "Roboto Condensed", "Arial Narrow", sans-serif;
+    --text: "Fira Sans", "Source Sans 3", "Segoe UI", system-ui, sans-serif;
+    --pieces: "DejaVu Sans", "Segoe UI Symbol", "Noto Sans Symbols 2", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(120% 80% at 50% 0%, var(--hall) 0%, var(--hall-deep) 100%);
+    color: var(--chalk);
+    font: 400 18px/1.45 var(--text);
+    display: grid;
+    place-items: center;
+  }
+  main {
+    width: min(100vw, 560px);
+    height: 100vh;
+    height: 100dvh;
+    padding: 24px 22px 18px;
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+    gap: 14px;
+  }
+
+  /* -- the caption: what was said, like a clip's burned-in subtitles ------------------------------------------- */
+  .said {
+    margin: 0;
+    min-height: 2.1em;
+    font: 800 clamp(32px, min(11vw, 5.6vh), 64px)/0.98 var(--caption);
+    letter-spacing: 0.005em;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  .said .who { display: block; font: 500 17px/1.3 var(--text); color: var(--mute); margin-bottom: 6px; }
+  .said q { quotes: "\201C" "\201D"; }
+  .said.listening q { color: var(--mute); }
+  .said.refused q {
+    text-decoration: line-through;
+    text-decoration-color: var(--jev);
+    text-decoration-thickness: 0.09em;
+  }
+
+  /* -- Jev's answer ---------------------------------------------------------------------------------------------- */
+  .jev { min-height: 2.6em; color: var(--jev); font-weight: 600; font-size: clamp(17px, 2.2vh, 21px); line-height: 1.3; }
+  .jev p { margin: 0; }
+  .jev .options { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  .jev button {
+    font: 600 18px/1 var(--text);
+    color: var(--hall-deep);
+    background: var(--jev);
+    border: 0;
+    border-radius: 999px;
+    padding: 12px 18px;
+    cursor: pointer;
+  }
+  .jev button.other { background: transparent; color: var(--jev); box-shadow: inset 0 0 0 2px var(--jev); }
+  .jev button.chosen { outline: 3px solid var(--chalk); outline-offset: 3px; }
+  .jev .error { color: var(--mute); font-weight: 400; }
+
+  /* -- with --compare: Jev and the LLM side by side ------------------------------------------------------------- */
+  .answers { display: grid; gap: 16px; }
+  .answers.split { grid-template-columns: 1fr 1fr; }
+  .answers .name { font: 600 15px/1.3 var(--text); margin-bottom: 4px; }
+  .answers .name.jev-name { color: var(--jev); }
+  .answers .name.llm-name { color: var(--chalk); }
+  .llm { min-height: 2.6em; font-size: clamp(17px, 2.2vh, 21px); line-height: 1.3; }
+  .llm .wrote { font: 800 1.5em/1.05 var(--caption); color: var(--chalk); overflow-wrap: anywhere; }
+  .llm .meaning { color: var(--mute); }
+  .llm.illegal .meaning, .llm.unclear .meaning { color: var(--flag); font-weight: 600; }
+  .llm.flag .wrote, .llm.flag .meaning { color: var(--flag); }
+  .llm.flag .meaning { font-weight: 600; }
+  .llm.illegal .wrote { text-decoration: line-through; text-decoration-color: var(--flag); text-decoration-thickness: 0.08em; }
+
+  /* -- the board ------------------------------------------------------------------------------------------------- */
+  .board-wrap { container-type: size; min-height: 0; display: grid; place-items: center; }
+  .board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(8, 1fr);
+    width: min(100cqw, 100cqh);
+    height: min(100cqw, 100cqh);
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: 0 18px 40px rgba(5, 10, 20, 0.45);
+  }
+  .sq { position: relative; display: grid; place-items: center; background: var(--light); }
+  .sq.dark { background: var(--dark); }
+  .sq.last { background: color-mix(in srgb, var(--jev) 62%, var(--light)); }
+  .sq.dark.last { background: color-mix(in srgb, var(--jev) 72%, var(--dark)); }
+  .sq.check { box-shadow: inset 0 0 0 4px var(--jev); }
+  .sq .coord { position: absolute; font: 600 11px/1 var(--text); color: var(--ink); opacity: 0.55; z-index: 1; }
+  .sq .coord.file { right: 4px; bottom: 3px; }
+  .sq .coord.rank { left: 4px; top: 3px; }
+  .piece {
+    position: relative;
+    z-index: 2;
+    font: 400 min(9.6cqw, 9.6cqh)/1 var(--pieces);
+    font-variant-emoji: text;
+    user-select: none;
+  }
+  .piece.w { color: var(--chalk); -webkit-text-stroke: 1.4px var(--ink); paint-order: stroke fill; }
+  .piece.b { color: var(--ink); }
+  .piece.arrived { animation: arrive 360ms cubic-bezier(.2, .9, .3, 1.2); }
+  @keyframes arrive { from { transform: scale(0.6); opacity: 0.2; } to { transform: scale(1); opacity: 1; } }
+
+  /* -- how sure: Jev's top candidates -------------------------------------------------------------------------- */
+  .sure { display: grid; gap: 6px; align-content: start; min-height: 122px; }
+  .sure h2 { margin: 0 0 2px; font: 500 15px/1.3 var(--text); color: var(--mute); }
+  .bar { display: grid; grid-template-columns: 5.2em 1fr 3.2em; gap: 10px; align-items: center; font-size: 16px; }
+  .bar .name { font-weight: 600; }
+  .bar .track { height: 12px; border-radius: 6px; background: rgba(159, 176, 195, 0.18); overflow: hidden; }
+  .bar .fill { display: block; height: 100%; width: 0; background: var(--mute); border-radius: 6px; transition: width 420ms ease; }
+  .bar.top .fill { background: var(--jev); }
+  .bar .pct { text-align: right; color: var(--mute); font-variant-numeric: tabular-nums; }
+
+  /* -- the score sheet and the controls ----------------------------------------------------------------------- */
+  .sheet { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--mute); font-size: 16px; }
+  .sheet li span { color: var(--chalk); font-weight: 600; }
+  .controls { display: grid; grid-template-columns: auto 1fr; gap: 10px; }
+  .mic {
+    width: 58px; height: 58px; border-radius: 50%; border: 0; cursor: pointer;
+    background: var(--chalk); color: var(--hall-deep); display: grid; place-items: center;
+  }
+  .mic[aria-pressed="true"] { background: var(--jev); animation: breathe 1.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { box-shadow: 0 0 0 10px rgba(242, 193, 78, 0.18); } }
+  .mic svg { width: 26px; height: 26px; }
+  form { display: flex; gap: 8px; }
+  input[type="text"] {
+    flex: 1; min-width: 0; font: 400 18px/1 var(--text); color: var(--chalk);
+    background: rgba(245, 247, 244, 0.08); border: 0; border-radius: 12px; padding: 0 16px; height: 58px;
+  }
+  input::placeholder { color: var(--mute); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 15px; color: var(--mute); }
+  .row button { font: inherit; color: var(--chalk); background: none; border: 0; padding: 4px 0; cursor: pointer;
+                text-decoration: underline; text-underline-offset: 3px; }
+  .row .backend { margin-left: auto; }
+  :focus-visible { outline: 3px solid var(--jev); outline-offset: 3px; }
+
+  /* -- landscape: board on the left, the conversation on the right --------------------------------------------- */
+  @media (min-aspect-ratio: 5/4) {
+    main {
+      width: min(100vw, 1280px);
+      grid-template-columns: minmax(0, min(88vh, 640px)) minmax(320px, 1fr);
+      grid-template-rows: auto auto 1fr auto;
+      padding: 28px 36px;
+      column-gap: 44px;
+      align-items: start;
+    }
+    .board-wrap { grid-column: 1; grid-row: 1 / span 4; align-self: stretch; }
+    .said, .answers, .sure, .bottom { grid-column: 2; }
+    .said { font-size: clamp(40px, 8.5vh, 76px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .piece.arrived, .mic[aria-pressed="true"] { animation: none; }
+    .bar .fill { transition: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 class="said" id="said" aria-live="polite"><span class="who" id="who">White to move</span><q id="words">Say a move, any way you like</q></h1>
+  <div class="answers" id="answers">
+    <div><div class="name jev-name" id="jev-name" hidden>Jev picks from the legal moves</div><div class="jev" id="jev" aria-live="polite"></div></div>
+    <div id="llm-col" hidden><div class="name llm-name" id="llm-name"></div><div class="llm" id="llm" aria-live="polite"></div></div>
+  </div>
+  <div class="board-wrap"><div class="board" id="board" role="img" aria-label="Chess board"></div></div>
+  <section class="sure" id="sure" aria-label="How sure Jev was"></section>
+  <div class="bottom">
+    <div class="controls">
+      <button class="mic" id="mic" type="button" aria-pressed="false" aria-label="Talk">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
+      <form id="form"><input type="text" id="text" placeholder="…or type it: horsey to c6" autocomplete="off" aria-label="Your move"></form>
+    </div>
+    <ol class="sheet" id="sheet" aria-label="Moves"></ol>
+    <div class="row">
+      <button type="button" id="autoplay" hidden>Play the recorded game</button>
+      <button type="button" id="new">New game</button>
+      <span class="backend" id="backend"></span>
+    </div>
+  </div>
+</main>
+<script>
+const GLYPH = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" };
+const FILES = "abcdefgh";
+const $ = (id) => document.getElementById(id);
+let state = null;
+let busy = false;
+
+function sqName(i) { return FILES[i % 8] + (Math.floor(i / 8) + 1); }
+
+function drawBoard(arrived) {
+  const board = $("board");
+  board.innerHTML = "";
+  const last = state.last || [];
+  const king = state.check ? state.squares.indexOf(state.white_to_move ? "K" : "k") : -1;
+  for (let rank = 7; rank >= 0; rank--) {
+    for (let f = 0; f < 8; f++) {
+      const i = rank * 8 + f;
+      const sq = document.createElement("div");
+      sq.className = "sq" + ((rank + f) % 2 === 0 ? " dark" : "") + (last.includes(i) ? " last" : "") + (i === king ? " check" : "");
+      if (rank === 0) sq.insertAdjacentHTML("beforeend", `<span class="coord file">${FILES[f]}</span>`);
+      if (f === 0) sq.insertAdjacentHTML("beforeend", `<span class="coord rank">${rank + 1}</span>`);
+      const p = state.squares[i];
+      if (p) {
+        const el = document.createElement("span");
+        el.className = "piece " + (p === p.toUpperCase() ? "w" : "b") + (arrived && i === last[1] ? " arrived" : "");
+        el.textContent = GLYPH[p.toLowerCase()] + "︎";
+        el.setAttribute("aria-label", sqName(i));
+        sq.appendChild(el);
+      }
+      board.appendChild(sq);
+    }
+  }
+}
+
+function drawSheet() {
+  const sheet = $("sheet");
+  sheet.innerHTML = "";
+  for (let n = 0; n < state.history.length; n += 2) {
+    const li = document.createElement("li");
+    li.innerHTML = `${n / 2 + 1}. <span>${state.history[n]}</span> <span>${state.history[n + 1] || ""}</span>`;
+    sheet.appendChild(li);
+  }
+}
+
+function drawTurn() {
+  const side = state.white_to_move ? "White" : "Black";
+  if (state.outcome === "checkmate") $("who").textContent = `Checkmate. ${state.white_to_move ? "Black" : "White"} wins.`;
+  else if (state.outcome === "stalemate") $("who").textContent = "Stalemate.";
+  else $("who").textContent = `${side} to move` + (state.check ? ", in check" : "");
+  $("backend").textContent = {
+    replay: "Jev's recorded answers, offline",
+    live: "Jev, live",
+    sim: "Offline test double, not Jev",
+  }[state.backend];
+  $("autoplay").hidden = !state.script.length;
+  const split = Boolean(state.compare);
+  $("answers").classList.toggle("split", split);
+  $("jev-name").hidden = !split;
+  $("llm-col").hidden = !split;
+  if (split) $("llm-name").textContent = state.compare_title || `${state.compare} writes the move`;
+  $("jev-name").textContent = state.jev_title || "Jev picks from the legal moves";
+}
+
+function showLLM(llm) {
+  const box = $("llm");
+  box.className = "llm";
+  box.innerHTML = "";
+  if (!llm) return;
+  const add = (cls, text) => { const d = document.createElement("div"); d.className = cls; d.textContent = text; box.appendChild(d); };
+  if (llm.error) { add("meaning", llm.error); return; }
+  box.classList.add({ invalid: "illegal", unclear: "unclear" }[llm.outcome] || llm.outcome);
+  add("wrote", llm.wrote || "(no answer)");
+  add("meaning", llm.meaning);
+}
+
+function drawSure(sure) {
+  const box = $("sure");
+  box.innerHTML = "";
+  if (!sure || !sure.length) return;
+  box.insertAdjacentHTML("beforeend", "<h2>How sure Jev was</h2>");
+  sure.forEach((c, k) => {
+    const row = document.createElement("div");
+    row.className = "bar" + (k === 0 ? " top" : "");
+    row.innerHTML = `<span class="name">${c.san || "none fits"}</span><span class="track"><span class="fill"></span></span><span class="pct">${Math.round(c.p * 100)}%</span>`;
+    box.appendChild(row);
+    const fill = row.querySelector(".fill");
+    void fill.offsetWidth;  // lay out at 0 first, so the width below animates
+    fill.style.width = `${c.p * 100}%`;
+  });
+}
+
+function showAnswer(a, click) {
+  state = a.state;
+  const jev = $("jev");
+  const said = $("said");
+  said.classList.remove("refused", "listening");
+  jev.innerHTML = "";
+  const line = (text, cls) => { const p = document.createElement("p"); p.textContent = text; if (cls) p.className = cls; jev.appendChild(p); };
+  if (a.kind === "played") {
+    line(a.move.label);
+  } else if (a.kind === "asks") {
+    line(a.question);
+    jev.insertAdjacentHTML("beforeend", '<div class="options"></div>');
+    a.options.forEach((o, k) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = k === 0 ? "" : "other";
+      b.textContent = o.text;
+      b.dataset.option = o.id;
+      b.onclick = () => choose(o.id, b);
+      jev.querySelector(".options").appendChild(b);
+    });
+  } else if (a.kind === "nothing") {
+    said.classList.add("refused");
+    line(a.message);
+  } else if (a.kind === "error") {
+    line(a.message, "error");
+  }
+  if (a.sure) drawSure(a.sure);
+  if ("llm" in a) showLLM(a.llm);
+  drawBoard(a.kind === "played");
+  drawSheet();
+  drawTurn();
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+async function say(text) {
+  if (busy || !text.trim()) return null;
+  busy = true;
+  $("words").textContent = text;
+  $("jev").innerHTML = "";
+  $("sure").innerHTML = "";
+  showLLM(null);
+  try {
+    const a = await post("/api/say", { text });
+    showAnswer(a);
+    return a;
+  } finally { busy = false; }
+}
+
+async function choose(option, button) {
+  if (busy) return null;
+  busy = true;
+  if (button) button.classList.add("chosen");
+  try {
+    const a = await post("/api/click", { option });
+    a.sure = null;  // keep the bars of the question that was answered
+    showAnswer(a);
+    return a;
+  } finally { busy = false; }
+}
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = $("text").value;
+  $("text").value = "";
+  await say(text);
+});
+
+$("new").onclick = async () => {
+  const a = await post("/api/new", {});
+  $("words").textContent = "Say a move, any way you like";
+  $("jev").innerHTML = "";
+  $("sure").innerHTML = "";
+  showAnswer(a);
+};
+
+// -- speech: the browser's recognizer; words appear in the caption as they are heard ---------------------------
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!Recognition) {
+  $("mic").hidden = true;
+  $("text").placeholder = "Type a move: horsey to c6";
+} else {
+  const rec = new Recognition();
+  rec.lang = "en-US";
+  rec.interimResults = true;
+  let heard = "";
+  rec.onresult = (e) => {
+    heard = Array.from(e.results).map((r) => r[0].transcript).join(" ");
+    $("words").textContent = heard;
+    $("said").classList.add("listening");
+  };
+  rec.onend = async () => {
+    $("mic").setAttribute("aria-pressed", "false");
+    $("said").classList.remove("listening");
+    if (heard) await say(heard);
+    heard = "";
+  };
+  rec.onerror = (e) => { $("jev").innerHTML = `<p class="error">The microphone stopped (${e.error}). Type the move instead.</p>`; };
+  $("mic").onclick = () => {
+    if ($("mic").getAttribute("aria-pressed") === "true") { rec.stop(); return; }
+    heard = "";
+    $("mic").setAttribute("aria-pressed", "true");
+    $("words").textContent = "";
+    $("jev").innerHTML = "";
+    rec.start();
+  };
+}
+
+// -- the recorded game, typed out at a readable pace (for a screen recording) ----------------------------------
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function typeOut(text) {
+  $("said").classList.remove("refused");
+  $("jev").innerHTML = "";
+  $("sure").innerHTML = "";
+  showLLM(null);
+  $("words").textContent = "";
+  for (const ch of text) { $("words").textContent += ch; await pause(45); }
+  await pause(350);
+}
+async function autoplay() {
+  $("autoplay").disabled = true;
+  await post("/api/new", {}).then(showAnswer);
+  const stop = Number(new URLSearchParams(location.search).get("turns"));  // pause after this many commands
+  const turns = state.script.slice(0, stop || state.script.length);
+  for (const [k, turn] of turns.entries()) {
+    await typeOut(turn.said);
+    const a = await say(turn.said);
+    if (stop && k === turns.length - 1) break;  // a question of the last command stays open
+    if (a && a.kind === "asks") {
+      await pause(2200);
+      const pick = a.options.find((o) => turn.click && (a.question.includes(turn.click) ? o.id === "ok" : o.text.includes(turn.click)))
+        || a.options.find((o) => o.id === "ok");
+      const button = document.querySelector(`[data-option="${pick.id}"]`);
+      await choose(pick.id, button);
+    }
+    await pause(a && a.kind === "nothing" ? 2600 : 1900);
+  }
+  $("autoplay").disabled = false;
+}
+$("autoplay").onclick = autoplay;
+
+fetch("/api/state").then((r) => r.json()).then((s) => {
+  state = s;
+  drawBoard(false);
+  drawSheet();
+  drawTurn();
+  if (new URLSearchParams(location.search).has("autoplay") && state.script.length) autoplay();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,527 @@
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-1a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "Italian Game"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Bxf7+ Kxf7 5. Nxe5+ Nxe5 6. Qh5+ Nxh5 7. O-O b5 8. Nc3 Bc5 9. Nxb5 Rg8 10. Nd6+ Bxd6 11. Rd1 Ba6 12. Re1 Nf4 13. Rd1 c5 14. Re1 Qg5 15. g4 Qxg4+ 16. Kh1 Qg2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-1b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "Italian Game"]
+[Result "1/2-1/2"]
+[Termination "threefold repetition"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Nc3 Bc5 5. d3 O-O 6. a3 Bxa3 7. bxa3 Nxe4 8. dxe4 Qh4 9. Nxh4 Nd4 10. O-O Nxc2 11. Ra2 Nxa3 12. Bxa3 Rd8 13. Qh5 g6 14. Qg5 d5 15. Qxd8+ Kg7 16. Bf8+ Kh8 17. Bc5+ Kg7 18. Bf8+ Kh8 19. Be7+ Kg7 20. Bf8+ 1/2-1/2
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-2a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "Sicilian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. Nc3 a6 4. d4 cxd4 5. Nxd4 e6 6. Nxe6 Bxe6 7. Qxd6 Bxd6 8. Bxa6 bxa6 9. O-O Be5 10. Nd5 Qh4 11. Nc7+ Ke7 12. Nxa8 Qxh2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-2b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "Sicilian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. Be2 Nf6 4. Nc3 Nc6 5. a4 b5 6. d4 cxd4 7. Nxd4 Nxd4 8. Qxd4 Nxe4 9. Qxe4 bxa4 10. Qxa8 Qa5 11. Qxc8+ Qd8 12. Bb5# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-3a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "French Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. exd5 exd5 4. Nf3 Nf6 5. Nc3 Bd6 6. Nxd5 Nxd5 7. Bb5+ c6 8. Bxc6+ bxc6 9. O-O Ne7 10. Re1 Bf5 11. Rxe7+ Bxe7 12. Qd3 Bxd3 13. cxd3 Nd7 14. d5 Nc5 15. dxc6 Qd5 16. Nd4 Qxd4 17. Bf4 O-O 18. Re1 Bh4 19. Re8 Rfxe8 20. Bb8 Bxf2+ 21. Kh1 Re1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-3b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "French Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. Bb5+ c6 4. Be2 Nf6 5. e5 Ne4 6. Nd2 Nxd2 7. Qxd2 c5 8. Qf4 cxd4 9. Bd2 d3 10. Bxd3 Bc5 11. Qg3 Bxf2+ 12. Qxf2 O-O 13. Nf3 d4 14. Rd1 Qd5 15. Qh4 Qxe5+ 16. Nxe5 Re8 17. O-O Rd8 18. Bxh7+ Kf8 19. Qxd8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-4a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "Caro-Kann Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. exd5 Qxd5 4. Nc3 Qd8 5. Nf3 Nf6 6. Nd5 cxd5 7. Bb5+ Nc6 8. Bxc6+ bxc6 9. O-O Bd7 10. Ne5 Rc8 11. Nxd7 Qxd7 12. Qd3 e6 13. Qxh7 Nxh7 14. Rd1 Bd6 15. Re1 c5 16. Rxe6+ Kf8 17. Re8+ Rxe8 18. dxc5 Re1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-4b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "Caro-Kann Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. Nd2 dxe4 4. Nxe4 Qxd4 5. Qxd4 Nf6 6. Bc4 Nxe4 7. Qxe4 c5 8. Bf4 Nc6 9. g3 Nd4 10. Qd5 Nxc2+ 11. Ke2 Nxa1 12. Bb5+ Bd7 13. Qxd7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-5a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "Queen's Gambit Declined"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. d4 d5 2. c4 e6 3. cxd5 Nf6 4. Nf3 Nxd5 5. Nc3 Nxc3 6. bxc3 Be7 7. Qa4+ Bd7 8. Qxd7+ Qxd7 9. Ne5 Qc8 10. Nxf7 Rf8 11. Nd6+ Bxd6 12. c4 Nd7 13. c5 Be5 14. dxe5 Nb8 15. c6 Rf7 16. cxb7 Qxb7 17. Rb1 Qxb1 18. Kd1 Rd7+ 19. Ke1 Qb4+ 20. Bd2 Qb1+ 21. Bc1 Qxc1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-5b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "Queen's Gambit Declined"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 d5 2. c4 e6 3. g3 Nf6 4. e3 dxc4 5. Bxc4 Qxd4 6. exd4 Nc6 7. Ne2 Nxd4 8. Qxd4 Bb4+ 9. Nd2 Bxd2+ 10. Bxd2 O-O 11. Nf4 Ne4 12. Qxe4 Re8 13. Nd5 exd5 14. Qxe8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-6a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "King's Indian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nf3 c6 4. Nc3 Bg7 5. e4 O-O 6. d5 d6 7. dxc6 Nxc6 8. Qxd6 exd6 9. Nd5 Re8 10. Nxf6+ Qxf6 11. Bd3 Nb4 12. O-O Nxd3 13. Nd4 Qxd4 14. Rd1 Bf6 15. Rxd3 Rxe4 16. Rxd4 Re1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-6b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "King's Indian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nc3 Bg7 4. Nf3 Nc6 5. h3 O-O 6. e3 Nxd4 7. exd4 Nd5 8. Nxd5 Bxd4 9. Qxd4 g5 10. Bxg5 h6 11. Bxh6 Kh7 12. Qg7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-7a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "English Opening"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. Nf3 Nc6 4. d4 e4 5. Nxe4 Nxe4 6. Qd3 Bb4+ 7. Bd2 Qe7 8. Qxe4 Qxe4 9. Bxb4 Nxb4 10. O-O-O Qc2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-7b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "English Opening"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. e4 Nxe4 4. Nxe4 d5 5. Ng3 dxc4 6. Bxc4 Qxd2+ 7. Qxd2 Nc6 8. Qd3 Bb4+ 9. Ke2 Nd4+ 10. Kd1 O-O 11. a4 Ba3 12. bxa3 Nc2 13. Qxc2 Rd8+ 14. Ke1 Rd1+ 15. Kxd1 Bg4+ 16. f3 Bxf3+ 17. Nxf3 Rd8+ 18. Qd2 Rxd2+ 19. Kxd2 e4 20. Nxe4 b5 21. Bxb5 c5 22. Rb1 c4 23. a5 c3+ 24. Kxc3 a6 25. Bd3 f5 26. Rb8+ Kf7 27. Ne5+ Ke7 28. Bg5+ Ke6 29. Bc4+ Kxe5 30. Re8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-8a"]
+[White "Jev"]
+[Black "stockfish-elo1320"]
+[Opening "Ruy Lopez"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 Nd4 4. Nxd4 exd4 5. Bxd7+ Kxd7 6. Qg4+ Ke7 7. Qd7+ Kxd7 8. O-O c5 9. Nc3 dxc3 10. dxc3 b6 11. Rd1+ Bd6 12. Rxd6+ Kxd6 13. e5+ Ke6 14. Bd2 Kxe5 15. Re1+ Kf5 16. Re5+ Kxe5 17. Bf4+ Ke6 18. Bd6 c4 19. Ba3 Qd1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "Jev-stockfish-elo1320-8b"]
+[White "stockfish-elo1320"]
+[Black "Jev"]
+[Opening "Ruy Lopez"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bc4 Bc5 5. O-O Bxf2+ 6. Rxf2 Qh4 7. Bxf7+ Kxf7 8. Nxh4+ Nf6 9. Qh5+ Ke7 10. Qg5 g6 11. Qxf6+ Ke8 12. Qxh8+ Ke7 13. Qf6+ Ke8 14. Qh8+ Ke7 15. Nxg6+ hxg6 16. Qf6+ Ke8 17. Qf7+ Kd8 18. Qg8+ Ke7 19. Qg7+ Kd8 20. Qh8+ Ke7 21. Qf6+ Ke8 22. Qf8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-1a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "Italian Game"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 d6 4. Bxf7+ Kxf7 5. Nxe5+ Nxe5 6. Qh5+ g6 7. Qxg6+ hxg6 8. d4 Nc6 9. d5 Nb4 10. Nc3 Nxc2+ 11. Kd2 Nd4 12. Ke3 Qf6 13. Rf1 Rh4 14. Rg1 Bg7 15. f4 b5 16. Nxb5 Qxf4+ 17. Kd3 Qxe4+ 18. Kd2 Qc2+ 19. Ke3 Qe2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-1b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "Italian Game"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Nc3 Nxe4 5. Bxf7+ Ke7 6. Bd5 Nxf2 7. Kxf2 Kd6 8. d3 Qh4+ 9. Nxh4 Nd4 10. b3 Nxc2 11. Nf5+ Kc5 12. Qxc2 Be7 13. Kg3 Bh4+ 14. Kxh4 g5+ 15. Bxg5 Kb6 16. Na4+ Ka5 17. Qc5+ Ka6 18. Bc4+ b5 19. Qxb5# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-2a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "Sicilian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. d4 Bg4 4. d5 g6 5. e5 a6 6. exd6 Nd7 7. dxe7 Nxe7 8. Ne5 Bxd1 9. Nxf7 Qc7 10. Nxh8 Bxc2 11. Nxg6 hxg6 12. Bxa6 bxa6 13. d6 Qxd6 14. O-O a5 15. Re1 Kd8 16. Rxe7 Qd1+ 17. Re1 Qxe1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-2b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "Sicilian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. Bb5+ Bd7 4. a4 a6 5. Bc4 Nc6 6. Nc3 d5 7. exd5 Ne5 8. Nxe5 Nf6 9. O-O Nxd5 10. Qf3 Nxc3 11. Qxf7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-3a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "French Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. exd5 Nf6 4. dxe6 Qe7 5. Bb5+ c6 6. Bxc6+ bxc6 7. d5 Nxd5 8. Qxd5 cxd5 9. Nc3 Bxe6 10. Nxd5 Qc5 11. Nf6+ Kd8 12. Nxh7 Rxh7 13. Bg5+ Qxg5 14. Rd1+ Nd7 15. Rxd7+ Kxd7 16. Nf3 Qc1+ 17. Ke2 Bc4# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-3b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "French Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. Nc3 dxe4 4. Nh3 Qxd4 5. Bb5+ c6 6. Qxd4 cxb5 7. Qd2 Nc6 8. Nxb5 a6 9. Na3 Bxa3 10. O-O e5 11. bxa3 Nf6 12. Ng5 h6 13. Qe1 hxg5 14. f3 exf3 15. Bxg5 fxg2 16. Rf4 Rxh2 17. Kxh2 g1=Q+ 18. Kxg1 Nd4 19. Bxf6 Nf3+ 20. Rxf3 gxf6 21. Rxf6 Bg4 22. Qxe5+ Kd8 23. Re1 Kd7 24. c4 Be6 25. c5 Bxa2 26. Kf2 Bb3 27. Kf3 Bd5+ 28. Kf4 Be6 29. Qd6+ Ke8 30. Kf3 b5 31. Rexe6+ fxe6 32. Rf8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-4a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "Caro-Kann Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. exd5 Nf6 4. dxc6 e6 5. c7 Qxc7 6. Nc3 Bd7 7. Bg5 Ba3 8. Bxf6 Bxb2 9. Bxg7 Bxc3+ 10. Qd2 Bxd2+ 11. Kxd2 Qa5+ 12. Kd3 Rg8 13. Bh8 Qf5+ 14. Ke3 a5 15. Bg7 Rxg7 16. d5 Qe5+ 17. Kd3 Rg4 18. dxe6 Bc6 19. exf7+ Kxf7 20. Re1 Qxe1 21. Nf3 Be4+ 22. Kd4 Nc6+ 23. Kc5 Qb4# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-4b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "Caro-Kann Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. exd5 cxd5 4. Bb5+ Bd7 5. Be2 Nc6 6. Nf3 Ne5 7. Nxe5 Qa5+ 8. Bd2 Qxd2+ 9. Qxd2 Nf6 10. Nc3 Ne4 11. Nxe4 dxe4 12. Nxd7 Kxd7 13. Qb4 Rb8 14. Qb5+ Kd8 15. Qd5+ Ke8 16. Bb5# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-5a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "Queen's Gambit Declined"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. d4 d5 2. c4 e6 3. Nc3 dxc4 4. e4 b5 5. Nxb5 Bb7 6. Nxc7+ Qxc7 7. Bxc4 Qxc4 8. Qa4+ Qxa4 9. d5 Qc2 10. d6 Bxd6 11. e5 Bb4+ 12. Bd2 Qxd2+ 13. Kf1 Ba6+ 14. Ne2 Qxe2+ 15. Kg1 Bc5 16. Rd1 Qxd1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-5b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "Queen's Gambit Declined"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 d5 2. c4 e6 3. Nf3 c5 4. cxd5 exd5 5. e3 Nc6 6. Be2 Nxd4 7. exd4 Nf6 8. Bg5 h6 9. Bb5+ Bd7 10. Qe2+ Ne4 11. Bxd8 Kxd8 12. Bxd7 Nxf2 13. Qe8+ Kc7 14. Qxf7 Nxh1 15. Bf5+ Kd8 16. Qd7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-6a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "King's Indian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nc3 d6 4. Bg5 a6 5. Bxf6 exf6 6. Nd5 Bg7 7. Nxc7+ Qxc7 8. Qc2 Qa5+ 9. Qd2 Nc6 10. Qxa5 Nxa5 11. e4 Bd7 12. d5 f5 13. exf5 b5 14. cxb5 axb5 15. Bxb5 Bxb5 16. fxg6 hxg6 17. O-O-O Ba6 18. Re1+ Kd8 19. Re8+ Rxe8 20. Nf3 Re2 21. Ng5 Bxb2+ 22. Kd1 Rc8 23. Nxf7+ Ke7 24. Nxd6 Rc1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-6b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "King's Indian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nc3 d5 4. Nf3 dxc4 5. Qc2 Qxd4 6. Qa4+ Nc6 7. Nxd4 Ne4 8. Nxe4 f5 9. Nc5 b6 10. Nce6 Bxe6 11. Qxc6+ Kd8 12. Nxe6+ Kc8 13. Qxc7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-7a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "English Opening"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. Nd5 a5 4. Nxc7+ Qxc7 5. Qb3 Nc6 6. Qxb7 Qxb7 7. Nf3 h6 8. Nxe5 Nd4 9. Nxd7 Bxd7 10. c5 Ne4 11. c6 Bxc6 12. e3 Nc2+ 13. Kd1 Bd7 14. Kxc2 Bb4 15. Ba6 Qxa6 16. Rb1 Rc8+ 17. Kb3 Bxd2 18. Bxd2 Qd3+ 19. Bc3 Rxc3+ 20. bxc3 Qxc3# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-7b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "English Opening"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. d4 exd4 4. Nd5 Nxd5 5. cxd5 Bb4+ 6. Bd2 Bxd2+ 7. Qxd2 O-O 8. Rc1 d3 9. Nf3 dxe2 10. Bxe2 Re8 11. Nd4 Rxe2+ 12. Nxe2 Qe7 13. Rxc7 Qxe2+ 14. Qxe2 Na6 15. Qe8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-8a"]
+[White "gpt-4.1-mini"]
+[Black "stockfish-elo1320"]
+[Opening "Ruy Lopez"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 Bc5 4. Bxc6 bxc6 5. Nxe5 Bxf2+ 6. Kxf2 d6 7. Nxc6 Qh4+ 8. Ke3 Qf6 9. Nxa7 Qg5+ 10. Kd4 Qf6+ 11. Kd5 Ba6 12. Nc6 Ne7+ 13. Nxe7 Qe5+ 14. Kc6 Qc5# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-mini-stockfish-elo1320-8b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1-mini"]
+[Opening "Ruy Lopez"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6 dxc6 5. Qe2 Qxd2+ 6. Qxd2 Nf6 7. Nc3 Nxe4 8. Qd3 Nxc3 9. bxc3 f5 10. Nxe5 Be6 11. Rb1 f4 12. Qe2 Bxa2 13. Nxc6+ Kd7 14. Ra1 bxc6 15. O-O f3 16. Rd1+ Bd6 17. Qe3 fxg2 18. Qg3 Bf7 19. Qg4+ Ke7 20. Ra4 Bxh2+ 21. Kxg2 Bd5+ 22. Kxh2 Bf3 23. Qxf3 Rab8 24. Re4# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-1a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "Italian Game"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. Bxf7+ Kf8 5. Nxe5 Bxf2+ 6. Kxf2 Nxe5 7. Qh5 Qf6+ 8. Qf5 Kxf7 9. Qxf6+ Nxf6 10. Nc3 Ng6 11. Nd5 Rf8 12. Nxf6 Kxf6 13. e5+ Nxe5 14. d4 Kg6+ 15. Bf4 Nc6 16. d5 Nb4 17. d6 Nd5 18. dxc7 b6 19. c4 Rxf4+ 20. Kg3 Bb7 21. c8=Q Rxc8 22. cxd5 Rfc4 23. d6 Ra8 24. Rac1 Rac8 25. Rxc4 Rxc4 26. h4 Kh5 27. Rh3 Bc6 28. Rh2 Rg4+ 29. Kh3 Rxh4+ 30. Kg3 Rxh2 31. Kxh2 g6 32. g4+ Kh4 33. g5 Kg4 34. b4 Ba8 35. b5 Kxg5 36. a4 Kf4 37. a5 bxa5 38. b6 Ke3 39. b7 Bxb7 40. Kh3 Bf3 41. Kh4 Bc6 42. Kg5 Ke2 43. Kh6 Ke1 44. Kxh7 g5 45. Kg8 a4 46. Kg7 a3 47. Kh6 g4 48. Kg7 a2 49. Kh8 g3 50. Kg8 Bb5 51. Kf7 a1=Q 52. Kg8 Bc6 53. Kf8 Qe5 54. Kg8 g2 55. Kf8 Qxd6+ 56. Kg8 Kf2 57. Kh8 g1=Q 58. Kh7 Ke1 59. Kh8 a6 60. Kh7 Qdh2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-1b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "Italian Game"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Nc3 Nxe4 5. Nxe4 d5 6. Bd3 dxe4 7. Bxe4 Qxd2+ 8. Nxd2 Bd7 9. h4 Nd4 10. Nc4 Nxc2+ 11. Qxc2 Bb4+ 12. Bd2 Bxd2+ 13. Qxd2 O-O 14. Qxd7 Rad8 15. Rd1 Rxd7 16. Rxd7 Rd8 17. Rxd8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-2a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "Sicilian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. d4 Qa5+ 4. Nc3 cxd4 5. Nxd4 e6 6. Nb5 Nf6 7. Nc7+ Qxc7 8. Qxd6 Bxd6 9. Nd5 Nxd5 10. exd5 O-O 11. dxe6 Qxc2 12. exf7+ Rxf7 13. Bd3 Bb4+ 14. Bd2 Qxd2+ 15. Kf1 Qxf2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-2b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "Sicilian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. c3 dxc3 5. Nxc3 Nc6 6. Bc4 e6 7. O-O Be7 8. Qe2 d5 9. exd5 exd5 10. Nxd5 Qxd5 11. Bxd5 Nd4 12. Nxd4 Be6 13. Nxe6 fxe6 14. Bxe6 Nf6 15. Qc4 Nd5 16. Qa4+ Kf8 17. Bxd5 Rd8 18. Bb3 Rd4 19. Qa5 Rd1 20. Rxd1 Rg8 21. Rd8+ Bxd8 22. Qxd8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-3a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "French Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. exd5 exd5 4. Nc3 Bb4 5. Bb5+ c6 6. Bxc6+ bxc6 7. a3 Bf8 8. Nxd5 cxd5 9. Qe2+ Be6 10. Qxe6+ fxe6 11. Nf3 Nc6 12. O-O a5 13. Ng5 Qd6 14. Nxe6 Be7 15. Nxg7+ Kd7 16. Ne6 Qxe6 17. Be3 Nf6 18. Bh6 Rhg8 19. Bg7 Rxg7 20. Rae1 Rxg2+ 21. Kxg2 Qg4+ 22. Kh1 Qf3+ 23. Kg1 Ne4 24. Rxe4 Rg8+ 25. Rg4 Rxg4# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-3b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "French Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e6 2. d4 d5 3. e5 c5 4. c3 cxd4 5. Bb5+ Bd7 6. Bxd7+ Nxd7 7. Qxd4 Nxe5 8. Qxe5 Bd6 9. Qxg7 Qf6 10. Qg4 Qxc3+ 11. Nxc3 d4 12. Nb5 d3 13. Qg7 d2+ 14. Bxd2 Bxh2 15. f4 Bg3+ 16. Kf1 Bxf4 17. Qxh8 O-O-O 18. Rc1+ Kb8 19. Bxf4+ Ka8 20. Nc7+ Kb8 21. Nb5+ Ka8 22. Qd4 Rxd4 23. Rc8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-4a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "Caro-Kann Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. exd5 cxd5 4. Nc3 Nf6 5. Nxd5 Nxd5 6. Bb5+ Nc6 7. Bxc6+ bxc6 8. c4 Nb4 9. a3 Na6 10. d5 Nc5 11. dxc6 Qxd1+ 12. Kxd1 Bf5 13. c7 e5 14. c8=Q+ Rxc8 15. Be3 a5 16. Bxc5 Bxc5 17. Nf3 f6 18. Nxe5 Rd8+ 19. Ke2 fxe5 20. Rhd1 a4 21. Rxd8+ Kxd8 22. Rd1+ Kc8 23. Rd8+ Rxd8 24. b4 axb3 25. a4 b2 26. a5 Bg4+ 27. Ke1 b1=Q# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-4b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "Caro-Kann Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 c6 2. d4 d5 3. exd5 cxd5 4. Be2 Nc6 5. Nc3 Nxd4 6. Nf3 Nxf3+ 7. Bxf3 Nf6 8. Bg5 Ne4 9. Bxe4 dxe4 10. Qxd8+ Kxd8 11. O-O-O+ Ke8 12. Nb5 Rb8 13. Nc7# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-5a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "Queen's Gambit Declined"]
+[Result "1/2-1/2"]
+[Termination "threefold repetition"]
+
+1. d4 d5 2. c4 e6 3. cxd5 Qxd5 4. Nc3 Qd7 5. Nf3 Nf6 6. e4 b6 7. e5 Ng8 8. d5 Ne7 9. d6 Ng6 10. dxc7 Qxd1+ 11. Kxd1 Nc6 12. Nb5 Bc5 13. Nd6+ Bxd6 14. exd6 f6 15. d7+ Kxd7 16. Ne5+ Ngxe5 17. Bd2 Kxc7 18. Ba6 Rd8 19. Bxc8 Kxc8 20. Rc1 Kb8 21. Rxc6 Rxd2+ 22. Kxd2 Nxc6 23. a4 a6 24. a5 Kb7 25. axb6 e5 26. b3 Rc8 27. b4 Ra8 28. b5 Rd8+ 29. Ke2 Nb4 30. bxa6+ Kxb6 31. a7 Kb7 32. a8=Q+ Kxa8 33. Ra1+ Na6 34. Rxa6+ Kb7 35. Rb6+ Kxb6 36. f3 Rd4 37. f4 Re4+ 38. Kf2 Rxf4+ 39. Ke3 h5 40. g3 Rb4 41. h4 Rc4 42. g4 hxg4 43. h5 Kc7 44. h6 gxh6 45. Kd3 Rf4 46. Ke3 g3 47. Kd3 Kc6 48. Ke3 Kc7 49. Kd3 Kc6 50. Ke3 Kc7 1/2-1/2
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-5b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "Queen's Gambit Declined"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 d5 2. c4 e6 3. Nc3 dxc4 4. Nf3 Nc6 5. Bf4 Nxd4 6. Qxd4 Qxd4 7. Nxd4 Bd6 8. e3 Bxf4 9. exf4 c5 10. Nc2 e5 11. O-O-O exf4 12. g3 fxg3 13. fxg3 Be6 14. Be2 Rd8 15. Ne3 Rxd1+ 16. Rxd1 Nf6 17. Rh1 O-O 18. Nxc4 Bxc4 19. Bxc4 Re8 20. Rd1 Ne4 21. Rd5 Nxc3 22. bxc3 Re1+ 23. Kc2 Re2+ 24. Bxe2 c4 25. Rd8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-6a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "King's Indian Defence"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nc3 d5 4. cxd5 Nxd5 5. Nxd5 Qxd5 6. Qa4+ c6 7. Qxc6+ Nxc6 8. Nf3 e5 9. Nxe5 Nxd4 10. Nxf7 Nc2# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-6b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "King's Indian Defence"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. d4 Nf6 2. c4 g6 3. Nf3 Bg7 4. e3 O-O 5. a3 d5 6. Be2 dxc4 7. Nbd2 Qxd4 8. Nxd4 c3 9. bxc3 Ne4 10. Nxe4 Bxd4 11. Qxd4 Nc6 12. Qa4 Bd7 13. Qb5 Rab8 14. c4 Nd4 15. Qc5 Nc2+ 16. Kd2 Nxa1 17. Kd3 Nb3 18. Qxe7 Nxc1+ 19. Rxc1 Rbc8 20. Qe5 Rcd8 21. Nf6+ Kh8 22. Nh5+ f6 23. Nxf6 Rxf6 24. Qxf6+ Kg8 25. Qxd8+ Kg7 26. e4 Be8 27. Qxc7+ Bf7 28. Rc2 a6 29. e5 g5 30. Qd7 g4 31. e6 g3 32. Qxf7+ Kh6 33. Qf6# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-7a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "English Opening"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. d4 Nc6 4. d5 Ne7 5. d6 Nc6 6. dxc7 Qxc7 7. Qxd7+ Bxd7 8. Nd5 Qd6 9. Nxf6+ Qxf6 10. Be3 Qd8 11. O-O-O h6 12. Rxd7 Qc8 13. Re7+ Nxe7 14. Bxh6 Qxc4+ 15. Kd1 Rc8 16. Bxg7 Qc1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-7b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "English Opening"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. c4 e5 2. Nc3 Nf6 3. e4 Nxe4 4. Nxe4 d5 5. cxd5 Qxd5 6. Nc3 Qe4+ 7. Nxe4 Nc6 8. a3 Nd4 9. Nf3 Nxf3+ 10. gxf3 Bxa3 11. Bc4 Bb4 12. h4 Bxd2+ 13. Kxd2 O-O 14. Qf1 Rd8+ 15. Kc3 Rd3+ 16. Kxd3 Bf5 17. Qd1 Bxe4+ 18. fxe4 Rd8+ 19. Kc3 Rxd1 20. Rxd1 c6 21. Rd8# 1-0
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-8a"]
+[White "gpt-4.1"]
+[Black "stockfish-elo1320"]
+[Opening "Ruy Lopez"]
+[Result "0-1"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 Nd4 4. Nxe5 Nxb5 5. Nxf7 Kxf7 6. Qh5+ g6 7. Qxg6+ Kxg6 8. O-O Nd4 9. e5 Qg5 10. e6 Bd6 11. e7 Kf7 12. e8=Q+ Kxe8 13. Re1+ Kd8 14. Re8+ Kxe8 15. Nc3 Nxc2 16. Nd5 Nxa1 17. Nf6+ Qxf6 18. d4 Qf4 19. Bxf4 Bxf4 20. d5 Ne7 21. d6 Bxd6 22. f4 Nd5 23. f5 Nc2 24. f6 Nce3 25. f7+ Kxf7 26. a4 a5 27. b3 Rg8 28. g3 Rg6 29. b4 axb4 30. a5 Rf6 31. a6 Rf1# 0-1
+
+[Event "jevtools chess match"]
+[Date "2026.12.11"]
+[Round "gpt-4.1-stockfish-elo1320-8b"]
+[White "stockfish-elo1320"]
+[Black "gpt-4.1"]
+[Opening "Ruy Lopez"]
+[Result "1-0"]
+[Termination "checkmate"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6 bxc6 5. Nxe5 d6 6. Nf3 d5 7. Nc3 d4 8. Ne2 d3 9. Nf4 dxc2 10. Qe2 Qxd2+ 11. Nxd2 Nf6 12. Nf3 Nxe4 13. Qxe4+ Be7 14. Ng5 O-O 15. Qxh7# 1-0

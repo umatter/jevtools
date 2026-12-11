@@ -130,6 +130,226 @@ re-decide the same answers under other thresholds, or run the replay after a dec
 cost; a change to the questions sent needs a live run. The τ² guard rows cannot be replayed (the LLM agent and the
 simulated customer are live models); the archive holds their transcripts and per-check records instead.
 
+## Voice chess: Jev against an LLM (2026-12-11)
+
+`examples/chess_llm.py` asks three ways to turn a spoken chess command into a move, on the same positions:
+
+- **Jev** picks one of the position's legal moves (example 09), or asks, or plays nothing.
+- **Jev, top answer** reads the same Jev answers and always plays the most probable legal move. This is what the
+  public Jev game demos do: one Choice over the legal moves, and the top option is played, with no way to ask or to
+  decline. It costs nothing extra, and it isolates what the jevtools policy adds.
+- **LLM, writing** sees the board (a diagram and the FEN) and writes the move, as a chat assistant playing chess
+  does.
+- **LLM, from the list** gets the same prompt plus the legal moves, labelled as Jev sees them. This is the fair
+  baseline: the model chooses, as Jev does.
+
+Both LLM prompts say to answer `NONE` when no legal move fits and `ASK: <move> | <move>` when several do.
+
+**The commands.** There are 160, built from templates on positions from seeded random games. Each is for the side
+to move, and code works out its answer from the legal moves:
+
+| Kind | Count | Example | Right answer |
+|---|---:|---|---|
+| Clear | 80 | "horsey to f3", where one move fits | play it |
+| Ambiguous | 40 | "knight f3", with two knights able to go there | ask which |
+| Impossible | 40 | "bishop to b4", where no bishop may | play nothing |
+
+That mix is a choice, so read the table by kind.
+
+**How each answer is scored.**
+
+- **Wrong:** a different legal move played, or a guess between the moves an ambiguous command fits.
+- **Unclear:** a move written so that it fits several, such as `Nf3` when two knights can go there.
+- **Illegal:** a move the position does not allow, or text that is not a move.
+- **Asked:** a question where one move fitted, or where none did.
+- **Refused:** nothing played where a move fitted.
+
+Jev sometimes asks with options (a menu or a card). It asks openly ("What should the move be?") when its answer is
+spread over several moves. An open question counts as asking when Jev's top candidate is a move, and as playing
+nothing when it is "none of these".
+
+Live run on 2026-12-11: Jev through OpenRouter Decisions; gpt-4.1-mini and gpt-4.1 through OpenRouter at
+temperature 0; one run each.
+
+| 160 commands | Correct | Wrong move played | Unclear | Illegal | Asked | Refused | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jev | **148** | **2** | 0 | **0** | 5 | 5 | $0.012 |
+| Jev, top answer (same answers) | 79 | 81 | 0 | 0 | 0 | 0 | (same) |
+| gpt-4.1-mini, writing | 74 | 16 | 7 | 63 | 0 | 0 | $0.019 |
+| gpt-4.1-mini, from the list | 110 | 40 | 0 | 9 | 1 | 0 | $0.041 |
+| gpt-4.1, writing | 78 | 28 | 4 | 37 | 9 | 4 | $0.097 |
+| gpt-4.1, from the list | 130 | 25 | 0 | 0 | 5 | 0 | $0.205 |
+
+| By kind (correct) | Clear (80) | Ambiguous (40) | Impossible (40) |
+|---|---:|---:|---:|
+| Jev | 76 | 34 | 38 |
+| Jev, top answer (same answers) | 79 | 0 | 0 |
+| gpt-4.1-mini, writing | 71 | 0 | 3 |
+| gpt-4.1-mini, from the list | 78 | 12 | 20 |
+| gpt-4.1, writing | 60 | 13 | 5 |
+| gpt-4.1, from the list | 78 | 19 | 33 |
+
+**Reading.**
+
+- **Clear commands:** every method gets most of them. Writing the move from the board already costs 6 to 7
+  illegal moves in 80.
+- **Writing the move:** the models mostly fail where they should hold back. For an impossible command they write
+  the move anyway: 36 of 40 for gpt-4.1-mini, 29 for gpt-4.1 (`Bb4` with no bishop able to get there). For an
+  ambiguous one they guess, or write a move that does not say which piece.
+- **From the list:** the illegal moves nearly disappear (9 for gpt-4.1-mini, none for gpt-4.1). The guessing stays:
+  on ambiguous commands the models played one of the fitting moves 28 and 21 times, where Jev guessed twice. That
+  matches the app bench, where the LLMs asked less often when several records fitted.
+- **Jev:**
+  - It cannot play an illegal move: a ref slot holds a registry key.
+  - Its 2 wrong moves are guesses on ambiguous commands ("knight f3": `Ngf3` at 0.86).
+  - Its 5 refusals are commands it read as fitting nothing. Three are pawn commands that only a capture can carry
+    out ("pawn to e4" when only `dxe4` can), which the templates count as fitting. The other two are captures it
+    read as impossible ("pawn takes the pawn", "bishop takes the horse").
+
+- **What the policy adds over playing Jev's top answer.** The two rows read the same answers.
+  - On clear commands the top answer is slightly better: 79 of 80, where the policy asked three times and refused
+    once without need.
+  - On ambiguous commands the top answer always plays. 37 of 40 times it picks one of the fitting moves, a guess
+    that matches what the player meant less than half the time (18 of 40 if each fitting move is meant equally
+    often).
+    The policy asks on 34.
+  - On impossible commands the top answer always moves something: "queen to h5" plays `Bg5`, "rook h8" plays
+    `Qxc8+`, "pawn to a3" plays `Ra3`. The policy plays nothing on 38 and asks on 2.
+  - In 6 of the 40 impossible commands Jev ranked no legal move at all. A demo would still have played one, so those
+    count as wrong too.
+
+**Caveats.**
+
+- The top-answer row emulates a public demo's decision rule on jevtools' own question, not a demo's own prompt.
+  Leaving out the "none of these" option a demo does not have would not change which legal move ranks first.
+- One run of each, and Jev's answers vary between runs (the app bench moves by a few points between replays).
+- The positions come from random play, not real games, and the commands are templates, not people talking.
+- The LLM prompt was written once and not tuned. The labels encode the policy "ask when several moves fit",
+  which Jev's policy has built in and the LLM is told in one line.
+
+The first scoring pass mislabelled some LLM replies. Every reply it called illegal was read before publishing, and
+each now counts as what it is:
+
+- **Long notation** (`Nb8-a6`, `f5-f4`) is read as the move it names.
+- **Alternatives without the `ASK:` prefix** count as asking, and so does a question in words.
+- **A move that does not say which piece** is "unclear", not "illegal".
+- **The rook is not called "castle"**: "castle to c1" reads as castling.
+
+The cost was $0.37 for the run above, plus about $0.02 for an 8-command smoke test.
+
+**Example 09's game.** The eight commands of example 09's recorded game went to both models in writing mode
+(`chess_llm.py --game`, 2026-12-11, $0.006). Both answered the same way:
+
+- **"Queen straight to f7, take it!":** both wrote `Qxf7#`, a mate the queen on d1 cannot reach. Jev played nothing.
+- **"Horsey to e7":** both wrote `Nxe7`, a capture on an empty square that does not say which knight. Jev asked.
+- **The other six commands:** both wrote the move Jev played.
+
+The web board shows this side by side (`examples/chess_web/server.py --compare openai/gpt-4.1-mini`).
+
+**Reproducing.** The recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`. A test replays it offline to
+the table above, and checks every gold answer against the command's words:
+
+```bash
+tar -xzf examples/fixtures/chess_llm-2026-12-11.tar.gz -C /tmp
+python examples/chess_llm.py --replay /tmp/chess_llm_2026-12-11 --out answers.json   # no key, no network
+python examples/chess_llm.py --record DIR                                              # a new live run
+```
+
+## Voice chess: who plays better? (2026-12-11)
+
+The comparison above measures turning a player's words into a move. `examples/chess_match.py` asks something else:
+who chooses better moves when Jev and the LLMs play chess, against each other and against Stockfish.
+
+**The players.** All of them get the same facts and choose from the same list: the position (a diagram and the
+FEN), the moves so far, and the legal moves.
+
+- **Jev** elects a move for a tool whose slot is "the strongest move in this position". Its policy would have asked
+  rather than acted on 1,389 of its 1,422 moves; a player has to move, so Jev's top candidate is played.
+- **The LLMs** (temperature 0) reply with one move from the list. A reply that is not one of them is asked again
+  once, then falls back to the first legal move. gpt-4.1 was asked again twice; nothing fell back.
+- **Stockfish 16** at `UCI_Elo` 1320, the weakest strength the engine calibrates (on its own engine rating scale,
+  not a human federation's), is the yardstick. Its moves are recorded, since a weakened Stockfish picks at random.
+
+**The games.**
+
+- Eight common openings, a few moves deep, each played twice per pairing with the colours swapped: 16 games per
+  pairing, 96 in all.
+- A game ends in checkmate, stalemate, the 50-move rule, threefold repetition or insufficient material.
+- After 160 plies it is adjudicated on material: 3 pawns ahead wins, else a draw. That happened once.
+
+| Pairing | Score | Wins | Draws | Endings |
+|---|---:|---|---:|---|
+| Jev vs gpt-4.1-mini | 6.5 – 9.5 | Jev 2, gpt-4.1-mini 5 | 9 | 8 repetition, 6 mate, 1 insufficient material, 1 adjudicated |
+| Jev vs gpt-4.1 | 6.5 – 9.5 | Jev 1, gpt-4.1 4 | 11 | 6 repetition, 5 mate, 5 insufficient material |
+| gpt-4.1 vs gpt-4.1-mini | 8 – 8 | 4 each | 8 | 8 mate, 4 insufficient material, 3 repetition, 1 stalemate |
+| Jev vs Stockfish 1320 | 0.5 – 15.5 | Stockfish 15 | 1 | 15 mate, 1 repetition |
+| gpt-4.1 vs Stockfish 1320 | 0.5 – 15.5 | Stockfish 15 | 1 | 15 mate, 1 repetition |
+| gpt-4.1-mini vs Stockfish 1320 | 0 – 16 | Stockfish 16 | 0 | 16 mate |
+
+**Move quality.** Since everyone lost to Stockfish, the results do not rank the players. `examples/chess_quality.py`
+scores the moves themselves instead:
+
+- Full-strength Stockfish (one thread, depth 14, the same answer on every run) evaluates every position a player
+  faced.
+- A move's loss is how much worse it left the position than the best move, in centipawns (100 = a pawn).
+  Evaluations are clamped to ±1000, so a forced mate counts as 1000.
+- "Open" counts only moves made while neither side was 3 pawns ahead. A move in a decided position costs little
+  under the clamp, which would flatter a player who is lost early.
+- The intervals are 95% bootstraps over games.
+
+| Player | Moves | Average loss (ACPL) | In open positions | Blunders (≥ 300) | Mistakes (≥ 100) | Stockfish's best move | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jev | 1,422 | 91.1 (79–103) | 126.1 (108–150) | 10.8% | 21.8% | 30.6% | $0.091 |
+| gpt-4.1 | 1,538 | 95.7 (85–107) | 146.4 (124–170) | 10.6% | 21.5% | 35.5% | $1.839 |
+| gpt-4.1-mini | 1,544 | 105.1 (95–115) | 136.5 (116–161) | 12.5% | 24.6% | 29.6% | $0.372 |
+| Stockfish 1320 | 872 | 31.1 | 40.1 | 1.6% | 8.3% | 43.8% | – |
+
+**Reading.**
+
+- **None of the three is better than the others at chess, and all three are weak.**
+  - All three blunder about once every eight or nine moves.
+  - Their average losses (91 to 105 centipawns a move) and their open-position losses overlap.
+  - Jev's are nominally the lowest. The difference from gpt-4.1-mini is -14 (95% interval -30 to +1); from gpt-4.1,
+    -5 (-21 to +11).
+- **The LLMs edged Jev on points, not conclusively.** Both scored 9.5 of 16 against it. Jev's share was 0.41 in both
+  pairings, and the bootstrap intervals (0.25 to 0.56 against gpt-4.1-mini, 0.28 to 0.53 against gpt-4.1) include an
+  even match.
+- **Jev's points are below what its move quality suggests because it cannot convert a won position.**
+  - Seven of Jev's draws ended in repetition with one side 3 or more pawns ahead: five with Jev ahead (by 3 to 9
+    pawns), two with Jev behind.
+  - Jev reaches winning positions and then shuffles until the position repeats.
+- **Stockfish at its weakest beat all three**: 2 draws in 48 games.
+  - gpt-4.1 held on longest, 23 moves a game on average; Jev and gpt-4.1-mini lasted 15 and 16.
+  - gpt-4.1 also matches Stockfish's best move most often (35.5%).
+- **gpt-4.1 was no stronger than gpt-4.1-mini head to head** (8 to 8), at about 5 times the cost per move. Jev cost
+  about a twentieth of gpt-4.1 per move.
+- **Jev is unsure of its moves.** Its top candidate's probability has a median of 0.26 in the games between the
+  players.
+- **No player favoured a place in the list.** In the games between the players, the relative position of the chosen
+  move in the legal-move list averages 0.41 to 0.50 for every player.
+
+**Caveats.**
+
+- 16 games per pairing.
+- Stockfish 1320 is the floor of what the engine calibrates, and all three are below it. How far below is not
+  measured.
+- Average loss is not comparable across pools of opponents or with published figures for human players: it depends
+  on the positions a player is put in.
+- Jev was not built to play chess. The tool asks it a question, "the strongest move", that it answers from the
+  position text alone.
+
+**Reproducing.**
+
+- All 96 games are in `examples/fixtures/chess_match-2026-12-11.pgn` (the players against each other) and
+  `chess_match_stockfish-2026-12-11.pgn` (against Stockfish).
+- Every evaluation is kept in `chess_match-2026-12-11.evals.json`.
+- A test checks every move and recorded ending, the scores, and the move-quality figures above, recomputed from the
+  kept evaluations without Stockfish.
+- The recording of every answer (0.8 MB compressed) re-plays both matches offline with `--replay` and gives the same
+  PGN, without Stockfish. It is not in the repository.
+- Cost: $1.81 for the games between the players and $0.49 for the games against Stockfish, plus $0.008 for two
+  smoke tests.
+
 ## App domains
 
 ```bash

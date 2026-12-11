@@ -7,6 +7,30 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `examples/09_voice_chess.py`: say a chess move however you like; code lists the legal moves (`examples/_chess.py`,
+  checked against the standard perft counts) as a `jt.Registry` and Jev elects one, so no illegal move can be played.
+  An impossible command plays nothing and an ambiguous one comes back as a card naming the other move. By default it
+  replays a live recording of its game (`examples/fixtures/chess.cassette.jsonl`, 2026-12-11) offline.
+- `examples/chess_web/`: example 09 in the browser, a board you talk to (speech or typing) over a local stdlib server
+  on 127.0.0.1 that refuses POSTs from other origins. It shows what Jev did with the words (the move, the question or
+  the refusal) and its top candidates; `?autoplay` plays the recorded game, for screen recordings. `--compare MODEL` shows
+  what an LLM writes for the same words beside Jev's answer; `--compare top` shows what Jev's answer alone would play
+  (its most probable legal move, always) beside what jevtools did with it: in the recorded game, "Queen straight to
+  f7, take it!" plays `Bxf7+` where jevtools plays nothing.
+- `examples/chess_llm.py`: Jev against an LLM on 160 templated chess commands (clear, ambiguous, impossible), the LLM
+  either writing the move from the board or choosing from the legal moves. The live run of 2026-12-11 is in
+  `docs/BENCH.md` "Voice chess" and its recording is `examples/fixtures/chess_llm-2026-12-11.tar.gz`, which a test
+  replays to the published numbers.
+- `examples/chess_llm.py`: a "Jev, top answer" method that plays the most probable legal move from the same Jev
+  answers, as the public Jev game demos do; on the recorded run it guesses on 40 of 40 ambiguous and moves on 40 of
+  40 impossible commands, where the policy asks or plays nothing (`docs/BENCH.md`).
+- `examples/chess_match.py`: Jev, LLMs and Stockfish at a set strength play chess against each other, each choosing
+  from the legal moves, from common openings with the colours swapped; `examples/chess_quality.py` scores every move
+  with full-strength Stockfish. The 96 games of 2026-12-11 ($2.30), with every evaluation kept, are in
+  `examples/fixtures/chess_match*-2026-12-11.*` and `docs/BENCH.md`.
+
 ## [0.5.1] - 2026-12-10
 
 ### Added
