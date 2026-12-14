@@ -9,6 +9,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Added
 
+- A logo, in `docs/assets/`: the j whose dot is the elected candidate. A wordmark for light and dark backgrounds
+  (the README header), the mark, `favicon.svg` (follows the colour scheme), `favicon.ico`, and an app icon as SVG and
+  PNG. The talking chess board shows the favicon in its tab.
 - `examples/09_voice_chess.py`: say a chess move however you like; code lists the legal moves (`examples/_chess.py`,
   checked against the standard perft counts) as a `jt.Registry` and Jev elects one, so no illegal move can be played.
   An impossible command plays nothing and an ambiguous one comes back as a card naming the other move. By default it
