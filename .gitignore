@@ -10,3 +10,6 @@ build/
 .coverage
 .claude/worktrees/
 .hypothesis/
+
+# demo recordings and clips (large, regenerated from examples/chess_web; not source)
+demo/
