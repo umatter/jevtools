@@ -1,4 +1,7 @@
-# jevtools
+<h1><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/jevtools-wordmark-dark.svg">
+<img alt="jevtools" src="docs/assets/jevtools-wordmark.svg" height="56">
+</picture></h1>
 
 **Tool calling for your app's own domain**, driven by TypeSafe's
 [Jev](https://openrouter.ai/docs/guides/community/jev). jevtools lets Jev pick the tool *and every argument* for an
