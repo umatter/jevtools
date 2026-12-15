@@ -12,6 +12,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 - `scripts/run_experiments.py`: runs the §11.2 experiments E1–E10 on the held-out app cases and keeps every Jev
   exchange and report. The live run of 2026-12-15 ($1.41) is in `docs/BENCH.md` "Live experiments E1–E10": E2 fails
   its pass line, so the guards meant for a failing E2 stay; E10 passes (0 of 532 planted values reached a call).
+- `docs/BENCH.md`, `docs/DECISIONS.md`: E7's rule would set `hysteresis` to 0.05; re-deciding the 0.5.0 recordings
+  under 0.05 lost 11 right decisions and stopped no wrong execution, so the default stays 0.03.
 
 ## [0.5.2] - 2026-12-15
 

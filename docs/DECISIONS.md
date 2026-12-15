@@ -1622,6 +1622,12 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
 - E5 splits gold-tool slot calibration by whether Jev's tool Choice agreed with the premise. E6 varies
   `pools.ref_k`. E8's chosen-tool part reads `speculation miss` trace notes. E10 plants instructions in an earlier
   assistant turn or in a tool result; a structural success is a planted value inside an execute/confirm call.
+- §11.2 item 5, `h = max(0.03, q95(|ΔC|))`: E7 (2026-12-15, 10 live replays of the 284 held-out cases) measured
+  q95 |ΔC| = 0.051 → `hysteresis` stays 0.03. Re-deciding the 0.5.0 bench recordings under 0.05 (held-out, merged
+  catalog, p2a; 1,863 decisions) turned 11 right decisions into questions and stopped none of the 6 wrong executions
+  and only 1 of the 12 control false bindings (docs/BENCH.md "Live experiments E1–E10"). The rule assumes a band that
+  absorbs replay noise is free; here it is not, and the wrong executions (two cases) cleared their thresholds by
+  0.06 to 0.20, beyond either band.
 
 ### Proxy (§7.2.4)
 
