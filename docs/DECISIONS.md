@@ -1897,7 +1897,10 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
   - every later request is compared byte for byte by the replay backend;
   - regenerated traces must equal the stored ones;
   - `test_fixtures_are_up_to_date` regenerates every case (about 6 s) and fails on any stale file.
-  - The fixtures replay byte-identically under Python 3.10 and 3.11.
+  - The fixtures replay byte-identically under Python 3.10 to 3.13. `ScriptedBackend`'s `concentration` (the
+    confidence of a scripted answer) sums its entropy terms with `math.fsum`: Python 3.12 made `sum()` compensated,
+    which moved the last digit of R5's `create_event.start` confidence (…906 → …907) and with it the R1, R5 and
+    `budget-split` bytes. `fsum` rounds exactly on every version; the fixtures were regenerated once to its value.
 - **Verify without a context.** `verify` runs without the context for `422-isolation` and `budget-split`
   (`verify.with_context = false`), because it cannot rebuild their round-1 Ballot:
   - the trace records the isolated Ballot;
