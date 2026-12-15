@@ -201,5 +201,5 @@ def concentration(probs: list[float]) -> float:
     n = len(probs)
     if n <= 1:
         return 1.0
-    entropy = -sum(p * math.log(p) for p in probs if p > 0)
+    entropy = -math.fsum(p * math.log(p) for p in probs if p > 0)
     return max(0.0, 1.0 - entropy / math.log(n))

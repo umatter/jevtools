@@ -17,7 +17,7 @@ never present such a number as evidence of Jev's accuracy.
 ## Commands
 
 ```bash
-uv venv --python 3.11 && uv pip install -e ".[all,dev]"   # dev setup (.venv is gitignored); 3.11 keeps the golden tests green
+uv venv --python 3.11 && uv pip install -e ".[all,dev]"   # dev setup (.venv is gitignored); any Python ≥ 3.10
 python -m pytest -q --ignore=tests/property    # ~2,000 offline example tests, a few minutes; never touch the network
 python -m pytest -q tests/property             # Hypothesis properties of the safety invariants (slow; CI runs one job per file)
 HYPOTHESIS_PROFILE=explore python -m pytest -q tests/property/test_bind.py   # 1500 random examples per test: hunt
@@ -56,19 +56,10 @@ a change to the questions sent needs a live run. Decisions that fail at the back
 reported as `backend_failures`, never counted as safe. Results and their costs go in `docs/BENCH.md`, decisions in
 `docs/DECISIONS.md`.
 
-**Golden fixtures depend on the Python version.** They were generated on Python ≤ 3.11. Python 3.12 changed float
-`sum()` to compensated summation, which moves the last digit of some probabilities, so on 3.12
-`tests/golden/test_golden.py` fails in R1, R5 and `budget-split` even on a clean tree (`test_fixtures_are_up_to_date`
-and `test_cli_fixtures_update_and_check`; `jevtools fixtures` lists the nine files). Check `python --version` in the
-venv before reading those two failures as a regression. Run the golden tests under 3.10 or 3.11; with a 3.12 venv,
-this leaves it alone:
-
-```bash
-uv run --python 3.11 --no-project --with-editable ".[all,dev]" python -m pytest tests/golden -q
-```
-
-Don't run `fixtures --update` on 3.12 to make them pass: that rewrites nine fixtures for float noise. When a change
-does move decisions (a new flag, a changed question), regenerate under 3.11 and commit only the cases it touches.
+**Golden fixtures are the same on every Python ≥ 3.10.** Float sums that reach a fixture use `math.fsum`, which
+rounds exactly: Python 3.12 changed `sum()` to compensated summation, and a plain `sum()` moved the last digit of a
+confidence between 3.11 and 3.12. Keep new float sums on that path `fsum` too. When a change does move decisions (a
+new flag, a changed question), regenerate with `jevtools fixtures --update` and commit only the cases it touches.
 
 ## Docs are normative, and they are tested
 

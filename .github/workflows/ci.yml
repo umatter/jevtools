@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -43,14 +43,8 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python }}
           uv pip install -e ".[all,dev]"
-      # The golden fixtures are generated on Python <= 3.11. Python 3.12 changed float sum(), which moves the last
-      # digit of some probabilities, so the two byte-for-byte fixture checks run only on 3.10 and 3.11 (CLAUDE.md).
       - name: Offline tests
-        env:
-          DESELECT: >-
-            ${{ matrix.python == '3.12' && '--deselect tests/golden/test_golden.py::test_fixtures_are_up_to_date
-            --deselect tests/golden/test_golden.py::test_cli_fixtures_update_and_check' || '' }}
-        run: uv run --no-sync python -m pytest -q $DESELECT --ignore=tests/property
+        run: uv run --no-sync python -m pytest -q --ignore=tests/property
 
   # The Hypothesis property tests of the safety invariants (docs/THREAT_MODEL.md), one job per file: each runs a full
   # router pipeline per example, so together they take longer than the rest of the suite. The default profile is

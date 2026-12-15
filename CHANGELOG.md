@@ -34,6 +34,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   with full-strength Stockfish. The 96 games of 2026-12-11 ($2.30), with every evaluation kept, are in
   `examples/fixtures/chess_match*-2026-12-11.*` and `docs/BENCH.md`.
 
+### Fixed
+
+- Tests no longer fail when the wall clock turns a minute mid-test: within a test, an unpinned `Clock` stands at the
+  moment the test started (`tests/conftest.py`).
+- The golden fixtures are the same on Python 3.10 to 3.13: `ScriptedBackend` sums with `math.fsum`, so Python 3.12's
+  compensated `sum()` no longer moves a confidence's last digit. R1, R5 and `budget-split` were regenerated once; CI
+  now runs every golden test on 3.10–3.13.
+
 ## [0.5.1] - 2026-12-10
 
 ### Added
