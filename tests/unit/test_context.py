@@ -28,6 +28,20 @@ def test_clock() -> None:
     assert Clock("Asia/Tokyo").now().tzinfo == ZoneInfo("Asia/Tokyo")
 
 
+def test_the_unpinned_clock_stands_still_within_a_test() -> None:
+    """``tests/conftest.py`` stops the wall clock for the length of a test, so a test that decides and then rebuilds a
+    Ballot sees one minute (it failed in CI when a minute turned in between). A fixed clock is untouched."""
+    import time
+
+    first = Context().current_time()
+    time.sleep(0.01)
+    assert Context().current_time() == first == Clock().now()
+    assert Clock("Asia/Tokyo").now() == first and Clock("Asia/Tokyo").now().tzinfo == ZoneInfo("Asia/Tokyo")
+    assert abs((datetime.now(timezone.utc) - first).total_seconds()) < 60  # stopped at the test's start, not in 2026-09
+    fixed = datetime(2026, 9, 24, 12, 5, tzinfo=timezone.utc)
+    assert Context(now=fixed).current_time() == fixed and Clock(fixed=fixed).now() == fixed
+
+
 def test_message_parsing() -> None:
     assert parse_messages("hi") == [Turn(role="user", text="hi", content="hi")]
     turns = parse_messages(
