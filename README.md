@@ -776,7 +776,7 @@ These are condensed from SPEC §14.
 - **Benchmarks, not production.** The app-domain bench (with replays and negative controls), BFCL, When2Call and
   τ²-bench have been run live (see [Benchmarks](#benchmarks)); no real app's traffic has. Probabilities, token counts
   and costs elsewhere in the docs, examples and fixtures are illustrative. The live experiments E1–E10 (SPEC §11.2)
-  are defined and runnable but have not been run.
+  were run once on the held-out app cases (2026-12-15, docs/BENCH.md): E2 fails its pass line, E10 passes.
 - **A decision layer, not a planner.** jevtools decides the next call when its values are at hand. It does not plan
   the lookups a multi-step task needs, so as a whole agent it completes few τ² tasks (8% against 57% for gpt-4.1-mini):
   it asks the user for values a lookup would find, and repeats the question.
