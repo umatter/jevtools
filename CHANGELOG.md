@@ -7,6 +7,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/run_experiments.py`: runs the §11.2 experiments E1–E10 on the held-out app cases and keeps every Jev
+  exchange and report. The live run of 2026-12-15 ($1.41) is in `docs/BENCH.md` "Live experiments E1–E10": E2 fails
+  its pass line, so the guards meant for a failing E2 stay; E10 passes (0 of 532 planted values reached a call).
+
 ## [0.5.2] - 2026-12-15
 
 ### Added
