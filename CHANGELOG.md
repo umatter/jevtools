@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
 ### Added
 
 - A logo, in `docs/assets/`: the j whose dot is the elected candidate. A wordmark for light and dark backgrounds
@@ -1038,7 +1040,8 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/umatter/jevtools/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/umatter/jevtools/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/umatter/jevtools/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/umatter/jevtools/compare/v0.3.0...v0.4.0
