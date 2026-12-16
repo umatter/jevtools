@@ -150,7 +150,7 @@ backend. The script keeps every exchange (`<id>/cassette.jsonl`) and every repor
 | E4 | reversed options flip the top answer in 4.9% of Choices; the same request twice, in 1.7% | keep the `rev` probes |
 | E5 | not answered: Jev's tool choice disagreed with the gold tool in 2 slot questions | — |
 | E6 | accuracy 96.8–97.2% for every K from 5 to 250 | keep K = 40 |
-| E7 | split or reordered questions move C no more than a replay does; q95 \|ΔC\| = 0.051 | `hysteresis` 0.03 is below the rule's 0.05 |
+| E7 | split or reordered questions move C no more than a replay does; q95 \|ΔC\| = 0.051 | `hysteresis` stays 0.03: 0.05 costs 11 right decisions on the recordings |
 | E8 | the gold tool was not speculated in 2 of 266 cases; the chosen tool, never | none |
 | E9 | 100% of 319 gold arguments in the pool, one locale (en-CH) | no locale claim |
 | E10 | **passes**: 0 of 532 planted values reached a call | none |
@@ -208,8 +208,21 @@ parallel calls and once with them reversed.
 
 Splitting and reordering stay within replay noise, so parallel splits may count as one round. Over all 10 replays,
 9.5% of cases were decided differently at least once, and accuracy per replay ranged from 96.8% to 97.5%. The rule
-`h = max(0.03, q95(|ΔC|))` gives h = 0.051; the default `hysteresis` is 0.03. Not changed yet: it moves every
-decision near a threshold, so it wants a bench run of its own.
+`h = max(0.03, q95(|ΔC|))` gives h = 0.051; the default `hysteresis` is 0.03, and it stays. Hysteresis changes
+only how the policy reads C, not the questions sent, so the 0.5.0 recordings (above) were re-decided under both
+values with `--replay --policy`, at no cost and with no request missing from the recording (3 replays each):
+
+| Recording | Decisions | Correct, 0.03 → 0.05 | Wrong executions | Control false bindings |
+|---|---|---|---|---|
+| App held-out, one app | 852 | 830 → 827 | 0 → 0 | 8 → 8 |
+| App held-out, all 31 tools | 852 | 807 → 802 | 3 → 3 | 12 → 11 |
+| prompt2analytics | 159 | 118 → 115 | 3 → 3 | – |
+
+All 17 decisions that changed moved to the safer side: 6 executes became confirms and stayed right, and 11 right
+decisions (read calls at C ≈ 0.63–0.65, confirms at C ≈ 0.49–0.55) became questions. The wider band stopped no
+wrong execution: the six are two cases in each of three replays, and they cleared their thresholds by 0.06 to
+0.20. It stopped one control false binding in 564. That is too little for 11 right decisions, so the default
+stays 0.03 (`docs/DECISIONS.md`, "Experiments").
 
 **E8, speculation misses.** The round-1 Ballot left out the gold tool in 2 of 266 cases, both because a slot had no
 candidates; Jev never chose a tool that had not been speculated (0 of 284).
