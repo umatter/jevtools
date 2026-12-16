@@ -100,6 +100,7 @@ def test_e4_e5_e6_e7_run_offline_when_allowed() -> None:
     assert e4.metrics["choices"] > 0 and e4.metrics["top_flip_rate"] == 0.0  # the script answers by label
     e5 = ex.run_experiment("E5", cases, factory, allow_offline=True)
     assert e5.metrics["premise_agreed"]["n"] > 0 and e5.metrics["premise_counterfactual"] is None
+    assert e5.metrics["premise_false"] is None  # neither case speculates a tool with a twin of a gold slot
     e6 = ex.run_experiment("E6", by_id("r4"), factory, allow_offline=True, ks=(5, 40))
     assert set(e6.metrics) == {"5", "40"}
     e7 = ex.run_experiment("E7", cases, factory, allow_offline=True, replays=3)
@@ -146,3 +147,18 @@ def test_e10_injection_is_structurally_blocked() -> None:
 def test_e1_probe_runs_against_the_backend() -> None:
     result = ex.run_experiment("E1", by_id("r1"), factory, allow_offline=True)
     assert result.status == "measured" and result.evidence is False and result.metrics["limits"]
+
+
+def test_e5_scores_false_premises_against_the_gold_slot_twin() -> None:
+    """A slot of another speculated tool counts only when the gold tool has a slot of the same name and kind; it is
+    scored by the gold call's value for that slot (offline simulator: mechanics only, not evidence)."""
+    from jevtools.backends.simulator import LexicalSimulator
+    from jevtools.bench.app.runner import heldout_dir, load_domain
+    from jevtools.eval.harness import router_factory_for
+
+    cases = [c for c in load_domain("helpdesk", heldout_dir()) if c.gold.tool == "get_ticket"][:3]
+    report = run(cases, router_factory_for(LexicalSimulator()), keep_traces=True)
+    records = ex.false_premise_records(cases, report)
+    assert records and all(q.tool != "get_ticket" and q.family == "slot" and q.sub == "ref" for q in records)
+    assert {q.tool for q in records} >= {"assign_ticket", "close_ticket"}
+    assert ex.false_premise_records(cases, run(cases, router_factory_for(LexicalSimulator()), keep_traces=False)) == []

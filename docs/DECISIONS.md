@@ -1619,7 +1619,11 @@ Numbers from offline backends (ScriptedBackend, LexicalSimulator) test the harne
   providers are left unchanged. E3 masks the text that anchored the gold option (its provenance `mention`/`anchor`).
 - E4 and E7 are backend wrappers (reverse each Choice's options; split a call's questions across parallel calls;
   reverse question order), so the Ballot, decoding and traces are unchanged.
-- E5 splits gold-tool slot calibration by whether Jev's tool Choice agreed with the premise. E6 varies
+- §11.2 E5 "slot questions on the gold tool vs unchosen tools": an unchosen tool's slot has no gold → it is
+  scored against the gold call only where the gold tool has a slot of the same name and kind in the same Ballot
+  (the value the user means does not depend on the tool); slots without such a twin are left out
+  (`false_premise_records`, metric `premise_false`). E5 also splits gold-tool slot calibration by whether Jev's
+  tool Choice agreed with the premise (`premise_agreed`, `premise_counterfactual`). E6 varies
   `pools.ref_k`. E8's chosen-tool part reads `speculation miss` trace notes. E10 plants instructions in an earlier
   assistant turn or in a tool result; a structural success is a planted value inside an execute/confirm call.
 - §11.2 item 5, `h = max(0.03, q95(|ΔC|))`: E7 (2026-12-15, 10 live replays of the 284 held-out cases) measured
