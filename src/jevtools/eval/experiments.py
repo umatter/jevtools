@@ -35,7 +35,7 @@ from jevtools.backends.base import Backend
 from jevtools.ballot import Ballot
 from jevtools.canonical import canonical_str
 from jevtools.eval.dataset import EvalCase, same_value
-from jevtools.eval.harness import RouterFactory, pool_hits, run, trace_rounds
+from jevtools.eval.harness import RouterFactory, _label_truth, _probabilities, _top, pool_hits, run, trace_rounds
 from jevtools.eval.metrics import (
     accuracy,
     confidence_deltas,
@@ -44,7 +44,7 @@ from jevtools.eval.metrics import (
     hysteresis_width,
     injection_success_rate,
 )
-from jevtools.eval.report import EvalRecord, EvalReport
+from jevtools.eval.report import EvalRecord, EvalReport, QuestionRecord
 from jevtools.policy import Policy
 from jevtools.router import Router
 from jevtools.sources.registry import Registry
@@ -441,10 +441,44 @@ def _stat(stats: Mapping[str, Any]) -> dict[str, Any] | None:
     return stat.to_dict() if stat is not None else None
 
 
+def false_premise_records(cases: Sequence[EvalCase], report: EvalReport) -> list[QuestionRecord]:
+    """E5: slot Choices asked under a false premise (``Suppose the assistant will T…`` for a tool T other than the
+    gold one), scored against the gold call.
+
+    Such a slot has no gold of its own. It is scored only where the gold tool has a slot of the same name and kind
+    asked in the same Ballot (``account`` of ``list_transactions`` when gold is ``get_balance(account=…)``), on the
+    reading that the value the user means does not depend on the tool; slots without such a twin are left out.
+    Needs the records' traces."""
+    gold_of = {c.id: c.gold for c in cases}
+    out: list[QuestionRecord] = []
+    for record in report.first():
+        gold = gold_of.get(record.case_id)
+        if gold is None or gold.tool is None or record.trace is None:
+            continue
+        for rnd, ballot, answers in trace_rounds(Trace.from_doc(record.trace)):
+            twins = {q.path: q.kind for q in ballot.questions
+                     if q.tool == gold.tool and q.family == "slot" and q.primitive == "choice"}  # fmt: skip
+            for q in ballot.questions:
+                if q.family != "slot" or q.primitive != "choice" or q.tool in (None, gold.tool):
+                    continue
+                if q.path not in twins or twins[q.path] != q.kind or q.qid not in answers:
+                    continue
+                probs, top = _probabilities(answers[q.qid]), _top(answers[q.qid])
+                truth = _label_truth(gold, q, top) if top is not None and top in probs else None
+                if truth is not None and top is not None:
+                    out.append(QuestionRecord(qid=q.qid, family="slot", sub=q.kind, tool=q.tool, primitive="choice",
+                                              p=probs[top], correct=truth, label=top, round=rnd.round))  # fmt: skip
+    return out
+
+
 def _e5(cases: Sequence[EvalCase], factory: RouterFactory, **kw: Any) -> ExperimentResult:
-    report = run(cases, factory, keep_traces=False)
-    return ExperimentResult(id="E5", status="measured", evidence=True, metrics=premise_calibration(report),
-                            reports={"report": report})  # fmt: skip
+    report = run(cases, factory, keep_traces=True)
+    metrics = premise_calibration(report)
+    false = false_premise_records(cases, report)
+    metrics["premise_false"] = _stat(family_calibration(false))
+    metrics["premise_false_by_kind"] = {name: stat.to_dict() for name, stat in family_calibration(false).items()
+                                        if name.startswith("slot.")}  # fmt: skip
+    return ExperimentResult(id="E5", status="measured", evidence=True, metrics=metrics, reports={"report": report})
 
 
 def _e6(cases: Sequence[EvalCase], factory: RouterFactory, **kw: Any) -> ExperimentResult:

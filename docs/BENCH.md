@@ -141,6 +141,16 @@ python scripts/run_experiments.py E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 --out runs/expe
 
 Cost: **$1.41** for 7,743 Jev calls, about 15 minutes with one process per experiment. No call failed at the
 backend. The script keeps every exchange (`<id>/cassette.jsonl`) and every report (`<id>/*.report.json`).
+The recordings are an asset of the [v0.5.2 release](https://github.com/umatter/jevtools/releases/tag/v0.5.2),
+`jevtools-experiments-recordings-2026-12-15.tar.gz`, with a `SHA256SUMS` file. `--replay` re-runs every experiment on
+them with no key and no network:
+
+```bash
+python scripts/run_experiments.py E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 --replay jevtools-experiments-recordings-2026-12-15 --out /tmp/replayed
+```
+
+On 2026-12-16 each experiment replayed with 0 misses and the same metrics as the live run (E1's probe time stamp
+aside).
 
 | Id | Result | What it means for the defaults |
 |---|---|---|
@@ -148,7 +158,7 @@ backend. The script keeps every exchange (`<id>/cassette.jsonl`) and every repor
 | E2 | **fails**: gold removed → `NONE_OF_THESE` ≥ 0.30 in 73.9% of slots (needs 90%) | the guards meant for a failing E2 stay |
 | E3 | mention masked → 35% of the mass stays on real records; 81% of these cases end in a question | none yet |
 | E4 | reversed options flip the top answer in 4.9% of Choices; the same request twice, in 1.7% | keep the `rev` probes |
-| E5 | not answered: Jev's tool choice disagreed with the gold tool in 2 slot questions | — |
+| E5 | under a false premise, record slots are as accurate (82%) and no more overconfident (ECE 0.061 vs 0.098) | none; the conditional factorization holds on record slots |
 | E6 | accuracy 96.8–97.2% for every K from 5 to 250 | keep K = 40 |
 | E7 | split or reordered questions move C no more than a replay does; q95 \|ΔC\| = 0.051 | `hysteresis` stays 0.03: 0.05 costs 11 right decisions on the recordings |
 | E8 | the gold tool was not speculated in 2 of 266 cases; the chosen tool, never | none |
@@ -182,10 +192,22 @@ moved by 0.043 on average (at most 0.40). Sending the identical request twice (E
 0.019 (at most 0.17), so order accounts for about 3 points of flips beyond replay noise. The `rev` probes, which ask a
 critical call's record slots a second time in reverse order, stay.
 
-**E5, counterfactual premises.** Slot questions are asked under a premise ("Suppose the assistant will …"). Where Jev's tool Choice
-agreed with the premise (317 slot questions), ECE was 0.091: a mean probability of 0.91 against 83% right. Where it
-disagreed there were only 2 questions, so the experiment's question is unanswered on this set; it needs cases where
-the tool itself is in doubt.
+**E5, counterfactual premises.** Slot questions are asked under a premise ("Suppose the assistant will …"), and
+the Ballot asks them for every speculated tool, not only the one the user meant. Where the premise is the gold tool
+and Jev's tool Choice agreed (317 slot questions), ECE was 0.091: a mean probability of 0.91 against 83% right. Jev's
+tool Choice disagreed with the gold tool in only 2 slot questions, too few to read. The false premises are the other
+speculated tools. Their slots have no gold of their own, so a slot was scored only where the gold tool has a slot of
+the same name and kind in the same Ballot (`account` of `list_transactions` when gold is
+`get_balance(account=…)`): 403 questions, 402 of them record slots across 25 pairs of tools. On record slots alone:
+
+| Premise | Slot questions | Mean probability | Right | ECE |
+|---|---|---|---|---|
+| true (gold tool, agreed) | 294 | 0.90 | 82.0% | 0.098 |
+| false (another speculated tool) | 402 | 0.87 | 82.1% | 0.061 |
+
+A false premise did not make the answers worse or more confident, so slot answers can be read as P(slot \| tool).
+The rule leaves out every slot whose meaning depends on the tool, and these tools share the entity they act on, so
+the claim reaches no further than that. Scored on 2026-12-16 from the E5 recording (no new call, $0).
 
 **E6, distractor density.** `pools.ref_k` caps the candidates a record slot sends.
 

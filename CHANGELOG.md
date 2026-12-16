@@ -14,6 +14,11 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   its pass line, so the guards meant for a failing E2 stay; E10 passes (0 of 532 planted values reached a call).
 - `docs/BENCH.md`, `docs/DECISIONS.md`: E7's rule would set `hysteresis` to 0.05; re-deciding the 0.5.0 recordings
   under 0.05 lost 11 right decisions and stopped no wrong execution, so the default stays 0.03.
+- E5 scores slot questions asked under a false premise (another speculated tool), against the gold call's slot of
+  the same name and kind. On the 2026-12-15 recording: 402 record slots, 82.1% right, ECE 0.061, against 82.0% and
+  0.098 under a true premise.
+- `scripts/run_experiments.py --replay DIR` re-runs the experiments on a recording with no key and no network. The
+  E1–E10 recordings are an asset of the v0.5.2 release.
 
 ## [0.5.2] - 2026-12-15
 
