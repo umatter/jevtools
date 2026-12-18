@@ -18,7 +18,8 @@ never present such a number as evidence of Jev's accuracy.
 
 ```bash
 uv venv --python 3.11 && uv pip install -e ".[all,dev]"   # dev setup (.venv is gitignored); any Python ≥ 3.10
-python -m pytest -q --ignore=tests/property    # ~2,000 offline example tests, a few minutes; never touch the network
+python -m pytest -q --ignore=tests/property    # ~4,400 offline tests, about 7 minutes; never touch the network
+uv run --python 3.13 --no-project --with-editable ".[all,dev]" python -m pytest -q tests/golden   # another Python (CI: 3.10–3.13)
 python -m pytest -q tests/property             # Hypothesis properties of the safety invariants (slow; CI runs one job per file)
 HYPOTHESIS_PROFILE=explore python -m pytest -q tests/property/test_bind.py   # 1500 random examples per test: hunt
 python -m pytest tests/unit/test_policy.py -k tier_ordering    # one file / one test
@@ -47,6 +48,8 @@ jevtools bench bfcl [--download]                         # BFCL stress test (tes
 jevtools bench when2call|tau2 ...                        # When2Call; τ²-bench reduced to next calls (--trust none|reads)
 jevtools bench bfcl|when2call|tau2 --escalator openai/gpt-4o-mini   # an LLM drafts uncovered values; Jev decides them
 python -m jevtools.bench.tau2_agent --domain retail --tasks 20 --out r.json   # full τ² tasks (needs a τ²-bench env)
+python scripts/run_experiments.py E1 … E10 --out DIR    # SPEC §11.2 experiments, live, on the held-out cases
+python scripts/run_experiments.py E5 --replay DIR --out D2   # the same on a recording, no key, no network
 jevtools tune --feedback feedback.jsonl --out tuned/     # tune on labelled confirm cards, check on the newest (docs/PILOT.md)
 ```
 
@@ -54,7 +57,10 @@ jevtools tune --feedback feedback.jsonl --out tuned/     # tune on labelled conf
 moves by ±10 points between replays. A decoding-only change can be compared on a recording (`--replay`) at no cost;
 a change to the questions sent needs a live run. Decisions that fail at the backend (outages happen) are retried and
 reported as `backend_failures`, never counted as safe. Results and their costs go in `docs/BENCH.md`, decisions in
-`docs/DECISIONS.md`.
+`docs/DECISIONS.md`. The recordings to replay are GitHub release assets: the bench runs of 2026-12-10 on v0.5.1, the
+E1–E10 runs of 2026-12-15 on v0.5.2 (`gh release download`). `auto()` picks a live backend whenever
+`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` is set, even with `allow_offline=True`; set `JEVTOOLS_BACKEND=simulator`
+for an offline run in a shell that has a key.
 
 **Golden fixtures are the same on every Python ≥ 3.10.** Float sums that reach a fixture use `math.fsum`, which
 rounds exactly: Python 3.12 changed `sum()` to compensated summation, and a plain `sum()` moved the last digit of a
