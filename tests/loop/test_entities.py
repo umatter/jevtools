@@ -186,7 +186,8 @@ def test_a_laundered_address_is_still_blocked_for_an_external_send() -> None:
 
     def script(request: DecisionRequest) -> dict[str, Any]:
         answers: dict[str, Any] = {"*.done_after": 0.97, "*.authorized": 0.995, "*.present": 0.995,
-                                   "*.subject.accept.*": 0.99, "*.body.accept.*": 0.999}  # fmt: skip
+                                   "*.verify.*": 0.995, "*.subject.accept.*": 0.99,
+                                   "*.body.accept.*": 0.999}  # fmt: skip
         want = next(v for k, v in {"inbox": "list_messages", "Look": "lookup_contact", "Send": "send_email"}.items()
                     if k in turn["text"])  # fmt: skip
         labels = criteria(request, "tool")

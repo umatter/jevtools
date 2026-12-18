@@ -790,8 +790,9 @@ These are condensed from SPEC §14.
   is missed, the best case is `NONE_OF_THESE`, which leads to widen or clarify. The worst case is a confident wrong
   election among distractors: live, with the right record removed, Jev elected a record sharing one word with the
   request ("the budget review" → "ACME quarterly review"). A `verify` Noul on the elected record now turns that into
-  a menu (0 of 198 controls shown a wrong call), but it covers top-level identity slots of write tiers and above,
-  not reads or nested values.
+  a menu, but only for top-level identity slots, not nested values, and Jev still accepts some look-alikes: re-deciding
+  the 0.5.0 run under today's threshold, 9 of 1,128 controls (held-out cases, one app and all 31 tools) showed a call
+  on a look-alike record, all reads ("my Savings account" → Travel savings).
 - **Calibration of the new question forms is assumed.** This covers "Suppose…" premises, accept Nouls, joint
   sentences, membership Nouls and sentinels. The compositions are only as honest as their factors. One check so far:
   on record slots, a false premise left Jev's answers as accurate and no more confident (E5, docs/BENCH.md).

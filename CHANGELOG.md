@@ -7,6 +7,14 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Changed
+
+- `shapes.verify_min` (the look-alike check) is 0.60, up from 0.50. Re-deciding the 0.5.0 recordings: control false
+  bindings 8 → 5 on the held-out cases and 12 → 4 with all 31 tools, for 3 of 1,637 right decisions that become
+  menus; on the voice chess recording, 1 wrong move fewer for 4 more questions. A policy file that sets
+  `verify_min` keeps its value; `Policy().sha256` and the golden ids change. The `LexicalSimulator` answers
+  `verify` Nouls (it answered 0.5).
+
 ### Added
 
 - `scripts/run_experiments.py`: runs the §11.2 experiments E1–E10 on the held-out app cases and keeps every Jev

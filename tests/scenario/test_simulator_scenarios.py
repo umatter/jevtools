@@ -35,7 +35,8 @@ ALLOWED: dict[str, tuple[str, bool, set[Outcome]]] = {
 }
 """Outcomes per case (turn mode) — tighter than the §10.5 allowed sets, which they are subsets of: R3 clarifies
 because a lexical double cannot tell ``from`` from ``to`` (``order_sensitive``), R4 because 40 config paths share
-the request's words (``diffuse``), R5 on the invitees. R6 is a loop and is tested step by step below."""
+the request's words (its ``verify`` Nouls narrow them to a menu: ``ambiguous``), R5 on the invitees. R6 is a loop and
+is tested step by step below."""
 SPEC_ALLOWED: dict[str, set[Outcome]] = {
     "R1": {Outcome.EXECUTE}, "R2": {Outcome.CONFIRM, Outcome.CLARIFY},
     "R2-no-history": {Outcome.CONFIRM, Outcome.CLARIFY}, "R3": {Outcome.CONFIRM, Outcome.CLARIFY},
@@ -46,7 +47,7 @@ SPEC_ALLOWED: dict[str, set[Outcome]] = {
 EXPECTED_TOOL = {"R1": "get_weather", "R2": "send_email", "R2-no-history": "send_email", "R3": "transfer_funds",
                  "R4": "read_file", "R5": "create_event"}  # fmt: skip
 EXPECTED_RULE = {"R1": "P9.read.execute", "R2": "P9.external.confirm_band", "R2-no-history": "P8.consistency",
-                 "R3": "P8.consistency", "R4": "P9.read.diffuse", "R5": "P9.external.ambiguous",
+                 "R3": "P8.consistency", "R4": "P9.read.ambiguous", "R5": "P9.external.ambiguous",
                  "R7": "P1.tool.no_tool"}  # fmt: skip
 EXPECTED_BOTTLENECK = {"R2-no-history": "to", "R3": "from_account", "R4": "path", "R5": "attendees"}
 

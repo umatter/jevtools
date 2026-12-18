@@ -3041,6 +3041,20 @@ Extends "Documentation and final merge":
 - Live, 3 replays + controls (2026-09-25): false bindings 6 → **0** of 198; correct 82% → 81% (79/82/83 per replay,
   within run-to-run noise); the gate fired on no true case; 1 decision in 297 needed the follow-up round; input
   tokens per decision 2,817 → 3,315 (+18%).
+- §3.8.3 `shapes.verify_min` 0.50 → **0.60** (2026-12-18). With reads in `probes.verify`, every control false binding
+  of the 0.5.0 run was a read whose verify answer cleared 0.50: "my Savings account" → *Travel savings* at 0.52–0.74.
+  The threshold only reads answers, so the 0.5.0 recordings were re-decided under 0.50–0.80 with no API call
+  (docs/BENCH.md "Look-alike threshold"). At 0.60, control false bindings fell 8 → 5 (held-out) and 12 → 4 (all 31
+  tools), and 3 of 1,637 right decisions became menus (h-hd-020 in one replay of each run, h-rs-009 in one);
+  p2a is unchanged. The voice chess recording moves the other way: 4 right moves become questions, 1 wrong guess
+  becomes right.
+  Higher values cost more than they save (0.75: 0 and 2 false bindings, 22 right decisions lost in all). The R4 demo script
+  now answers `read_file.path.verify.*` (0.9): it had none, and the scripted backend's neutral 0.5 failed the new
+  threshold; golden fixtures changed only in ids, hashes and those answers. `Policy().sha256` is now
+  `sha256:a71a5da0…`.
+- §8.6 LexicalSimulator `verify` row (2026-12-18): the simulator had no rule for `verify` Nouls and answered the
+  neutral 0.5, which passed at `verify_min` 0.50 and fails at 0.60 → `verify.<i>` is scored like `present`: 0.9
+  when the candidate's label and match note score ≥ 0.5 as a real option, else 0.2.
 
 ## Record hints (experimental, off by default)
 

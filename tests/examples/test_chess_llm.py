@@ -104,14 +104,15 @@ def test_verdicts(cl: ModuleType) -> None:
 
 
 BENCH = {
-    "Jev": {"correct": 148, "wrong": 2, "asked": 5, "refused": 5},
+    "Jev": {"correct": 145, "wrong": 1, "asked": 9, "refused": 5},
     "Jev, top answer": {"correct": 79, "wrong": 81},
     "gpt-4.1-mini writes": {"correct": 74, "wrong": 16, "unclear": 7, "illegal": 63},
     "gpt-4.1-mini from list": {"correct": 110, "wrong": 40, "illegal": 9, "asked": 1},
     "gpt-4.1 writes": {"correct": 78, "wrong": 28, "unclear": 4, "illegal": 37, "asked": 9, "refused": 4},
     "gpt-4.1 from list": {"correct": 130, "wrong": 25, "asked": 5},
 }
-"""docs/BENCH.md, "Voice chess: Jev against an LLM" (2026-12-11)."""
+"""docs/BENCH.md, "Voice chess: Jev against an LLM" (2026-12-11); Jev's row is the one re-decided at
+``verify_min`` 0.60 (2026-12-18)."""
 
 
 def test_the_recorded_run_replays_to_the_published_numbers(

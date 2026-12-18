@@ -7,6 +7,7 @@
     "get_weather.city": {"NOT_STATED": 0.97, "NONE_OF_THESE": 0.03},
     "get_weather.unit": {"NOT_STATED": 0.97, "NONE_OF_THESE": 0.03},
     "search_web.query.accept.*": 0.3,
-    "read_file.path": {"services/payments/config/app.yaml": 0.71, "services/payments/config/prod.yaml": 0.16, "services/billing/config/app.yaml": 0.03, "NOT_STATED": 0.05, "NONE_OF_THESE": 0.05}
+    "read_file.path": {"services/payments/config/app.yaml": 0.71, "services/payments/config/prod.yaml": 0.16, "services/billing/config/app.yaml": 0.03, "NOT_STATED": 0.05, "NONE_OF_THESE": 0.05},
+    "read_file.path.verify.*": 0.9
   }
 }
