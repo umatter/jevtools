@@ -21,13 +21,14 @@ escalate, abstain or refuse, with a trace you can replay. C is a bound, a produc
 per-question probabilities, not itself a calibrated probability. It becomes one only after you fit a calibrator on
 labelled traffic (`jevtools tune --calibrate`); until then every Decision reports `confidence.calibrated == False`.
 
-> **Status: v0.1.0, protocol `jevtools/0.1`.** The offline test suite is green. **Live Jev has been measured on the
-> app-domain benchmark**, on its 284 held-out cases (× 3 replays, OpenRouter, 2026-09-30): 93% correct against a 100%
-> ceiling, no wrong call on a write, send or payment tool, and 7 of 582 negative-control decisions (the right record
-> removed) showing a wrong record, all read-only balance look-ups ("my Savings account" → Travel savings)
-> ([Benchmarks](#benchmarks)). That is one benchmark on synthetic apps, not a calibration. Every other number in this
-> README (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the
-> offline `LexicalSimulator` or the benchmark oracle, and is never evidence about Jev's accuracy.
+> **Status: v0.5.2, protocol `jevtools/0.1`.** The offline test suite is green. **Live Jev has been measured on the
+> app-domain benchmark**, on its 284 held-out cases (× 3 replays, OpenRouter, 2026-12-10, $0.30): 97.4% correct against
+> a 100% ceiling, no wrong execution, and 8 of 564 negative-control decisions (the right record removed) showing a
+> wrong record, all reads (the balance or transactions of Travel savings when Savings is removed). On the same cases
+> gpt-4.1 as a tool caller was 83.6% correct with 95 wrong executions ([docs/BENCH.md](docs/BENCH.md) "Release 0.5.0,
+> live"). That is one benchmark on synthetic apps, not a calibration. Every other number in this README
+> (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the offline
+> `LexicalSimulator` or the benchmark oracle, and is never evidence about Jev's accuracy.
 
 ## Where it fits
 
@@ -776,7 +777,8 @@ These are condensed from SPEC §14.
 - **Benchmarks, not production.** The app-domain bench (with replays and negative controls), BFCL, When2Call and
   τ²-bench have been run live (see [Benchmarks](#benchmarks)); no real app's traffic has. Probabilities, token counts
   and costs elsewhere in the docs, examples and fixtures are illustrative. The live experiments E1–E10 (SPEC §11.2)
-  were run once on the held-out app cases (2026-12-15, docs/BENCH.md): E2 fails its pass line, E10 passes.
+  were run once on the held-out app cases (2026-12-15, docs/BENCH.md): E2 fails its pass line, E10 passes. Their
+  recordings are a v0.5.2 release asset, and `scripts/run_experiments.py --replay` re-runs them offline.
 - **A decision layer, not a planner.** jevtools decides the next call when its values are at hand. It does not plan
   the lookups a multi-step task needs, so as a whole agent it completes few τ² tasks (8% against 57% for gpt-4.1-mini):
   it asks the user for values a lookup would find, and repeats the question.
@@ -791,7 +793,8 @@ These are condensed from SPEC §14.
   a menu (0 of 198 controls shown a wrong call), but it covers top-level identity slots of write tiers and above,
   not reads or nested values.
 - **Calibration of the new question forms is assumed.** This covers "Suppose…" premises, accept Nouls, joint
-  sentences, membership Nouls and sentinels. The compositions are only as honest as their factors.
+  sentences, membership Nouls and sentinels. The compositions are only as honest as their factors. One check so far:
+  on record slots, a false premise left Jev's answers as accurate and no more confident (E5, docs/BENCH.md).
 - **Text is extractive without a Filler.** Bodies are templates plus the user's clauses and can read stilted. New
   prose, summaries and translations need an LLM Filler, whose drafts Jev must still accept, or the user.
 - **English first.** Only `en` extractors are complete. `de`/`fr` are basic, other locales produce no candidates
@@ -826,8 +829,8 @@ These are condensed from SPEC §14.
 | `src/jevtools/{plan,decode,confidence,policy,router,trace}.py` | the decision pipeline |
 | `src/jevtools/{adapters,serve,eval,backends,demo}/` | integrations, proxy, evaluation, Jev backends, synthetic demo world |
 | `src/jevtools/bench/` | benchmarks: app domains (`bench/app`, 6 bundled domains) and BFCL; oracle, runners ([docs/BENCH.md](docs/BENCH.md)) |
-| `examples/` | 01–08 runnable scripts (offline by default; `--backend scripted\|sim\|live`), `proxy/` |
-| `tests/` | 1,000+ offline tests; `tests/golden/` holds the conformance fixtures, `tests/live/` the live smoke suite |
+| `examples/` | 01–09 runnable scripts (offline by default; `--backend scripted\|sim\|live`), `chess_web/`, `proxy/` |
+| `tests/` | about 4,400 offline tests; `tests/golden/` holds the conformance fixtures, `tests/live/` the live smoke suite |
 | [`docs/SPEC.md`](docs/SPEC.md) | the normative protocol (`jevtools/0.1`) |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | where the implementation resolved ambiguities in, or deviates from, the spec |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module map and data flow |
