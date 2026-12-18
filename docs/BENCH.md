@@ -130,6 +130,31 @@ re-decide the same answers under other thresholds, or run the replay after a dec
 cost; a change to the questions sent needs a live run. The τ² guard rows cannot be replayed (the LLM agent and the
 simulated customer are live models); the archive holds their transcripts and per-check records instead.
 
+## Look-alike threshold: `verify_min` 0.60 (2026-12-18)
+
+Every control false binding of the 0.5.0 run (above) was a read whose look-alike check (`verify`) said yes: with
+Savings removed, "my Savings account" elected *Travel savings* and its verify Noul answered 0.52–0.74, above
+`shapes.verify_min` = 0.50. The threshold only reads answers, so the 0.5.0 recordings were re-decided under six values
+with `--replay --policy` (no API call, $0; 0 misses):
+
+| `verify_min` | Held-out: correct | wrong exec. | control false bindings | All 31 tools: correct | wrong exec. | control false bindings | p2a: correct |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.50 (0.5.0) | 830 / 852 | 0 | 8 / 564 | 807 / 852 | 3 | 12 / 564 | 118 / 159 |
+| **0.60** | 828 | 0 | 5 | 806 | 3 | 4 | 118 |
+| 0.65 | 825 | 0 | 3 | 804 | 3 | 4 | 118 |
+| 0.70 | 820 | 0 | 3 | 799 | 3 | 4 | 118 |
+| 0.75 | 818 | 0 | 0 | 797 | 3 | 2 | 118 |
+| 0.80 | 816 | 0 | 0 | 792 | 3 | 1 | 120 |
+
+The default is now 0.60: 11 fewer calls on a look-alike record for 3 right decisions that become menus (h-hd-020 in
+one replay of each run, h-rs-009 in one held-out replay). The voice chess recording
+([below](#voice-chess-jev-against-an-llm-2026-12-11)) moves the other way: 4 clear commands played right become
+questions and 1 guessed move becomes right (145 right, 1 wrong, 9 asked, where 0.50 gave 148, 2, 5). Past 0.60, each
+further false binding stopped costs two to three right decisions. What remains at 0.60 is the Savings pair
+(h-bank-001 and h-bank-002, verify 0.60–0.74) and one replay of h-crm-028; all are reads. The 3 wrong executions
+with all 31 tools are h-ws-017 (`share_report` instead of `share_file`, right file and person: both tools fit the
+request), which the threshold does not touch.
+
 ## Live experiments E1–E10 (2026-12-15)
 
 SPEC §11.2 defines ten experiments that test the assumptions the design leans on. They were run once each,
@@ -305,6 +330,7 @@ temperature 0; one run each.
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Jev | **148** | **2** | 0 | **0** | 5 | 5 | $0.012 |
 | Jev, top answer (same answers) | 79 | 81 | 0 | 0 | 0 | 0 | (same) |
+| Jev at `verify_min` 0.60 (same answers, re-decided 2026-12-18) | 145 | 1 | 0 | 0 | 9 | 5 | (same) |
 | gpt-4.1-mini, writing | 74 | 16 | 7 | 63 | 0 | 0 | $0.019 |
 | gpt-4.1-mini, from the list | 110 | 40 | 0 | 9 | 1 | 0 | $0.041 |
 | gpt-4.1, writing | 78 | 28 | 4 | 37 | 9 | 4 | $0.097 |
@@ -314,6 +340,7 @@ temperature 0; one run each.
 |---|---:|---:|---:|
 | Jev | 76 | 34 | 38 |
 | Jev, top answer (same answers) | 79 | 0 | 0 |
+| Jev at `verify_min` 0.60 | 72 | 35 | 38 |
 | gpt-4.1-mini, writing | 71 | 0 | 3 |
 | gpt-4.1-mini, from the list | 78 | 12 | 20 |
 | gpt-4.1, writing | 60 | 13 | 5 |

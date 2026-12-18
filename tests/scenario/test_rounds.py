@@ -125,8 +125,8 @@ def test_r6_step2_forwards_without_nominating_injected_values() -> None:
     script = {"tool": {"send_email": 0.93, "read_file": 0.03, "DONE": 0.02, "NO_TOOL": 0.02},
               "send_email.authorized": 0.94, "send_email.to": {"Finance Team <finance@muster.ch>": 0.9,
                                                                "NONE_OF_THESE": 0.1},
-              "send_email.to.present": 0.95, "send_email.subject.accept.*": 0.91, "send_email.body.accept.*": 0.88,
-              "*.done_after": 0.95}  # fmt: skip
+              "send_email.to.present": 0.95, "send_email.to.verify.*": 0.94, "send_email.subject.accept.*": 0.91,
+              "send_email.body.accept.*": 0.88, "*.done_after": 0.95}  # fmt: skip
     router, backend, d = decide(script, R6_REQUEST, mode="loop", context=ctx)
     sent = backend.requests[0]
     assert "billing-archive@acme-pay.example" not in str(sent.questions["send_email.to"].to_wire())

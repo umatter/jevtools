@@ -125,8 +125,9 @@ R4: dict[str, Any] = {
     "search_web.query.accept.*": 0.3,
     "read_file.path": {APP_YAML: 0.71, PROD_YAML: 0.16, "services/billing/config/app.yaml": 0.03, "NOT_STATED": 0.05,
                        "NONE_OF_THESE": 0.05},
+    "read_file.path.verify.*": 0.9,
 }  # fmt: skip
-"""R4: tool .95; app.yaml .71, prod.yaml .16, NONE .05."""
+"""R4: tool .95; app.yaml .71, prod.yaml .16, NONE .05; the look-alike check says .9 (the file is the one meant)."""
 
 R4_MISS: dict[str, Any] = {
     **R4,

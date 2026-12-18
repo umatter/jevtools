@@ -746,7 +746,7 @@ This handles the case "the argmax tool is infeasible but the runner-up is fully 
 made) in a tier of `probes.verify` (every tier by default; reads since the held-out bench) needs, for each top-level identity REF slot, a `verify` Noul on its *elected*
 record, unless the user bound it by a click. The first round asks it for the
 `pools.verify_k` best-anchored records; when Jev elects another one, the router asks it in one same-state follow-up
-round. A verify answer below `shapes.verify_min` = 0.50 turns the call into `clarify(menu)` on that slot (reason
+round. A verify answer below `shapes.verify_min` = 0.60 turns the call into `clarify(menu)` on that slot (reason
 `verify`). It is a gate, not a factor: C is unchanged. It exists because Jev's slot Choice, with the requested record
 missing, can confidently elect a record that merely shares a word with the request ("Cancel the budget review" →
 "ACME quarterly review"); the Noul, shown the record's match note, rejects that (DECISIONS "look-alike check").
@@ -2618,7 +2618,7 @@ confirm_margin = 0.20      # identity slot top-2 closer than this in the confirm
 flag_band = [0.20, 0.80]   # Noul dead band → clarify(yes/no)
 accept_min = 0.50          # text uncovered below this
 cosmetic_floor = 0.50
-verify_min = 0.50          # a shown call's elected record doubted below this → clarify(menu) (§3.8.3)
+verify_min = 0.60          # a shown call's elected record doubted below this → clarify(menu) (§3.8.3)
 unique_min = 0.50          # experimental: a slot the request does not single out → clarify(menu) (§3.8.3)
 alt_show_min = 0.10        # runner-ups shown on confirm cards
 

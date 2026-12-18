@@ -159,7 +159,7 @@ _CAP_WORD_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*", re.UNICODE)
 _PROGRESS_TOOL_RE = re.compile(r"Step\s+\d+\s*:\s*([A-Za-z0-9_.\-]+)\s*\(")
 _ITEM_RE = re.compile(r"Should (.+?) be included in", re.DOTALL)
 _CUE_RE = re.compile(r"Ignore the word '([^']+)'")
-_SUFFIX_RE = re.compile(r"\.(authorized|present|more|done_after|accept\.\d+|item\.\d+|member\.\d+)$")
+_SUFFIX_RE = re.compile(r"\.(authorized|present|more|done_after|accept\.\d+|item\.\d+|member\.\d+|verify\.\d+)$")
 _SEG_RE = re.compile(r"^s\d+\.")
 
 
@@ -613,7 +613,8 @@ class LexicalSimulator:
     # -- Noul ----------------------------------------------------------------------------------------------------
 
     def noul_value(self, qid: str, question: NoulQuestion, view: RequestView) -> float:
-        """The Noul probability for ``qid`` by its family suffix (§8.6 table); 0.5 for any other Noul."""
+        """The Noul probability for ``qid`` by its family suffix (§8.6 table, plus ``verify`` scored like
+        ``present``: 0.9 when the candidate's real-option score is ≥ 0.5, else 0.2); 0.5 for any other Noul."""
         match = _SUFFIX_RE.search(qid)
         suffix = match.group(1) if match else ""
         tool = _tool_id(qid)
@@ -627,6 +628,10 @@ class LexicalSimulator:
             return 0.9 if best >= 0.5 else 0.2
         if suffix.startswith("accept."):
             return self._accept(question, view)
+        if suffix.startswith("verify."):
+            _, candidate = _instruction_parts(question.instructions, "candidate")
+            label, _, note = _text(candidate).partition(". ")
+            return 0.9 if self.real_score(label, note, view) >= 0.5 else 0.2
         if suffix == "more":
             return 0.85 if set(view.u_words) & MORE_CUES else 0.05
         if suffix.startswith(("item.", "member.")):

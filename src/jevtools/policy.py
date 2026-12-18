@@ -138,7 +138,7 @@ class ShapePolicy(_Section):
     """Noul dead band: strictly inside it a flag or item is uncertain (``flag_band`` shape)."""
     accept_min: float = 0.50
     cosmetic_floor: float = 0.50
-    verify_min: float = 0.50
+    verify_min: float = 0.60
     unique_min: float = 0.50
     """A shown call whose identity REF slot's ``unique`` Noul is below this gets a menu: the request fits several
     records and Jev's election is a guess, e.g. the newest of three "board decks" (§3.8.3)."""
