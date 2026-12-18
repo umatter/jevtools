@@ -39,9 +39,18 @@ GENERIC_EXTRACTORS: dict[str, tuple[str, ...]] = {
     "noun_phrase": ("noun_phrase",),
     "clause": ("clause", "command"),
 }
-ROLE_DEFAULTS: dict[str, tuple[str, ...]] = {"generic": ("clause", "quote", "noun_phrase", "proper_noun", "code")}
-"""Undeclared generic spans also take proper-noun runs (§4.2.6 lists them among the span extractors) and
-identifier-like tokens (``code``)."""
+ROLE_DEFAULTS: dict[str, tuple[str, ...]] = {
+    "generic": ("clause", "quote", "noun_phrase", "proper_noun", "code", "place"),
+    "place": ("place", "proper_noun"),
+}
+"""Undeclared generic spans also take proper-noun runs (§4.2.6 lists them among the span extractors),
+identifier-like tokens (``code``) and gazetteer places as the user wrote them (``place``: a place claims its
+proper-noun run, so without it "directions from Sydney" offered no "Sydney"). An undeclared place slot also takes
+proper-noun runs when the gazetteer found no place in the user's words: it holds cities, so "in California" or "near
+Brooklyn" offered nothing and the tool was never asked about. A fallback only, because a proper-noun run also catches
+a sentence's first word ("Weather in Zurich" would offer "Weather" as a city); only the user's own proper nouns
+qualify (a tool result's names stay out), and a slot with ``canon`` takes gazetteer places only (a proper noun has no
+canonical value)."""
 
 
 _NAMED_PATTERNS = frozenset({"email", "url", "uuid"})
@@ -80,6 +89,15 @@ def span_candidates(slot: SlotSpec, rc: ResolveContext) -> list[Candidate]:
             for m in pool_mentions(rc, "regex"):
                 if m.attrs.get("regex") == expr:
                     out.append(mention_candidate(m, normalize_span(m.value), display=normalize_span(m.value)))
+        elif name == "proper_noun" and slot.role == "place":
+            # a fallback, from the user's own words only: none when the gazetteer found a place there ("Weather in
+            # Zurich" offers no "Weather"), and a tool result's names stay out of a place slot
+            user_places = [m for m in pool_mentions(rc, "place") if m.channel == Channel.USER]
+            if slot.canon is None and not user_places:
+                for m in pool_mentions(rc, "proper_noun"):
+                    value = normalize_span(m.text)
+                    if value and m.channel == Channel.USER:
+                        out.append(mention_candidate(m, value, display=value))
         else:
             for m in pool_mentions(rc, *GENERIC_EXTRACTORS.get(name, (name,))):
                 value = normalize_span(m.text)

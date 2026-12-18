@@ -567,3 +567,41 @@ def test_shared_helpers_are_not_copies() -> None:
     enum.load_catalog("iso4217")
     catalogs.currencies()
     assert catalogs.load_data.cache_info().misses == 1  # iso4217.json is parsed once
+
+
+# -- coverage: values in the text that no extractor offered (BFCL ceiling, 2026-12-18) ------------------------------
+
+
+def test_a_generic_string_takes_a_place_the_gazetteer_claimed() -> None:
+    """The place claims its proper-noun run, so a generic slot (``start_location`` is not a place name) never saw
+    "Sydney" until generic spans took place mentions too, as written."""
+    props = {"start_location": {"type": "string"}, "end_location": {"type": "string"}}
+    values = _pool_values(props, "Get directions from Sydney to Melbourne", "start_location")
+    assert {"Sydney", "Melbourne"} <= set(values)
+
+
+def test_a_place_slot_takes_proper_nouns_beyond_the_gazetteer() -> None:
+    props = {"location": {"type": "string"}}
+    assert "California" in _pool_values(props, "Search for lawsuits filed in California", "location")
+    assert "Brooklyn" in _pool_values(props, "Find an Italian restaurant near Brooklyn", "location")
+    # a fallback only: with a gazetteer place in the text, a sentence's first word is not offered as one
+    assert "Weather" not in _pool_values({"city": {"type": "string"}}, "Weather in Zurich", "city")
+    canon = {"location": {"type": "string", "x-jev": {"canon": "cities"}}}
+    assert _pool_values(canon, "Search for lawsuits filed in California", "location") == []  # no canonical value
+
+
+@pytest.mark.parametrize(("name", "unit"), [("years", "year"), ("months", "month"), ("weeks", "week"),
+                                             ("days", "day"), ("loan_years", "year")])  # fmt: skip
+def test_time_units_from_the_slot_name(name: str, unit: str) -> None:
+    from jevtools.spec.infer import infer_slot
+
+    assert infer_slot(name, {"type": "integer"}, required=True).unit == unit
+
+
+def test_a_unitless_number_takes_the_amount_of_a_stated_quantity_or_sum() -> None:
+    """With no bare number to take, a slot with no unit takes the amounts the request states with a unit."""
+    assert _pool_values({"count": {"type": "integer"}}, "Project the growth over the next 20 years", "count") == [20]
+    budget = {"daily_budget": {"type": "integer"}}
+    assert _pool_values(budget, "Plan a trip on at most $100", "daily_budget") == [100]
+    # a bare number still wins: the unit-bearing amounts stay out
+    assert _pool_values({"count": {"type": "integer"}}, "Show 5 results from the last 20 years", "count") == [5]

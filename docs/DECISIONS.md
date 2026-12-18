@@ -3207,6 +3207,24 @@ Extends "Documentation and final merge":
   retries with backoff. Before, an outage produced an abstain, which BFCL's checker scores as correct on the
   irrelevance categories. `--record DIR` keeps the run's answers for offline re-scoring.
 
+## BFCL coverage: places, proper nouns, unit amounts (2026-12-18)
+
+- §4.2.6: a place mention claims its proper-noun run, so a generic string slot (`start_location`, `origin`) never saw
+  "Sydney" in "directions from Sydney" → the generic role default also takes `place`, offered as written.
+- §4.2.6: a `place` slot took gazetteer places only, so "in California" or "near Brooklyn" offered nothing → an
+  undeclared place slot (no `canon`) also takes proper-noun runs, from the user's own words only, and only when the
+  gazetteer found no place there. Unconditionally, a sentence's first word came too ("Weather in Zurich" offered
+  "Weather", which the simulator elected); from observations, the weather question of golden R6 step 2 became a
+  ballot of invoice words. A slot with `canon` keeps gazetteer places only (a proper noun has no canonical value).
+- §4.2.4: a unitless quantity slot with no bare number in the request offered nothing for "over the next 20 years"
+  or "$100" → it takes the amounts of stated quantities and sums. A bare number still wins, and a slot with a
+  dimension keeps its own filtering. `_years`, `_months`, `_weeks` (and the bare words) now infer time units.
+- Tried and reverted: offering a temporal string slot its mention as written (+4 BFCL cases).
+- Effect: the BFCL oracle ceiling 61.9% → 64.1% (the four call categories 38.1–43.0% → 39.0–51.0%; tools not asked
+  about 256 → 82). The app-bench ceilings and every app-bench request are unchanged (the recordings of 2026-12-10
+  replay with no miss), and so are the golden fixtures. Live (BENCH "BFCL coverage"), the cases whose ballots changed
+  gained 66 strict passes over 1,911 call cases.
+
 ## When2Call
 
 - `jevtools bench when2call` (bench/when2call.py) maps a decision to When2Call's categories: a shown call is a tool
