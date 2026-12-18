@@ -88,11 +88,13 @@ CONTENT_STAKES_NAMES = frozenset(
 UNIT_SUFFIXES = {
     "_minutes": "minute", "_mins": "minute", "_hours": "hour", "_seconds": "second", "_secs": "second",
     "_days": "day", "_ms": "millisecond", "_pct": "percent", "_percent": "percent", "_bytes": "byte",
+    "_weeks": "week", "_months": "month", "_years": "year",
 }  # fmt: skip
 UNIT_WORDS = {
     "minutes": "minute", "minute": "minute", "hours": "hour", "hour": "hour", "seconds": "second",
     "second": "second", "days": "day", "day": "day", "milliseconds": "millisecond", "percent": "percent",
-    "percentage": "percent", "bytes": "byte",
+    "percentage": "percent", "bytes": "byte", "weeks": "week", "week": "week", "months": "month", "month": "month",
+    "years": "year", "year": "year",
 }  # fmt: skip
 CATALOG_PATTERNS = (
     ("^[A-Z]{3}$", "currency", "iso4217"),
@@ -351,6 +353,8 @@ def _unit_of(name: str, description: str | None) -> str | None:
     for suffix, unit in UNIT_SUFFIXES.items():
         if lname.endswith(suffix):
             return unit
+    if lname in UNIT_WORDS:  # a slot named ``years`` or ``days``
+        return UNIT_WORDS[lname]
     for word in _WORD.findall((description or "").lower()):
         if word in UNIT_WORDS:
             return UNIT_WORDS[word]

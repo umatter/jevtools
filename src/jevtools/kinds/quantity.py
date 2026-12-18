@@ -4,6 +4,8 @@
   (``45 min``, ``an hour and a half``), converted to the declared unit.
 - A bare number with no unit enters any numeric slot that has no dimension-marked candidate (§4.2.1); numbers
   claimed by money, temporal or another quantity never do ("10 minutes" is never a money amount).
+- A slot with no unit that has no bare number to take takes the amounts of the free quantity and money mentions
+  ("next 20 years" → 20, "$100" → 100): the request states a number, only with a unit the slot does not name.
 - Labels are the normalized value (``45``); values are cast to the schema type (integer/number/string) and
   schema bounds/``multipleOf`` drop invalid candidates at pool time.
 - Grid values are never mixed into pools; they belong to clarify menus only (§4.2.4): :meth:`QuantityResolver.
@@ -54,7 +56,15 @@ def quantity_mentions(rc: ResolveContext, unit: str | None) -> tuple[list[tuple[
         marked = [(m, Decimal(m.value)) for m in pool_mentions(rc, "quantity") if m.dim == dim]
         if marked:
             return marked, True
-    return [(m, Decimal(m.value)) for m in pool_mentions(rc, "number")], False
+    bare = [(m, Decimal(m.value)) for m in pool_mentions(rc, "number")]
+    if bare or dim is not None:
+        return bare, False
+    # A slot with no unit and no bare number: the amounts of the stated quantities and sums ("for the next 20
+    # years" → 20, "a budget of $100" → 100), each described by the words it came from.
+    amounts = [(m, Decimal(m.value)) for m in pool_mentions(rc, "quantity")]
+    amounts += [(m, Decimal(str(m.value["amount"]))) for m in pool_mentions(rc, "money")
+                if isinstance(m.value, dict) and "amount" in m.value]  # fmt: skip
+    return amounts, False
 
 
 def evenly(values: Sequence[Any], k: int) -> list[Any]:

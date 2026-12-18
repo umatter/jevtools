@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -41,7 +42,11 @@ def test_oracle_attributes_misses() -> None:
     assert {c.param: c.status for c in miss.coverage}["unit"] == "uncovered"
     typed = run_case(simple["simple_python_13"], "oracle")  # "y=x^2" is nominated; [1, 3] fails BFCL's float check
     assert typed.attribution == "wrong_call" and typed.error_type == "type_error:nested"
-    skipped = run_case(simple["simple_python_34"], "oracle")
+    budget = run_case(simple["simple_python_34"], "oracle")  # "$100" is offered to the unitless daily_budget
+    assert budget.attribution == "ok" and budget.call["arguments"]["daily_budget"] == 100
+    vague = "Create an itinerary for a trip to Tokyo on a modest budget and prefer exploring nature."  # no days, no sum
+    case = simple["simple_python_34"]
+    skipped = run_case(replace(case, messages=[{"role": "user", "content": vague}]), "oracle")
     assert skipped.attribution == "tool_not_speculated" and skipped.rule.startswith("P6")
 
 

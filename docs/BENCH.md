@@ -1047,6 +1047,49 @@ BFCL's values are mostly strings, formats and expressions that no extractor prod
 the ballot, Jev chose the right call 71–93% of the time. On the irrelevance categories jevtools almost never executes
 a call where none belongs (97–98% strict); the proposal view (80–92%) counts calls offered on confirm cards and menus.
 
+### BFCL coverage (2026-12-18)
+
+Three extractor changes (DECISIONS "BFCL coverage"): a generic string slot takes place names as written, an
+undeclared place slot takes the user's proper nouns, and a unitless number slot with no bare number takes the amount
+of a stated quantity or sum. Oracle ceiling, default categories, `--risk read`; **not Jev's** numbers:
+
+| Category | n | Ceiling before | Ceiling after | Tools not asked about (all categories) |
+|---|---:|---:|---:|---|
+| simple_python | 400 | 41.2% | **47.2%** | |
+| multiple | 200 | 43.0% | **51.0%** | |
+| live_simple | 258 | 39.1% | **45.0%** | |
+| live_multiple | 1,053 | 38.1% | **39.0%** | |
+| live_relevance | 16 | 68.8% | 81.2% | |
+| **all** | 3,051 | 61.9% | **64.1%** | 256 → 82 |
+
+The app-bench ceilings (dev, held-out with controls, all 31 tools, p2a) are unchanged, and the app recordings of
+2026-12-10 replay against the new code with no miss: no app-bench question changed.
+
+Live, 2026-12-18, OpenRouter Decisions, all 3,051 cases, one run, recorded, no backend failures; $0.11 as OpenRouter
+reported it (1,762 input tokens per case; the 0.5.0 run's $0.21 was for about as many tokens). Next to it, the
+0.5.0 recording (2026-12-10) re-decided by the code before these changes:
+
+| Category | Strict, 0.5.0 answers | Strict, 2026-12-18 | Within ceiling, 0.5.0 | Within ceiling, 2026-12-18 | Executed |
+|---|---:|---:|---:|---:|---:|
+| simple_python | 29.0% | **37.5%** | 88.5% | 91.0% | 182 → 232 |
+| multiple | 33.5% | **43.0%** | 93.0% | 92.2% | 96 → 120 |
+| live_simple | 26.4% | **33.3%** | 75.2% | 78.4% | 95 → 123 |
+| live_multiple | 28.6% | **31.8%** | 85.0% | 88.8% | 507 → 653 |
+| irrelevance | 96.7% | 97.1% | – | – | 8 → 7 |
+| live_irrelevance | 98.0% | 97.3% | – | – | 18 → 24 |
+
+Not all of that gain is the new candidates. Replaying the 0.5.0 recording against the new code finds 938 of its
+3,077 requests changed, which marks the cases whose ballots changed. On those, the four call categories gained 66
+strict passes (21 → 43, 18 → 34, 1 → 16, 111 → 124). On the cases whose questions did not change, the new run also
+passed 39 more than the 0.5.0 answers did: that part is run-to-run variance, or a change on Jev's side since
+2026-12-10. Of the 6 more executions on live_irrelevance, 4 are on unchanged cases. The 2 on changed ones, and one on
+irrelevance, show what wider pools cost: "Sydney" elected as a `timezone`, "Larkspur" as a cinema `location` for a
+request that wanted something else.
+
+A first live run the same day, on a version that also offered proper nouns to a place slot when the gazetteer had
+found a place (it offered "Weather" as the city in "Weather in Zurich"), gave nearly the same table (strict 37.5 /
+43.0 / 32.6 / 32.0%); 166 of its questions differ from the version measured above, so only the second run is reported.
+
 ## When2Call
 
 [When2Call](https://huggingface.co/datasets/nvidia/When2Call) (NVIDIA, CC-BY-4.0) tests *when* to call a tool: its
