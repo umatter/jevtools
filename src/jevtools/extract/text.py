@@ -12,6 +12,11 @@ Mention kinds produced here (the lowest claiming priority):
 - ``clause``: a message clause after ``that | saying | to say | : | tell <X> (that)?``.
 - ``command``: the request minus its leading command verb (and one article or object pronoun):
   "45 min sync with Bob and Carol next Tuesday at 3pm".
+- ``region``: a place or name with the region after its comma, as written: "San Jose, CA", "Riga, Latvia".
+- ``part``: a piece or a join of the spans above that people mean as one value (:func:`parts`): "Ana de Armas",
+  "Amelia" in "Amelia's account".
+
+``region`` and ``part`` are read in the user's own words only, and always copy a contiguous run of them.
 """
 
 from __future__ import annotations
@@ -19,8 +24,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 
+from jevtools.candidates import Channel
 from jevtools.extract.base import Mention, SourceText
+from jevtools.extract.catalogs import Place, load_data
 from jevtools.extract.locales import Locale, all_locales
 from jevtools.extract.tokens import Token, crosses_boundary, fold
 
@@ -470,6 +478,87 @@ def _content_run(tokens: Sequence[Token], i: int, lex: _Lex, blocked: Sequence[t
     return j
 
 
+# --------------------------------------------------------------------------------------------------------------------
+# Pieces and joins of the user's spans
+# --------------------------------------------------------------------------------------------------------------------
+
+_REGION_CODE = re.compile(r"[A-Z]{2,3}")
+_NAME_LINKS = frozenset({"of", "de", "del", "della", "di", "da", "dos", "du", "van", "von", "der", "den", "bin",
+                         "al"})  # fmt: skip
+"""Lowercase words that join a name ("Metropolitan Museum of Art", "Guillermo del Toro"); never ``and``, which lists."""
+_LINK_ARTICLES = frozenset({"the", "la", "las", "los", "le", "der", "den"})
+"""Articles that go on with a name only after a link ("Bank of the West", "de la Cruz"); alone they begin a new phrase
+("Mark the Globex deal")."""
+
+
+def _span(source: SourceText, kind: str, start: int, end: int, rule: str) -> Mention:
+    text = source.text[start:end]
+    return Mention(kind, text, (start, end), text, None, source.channel, source.ref, kind, attrs={"rule": rule})
+
+
+@cache
+def _states() -> frozenset[str]:
+    return frozenset(fold(name) for name in load_data("states"))
+
+
+def _is_region(mention: Mention) -> bool:
+    """A country, a US state or Canadian province, or a short code ("CA", "UK", "NSW")."""
+    places: Sequence[Place] = mention.attrs.get("places", ())
+    return (
+        any(p.kind == "country" for p in places)
+        or fold(mention.text) in _states()
+        or _REGION_CODE.fullmatch(mention.text) is not None
+    )
+
+
+def regions(source: SourceText, spans: Sequence[Mention], mentions: Sequence[Mention]) -> list[Mention]:
+    """``<place or name>, <region>`` as the user wrote it: the comma splits it for every other extractor, so
+    "a house in San Jose, CA" offered "San Jose" and "CA" but never "San Jose, CA"."""
+    names = [m for m in (*mentions, *spans) if m.kind in ("place", "proper_noun")]
+    tails: dict[int, int] = {}
+    for m in names:
+        if _is_region(m):
+            tails[m.span[0]] = max(m.span[1], tails.get(m.span[0], 0))
+    out: dict[tuple[int, int], Mention] = {}
+    for m in names:
+        comma = re.compile(r",\s*").match(source.text, m.span[1])
+        end = tails.get(comma.end()) if comma is not None else None
+        if end is not None:
+            out[(m.span[0], end)] = _span(source, "region", m.span[0], end, "region")
+    return list(out.values())
+
+
+def parts(source: SourceText, spans: Sequence[Mention]) -> list[Mention]:
+    """Names the other extractors cut short or leave inflected:
+
+    - ``name``: proper-noun runs joined by the lowercase words names hold ("Ana de Armas");
+    - ``owner``: a name without its possessive ending ("Amelia" in "Amelia's account").
+    """
+    tokens = source.tokens
+    names = {m.span[0]: m.span[1] for m in spans if m.kind == "proper_noun"}
+    out: list[Mention] = []
+    for start, end in names.items():
+        if source.text[start:end].endswith(("'s", "’s")):
+            out.append(_span(source, "part", start, end - 2, "owner"))
+        joined = end
+        while (after := _linked_name(tokens, joined, names)) is not None:
+            joined = after
+        if joined != end:
+            out.append(_span(source, "part", start, joined, "name"))
+    return out
+
+
+def _linked_name(tokens: Sequence[Token], end: int, names: dict[int, int]) -> int | None:
+    """Where the name goes on after ``end``: a link word, maybe an article, then another proper-noun run (its end)."""
+    i = next((k for k, t in enumerate(tokens) if t.start >= end), len(tokens))
+    if i >= len(tokens) or tokens[i].text not in _NAME_LINKS:
+        return None
+    i += 1
+    if i < len(tokens) and tokens[i].text in _LINK_ARTICLES:
+        i += 1
+    return names.get(tokens[i].start) if i < len(tokens) else None
+
+
 def extract(source: SourceText, locale: Locale, mentions: Sequence[Mention]) -> list[Mention]:
     """Generic span mentions of one text, given the more specific mentions already found in it."""
     lex = _Lex.of(locale)
@@ -482,6 +571,8 @@ def extract(source: SourceText, locale: Locale, mentions: Sequence[Mention]) -> 
     if verb is not None:
         out += main_chunk(source, lex, verb, blocked, temporal)
     out += noun_chunks(source, lex, blocked)
+    if source.channel is Channel.USER:
+        out += regions(source, out, mentions) + parts(source, out)
     return out
 
 
@@ -532,7 +623,9 @@ __all__ = [
     "main_chunk",
     "message_clauses",
     "noun_chunks",
+    "parts",
     "perspective_variant",
     "proper_nouns",
     "quotes",
+    "regions",
 ]

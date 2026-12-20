@@ -3239,6 +3239,48 @@ Extends "Documentation and final merge":
   replay with no miss), and so are the golden fixtures. Live (BENCH "BFCL coverage"), the cases whose ballots changed
   gained 66 strict passes over 1,911 call cases.
 
+## BFCL coverage: regions and whole names (2026-12-19)
+
+- Diagnosis: 314 BFCL call cases missed exactly one value, a string that stands in the user's text. The misses follow a
+  few patterns, so each got a rule, measured on its own (oracle ceiling over the 1,911 call cases, 818 before; real
+  options per span slot, 5.34 before): `City, Region` as written +84 at 5.50; a name without `'s` +13 at 5.37; names
+  joined by particles +10 at 5.35; noun phrases without their determiner +13 at 6.45; the pieces of a phrase between
+  its prepositions +35 at 7.78; single content words +45 to +52 at 7.29–8.62; IPv4 addresses +1. All together: 1,032 at
+  12.04.
+- §4.2.6 → the first three are in (mention kinds `region` and `part`): 923 at 5.51. `region` goes to generic and
+  place slots, not to a slot with `canon` (its value is the gazetteer's, not the user's spelling); `part` to generic
+  slots. They come from the user's words only, copy a contiguous run of them, and take the lowest claiming rank, so a
+  more specific reading still claims them.
+- What counts as a region: a country, a US state or Canadian province (`data/states.json`, names only), or a code of
+  two or three capitals. Any capitalized word would also have joined "Paris, London" and "Anna, Bob". Cost: 3 cases
+  ("Chennai, Tamil Nadu").
+- An article joins a name only after a particle ("Bank of the West"). Alone it made "Mark the Globex" a name, because a
+  sentence's first word reads as a proper noun: 46 of 1,152 app-bench ballots had changed, and 2 do now ("Canton of
+  Zurich", right, in h-bank-023 with all 31 tools and in its control), for tools the first round does not ask about: the three app
+  recordings of 2026-12-10 replay with no miss and the same results.
+- The other rules stay out. Run live as one set (BENCH), they added 46 strict passes to the 86 of the cheap set, for 21%
+  more input tokens and 18 fewer passes on cases that were reachable before, and 285 of 1,517 app-bench requests changed.
+  jevtools is meant for the app setting, where every generic slot would carry the extra distractors.
+
+## Look-alikes left at `verify_min` 0.60 (2026-12-19)
+
+The 9 control false bindings (5 held-out, 4 with all 31 tools) and 3 wrong executions left in the re-decided 0.5.0
+recordings are three different things:
+
+- *Savings* → *Travel savings* (8 of 9, h-bank-001 and h-bank-002, reads, verify 0.60–0.77). Tried on the recordings:
+  - "the record's name has words the request lacks" does not separate them: 374 of 709 right bindings are like that too
+    ("my Mastercard" → *Mastercard ending in 1180*);
+  - a threshold of 0.75 for the read tier alone would stop 7 of the 8 and lose 2 of 516 right reads. **Not adopted:** all 8
+    come from one pair of accounts, so the bench cannot tell a better threshold from a fitted one, and it would make
+    reads stricter than writes. It needs more look-alike pairs first. An app that wants it today can set
+    `shapes.verify_min` for all tiers.
+- h-crm-028 (1 of 9) is not a look-alike. With all 31 tools and deal D-1139 removed, `get_ticket` took "D-1139" as its
+  `ticket_id`. A CRM case's context registers no ticket source, so that slot is a plain string, with no record to verify.
+  An app that registers its tickets gets an empty pool there. No change.
+- h-ws-017 (the 3 wrong executions) is a tool choice: `share_report` and `share_file` both fit "share the weekly report
+  with Priya Nair", with the same file and person bound at verify 0.92–0.98. Nothing in the request tells them apart; the
+  app's tool descriptions have to. No change.
+
 ## When2Call
 
 - `jevtools bench when2call` (bench/when2call.py) maps a decision to When2Call's categories: a shown call is a tool

@@ -61,7 +61,7 @@ or an analysis assistant over your datasets. What you get there:
 The bundled **app-domain benchmark** measures the good fit: six synthetic apps, 104 labelled cases, including
 collisions, typed IDs, relative dates, critical transfers and planted injections. The oracle ceiling is 103 of 104
 (`jevtools bench app`, [docs/BENCH.md](docs/BENCH.md)). **BFCL** is the stress test outside it, with a ceiling of
-39–51% on its single-call categories. See [Benchmarks](#benchmarks).
+46–54% on its single-call categories. See [Benchmarks](#benchmarks).
 
 ## How it works
 
@@ -737,19 +737,19 @@ eval` datasets. `--dir` runs your own domains, which is the fastest way to see w
 data before the first API call.
 
 **BFCL (outside the fit).** `jevtools bench bfcl --download` runs the single-turn categories of the Berkeley
-Function Calling Leaderboard, scored by a port of BFCL's own checker. The oracle ceiling is 47% on `simple_python`,
-51% on `multiple`, 45% on `live_simple`, 39% on `live_multiple` and 100% on the irrelevance categories. Almost every
-miss is a value no extractor nominated. 57% of those values appear verbatim in the user's text, and the rest need
-reformatting or world knowledge that selection cannot produce. Live (all 3,051 cases, one run, 2026-12-18, $0.11):
-strict accuracy 32–43% on the categories that want a call, far below LLM tool callers that write arguments, with Jev
-right 78–92% of the time where the values were on the ballot; on the irrelevance categories it executes a call in
-3% of cases. On **When2Call** (3,652 cases on when to call, ask or decline) it calls a tool on 3.9% of the cases where none
+Function Calling Leaderboard, scored by a port of BFCL's own checker. The oracle ceiling is 50% on `simple_python`,
+54% on `multiple`, 50% on `live_simple`, 46% on `live_multiple` and 100% on the irrelevance categories. Almost every
+miss is a value no extractor nominated. 46% of those values appear verbatim in the user's text, and the rest need
+reformatting or world knowledge that selection cannot produce. Live (all 3,051 cases, one run, 2026-12-19, $0.11):
+strict accuracy 36–46% on the categories that want a call, far below LLM tool callers that write arguments, with Jev
+right 77–92% of the time where the values were on the ballot; on the irrelevance categories it executes a call in
+2–3% of cases. On **When2Call** (3,652 cases on when to call, ask or decline) it calls a tool on 3.9% of the cases where none
 fits and makes the call on 35% of those that want one (the rest become questions). On **τ²-bench**'s published
 customer-service conversations, reduced to 994 next-call decisions, it makes 68% of the read calls exactly right and
 executes a call in 3% of the turns where the reference agent made none; write calls, whose ids come from earlier tool
 results, reach 37% (25% executed) only when the app trusts its own lookup tools. With a cheap LLM drafting values that
-no extractor finds (`Router(escalator=…)`, Jev still decides them), BFCL strict accuracy rises to 40–44% and When2Call
-accuracy to 73%, for about $0.0001 per decision more, at the price of a few more calls where none fits (When2Call: 5.3%
+no extractor finds (`Router(escalator=…)`, Jev still decides them), BFCL strict accuracy rose to 40–44% (from 24–31%, before the
+extractors above covered more values) and When2Call accuracy to 73%, for about $0.0001 per decision more, at the price of a few more calls where none fits (When2Call: 5.3%
 instead of 3.9%). Run as a whole τ² agent (jevtools deciding every call, an LLM writing only text) it completes 8%
 of 60 tasks against 57% for gpt-4.1-mini on its own: it decides single calls but does not plan the lookups a task
 needs, and its questions loop. Details, attribution and the full tables are in [docs/BENCH.md](docs/BENCH.md).
@@ -785,7 +785,7 @@ These are condensed from SPEC §14.
 - **Thresholds are priors.** They mean something only after `jevtools eval` + `tune` on your own labelled traffic,
   and they do not transfer across datasets.
 - **Coverage is the ceiling.** Jev cannot elect a value that code did not nominate. Over an app's own data the
-  oracle ceiling is high (103 of 104 on the app-domain bench). Outside that setting it is low: 39–51% on BFCL's
+  oracle ceiling is high (103 of 104 on the app-domain bench). Outside that setting it is low: 46–54% on BFCL's
   single-call categories (docs/BENCH.md), mostly because extractors miss values that are in the text. When a value
   is missed, the best case is `NONE_OF_THESE`, which leads to widen or clarify. The worst case is a confident wrong
   election among distractors: live, with the right record removed, Jev elected a record sharing one word with the

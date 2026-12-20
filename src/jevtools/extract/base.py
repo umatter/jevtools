@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from jevtools.spec.catalog import Catalog
 
 PATTERN_KINDS: frozenset[str] = frozenset({"email", "url", "uuid", "ipv4", "code", "regex"})
-SPAN_KINDS: frozenset[str] = frozenset({"quote", "proper_noun", "noun_phrase", "clause", "command"})
+SPAN_KINDS: frozenset[str] = frozenset({"quote", "proper_noun", "noun_phrase", "clause", "command", "region", "part"})
 """Generic span kinds: the lowest claiming priority."""
 
 PRIORITY: dict[str, int] = {
@@ -56,7 +56,7 @@ class Mention:
     """One extracted piece of evidence (spec §4.2.1).
 
     - ``kind``: ``number quantity money temporal email url uuid ipv4 regex place quote proper_noun noun_phrase
-      clause command enum anchor cue``.
+      clause command region part enum anchor cue``.
     - ``text``/``span``: the exact source substring and its ``[start, end)`` offsets in the text named by
       ``source_ref`` (``request``, ``user:<i>``/``assistant:<i>`` message index, ``obs:<step>[:<json path>]``).
     - ``value``: the parsed value (``Decimal`` string for numbers, ``{"amount", "currency"}`` for money,

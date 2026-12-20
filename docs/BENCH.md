@@ -151,7 +151,8 @@ one replay of each run, h-rs-009 in one held-out replay). The voice chess record
 ([below](#voice-chess-jev-against-an-llm-2026-12-11)) moves the other way: 4 clear commands played right become
 questions and 1 guessed move becomes right (145 right, 1 wrong, 9 asked, where 0.50 gave 148, 2, 5). Past 0.60, each
 further false binding stopped costs two to three right decisions. What remains at 0.60 is the Savings pair
-(h-bank-001 and h-bank-002, verify 0.60–0.74) and one replay of h-crm-028; all are reads. The 3 wrong executions
+(h-bank-001 and h-bank-002, verify 0.60–0.77) and one replay of h-crm-028; all are reads (DECISIONS "Look-alikes left"
+takes each apart). The 3 wrong executions
 with all 31 tools are h-ws-017 (`share_report` instead of `share_file`, right file and person: both tools fit the
 request), which the threshold does not touch.
 
@@ -1089,6 +1090,44 @@ request that wanted something else.
 A first live run the same day, on a version that also offered proper nouns to a place slot when the gazetteer had
 found a place (it offered "Weather" as the city in "Weather in Zurich"), gave nearly the same table (strict 37.5 /
 43.0 / 32.6 / 32.0%); 166 of its questions differ from the version measured above, so only the second run is reported.
+
+### BFCL coverage: regions and whole names (2026-12-19)
+
+A generic or place slot now takes a place with its region as written ("San Jose, CA"), and a generic slot takes whole
+names ("Ana de Armas", "Amelia" from "Amelia's"); DECISIONS has the rules tried and their price. Live through OpenRouter
+Decisions, next to the run of 2026-12-18:
+
+| Category | Ceiling (oracle) | Strict, 2026-12-18 | Strict, 2026-12-19 | Within ceiling | Executed |
+|---|---:|---:|---:|---:|---:|
+| simple_python | 47.2 → 50.2% | 37.5% | **39.0%** | 89.6% | 232 → 230 |
+| multiple | 51.0 → 53.5% | 43.0% | **45.5%** | 91.6% | 120 → 125 |
+| live_simple | 45.0 → 49.6% | 33.3% | **36.0%** | 76.6% | 123 → 129 |
+| live_multiple | 39.0 → 46.2% | 31.8% | **38.1%** | 89.5% | 653 → 693 |
+| irrelevance | 100% | 97.1% | 97.9% | – | 7 → 5 |
+| live_irrelevance | 100% | 97.3% | 96.9% | – | 24 → 27 |
+
+Over the 1,911 call cases, strict passes went from 657 to 741 and wrong executions from 471 to 436. Here the gain is the
+new candidates: the 230 call cases whose questions changed went from 31 to 115, and the 1,681 others scored 626 both
+times. The 3 more executions on live_irrelevance are all on changed cases ("Paris, France" for a request no tool fits).
+1,770 input tokens per case (1,762 before).
+
+How it was run: all 3,051 cases on a prototype of the same rules ($0.11), then the 59 cases whose questions differ in the
+final code again ($0.003); the table combines the two. No backend failures.
+
+A wider set of rules (also noun phrases without their determiner, the pieces of a phrase, and single words) was run the
+same day ($0.14) and not adopted:
+
+| 1,911 call cases | Ceiling | Strict | Wrong executed | Strict on cases reachable before | Input tokens per case |
+|---|---:|---:|---:|---:|---:|
+| 2026-12-18 | 818 | 657 | 471 | 657 | 1,762 |
+| regions and names (prototype) | 926 | 743 | 441 | 651 | 1,772 |
+| all rules | 1,032 | 789 | 418 | 639 | 2,131 |
+
+It passes 46 more cases, but Jev loses some it had among the extra options, and it changes the questions of many
+app-bench cases.
+
+Of the 988 call cases still out of reach, 503 want at least one value that is not in the user's text, so no extractor
+can offer it.
 
 ## When2Call
 

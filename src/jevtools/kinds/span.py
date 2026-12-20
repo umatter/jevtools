@@ -8,6 +8,8 @@ Candidates come from the slot's extractors (``x-jev.extract``, else the role def
   identifiers and file names such as ``SKU-4411`` or ``notes_old.txt``).
 - ``quote proper_noun noun_phrase clause``: quoted strings, proper-noun runs, noun chunks, message clauses and the
   request minus its command verb.
+- ``region part``: a place with its region ("San Jose, CA") and whole names the others cut ("Ana de Armas"), as the
+  user wrote them.
 - ``examples`` (schema) and literal ``x-jev.values`` become ``author`` candidates.
 
 Only *free* mentions enter (claimed text never does: "Fahrenheit", claimed by the ``unit`` enum, is never a
@@ -40,8 +42,8 @@ GENERIC_EXTRACTORS: dict[str, tuple[str, ...]] = {
     "clause": ("clause", "command"),
 }
 ROLE_DEFAULTS: dict[str, tuple[str, ...]] = {
-    "generic": ("clause", "quote", "noun_phrase", "proper_noun", "code", "place"),
-    "place": ("place", "proper_noun"),
+    "generic": ("clause", "quote", "noun_phrase", "proper_noun", "code", "place", "region", "part"),
+    "place": ("place", "proper_noun", "region"),
 }
 """Undeclared generic spans also take proper-noun runs (§4.2.6 lists them among the span extractors),
 identifier-like tokens (``code``) and gazetteer places as the user wrote them (``place``: a place claims its
@@ -50,7 +52,8 @@ proper-noun runs when the gazetteer found no place in the user's words: it holds
 Brooklyn" offered nothing and the tool was never asked about. A fallback only, because a proper-noun run also catches
 a sentence's first word ("Weather in Zurich" would offer "Weather" as a city); only the user's own proper nouns
 qualify (a tool result's names stay out), and a slot with ``canon`` takes gazetteer places only (a proper noun has no
-canonical value)."""
+canonical value). Both take ``region`` ("San Jose, CA" as written, beside "San Jose"), and a generic slot takes
+``part`` (whole names the other extractors cut: "Ana de Armas", "Amelia" from "Amelia's")."""
 
 
 _NAMED_PATTERNS = frozenset({"email", "url", "uuid"})
@@ -98,6 +101,8 @@ def span_candidates(slot: SlotSpec, rc: ResolveContext) -> list[Candidate]:
                     value = normalize_span(m.text)
                     if value and m.channel == Channel.USER:
                         out.append(mention_candidate(m, value, display=value))
+        elif name == "region" and slot.canon is not None:
+            continue  # a canonical place is the gazetteer's value, not the user's spelling
         else:
             for m in pool_mentions(rc, *GENERIC_EXTRACTORS.get(name, (name,))):
                 value = normalize_span(m.text)

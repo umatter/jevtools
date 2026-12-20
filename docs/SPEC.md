@@ -982,7 +982,11 @@ Extractors:
 - message clauses (after `that | saying | to say | : | tell <X> (that)?`);
 - the request minus its leading command verb;
 - regex/format extractors, including `code`: identifier-like tokens with a letter and a digit or `_` (`DNA123`, `SKU-4411`, `v2.3.1`), or a file name with an extension (`notes_old.txt`). Code mentions never claim other mentions, and more specific readings (`3pm`, `5kg`) claim them;
-- the place gazetteer (~5k cities, with ambiguity expansion: "Zurich" gives Zürich CH and Zurich, Ontario CA when `canon: "cities"` is set).
+- the place gazetteer (~5k cities, with ambiguity expansion: "Zurich" gives Zürich CH and Zurich, Ontario CA when `canon: "cities"` is set);
+- a place or name with the region after its comma, as written ("San Jose, CA", "Riga, Latvia"), beside the place alone;
+- whole names the extractors above cut: proper-noun runs joined by a name particle ("Ana de Armas", "Bank of the West") and a name without its possessive ("Amelia" in "Amelia's account").
+
+The last two are read in the user's own words only. Each is a contiguous run of the text, never a composed value.
 
 Spans that cross a clause boundary are dropped. Labels are the normalized span (WYSIWYG).
 
@@ -1852,7 +1856,7 @@ src/jevtools/
     base.py              class Mention; class Extractor(Protocol); run_extractors(ctx, profile) -> Mentions (with claiming)
     tokens.py text.py numbers.py money.py temporal.py patterns.py places.py cues.py coref.py
     locales/en.py de.py fr.py
-    data/                iso4217.json iso3166.json iso639.json cities.json (≈5k) packs/email.json packs/event.json
+    data/                iso4217.json iso3166.json iso639.json states.json cities.json (≈5k) packs/email.json packs/event.json
   candidates.py          class Channel(StrEnum); class Candidate; class Pool; make_label(value, kind) -> str;
                          canonical_order(options) -> list; SENTINELS
   kinds/

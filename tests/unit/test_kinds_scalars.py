@@ -605,3 +605,60 @@ def test_a_unitless_number_takes_the_amount_of_a_stated_quantity_or_sum() -> Non
     assert _pool_values(budget, "Plan a trip on at most $100", "daily_budget") == [100]
     # a bare number still wins: the unit-bearing amounts stay out
     assert _pool_values({"count": {"type": "integer"}}, "Show 5 results from the last 20 years", "count") == [5]
+
+
+@pytest.mark.parametrize(
+    ("request_text", "value"),
+    [
+        ("Find a house to buy in San Jose, CA with a garage", "San Jose, CA"),
+        ("I'm at Riga, Latvia, what is the weather like?", "Riga, Latvia"),
+        ("Find me a flat in Walnut Creek, California", "Walnut Creek, California"),
+    ],
+)
+def test_a_place_is_offered_with_its_region_as_written(request_text: str, value: str) -> None:
+    for slot in ("city", "target"):  # a place slot and a generic one
+        values = _pool_values({slot: {"type": "string"}}, request_text, slot)
+        assert value in values and value.split(",")[0] in values  # beside the short form: Jev elects
+    canon = {"city": {"type": "string", "x-jev": {"canon": "cities"}}}
+    assert value not in _pool_values(canon, request_text, "city")
+
+
+def test_only_a_region_joins_across_a_comma() -> None:
+    """A list of names or cities is not one value."""
+    values = _pool_values({"target": {"type": "string"}}, "Compare Paris, London and ask Anna, Bob", "target")
+    assert "Paris" in values and "Paris, London" not in values and "Anna, Bob" not in values
+
+
+@pytest.mark.parametrize(
+    ("request_text", "value"),
+    [
+        ("Find a funny movie featuring Ana de Armas", "Ana de Armas"),
+        ("Find a movie directed by Guillermo del Toro", "Guillermo del Toro"),
+        ("Opening hours of the Metropolitan Museum of Art", "Metropolitan Museum of Art"),
+        ("Open an account at the Bank of the West", "Bank of the West"),
+        ("Request 20 dollars from Amelia's account", "Amelia"),
+    ],
+)
+def test_whole_names_are_offered(request_text: str, value: str) -> None:
+    assert value in _pool_values({"target": {"type": "string"}}, request_text, "target")
+
+
+def test_an_article_alone_joins_no_name() -> None:
+    """A sentence's first word reads as a proper noun: "Mark the Globex" is a verb and its object."""
+    values = _pool_values({"target": {"type": "string"}}, "Mark the Globex deal as won", "target")
+    assert "Globex" in values and "Mark the Globex" not in values
+
+
+def test_names_in_a_list_stay_apart() -> None:
+    values = _pool_values({"target": {"type": "string"}}, "Find a movie with Ana and Luis", "target")
+    assert "Ana and Luis" not in [v for v in values if v.startswith("Ana")]
+
+
+def test_joined_spans_come_from_the_users_words_only() -> None:
+    """A tool result's "San Jose, CA" or "Ana de Armas" gets no new way into a pool."""
+    from jevtools.extract.base import run_extractors
+
+    _, rc = custom("t", {"target": {"type": "string"}}, "Find the actor", required=["target"])
+    seen = Observation(step=1, tool="lookup", arguments={}, content="Ana de Armas lives in San Jose, CA")
+    mentions = run_extractors(rc.ctx.model_copy(update={"observations": [seen]}), rc.catalog)
+    assert mentions.of("proper_noun") and not mentions.of("region", "part")
