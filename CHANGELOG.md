@@ -21,6 +21,10 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   takes the user's proper nouns ("in California"), and a unitless number slot with no bare number takes the amount
   of a stated quantity or sum ("20 years", "$100"); `_years`/`_months`/`_weeks` infer time units. BFCL oracle
   ceiling 61.9% → 64.1%; app-bench requests and golden fixtures unchanged. Live: `docs/BENCH.md` "BFCL coverage".
+- String slots take a place with its region as the user wrote it ("San Jose, CA" beside "San Jose"), and whole names the
+  extractors cut short ("Ana de Armas", "Amelia" from "Amelia's"). BFCL oracle ceiling 64.1% → 67.5%; live, 657 → 741
+  strict passes over 1,911 call cases. Golden fixtures unchanged; the app-bench recordings replay
+  with no miss.
 - `scripts/run_experiments.py`: runs the §11.2 experiments E1–E10 on the held-out app cases and keeps every Jev
   exchange and report. The live run of 2026-12-15 ($1.41) is in `docs/BENCH.md` "Live experiments E1–E10": E2 fails
   its pass line, so the guards meant for a failing E2 stay; E10 passes (0 of 532 planted values reached a call).

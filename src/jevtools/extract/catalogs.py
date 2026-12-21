@@ -1,5 +1,5 @@
 """Packaged reference data under ``jevtools/extract/data`` (spec §9): ISO 4217 (with minor units), ISO 3166,
-ISO 639, the compact city gazetteer and the template packs.
+ISO 639, the compact city gazetteer, the US states and Canadian provinces (names only) and the template packs.
 
 Catalog files are JSON arrays of ``{"value", "text"?, "aliases"?}`` objects (the format the ``enum`` resolver
 loads); ``iso4217`` entries add ``minor`` (the ISO minor unit), cities are ``{"name", "country", "admin"?,
