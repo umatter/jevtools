@@ -1114,6 +1114,15 @@ times. The 3 more executions on live_irrelevance are all on changed cases ("Pari
 How it was run: all 3,051 cases on a prototype of the same rules ($0.11), then the 59 cases whose questions differ in the
 final code again ($0.003); the table combines the two. No backend failures.
 
+The recordings of this run and of 2026-12-18 are an asset of the
+[v0.5.3 release](https://github.com/umatter/jevtools/releases/tag/v0.5.3), `jevtools-bfcl-recordings-2026-12-19.tar.gz`,
+with a `SHA256SUMS` file. The 2026-12-19 cassette keeps the second run's answer where both runs asked the same request,
+so a replay on 0.5.3 reproduces every case of the table; the 2026-12-18 one replays on commit `3a33bd4`:
+
+```bash
+jevtools bench bfcl --replay jevtools-bfcl-recordings-2026-12-19/rec/jev_bfcl_2026-12-19 --out /tmp/replayed.json
+```
+
 A wider set of rules (also noun phrases without their determiner, the pieces of a phrase, and single words) was run the
 same day ($0.14) and not adopted:
 
