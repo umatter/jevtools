@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-22
+
 ### Changed
 
 - `shapes.verify_min` (the look-alike check) is 0.60, up from 0.50. Re-deciding the 0.5.0 recordings: control false
@@ -35,6 +37,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   0.098 under a true premise.
 - `scripts/run_experiments.py --replay DIR` re-runs the experiments on a recording with no key and no network. The
   E1–E10 recordings are an asset of the v0.5.2 release.
+- The BFCL recordings of 2026-12-18 and 2026-12-19 are an asset of the v0.5.3 release
+  (`jevtools-bfcl-recordings-2026-12-19.tar.gz`); `jevtools bench bfcl --replay` reproduces both reports offline.
 
 ## [0.5.2] - 2026-12-15
 
@@ -1069,7 +1073,8 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/umatter/jevtools/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/umatter/jevtools/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/umatter/jevtools/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/umatter/jevtools/compare/v0.4.0...v0.5.0

@@ -9,7 +9,7 @@ typed questions (Choice, Noul = yes/no, Score) and never returns text. The core 
 code builds a finite candidate pool for every argument, and Jev *elects* one candidate per slot. The rule holds
 only if no argument value can come from anywhere except a nominated candidate, so never add a code path that
 synthesizes a value. With an Escalator configured, a pool may also hold values an LLM drafted (`generated` channel);
-Jev still elects them, and write-side identity slots never take them. The package is v0.5.2 with protocol
+Jev still elects them, and write-side identity slots never take them. The package is v0.5.3 with protocol
 `jevtools/0.1`. Live Jev results (OpenRouter) are in `docs/BENCH.md`, each with its date and cost; every other number
 in the docs, fixtures and examples comes from scripted answers, the `LexicalSimulator` or the benchmark oracle, so
 never present such a number as evidence of Jev's accuracy.
@@ -58,7 +58,8 @@ moves by ±10 points between replays. A decoding-only change can be compared on 
 a change to the questions sent needs a live run. Decisions that fail at the backend (outages happen) are retried and
 reported as `backend_failures`, never counted as safe. Results and their costs go in `docs/BENCH.md`, decisions in
 `docs/DECISIONS.md`. The recordings to replay are GitHub release assets: the bench runs of 2026-12-10 on v0.5.1, the
-E1–E10 runs of 2026-12-15 on v0.5.2 (`gh release download`). `auto()` picks a live backend whenever
+E1–E10 runs of 2026-12-15 on v0.5.2, the BFCL runs of
+2026-12-18 and 2026-12-19 on v0.5.3 (`gh release download`). `auto()` picks a live backend whenever
 `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` is set, even with `allow_offline=True`; set `JEVTOOLS_BACKEND=simulator`
 for an offline run in a shell that has a key.
 

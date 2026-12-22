@@ -21,7 +21,7 @@ escalate, abstain or refuse, with a trace you can replay. C is a bound, a produc
 per-question probabilities, not itself a calibrated probability. It becomes one only after you fit a calibrator on
 labelled traffic (`jevtools tune --calibrate`); until then every Decision reports `confidence.calibrated == False`.
 
-> **Status: v0.5.2, protocol `jevtools/0.1`.** The offline test suite is green. **Live Jev has been measured on the
+> **Status: v0.5.3, protocol `jevtools/0.1`.** The offline test suite is green. **Live Jev has been measured on the
 > app-domain benchmark**, on its 284 held-out cases (× 3 replays, OpenRouter, 2026-12-10, $0.30): 97.4% correct against
 > a 100% ceiling, no wrong execution, and 8 of 564 negative-control decisions (the right record removed) showing a
 > wrong record, all reads (the balance or transactions of Travel savings when Savings is removed). On the same cases
@@ -119,8 +119,8 @@ The normative protocol is [docs/SPEC.md](docs/SPEC.md): §3.3 inference, §4 the
 ## Quickstart
 
 ```bash
-pip install "jevtools @ git+https://github.com/umatter/jevtools@v0.5.2"          # or: uv add "jevtools @ git+…"
-pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools@v0.5.2" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
+pip install "jevtools @ git+https://github.com/umatter/jevtools@v0.5.3"          # or: uv add "jevtools @ git+…"
+pip install "jevtools[serve,mcp] @ git+https://github.com/umatter/jevtools@v0.5.3" # extras: serve langchain pydantic-ai mcp yaml jsonschema all
 ```
 
 You need Python ≥ 3.10. The only hard dependencies are `pydantic>=2.6` and `httpx>=0.27`, and the package is not
@@ -458,7 +458,7 @@ their usual `messages` and `tools`; the proxy holds the Jev key, the sources and
 cards are keyed by a hash of the conversation prefix, so stateless clients work.
 
 ```bash
-pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.5.2"
+pip install "jevtools[serve] @ git+https://github.com/umatter/jevtools@v0.5.3"
 export JEVTOOLS_SERVE_TOKENS="alice:$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 jevtools serve --config examples/proxy/jevtools.toml --host 127.0.0.1 --port 8787
 curl -s http://127.0.0.1:8787/healthz    # {"status":"ok"}; with a token: …,"backend":"openrouter_decisions",…
