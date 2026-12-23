@@ -174,7 +174,8 @@ def _context(domain: str) -> dict[str, Any]:
 
 
 def _source(domain: str, name: str) -> dict[str, Any]:
-    return next(s for s in _context(domain)["sources"] if s["name"] == name)
+    sources: list[dict[str, Any]] = _context(domain)["sources"]
+    return next(s for s in sources if s["name"] == name)
 
 
 def rows(domain: str, source: str) -> list[dict[str, Any]]:
