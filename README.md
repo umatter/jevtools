@@ -26,7 +26,9 @@ labelled traffic (`jevtools tune --calibrate`); until then every Decision report
 > a 100% ceiling, no wrong execution, and 8 of 564 negative-control decisions (the right record removed) showing a
 > wrong record, all reads (the balance or transactions of Travel savings when Savings is removed). On the same cases
 > gpt-4.1 as a tool caller was 83.6% correct with 95 wrong executions ([docs/BENCH.md](docs/BENCH.md) "Release 0.5.0,
-> live"). That is one benchmark on synthetic apps, not a calibration. Every other number in this README
+> live"). Those controls rarely left a look-alike behind: on 18 pairs of look-alike records (2026-12-23), the record
+> left was called in 92 of 174 controls ([Honest limitations](#honest-limitations)). That is one benchmark on synthetic
+> apps, not a calibration. Every other number in this README
 > (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the offline
 > `LexicalSimulator` or the benchmark oracle, and is never evidence about Jev's accuracy.
 
@@ -702,7 +704,7 @@ The hashes show that a trace agrees with itself, not who wrote it. To make trace
 | `jevtools tune REPORT [--out DIR] [--alpha tier=x] [--method cp\|crc] [--calibrate]` | tune thresholds, fit isotonic calibrators, certify the critical tier |
 | `jevtools tune --feedback LOG [--key-env VAR \| --trusted-log] [--principal NAME] [--check 0.2] [--out DIR] [--alpha tier=x]` | tune on labelled confirm cards and check the result on the newest ones before switching |
 | `jevtools fixtures [--update] [--case NAME]` | check or regenerate the golden conformance fixtures (from a checkout) |
-| `jevtools bench app [--domains …] [--dir DIR \| --heldout] [--merged-catalog] [--backend oracle\|sim\|auto…] [--policy F] [--tags] [--replays N] [--controls] [--record DIR \| --replay DIR] [--out F]` | run the app-domain benchmark (or your own domains, or the generated held-out cases): the ceiling (oracle), or live Jev next to it; `--replays` decides each case N times, `--controls` adds the negative controls ([docs/BENCH.md](docs/BENCH.md)) |
+| `jevtools bench app [--domains …] [--dir DIR \| --heldout \| --lookalike] [--merged-catalog] [--backend oracle\|sim\|auto…] [--policy F] [--tags] [--replays N] [--controls] [--record DIR \| --replay DIR] [--out F]` | run the app-domain benchmark (or your own domains, the generated held-out cases, or the look-alike pairs): the ceiling (oracle), or live Jev next to it; `--replays` decides each case N times, `--controls` adds the negative controls ([docs/BENCH.md](docs/BENCH.md)) |
 | `jevtools bench bfcl [--download] [--backend oracle\|sim\|auto…] [--categories …] [--limit N] [--record DIR] [--out F]` | run the BFCL benchmark: the coverage ceiling (oracle), or live Jev next to its ceiling ([docs/BENCH.md](docs/BENCH.md)) |
 | `jevtools bench when2call [--download] [--backend sim\|auto…] [--limit N] [--risk read\|infer] [--record DIR] [--out F]` | run When2Call: whether each decision calls, asks or declines as the case wants ([docs/BENCH.md](docs/BENCH.md)) |
 
@@ -790,9 +792,11 @@ These are condensed from SPEC §14.
   is missed, the best case is `NONE_OF_THESE`, which leads to widen or clarify. The worst case is a confident wrong
   election among distractors: live, with the right record removed, Jev elected a record sharing one word with the
   request ("the budget review" → "ACME quarterly review"). A `verify` Noul on the elected record now turns that into
-  a menu, but only for top-level identity slots, not nested values, and Jev still accepts some look-alikes: re-deciding
-  the 0.5.0 run under today's threshold, 9 of 1,128 controls (held-out cases, one app and all 31 tools) showed a call
-  on a look-alike record, all reads ("my Savings account" → Travel savings).
+  a menu, but only for top-level identity slots, not nested values, and **Jev accepts most look-alikes**. When the
+  record a user names is missing and another record's name holds its words or the other way round ("the Globex
+  pilot deal", with only *Globex pilot extension* left), the call is made with that record in about half the cases:
+  92 of 174 controls on 18 such pairs (live, 2026-12-23), 81 of them executed, writes included. A higher `verify_min`
+  stops few of them (docs/BENCH.md "Look-alike pairs").
 - **Calibration of the new question forms is assumed.** This covers "Suppose…" premises, accept Nouls, joint
   sentences, membership Nouls and sentinels. The compositions are only as honest as their factors. One check so far:
   on record slots, a false premise left Jev's answers as accurate and no more confident (E5, docs/BENCH.md).

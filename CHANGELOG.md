@@ -7,6 +7,18 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Added
+
+- `jevtools bench app --lookalike` (`python -m jevtools.bench.app._lookalike [--check]`): 18 pairs of records over the
+  six apps, one name holding the other's, 58 requests with their controls. Live (2026-12-23, $0.03): 97% right with
+  the named record there; with it removed, the partner was bound in 92 of 174 controls (81 executed). `verify_min`
+  0.75 would stop 25 of the 92, so it stays 0.60 (`docs/BENCH.md` "Look-alike pairs").
+
+### Changed
+
+- The bench oracle answers a gold argument whose match mode is `ignore` with its value (it answered "any"); no
+  bundled case used one before the look-alike pairs.
+
 ## [0.5.3] - 2026-12-22
 
 ### Changed

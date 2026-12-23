@@ -137,7 +137,11 @@ class EvalGold:
         if gold.tool is None:
             return {}
         names = list(dict.fromkeys([*(self._schema.get("properties") or {}), *gold.slots]))
-        return {name: gold.values(name) if name in gold.slots else [ANY, ""] for name in names}
+        # an unscored gold argument (match "ignore") still names its value: the case is about another slot
+        return {
+            name: gold.values(name) if name in gold.slots else [gold.args[name]] if name in gold.args else [ANY, ""]
+            for name in names
+        }
 
     @property
     def split(self) -> bool:

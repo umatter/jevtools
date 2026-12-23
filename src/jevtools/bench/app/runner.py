@@ -52,6 +52,12 @@ def heldout_dir() -> Path:
     return Path(str(resources.files("jevtools.bench.app") / "heldout"))
 
 
+def lookalike_dir() -> Path:
+    """The generated look-alike cases (``_lookalike.py``): pairs of records one of whose names holds the other's, for
+    deciding the ``verify`` threshold with ``--controls``."""
+    return Path(str(resources.files("jevtools.bench.app") / "lookalike"))
+
+
 def external_dir() -> Path:
     """Benches built from real apps' tool lists (``external/``; ``p2a``: prompt2analytics, 270 tools, ``_p2a.py``)."""
     return Path(str(resources.files("jevtools.bench.app") / "external"))
@@ -409,5 +415,5 @@ def run_domains(
 
 __all__ = [
     "DOMAINS", "AppRecord", "AppReport", "control_cases", "domains_dir", "external_dir", "heldout_dir", "load_domain",
-    "merged_catalog", "run_app", "run_domains", "with_catalog",
+    "lookalike_dir", "merged_catalog", "run_app", "run_domains", "with_catalog",
 ]  # fmt: skip
