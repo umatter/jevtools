@@ -26,7 +26,9 @@ labelled traffic (`jevtools tune --calibrate`); until then every Decision report
 > a 100% ceiling, no wrong execution, and 8 of 564 negative-control decisions (the right record removed) showing a
 > wrong record, all reads (the balance or transactions of Travel savings when Savings is removed). On the same cases
 > gpt-4.1 as a tool caller was 83.6% correct with 95 wrong executions ([docs/BENCH.md](docs/BENCH.md) "Release 0.5.0,
-> live"). Those controls rarely left a look-alike behind: on 18 pairs of look-alike records (2026-12-23), the record
+> live"). Asked the same questions on 2026-12-23, Jev's answers had moved: 94.7% correct and 6 wrong executions, all
+> reads of the newest of several files that the request does not tell apart ("Show me the weekly report"). Those
+> controls rarely left a look-alike behind: on 18 pairs of look-alike records (2026-12-23), the record
 > left was called in 92 of 174 controls ([Honest limitations](#honest-limitations)). That is one benchmark on synthetic
 > apps, not a calibration. Every other number in this README
 > (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the offline

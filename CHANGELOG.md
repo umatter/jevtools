@@ -13,6 +13,9 @@ a change to the bytes `tests/golden/` pins is a protocol change.
   six apps, one name holding the other's, 58 requests with their controls. Live (2026-12-23, $0.03): 97% right with
   the named record there; with it removed, the partner was bound in 92 of 174 controls (81 executed). `verify_min`
   0.75 would stop 25 of the 92, so it stays 0.60 (`docs/BENCH.md` "Look-alike pairs").
+- `docs/BENCH.md` "Jev's answers moved; the verify wording": the held-out cases live again on 2026-12-23 (94.7% right,
+  6 wrong executions, where the 2026-12-10 answers gave 97.2% and none), two stricter verify criteria and
+  `probes.unique` on every tier; none is adopted ($0.71 in all).
 
 ### Changed
 
