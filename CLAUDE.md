@@ -36,10 +36,12 @@ jevtools fixtures [--update] [--case R4]                 # golden conformance fi
 python examples/fixtures/regenerate.py [--check]         # examples/fixtures/R*.answers.json + examples/proxy/data/
 python -m jevtools.bench.app._generate [--check]         # app-bench domain data under src/jevtools/bench/app/domains/
 python -m jevtools.bench.app._heldout [--check]          # generated held-out cases under src/jevtools/bench/app/heldout/
+python -m jevtools.bench.app._lookalike [--check]        # look-alike pairs under src/jevtools/bench/app/lookalike/
 jevtools bench app                                       # oracle ceiling on the 6 app domains (104 cases)
 jevtools bench app --heldout --backend auto --replays 3 --controls --policy F   # decide variants on held-out cases
 jevtools bench app --heldout ... --record DIR            # keep every Jev answer (one cassette per replay)
 jevtools bench app --heldout --controls --replay DIR --policy F   # re-decide recorded answers offline, no API cost
+jevtools bench app --lookalike --backend auto --replays 3 --controls --tags   # 18 look-alike pairs; their controls
 jevtools bench app --heldout --merged-catalog ...        # every case sees all 31 tools (large-catalog behaviour)
 jevtools bench app --heldout --controls --replays 3 --llm openai/gpt-4.1 --record DIR   # an LLM tool caller, same cases and scoring
 jevtools bench app --p2a                                 # prompt2analytics: a real 270-tool catalog, 53 cases

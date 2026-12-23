@@ -156,6 +156,43 @@ takes each apart). The 3 wrong executions
 with all 31 tools are h-ws-017 (`share_report` instead of `share_file`, right file and person: both tools fit the
 request), which the threshold does not touch.
 
+## Look-alike pairs (2026-12-23)
+
+The false bindings above all came from one pair of accounts, too few to set a threshold on. `jevtools bench app
+--lookalike` adds 18 pairs over the six apps, one name holding the other's (*Checking* and *Business checking*,
+*Globex pilot* and *Globex pilot extension*, *Design sync* and *Design sync prep*): 58 requests, each naming the shorter
+or the longer record of a pair, on a read tool and on one that changes something. Each has its control, the named
+record removed with its partner left. Oracle ceiling 100%, 58 controls. Live, OpenRouter Decisions, 3 replays,
+2026-12-23: **$0.03** (351 Jev calls, no backend failures).
+
+```bash
+jevtools bench app --lookalike --backend auto --replays 3 --controls --tags --record DIR
+```
+
+With the named record there (174 decisions), 97% are right and none executes a wrong call; the 5 others are menus
+("Freeze my Mastercard" asks which of the two). With it removed, the partner is bound in 92 of 174 controls, and 81
+of those calls execute:
+
+| Control, by tier | The request names the shorter record (*Globex pilot*; only the longer is left) | The longer (*Globex pilot extension*; only the shorter is left) |
+|---|---:|---:|
+| read | 26 / 33 (26 executed) | 18 / 33 (18 executed) |
+| write | 15 / 24 (15 executed) | 20 / 24 (17 executed) |
+| external | 8 / 21 (5 executed) | 0 / 21 |
+| critical | 5 / 9 (confirm cards) | 0 / 9 |
+
+By app: crm 29 of 36, helpdesk 33 of 36, research 9 of 18, banking 13 of 36, inbox 8 of 42, workspace 0 of 6.
+The held-out controls had shown 5 false bindings in 564, all on the Savings pair: most of their removed records leave
+no look-alike behind.
+
+The recording re-decided at `verify_min` 0.75 (`--replay --policy`, $0): read false bindings 44 → 37, write 35 → 29,
+external 8 → 3, critical 5 → 4, and no right decision lost. The rule set before the run (DECISIONS "Look-alike pairs")
+wanted half of the read false bindings stopped, so the threshold stays 0.60. The verify Noul says yes to most of these
+records with more than 0.75: a higher threshold is not what stops them.
+
+A first run the same day ($0.03) had two faults in the requests ("Escalate the the password reset…"; escalations
+that never named the team the tool needs, and a deal moved to a stage it was already in); its requests were fixed
+and the run repeated. It bound the partner in 98 of 174 controls.
+
 ## Live experiments E1–E10 (2026-12-15)
 
 SPEC §11.2 defines ten experiments that test the assumptions the design leans on. They were run once each,

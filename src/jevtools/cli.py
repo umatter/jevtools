@@ -707,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="tau2: which tools' results are first-party data (Context.trusted_tools)")  # fmt: skip
     p.add_argument("--heldout", action="store_true",
                    help="app: the generated held-out cases (same apps; for deciding between variants)")  # fmt: skip
+    p.add_argument("--lookalike", action="store_true",
+                   help="app: the look-alike pairs (one record's name holds the other's; use --controls)")  # fmt: skip
     p.add_argument("--p2a", action="store_true",
                    help="app: the prompt2analytics bench (a real 270-tool statistics server; 53 cases)")  # fmt: skip
     p.add_argument("--replays", type=int, default=1, help="app: decide every case N times (live Jev varies)")
@@ -831,6 +833,10 @@ def _cmd_bench_app(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         from jevtools.bench.app.runner import heldout_dir
 
         args.dir = str(heldout_dir())
+    elif args.lookalike:
+        from jevtools.bench.app.runner import lookalike_dir
+
+        args.dir = str(lookalike_dir())
     elif args.p2a:
         from jevtools.bench.app.runner import external_dir
 

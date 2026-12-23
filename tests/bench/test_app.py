@@ -16,7 +16,7 @@ import pytest
 from jevtools.backends.simulator import LexicalSimulator
 from jevtools.bench.app import DOMAINS, domains_dir, load_domain, run_app, run_domains
 from jevtools.bench.app._generate import main as generate
-from jevtools.bench.app.runner import control_cases
+from jevtools.bench.app.runner import control_cases, heldout_dir
 from jevtools.bench.oracle import ANY, EvalGold
 from jevtools.cli import main
 from jevtools.eval.dataset import EvalCase, parse_case
@@ -212,6 +212,26 @@ def test_heldout_cases_match_their_generator_and_the_oracle_solves_them() -> Non
     assert not any(str(c.messages[-1]["content"]).casefold() in dev for _, c in pairs)  # no development message
     report = run_app(pairs[::4], "oracle", controls=True)  # a quarter of it, with its controls, is fast enough
     assert report.summary()["ALL"]["ceiling"] == 1.0 and all(not r.false_binding for r in report.controls)
+
+
+def test_lookalike_cases_match_their_generator_and_every_case_has_a_control() -> None:
+    from jevtools.bench.app._lookalike import PAIRS
+    from jevtools.bench.app._lookalike import main as generate_lookalike
+    from jevtools.bench.app.runner import lookalike_dir
+
+    assert generate_lookalike(["--check"]) == 0
+    directory = lookalike_dir()
+    pairs = [(p.name, c) for p in sorted(directory.iterdir()) for c in load_domain(p.name, directory)]
+    assert len(PAIRS) == 18 and len(pairs) == 58
+    dev = {str(c.messages[-1]["content"]).casefold() for name in DOMAINS for c in load_domain(name)}
+    assert not any(str(c.messages[-1]["content"]).casefold() in dev for _, c in pairs)  # no development message
+    report = run_app(pairs, "oracle", controls=True)
+    assert report.summary()["ALL"]["ceiling"] == 1.0
+    assert len(report.controls) == len(pairs) and all(not r.false_binding for r in report.controls)
+    # the records the pairs add stay out of the apps the other benches run
+    assert not any(c.id.startswith("la-") for name in DOMAINS for c in load_domain(name, heldout_dir()))
+    accounts = {a["nickname"] for a in json.loads((domains_dir() / "banking/data/accounts.json").read_text("utf-8"))}
+    assert "Business checking" not in accounts
 
 
 def test_cli_bench_app_heldout() -> None:

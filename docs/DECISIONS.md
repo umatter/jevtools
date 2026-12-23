@@ -3281,6 +3281,29 @@ recordings are three different things:
   with Priya Nair", with the same file and person bound at verify 0.92–0.98. Nothing in the request tells them apart; the
   app's tool descriptions have to. No change.
 
+## Look-alike pairs (2026-12-23)
+
+- Bench gap → `jevtools bench app --lookalike` (`_lookalike.py`): 18 pairs of records over the six apps, one name
+  holding the other's (*Checking* and *Business checking*, *Design sync* and *Design sync prep*), 58 requests naming one
+  of the two, each with its control. The look-alike false bindings had all come from one pair of accounts, so a
+  threshold set on them could not be told from one fitted to them. The pairs' records live in copies of their
+  registries under `lookalike/`; the other benches never see them. A tool that takes two records (a transfer, a bill)
+  scores only the look-alike's slot and marks the other `ignore`, so the control removes the look-alike alone; the
+  oracle answers an `ignore` argument with its value (it had answered "any").
+- Rule, set before the live run: re-decide the recording at `verify_min` 0.60 and 0.75. A read-tier 0.75 is adopted
+  only if, on the pairs, it stops at least half of the read-tier control false bindings and turns at most 2% of the
+  right read decisions (pairs and held-out recordings together) into menus. If 0.75 passes the same test on every
+  tier, the one threshold is raised instead, so reads do not become stricter than writes. Otherwise 0.60 stays.
+- Result (BENCH "Look-alike pairs", live 2026-12-23) → **0.60 stays.** With the named record removed, the partner was
+  bound in 92 of 174 controls (81 executed): 44 of 66 reads, 35 of 48 writes (32 executed), 8 of 42 external and 5 of
+  18 critical calls (confirm cards). 0.75 stopped 7 of the 44 reads (37 left), not half, and 6 of the 35 writes;
+  it turned no right decision of the pairs into a menu, and 2 of 329 right held-out reads. The verify Noul answers
+  above 0.75 for most of these records, so no threshold separates them.
+- What is left open: the two kinds of control are not alike. A request that names the longer record ("the Globex
+  pilot extension deal") bound the shorter one in 38 of 87 controls, and the user named something no record has. One
+  that names the shorter record ("the Globex pilot deal") bound the longer one in 54 of 87, which is also what a user
+  who shortens a name means ("the ACME renewal" for *ACME renewal 2027*). Neither is changed here.
+
 ## When2Call
 
 - `jevtools bench when2call` (bench/when2call.py) maps a decision to When2Call's categories: a shown call is a tool
