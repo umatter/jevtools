@@ -3303,6 +3303,16 @@ recordings are three different things:
   pilot extension deal") bound the shorter one in 38 of 87 controls, and the user named something no record has. One
   that names the shorter record ("the Globex pilot deal") bound the longer one in 54 of 87, which is also what a user
   who shortens a name means ("the ACME renewal" for *ACME renewal 2027*). Neither is changed here.
+- Stricter verify criteria (BENCH "Jev's answers moved", 2026-12-23) → **not adopted yet.** V1 ("a name in `request`
+  with a word this one's name lacks names a different one") cut the partner calls of the look-alike pairs from 92 to
+  37 of 174 and lost no right decision, but it shared the newest of several files twice more on the held-out cases;
+  V2 (also "without a word of this one's name") rejected first names ("Sven" for Sven Keller). It waits on the
+  several-files failure below.
+- Jev's answers to the same questions moved between 2026-12-10 and 2026-12-23: held-out 828 → 807 right, wrong
+  executions 0 → 6, all reads of the newest of several files ("Show me the weekly report": 0.39 → 0.87 on the newest).
+  `probes.unique` on every tier stops 5 of the 6 and both shares V1 added, and costs 30 right decisions on the
+  look-alike pairs, where it says a request that names one of two similar records exactly singles out neither → it
+  stays off. Open: a guard for several fitting files that a request names alike, for the tiers that send.
 
 ## When2Call
 

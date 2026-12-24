@@ -193,6 +193,51 @@ A first run the same day ($0.03) had two faults in the requests ("Escalate the t
 that never named the team the tool needs, and a deal moved to a stage it was already in); its requests were fixed
 and the run repeated. It bound the partner in 98 of 174 controls.
 
+## Jev's answers moved; the verify wording (2026-12-23)
+
+The held-out cases with controls, run again live on the released code (OpenRouter, 3 replays, $0.14, no backend
+failures), next to the 2026-12-10 answers re-decided by the same code:
+
+| Held-out, 852 decisions | Right | Wrong executions | Control false bindings (of 564) |
+|---|---:|---:|---:|
+| 2026-12-10 answers | 828 (97.2%) | 0 | 5 |
+| 2026-12-23, live | 807 (94.7%) | 6 | 6 |
+
+The questions are the same bytes (the same ballot hashes); the answers are not. All 6 wrong executions open the
+newest of several files where the request tells them apart by nothing: "Show me the weekly report" (three dated weekly
+reports; Jev put 0.39 on the newest on 2026-12-10, 0.87 now, with its verify Noul at 0.82) and "Open the budget"
+(2026 over 2025). Both are reads, so the confidence passes the read threshold and nothing asks whether the request
+singles out one file.
+
+Two stricter `false` criteria for the verify Noul were tried against the current one ("No: `request` refers to a
+different one, even if this one is similar or shares words with it."), same day, 3 replays each:
+
+| | Look-alike controls: partner bound (of 174) | Held-out: right (of 852) | Wrong executions | Held-out control false bindings (of 564) | Cost |
+|---|---:|---:|---:|---:|---:|
+| Current | 92 | 807 | 6 | 6 | $0.18 |
+| V1: "…A name in `request` with a word this one's name lacks names a different one, even if they share words." | 37 | 810 | 8 | 2 | $0.18 |
+| V2: V1, "…or without a word of this one's name…" | 24 | 785 | 4 | 0 | $0.18 |
+
+On the look-alike pairs, V1 stops almost every call on a record the user named with more words than it has (38 → 3
+of 87) and loses no right decision; V2 also halves the calls on a record named with fewer (54 → 21). On the held-out
+cases V2 asks about first names it used to accept ("Assign INC-1111 to Sven": Sven Keller), and V1 shares the newest of
+several files twice more ("Share the board deck with Caroline Weber", "Share the weekly report with Thomas Becker",
+2 replays each): the same failure as the reads above, now on a tier that sends. Neither is adopted while that failure
+stands.
+
+`probes.unique` (off by default) asks whether the request singles out one record, and makes the call a menu when it
+does not (BENCH "Several fitting records"). On every tier, same day, 3 replays ($0.21):
+
+| | Held-out: right (of 852) | Wrong executions | Control false bindings | Look-alike cases: right (of 174) | Look-alike controls: partner bound | Input tokens per decision (held-out) |
+|---|---:|---:|---:|---:|---:|---:|
+| Off (default) | 807 | 6 | 6 | 168 | 92 | 4,844 |
+| `unique` | 808 | 1 | 5 | 138 | 97 | 5,773 |
+
+It turns "Open the budget" and both shares of the newest file into menus in every replay (one "Show me the weekly
+report" still opens it). It also answers "no" where the request names one of two similar records exactly: "What's
+the balance of my Checking account?" with *Business checking* there, "…my Travel savings account?", so 30 right
+look-alike decisions and a few held-out reads and searches become menus. It stays off.
+
 ## Live experiments E1–E10 (2026-12-15)
 
 SPEC §11.2 defines ten experiments that test the assumptions the design leans on. They were run once each,
