@@ -147,7 +147,7 @@ def test_decision_explain_without_a_trace() -> None:
     assert '      alternatives: "anna.rossi@gmail.com" 0.41' in text
     assert "Confidence: tier external uses PI → C = 0.3901" in text and "(calibrated)" not in text
     assert "  thresholds (external, as decided): execute ≥ 0.8, confirm ≥ 0.5" in text
-    assert "Usage: 1 round(s), 1 Jev call(s), 1923 input tokens, 0 LLM call(s)" in text
+    assert "Usage: 1 round(s), 1 Jev call(s), 2146 input tokens, 0 LLM call(s)" in text
     assert "Prompt (menu): Which recipient did you mean?" in text
 
 

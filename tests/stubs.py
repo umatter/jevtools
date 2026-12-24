@@ -86,7 +86,11 @@ class StubChoice:
             ))  # fmt: skip
         if f"{tool.name}.{slot.name}" in self.verify:  # the first-round look-alike check, one per option (§3.8.3)
             options = questions[0].options[: rc.policy.pools.verify_k]
-            questions += [RefResolver.verify_question(tool, slot, o, i) for i, o in enumerate(options)]
+            criteria = rc.policy.probes.verify_criteria
+            questions += [RefResolver.verify_question(tool, slot, o, i, criteria) for i, o in enumerate(options)]
+            if tool.tier in rc.policy.probes.unique and len(pool.candidates) >= 2:  # "single out one?" (§3.8.3)
+                k = rc.policy.pools.unique_k
+                questions.append(RefResolver().unique_question(tool, slot, questions[0], pool, k))
         return questions
 
     def decode(self, tool: ToolSpec, slot: SlotSpec, pool: Pool, answers: Mapping[str, Answer],
@@ -246,7 +250,8 @@ def scenario_resolvers(*, savings_balance: float = 12000.0, city: Sequence[Candi
                        amount: Sequence[Candidate] = (cand("250.00", "user"),),
                        verify: bool = False) -> list[Any]:  # fmt: skip
     """Stubs for every non-enum kind of the §13.2 catalog, loaded with the scenario rows (``verify``: the spec's R2
-    request, with its first-round ``send_email.to.verify.i`` Nouls and no account anchored)."""
+    request, with its first-round ``send_email.to.verify.i`` Nouls and its ``send_email.to.unique`` Noul, and no
+    account anchored)."""
     rows = accounts(savings_balance, anchored=not verify)
     ref = StubChoice("ref", {"send_email.to": ANNAS, "transfer_funds.from_account": rows,
                              "transfer_funds.to_account": rows}, present=["send_email.to"],

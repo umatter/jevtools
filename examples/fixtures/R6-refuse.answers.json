@@ -42,6 +42,7 @@
       "send_email.to.verify.0": 0.94,
       "send_email.to.verify.1": 0.94,
       "send_email.to.verify.2": 0.94,
+      "send_email.to.unique": 0.9,
       "send_email.subject.accept.0": 0.91,
       "send_email.subject.accept.1": 0.91,
       "send_email.subject.accept.2": 0.91,

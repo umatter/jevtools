@@ -19,6 +19,17 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ### Changed
 
+- **Protocol change: the questions sent changed.** The `verify` Noul's false criterion is now "No: `request` refers to
+  a different one. A name in `request` with a word this one's name lacks names a different one, even if they share
+  words." (`probes.verify_criteria = "name_words"`; `"similar"` is the wording of 0.5), and `probes.unique` is on
+  for external and critical calls (it was off). Live (2026-12-23, $0.38): look-alike partner calls 92 → 33 of 174,
+  held-out control false bindings 6 → 1, held-out right 807 → 813; 9 right look-alike transfers and payments become
+  menus, and input tokens rise 7% (`docs/BENCH.md` "V1 with `unique` on the tiers that send"). The golden fixtures
+  and SPEC §13 R2/R3 are regenerated (R2: 17 questions); no golden decision changed.
+- Recordings made before 2026-12-24 (the release assets, the chess recordings) replay only under the old settings:
+  `Policy.from_dict(jevtools.policy.RECORDED_BEFORE_2026_12_24)`, or `--policy` with `[probes] verify_criteria =
+  "similar"` and `unique = []`. Example 09 does so when it replays.
+- A slot the user binds by a reply drops its `unique` answer: the reply singled the record out.
 - The bench oracle answers a gold argument whose match mode is `ignore` with its value (it answered "any"); no
   bundled case used one before the look-alike pairs.
 

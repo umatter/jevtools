@@ -18,7 +18,7 @@ from jevtools.ballot import (
     slot_qid,
     tool_qid,
 )
-from jevtools.candidates import NO_TOOL, NONE_OF_THESE, NOT_STATED, UNSUPPORTED, Channel
+from jevtools.candidates import NO_TOOL, NONE_OF_THESE, NOT_STATED, UNSUPPORTED, Channel, Pool
 from jevtools.canonical import canonical_json
 from jevtools.context import Context, build_state
 from jevtools.kinds.base import ResolveContext, get_resolver, probe_question, resolve_default
@@ -170,6 +170,7 @@ def r2_ballot(catalog: Catalog, ctx: Context) -> Ballot:
             ("to",),
         ),
         *[RefResolver.verify_question(send, to, option, i) for i, option in enumerate(to_question.options)],
+        RefResolver().unique_question(send, to, to_question, Pool(tool=send.name, path=to.path, kind="ref"), 10),
         *[
             _accept(
                 f"send_email.subject.accept.{i}",
@@ -281,8 +282,8 @@ def test_split_calls_and_opaque_ids(scenario_catalog: Catalog, ctx_default: Cont
     assert ballot.wire_ids("opaque")["send_email.to"] == "q0007"
     assert [q.qid for q in ballot.questions_for("send_email", ["to"])] == [
         "send_email.to", "send_email.to.present", "send_email.to.verify.0", "send_email.to.verify.1",
-        "send_email.to.verify.2"]  # fmt: skip
-    assert len(ballot.questions_for("send_email")) == 11 and ballot.question("tool").family == "tool"
+        "send_email.to.verify.2", "send_email.to.unique"]  # fmt: skip
+    assert len(ballot.questions_for("send_email")) == 12 and ballot.question("tool").family == "tool"
     with pytest.raises(KeyError):
         ballot.question("nope")
 

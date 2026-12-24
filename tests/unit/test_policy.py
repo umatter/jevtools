@@ -60,7 +60,8 @@ require_present = 0.80
 present = ["external", "critical"]
 reverse = ["critical"]
 verify = ["read", "write", "external", "critical"]
-unique = []
+unique = ["external", "critical"]
+verify_criteria = "name_words"
 slot_decider = "hybrid_max"
 verify_typed_keys = true
 

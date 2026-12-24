@@ -870,7 +870,7 @@ def bind_value(
 
     ``attrs``: the value's row attributes when the caller holds the candidate it matched (``Router.check``: the slot
     was never asked, so its decoded entries need not carry the row), so a ``default_from <name>.<attr>`` resolves
-    against them; else the offered entry's."""
+    against them; else the offered entry's. The slot's ``unique`` answer is dropped: the user singled the value out."""
     old = td.slots[name]
     key = value_key(value)
     known = old.entries.get(key)
@@ -885,7 +885,9 @@ def bind_value(
         prov=dict(prov or {}), attrs=attrs, qids=old.qids, normalizer=normalizer or old.normalizer,
         entries={key: entry},
     )  # fmt: skip
-    return rebuild_tool(td, {**td.slots, name: result}, rc)
+    rebuilt = rebuild_tool(td, {**td.slots, name: result}, rc)
+    # the user singled the value out, so the round's "does the request single out one?" doubt no longer applies
+    return replace(rebuilt, unique={k: v for k, v in rebuilt.unique.items() if k != name})
 
 
 def bind_unasked(td: ToolDecode, names: Iterable[str], rc: ResolveContext) -> ToolDecode:
