@@ -61,7 +61,9 @@ a change to the questions sent needs a live run. Decisions that fail at the back
 reported as `backend_failures`, never counted as safe. Results and their costs go in `docs/BENCH.md`, decisions in
 `docs/DECISIONS.md`. The recordings to replay are GitHub release assets: the bench runs of 2026-12-10 on v0.5.1, the
 E1–E10 runs of 2026-12-15 on v0.5.2, the BFCL runs of
-2026-12-18 and 2026-12-19 on v0.5.3 (`gh release download`). `auto()` picks a live backend whenever
+2026-12-18 and 2026-12-19 on v0.5.3 (`gh release download`). All of them, and the chess recordings in
+`examples/fixtures`, predate the 2026-12-24 verify wording and `unique` default: replay them with `--policy` holding
+`[probes] verify_criteria = "similar"` and `unique = []` (`policy.RECORDED_BEFORE_2026_12_24`), or every decision misses. `auto()` picks a live backend whenever
 `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` is set, even with `allow_offline=True`; set `JEVTOOLS_BACKEND=simulator`
 for an offline run in a shell that has a key.
 

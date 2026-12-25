@@ -1,4 +1,4 @@
-Decision dec_44a694111124d7af  (trace tr_44a694111124d7af, jevtools/0.1)
+Decision dec_72b2950a40ffd146  (trace tr_72b2950a40ffd146, jevtools/0.1)
 Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
 
 Outcome: clarify  —  rule P9.external.ambiguous
@@ -24,12 +24,12 @@ Sam  p=0.91  channel=author  shape=ok
       qid send_email.body.accept.0; family accept; normalizer text.template@1; source email.body
       alternatives: I'll be 10 minutes late. 0.88
 
-Gates: authorized 0.95, present.to 0.97, verify.to 0.95
+Gates: authorized 0.95, present.to 0.97, verify.to 0.95, unique.to 0.2
 Factors: tool 0.96 · authorized 0.95 · to 0.47 · body 0.91
 
 Composition: tier external uses PI → C = 0.3901
   W 0.47, PI 0.3901, L 0.29, J —
   thresholds: policy jevtools-default-0.1 not given (pass --policy)
 
-Rounds: 1 (1 Jev call(s), 1923 input tokens)
+Rounds: 1 (1 Jev call(s), 2146 input tokens)
   round 1 [turn]: 1 call(s) ~typesafe/jev-latest

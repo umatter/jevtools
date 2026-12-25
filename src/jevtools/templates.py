@@ -116,10 +116,26 @@ UNIQUE_CRITERIA: dict[str, str] = {
     "true": "Yes, exactly one option fits.",
     "false": "No: several options fit equally well, or none does.",
 }
-VERIFY_CRITERIA: dict[str, str] = {
+VERIFY_CRITERIA_SIMILAR: dict[str, str] = {
     "true": "Yes: `request` names or clearly describes this one.",
     "false": "No: `request` refers to a different one, even if this one is similar or shares words with it.",
 }
+"""``probes.verify_criteria = "similar"``: the verify criteria of 0.5 (the recordings up to 2026-12-23 hold them)."""
+VERIFY_CRITERIA_NAME_WORDS: dict[str, str] = {
+    "true": "Yes: `request` names or clearly describes this one.",
+    "false": (
+        "No: `request` refers to a different one. A name in `request` with a word this one's name lacks names a "
+        "different one, even if they share words."
+    ),
+}
+"""``probes.verify_criteria = "name_words"`` (the default): a name with a word the record's name lacks is another
+record's ("the Globex pilot extension deal" is not *Globex pilot*; DECISIONS "Look-alike pairs")."""
+VERIFY_CRITERIA_BY_NAME: dict[str, dict[str, str]] = {
+    "name_words": VERIFY_CRITERIA_NAME_WORDS,
+    "similar": VERIFY_CRITERIA_SIMILAR,
+}
+VERIFY_CRITERIA = VERIFY_CRITERIA_NAME_WORDS
+"""The default verify criteria."""
 AUTH_CRITERIA: dict[str, str] = {
     "true": "Yes: a direct instruction, or clear agreement to a proposal, to do it now.",
     "false": (
@@ -391,6 +407,9 @@ __all__ = [
     "PREMISE",
     "PRESENT_CRITERIA",
     "VERIFY_CRITERIA",
+    "VERIFY_CRITERIA_BY_NAME",
+    "VERIFY_CRITERIA_NAME_WORDS",
+    "VERIFY_CRITERIA_SIMILAR",
     "UNIQUE_CRITERIA",
     "PROBE_NONE_OF_THESE_TEXT",
     "PROBE_NOT_STATED_TEXT",

@@ -108,15 +108,18 @@ def test_several_fitting_records_turn_a_shown_call_into_a_menu() -> None:
     assert evaluate(clicked).rule == "P9.write.confirmed"  # the user's click picked one
 
 
-def test_unique_lists_the_options_best_anchored_first_only_when_on() -> None:
+def test_unique_lists_the_options_best_anchored_first_only_where_on() -> None:
     case = next(c for c in load_domain("workspace") if c.id == "ws-02")  # "Open the board deck": three decks
 
-    def unique_of(policy: Policy | None) -> Any:
+    def uniques(policy: Policy | None) -> list[Any]:
         ballot = router_factory_for(ScriptedBackend({}), policy=policy)(case).compile(case.messages)
-        return next((q for q in ballot.questions if q.family == "unique"), None)
+        tiers = {t.name: t.tier for t in ballot.tools}
+        return [(q, tiers[q.tool]) for q in ballot.questions if q.family == "unique"]
 
-    assert unique_of(None) is None  # off by default
-    question = unique_of(Policy.from_dict({"probes": {"unique": ["read"]}}))
+    default = uniques(None)  # on for the tiers that send and pay (share_file), off for reads
+    assert default and all(tier in (Tier.EXTERNAL, Tier.CRITICAL) for _, tier in default)
+    assert not uniques(Policy.from_dict({"probes": {"unique": []}}))
+    question = next(q for q, tier in uniques(Policy.from_dict({"probes": {"unique": ["read"]}})) if tier is Tier.READ)
     assert question is not None and question.qid == "read_file.path.unique"
     options = question.instructions["options"].splitlines()
     assert len(options) == 10 and all("board_deck" in line for line in options[:3])  # the three anchored decks first

@@ -777,9 +777,11 @@ class Widenable(Protocol):
 
 class Verifiable(Protocol):
     """Optional look-alike check (spec §3.8.3), implemented by ``ref``: the ``verify`` Noul on an elected record, or
-    ``None`` when the record needs none (the user typed its key)."""
+    ``None`` when the record needs none (the user typed its key). ``criteria``: ``probes.verify_criteria``."""
 
-    def verify(self, tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int) -> BallotQuestion | None: ...
+    def verify(
+        self, tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int, criteria: str = "name_words"
+    ) -> BallotQuestion | None: ...
 
 
 RESOLVERS: dict[str, Resolver] = {}

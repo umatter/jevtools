@@ -75,17 +75,20 @@ R2: dict[str, Any] = {
     "send_email.to": {KELLER: 0.86, ROSSI: 0.07, FREY: 0.03, "NOT_STATED": 0.01, "NONE_OF_THESE": 0.03},
     "send_email.to.present": 0.97,
     "send_email.to.verify.*": 0.95,
+    "send_email.to.unique": 0.9,
     "send_email.subject.accept.0": 0.93, "send_email.subject.accept.1": 0.78, "send_email.subject.accept.2": 0.6,
     "send_email.body.accept.0": 0.91, "send_email.body.accept.1": 0.88,
 }  # fmt: skip
 """R2 with history: tool .96, authorized .95, to Keller .86 / Rossi .07 / Frey .03, present .97, body template .91
-(clause .88), subject "Running 10 minutes late" .93."""
+(clause .88), subject "Running 10 minutes late" .93, unique .9 (the history singles out Anna Keller)."""
 
 R2_NO_HISTORY: dict[str, Any] = {
     **R2,
     "send_email.to": {KELLER: 0.47, ROSSI: 0.41, FREY: 0.06, "NOT_STATED": 0.03, "NONE_OF_THESE": 0.03},
+    "send_email.to.unique": 0.2,
 }
-"""R2 without history: Keller .47 / Rossi .41 / Frey .06 → Π = 0.39, ``to`` ambiguous."""
+"""R2 without history: Keller .47 / Rossi .41 / Frey .06 → Π = 0.39, ``to`` ambiguous (unique .2: no call is shown,
+so the unique gate does not decide it)."""
 
 R2_REPLY = "the gmail one please"
 """A free-text answer to the R2 clarify menu (it runs one resume round)."""
@@ -107,16 +110,18 @@ R3: dict[str, Any] = {
     "transfer_funds.from_account": {SAVINGS: 0.95, TRAVEL: 0.04, "NONE_OF_THESE": 0.01},
     "transfer_funds.from_account.present": 0.97,
     "transfer_funds.from_account.verify.*": 0.95,
+    "transfer_funds.from_account.unique": 0.93,
     "transfer_funds.from_account.rev": {SAVINGS: 0.96, TRAVEL: 0.04},
     "transfer_funds.to_account": {CHECKING: 0.97, SAVINGS: 0.01, "NONE_OF_THESE": 0.02},
     "transfer_funds.to_account.present": 0.98,
     "transfer_funds.to_account.verify.*": 0.96,
+    "transfer_funds.to_account.unique": 0.95,
     "transfer_funds.to_account.rev": {CHECKING: 0.98, "NONE_OF_THESE": 0.02},
     "transfer_funds.amount": {"250.00": 0.99, "NONE_OF_THESE": 0.01},
     "transfer_funds.currency": {"CHF": 0.95, "EUR": 0.01, "NOT_STATED": 0.02, "NONE_OF_THESE": 0.02},
 }  # fmt: skip
 """R3: tool .98, authorized .98, amount .99, currency CHF .95 + NOT_STATED .02 (→ CHF via Savings) = .97, from
-Savings .95 (rev .96), to Checking .97, present .97/.98, joint J = .92."""
+Savings .95 (rev .96), to Checking .97, present .97/.98, unique .93/.95, joint J = .92."""
 
 R4: dict[str, Any] = {
     "tool": {"read_file": 0.95, "search_web": 0.03, "get_weather": 0.01, "NO_TOOL": 0.005, "UNSUPPORTED": 0.005},
@@ -208,6 +213,7 @@ R6_STEP2: dict[str, Any] = {
     "send_email.to": {FINANCE: 0.9, "NONE_OF_THESE": 0.1},
     "send_email.to.present": 0.95,
     "send_email.to.verify.*": 0.94,
+    "send_email.to.unique": 0.9,
     "send_email.subject.accept.*": 0.91,
     "send_email.body.accept.*": 0.88,
     "*.done_after": 0.95,

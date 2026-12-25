@@ -1,4 +1,4 @@
-Decision dec_0ad719b5ffc42d32  (trace tr_0ad719b5ffc42d32, jevtools/0.1)
+Decision dec_411935b992b238c9  (trace tr_411935b992b238c9, jevtools/0.1)
 Created <created>  policy jevtools-default-0.1  catalog sha256:c0a60470b0b8…
 
 Outcome: confirm  —  rule P9.critical.confirm_band
@@ -25,7 +25,7 @@ Bindings:
       sentinels: NOT_STATED 0.02, NONE_OF_THESE 0.02
       flags: implied
 
-Gates: authorized 0.98, present.from_account 0.97, present.to_account 0.98, verify.from_account 0.95, verify.to_account 0.96
+Gates: authorized 0.98, present.from_account 0.97, present.to_account 0.98, verify.from_account 0.95, verify.to_account 0.96, unique.from_account 0.93, unique.to_account 0.95
 Factors: tool 0.98 · authorized 0.98 · from_account 0.95 · to_account 0.97 · amount 0.99 · currency 0.97
 
 Composition: tier critical uses MIN_L_J → C = 0.84
@@ -33,5 +33,5 @@ Composition: tier critical uses MIN_L_J → C = 0.84
   thresholds: policy jevtools-default-0.1 not given (pass --policy)
 Flags: implied
 
-Rounds: 1 (1 Jev call(s), 3177 input tokens)
+Rounds: 1 (1 Jev call(s), 3639 input tokens)
   round 1 [turn]: 1 call(s) ~typesafe/jev-latest

@@ -36,6 +36,7 @@ import _show
 import jevtools as jt
 from jevtools.backends import Backend, LexicalSimulator
 from jevtools.backends.cassette import Cassette
+from jevtools.policy import RECORDED_BEFORE_2026_12_24
 
 CASSETTE = _show.FIXTURES / "chess.cassette.jsonl"
 NOW = datetime(2026, 12, 11, 20, 0, tzinfo=ZoneInfo("Europe/Zurich"))
@@ -79,7 +80,8 @@ PLAY: dict[str, object] = {"type": "function", "function": {"name": "play_move"}
 
 
 def make_router(board: _chess.Board, backend: Backend) -> jt.Router:
-    """A router whose only candidates for ``move`` are this position's legal moves (all of them, every turn)."""
+    """A router whose only candidates for ``move`` are this position's legal moves (all of them, every turn). A
+    replayed backend gets the policy the bundled recordings (2026-12-11) were made under, so they replay unchanged."""
     rows = [board.describe(m) for m in board.legal]
     moves = jt.Registry(
         "legal_moves", rows, key="uci", label="{label}", match=["san", "piece", "from", "to", "captures"],
@@ -88,7 +90,9 @@ def make_router(board: _chess.Board, backend: Backend) -> jt.Router:
     side = "White" if board.white else "Black"
     context = jt.Context(now=NOW, locale="en-US", user={"name": f"the {side} player"}, sources=[moves])
     catalog = jt.Catalog.from_any([play_move], hints=HINTS, sources=[moves])
-    return jt.Router(catalog, backend=backend, context=context)
+    replaying = isinstance(backend, Cassette) and backend.mode == "replay"
+    policy = jt.Policy.from_dict(RECORDED_BEFORE_2026_12_24) if replaying else None
+    return jt.Router(catalog, backend=backend, context=context, policy=policy)
 
 
 def make_backend(kind: str, record: Path | None) -> Backend:

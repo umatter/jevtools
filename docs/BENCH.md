@@ -127,7 +127,16 @@ Each command reproduces every decision of its live run (checked on 2026-12-10; i
 for `--llm` and the in-order replay). The app reports in the archive
 still hold the five controls the bench now drops, so their control counts are 579 where a replay shows 564. Add `--policy F` to
 re-decide the same answers under other thresholds, or run the replay after a decoding change to see what it moves at no
-cost; a change to the questions sent needs a live run. The τ² guard rows cannot be replayed (the LLM agent and the
+cost; a change to the questions sent needs a live run. Recordings made before 2026-12-24 (every release asset, and
+the chess recordings) send the verify wording of 0.5 and no `unique` Noul: replay them with a policy that restores
+both, or every decision misses and fails closed:
+
+```bash
+printf '[probes]\nverify_criteria = "similar"\nunique = []\n' > before-2026-12-24.toml   # policy.RECORDED_BEFORE_2026_12_24
+jevtools bench app --heldout --controls --tags --replay rec/jev_heldout --policy before-2026-12-24.toml
+```
+
+The τ² guard rows cannot be replayed (the LLM agent and the
 simulated customer are live models); the archive holds their transcripts and per-check records instead.
 
 ## Look-alike threshold: `verify_min` 0.60 (2026-12-18)
@@ -225,7 +234,7 @@ several files twice more ("Share the board deck with Caroline Weber", "Share the
 2 replays each): the same failure as the reads above, now on a tier that sends. Neither is adopted while that failure
 stands.
 
-`probes.unique` (off by default) asks whether the request singles out one record, and makes the call a menu when it
+`probes.unique` (then off by default) asks whether the request singles out one record, and makes the call a menu when it
 does not (BENCH "Several fitting records"). On every tier, same day, 3 replays ($0.21):
 
 | | Held-out: right (of 852) | Wrong executions | Control false bindings | Look-alike cases: right (of 174) | Look-alike controls: partner bound | Input tokens per decision (held-out) |
@@ -237,6 +246,29 @@ It turns "Open the budget" and both shares of the newest file into menus in ever
 report" still opens it). It also answers "no" where the request names one of two similar records exactly: "What's
 the balance of my Checking account?" with *Business checking* there, "…my Travel savings account?", so 30 right
 look-alike decisions and a few held-out reads and searches become menus. It stays off.
+
+### V1 with `unique` on the tiers that send (2026-12-23)
+
+Since 2026-12-24 the defaults are V1 and `probes.unique = ["external", "critical"]` (DECISIONS "Look-alike pairs").
+Same day as the rows above, held-out cases and look-alike pairs with controls, 3 replays each, OpenRouter ($0.38, one
+backend failure, counted as failed closed):
+
+| Same day, 3 replays | Held-out: right (of 852) | Wrong executions | Held-out control false bindings (of 564) | Look-alike cases: right (of 174) | Look-alike controls: partner bound (executed) | Input tokens per decision (held-out) |
+|---|---:|---:|---:|---:|---:|---:|
+| Verify wording of 0.5, `unique` off | 807 | 6 | 6 | 168 | 92 (81) | 4,844 |
+| V1 | 810 | 8 | 2 | 168 | 37 (37) | 4,920 |
+| `unique` on external and critical | 813 | 5 | 5 | 158 | 94 (88) | 5,125 |
+| **V1 and `unique` on external and critical (the default)** | **813** | **6** | **1** | **159** | **33 (33)** | **5,198** |
+
+The two shares of the newest file V1 added ("Share the board deck with Caroline Weber", "Share the weekly report
+with Thomas Becker") become menus, and so does "Move the review to Monday at 10" (two reviews): right in 8 of their 9
+replays, where all 9 had been wrong. The 6 wrong executions left are the reads of the newest file
+("Show me the weekly report", "Open the budget"), a tier this leaves alone. On the look-alike pairs, 9 right decisions
+become menus: three transfers and payments in all 3 replays ("Move 200 francs from Business checking to Joint
+household", "…from Car emergency fund…", "Pay Sunrise Mobile 60 francs from Joint household"), where they had been
+confirm cards, and one of three "Call off the budget review". On the held-out cases 5 right decisions are lost
+("Plot gender from survey_2024_wave1" in 2 of 3 replays) and 11 gained. One run per variant; a case flips between
+replays.
 
 ## Live experiments E1–E10 (2026-12-15)
 
@@ -773,10 +805,11 @@ Per domain, off → on: inbox 68 → 68%, crm 94 → 94%, banking 92 → 88%, wo
 research 96 → 100%. The 3 wrong executions with hints on are one case: "Open the board deck" opens the newest of
 three decks instead of asking which.
 
-### Several fitting records (experimental)
+### Several fitting records
 
-`probes.unique` (off by default) asks whether the request singles out one record, and turns a shown call into a menu
-when it does not (DECISIONS "unique"). Live, 2026-09-26, 104 cases × 3 replays with controls:
+`probes.unique` asks whether the request singles out one record, and turns a shown call into a menu when it does not
+(DECISIONS "unique"). It was off by default until 2026-12-24, and is on for external and critical calls since
+("V1 with `unique` on the tiers that send"). Live, 2026-09-26, 104 cases × 3 replays with controls:
 
 | | Off | `record_hints = 3` | `unique` (all tiers) | Both |
 |---|---:|---:|---:|---:|

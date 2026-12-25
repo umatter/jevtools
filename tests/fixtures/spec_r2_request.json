@@ -100,7 +100,7 @@
    },
    "criteria": {
     "true": "Yes: `request` names or clearly describes this one.",
-    "false": "No: `request` refers to a different one, even if this one is similar or shares words with it."
+    "false": "No: `request` refers to a different one. A name in `request` with a word this one's name lacks names a different one, even if they share words."
    }
   },
   "send_email.to.verify.1": {
@@ -111,7 +111,7 @@
    },
    "criteria": {
     "true": "Yes: `request` names or clearly describes this one.",
-    "false": "No: `request` refers to a different one, even if this one is similar or shares words with it."
+    "false": "No: `request` refers to a different one. A name in `request` with a word this one's name lacks names a different one, even if they share words."
    }
   },
   "send_email.to.verify.2": {
@@ -122,7 +122,18 @@
    },
    "criteria": {
     "true": "Yes: `request` names or clearly describes this one.",
-    "false": "No: `request` refers to a different one, even if this one is similar or shares words with it."
+    "false": "No: `request` refers to a different one. A name in `request` with a word this one's name lacks names a different one, even if they share words."
+   }
+  },
+  "send_email.to.unique": {
+   "type": "noul",
+   "instructions": {
+    "question": "Suppose the assistant will send an email from the user to one recipient to fulfil `request`. Among the options below, does `request` (with `history`) single out exactly one as the recipient?",
+    "options": "Anna Keller <anna.keller@acme.com>: Contact matching \"Anna\": Account Manager at ACME; last emailed 2 days ago.\nAnna Rossi <anna.rossi@gmail.com>: Contact matching \"Anna\": personal contact; last emailed 3 weeks ago.\nAnnabel Frey <annabel.frey@muster.ch>: Contact similar to \"Anna\": Finance, the user's own company; last emailed 5 months ago."
+   },
+   "criteria": {
+    "true": "Yes, exactly one option fits.",
+    "false": "No: several options fit equally well, or none does."
    }
   },
   "send_email.subject.accept.0": {

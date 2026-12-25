@@ -29,7 +29,9 @@ labelled traffic (`jevtools tune --calibrate`); until then every Decision report
 > live"). Asked the same questions on 2026-12-23, Jev's answers had moved: 94.7% correct and 6 wrong executions, all
 > reads of the newest of several files that the request does not tell apart ("Show me the weekly report"). Those
 > controls rarely left a look-alike behind: on 18 pairs of look-alike records (2026-12-23), the record
-> left was called in 92 of 174 controls ([Honest limitations](#honest-limitations)). That is one benchmark on synthetic
+> left was called in 92 of 174 controls ([Honest limitations](#honest-limitations)). The verify wording and the
+> `unique` check adopted since (unreleased) took that to 33 of 174 and the held-out control false bindings from 6 to 1,
+> with the same 6 wrong reads (docs/BENCH.md "V1 with `unique` on the tiers that send"). That is one benchmark on synthetic
 > apps, not a calibration. Every other number in this README
 > (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the offline
 > `LexicalSimulator` or the benchmark oracle, and is never evidence about Jev's accuracy.
@@ -609,9 +611,10 @@ rarely costs a second round; a doubted record becomes a menu (`P9.<tier>.unverif
 
 The tool question also names up to three records the request matches (`tool.record_hints = 3`), so "Open the Q3
 board deck" is read as opening that file, not as a search; on the held-out bench it took wrong executions from 29 to
-12 and cost some search requests a menu ([docs/BENCH.md](docs/BENCH.md) "Held-out"). An experimental
-`probes.unique` (off) asks whether the request singles out one record, so "Open the board deck" with three decks
-asks which instead of opening the newest.
+12 and cost some search requests a menu ([docs/BENCH.md](docs/BENCH.md) "Held-out"). For calls that send or
+pay, `probes.unique` also asks whether the request singles out one record, so "Share the board deck with Caroline"
+with three decks asks which instead of sharing the newest; on reads and writes it is off, because there it also
+doubted records the request named exactly.
 
 These defaults are **priors, not measurements** (SPEC §3.8.3, Appendix B). A value within 0.03 of a threshold
 takes the safer side. The critical tier stays confirm-only until `jevtools tune` has certified it on ≥ 3,000
@@ -798,7 +801,9 @@ These are condensed from SPEC §14.
   record a user names is missing and another record's name holds its words or the other way round ("the Globex
   pilot deal", with only *Globex pilot extension* left), the call is made with that record in about half the cases:
   92 of 174 controls on 18 such pairs (live, 2026-12-23), 81 of them executed, writes included. A higher `verify_min`
-  stops few of them (docs/BENCH.md "Look-alike pairs").
+  stops few of them (docs/BENCH.md "Look-alike pairs"). The verify wording adopted since ("a name in the request with
+  a word this record's name lacks names a different one") took them to 33 of 174, all executed; most of those left
+  are requests that name the shorter record, as a user who shortens a name would.
 - **Calibration of the new question forms is assumed.** This covers "Suppose…" premises, accept Nouls, joint
   sentences, membership Nouls and sentinels. The compositions are only as honest as their factors. One check so far:
   on record slots, a false premise left Jev's answers as accurate and no more confident (E5, docs/BENCH.md).

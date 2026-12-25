@@ -207,7 +207,8 @@ class RefResolver(ChoiceResolver):
             typed_ok = rc.policy.probes.verify_typed_keys
             anchored = [o for o in self.best_anchored(base[0], pool, rc.policy.pools.verify_k)
                         if typed_ok or not self.typed_key(o)]  # fmt: skip
-            out += [self.verify_question(tool, slot, option, i) for i, option in enumerate(anchored)]
+            criteria = rc.policy.probes.verify_criteria
+            out += [self.verify_question(tool, slot, option, i, criteria) for i, option in enumerate(anchored)]
         if slot.stakes == "identity" and len(slot.path) == 1 and real >= 2 and tool.tier in rc.policy.probes.unique:
             out.append(self.unique_question(tool, slot, base[0], pool, rc.policy.pools.unique_k))
         return out
@@ -264,11 +265,13 @@ class RefResolver(ChoiceResolver):
         )
 
     @staticmethod
-    def verify_question(tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int) -> BallotQuestion:
+    def verify_question(
+        tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int, criteria: str = "name_words"
+    ) -> BallotQuestion:
         """``T.P.verify.N``: is this record the one the request refers to? Asked in the first round on the best-anchored
         records, and in a follow-up round when a call about to be shown elects another one (§3.8.3). The candidate is
         the option's label and match note, so a record anchored only by a shared word ("the budget review" → "ACME
-        quarterly review") reads as the look-alike it is."""
+        quarterly review") reads as the look-alike it is. ``criteria``: ``probes.verify_criteria``."""
         text = option.text if isinstance(option.text, str) else ""
         candidate = f"{option.label}. {text}".strip() if text else option.label
         return BallotQuestion(
@@ -280,14 +283,16 @@ class RefResolver(ChoiceResolver):
             stakes=slot.stakes,
             primitive="noul",
             instructions=templates.verify_instructions(tool.intent, slot.noun, candidate),
-            criteria=dict(templates.VERIFY_CRITERIA),
+            criteria=dict(templates.VERIFY_CRITERIA_BY_NAME[criteria]),
             meta={"candidate": {"label": option.label, "value": option.value}},
         )
 
-    def verify(self, tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int) -> BallotQuestion | None:
+    def verify(
+        self, tool: ToolSpec, slot: SlotSpec, option: BallotOption, index: int, criteria: str = "name_words"
+    ) -> BallotQuestion | None:
         # the follow-up round keeps skipping typed keys: they are verified in the first round (verify_typed_keys)
         """The :class:`~jevtools.kinds.base.Verifiable` hook: the follow-up ``verify`` Noul (``None``: typed key)."""
-        return None if self.typed_key(option) else self.verify_question(tool, slot, option, index)
+        return None if self.typed_key(option) else self.verify_question(tool, slot, option, index, criteria)
 
     @staticmethod
     def typed_key(option: BallotOption) -> bool:

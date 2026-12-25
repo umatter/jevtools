@@ -214,8 +214,15 @@ class ProbePolicy(_Section):
     rest of the Choice rescaled to fill the remainder. The Choice keeps ~40% on the sentinels even for "Email Anna
     Keller" while ``present`` says 0.94 (DECISIONS "present sets NOT_STATED")."""
     verify: tuple[Tier, ...] = (Tier.READ, Tier.WRITE, Tier.EXTERNAL, Tier.CRITICAL)
-    unique: tuple[Tier, ...] = ()
-    """Experimental, off: tiers whose identity REF slots get a ``unique`` Noul (does the request single out one?)."""
+    unique: tuple[Tier, ...] = (Tier.EXTERNAL, Tier.CRITICAL)
+    """Tiers whose identity REF slots get a ``unique`` Noul (does the request single out one?): the tiers that send
+    and pay, where Jev's guess among several fitting records ("Share the board deck…" → the newest) must not be shown
+    as the call (DECISIONS "Look-alike pairs"). On reads and writes it also doubts a record named exactly beside a
+    look-alike ("my Checking account" beside *Business checking*)."""
+    verify_criteria: Literal["name_words", "similar"] = "name_words"
+    """The ``false`` criterion of the ``verify`` Noul (``templates.VERIFY_CRITERIA_BY_NAME``). ``name_words``: a name
+    with a word the record's name lacks is another record's. ``similar``: the wording of 0.5, which the recordings up
+    to 2026-12-23 hold; replay them with it."""
 
 
 class WidenPolicy(_Section):
@@ -808,7 +815,13 @@ def _shape_routing(inp: PolicyInput, policy: Policy, tier: Tier, caps: list[str]
                         caps=caps, reason="diffuse")  # fmt: skip
 
 
+RECORDED_BEFORE_2026_12_24: dict[str, Any] = {"probes": {"verify_criteria": "similar", "unique": []}}
+"""The settings whose questions changed on 2026-12-24 (the ``verify`` criteria, ``probes.unique``), as they were:
+``Policy.from_dict(RECORDED_BEFORE_2026_12_24)`` replays a recording made before then (the release assets, the chess
+recordings in ``examples/fixtures``) without a miss. Every other change since 0.5.0 only reads the answers."""
+
 __all__ = [
+    "RECORDED_BEFORE_2026_12_24",
     "CLICK_REQUIRED_BAND",
     "HIDDEN_VALUE_FLAG",
     "SECRET_VALUE_CAP",

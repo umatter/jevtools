@@ -740,7 +740,8 @@ class Router:
                  for t in plan.ballot.tools]  # fmt: skip
         state.ballot = plan.ballot.model_copy(update={"tools": tools})
         verifying: dict[str, list[BallotQuestion]] = {
-            name: [RefResolver.verify_question(tool, tool.slot(name), BallotOption.from_candidate(c), i)
+            name: [RefResolver.verify_question(tool, tool.slot(name), BallotOption.from_candidate(c), i,
+                                               self.policy.probes.verify_criteria)
                    for i, c in enumerate(found)]
             for name, (_, found) in picks.items() if verify and tool.slot(name).stakes == "identity"}  # fmt: skip
         questions = [q for q in plan.ballot.questions if q.tool == tool.name and q.family == "authorized"] \
@@ -1368,7 +1369,8 @@ class Router:
             option = next((o for q in asked for o in q.options if value_key(o.value) == key[2]), None)
             index = sum(q.family == "verify" and q.tool == td.tool.name and q.path == slot.path
                         for q in state.ballot.questions)  # fmt: skip
-            question = hook(td.tool, slot, option, index) if option is not None else None
+            question = hook(td.tool, slot, option, index, self.policy.probes.verify_criteria) if option is not None \
+                else None  # fmt: skip
             if question is None:
                 continue
             s.verified.add(key)

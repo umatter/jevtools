@@ -3098,6 +3098,8 @@ Extends "Documentation and final merge":
 - Live, 104 cases × 3 replays + 198 controls, all four tiers: correct 82% → 83%, calls right 74% → 77%, search cases
   unchanged (100%), the deck cases become menus for the right reason; input tokens per decision +22% (3,461 → 4,206).
   With `tool.record_hints = 3` as well: 83%, calls right 77%, wrong executions 9 → 0, search cases 53%.
+- Since 2026-12-24 the default is external and critical (DECISIONS "Look-alike pairs"): on reads and writes it also
+  says no where a request names one of two similar records exactly.
 - The `unique` run had one false binding in 198 controls: the original look-alike (inbox-09, budget review removed)
   passed `verify` in one of three replays. `verify` is not airtight under a changed request (0/198 when measured,
   1/198 here).
@@ -3313,6 +3315,21 @@ recordings are three different things:
   `probes.unique` on every tier stops 5 of the 6 and both shares V1 added, and costs 30 right decisions on the
   look-alike pairs, where it says a request that names one of two similar records exactly singles out neither → it
   stays off. Open: a guard for several fitting files that a request names alike, for the tiers that send.
+- §3.8.3 verify criteria and `probes.unique` (2026-12-24) → **V1 is the default verify criterion
+  (`probes.verify_criteria = "name_words"`), and `probes.unique` is on for external and critical calls.** The rule
+  above left V1 waiting on the several-files failure on the tiers that send, so the two were tried together, live on
+  2026-12-23 (BENCH "V1 with `unique` on the tiers that send", 3 replays): look-alike partner calls 92 → 33 of 174,
+  held-out right 807 → 813, held-out control false bindings 6 → 1, wrong executions 6 → 6 (the same reads of the
+  newest file, a tier this leaves alone). The cost is 9 of 174 right look-alike decisions, nearly all transfers and
+  payments, that become menus where they had been confirm cards, and 7% more input tokens. No rule was set before
+  this run; the decision rests on it alone.
+- The verify wording is a policy setting, not a constant, so the recordings made before it changed replay: every
+  bench recording of the releases and the chess recordings in `examples/fixtures` send the old questions, and
+  `Policy.from_dict(RECORDED_BEFORE_2026_12_24)` (`probes.verify_criteria = "similar"`, `probes.unique = []`) sends
+  them again (the 2026-12-10 held-out recording: 1,544 hits, no miss). Example 09 replays under it.
+- `unique` on a slot the user bound → dropped (`decode.bind_value`). A free-text reply that picks a menu option
+  ("the gmail one please") singles the record out; the first round's "no, several fit" no longer applies to it, and
+  kept, it made the reply's call a menu again. A click already executes (`P9.<tier>.confirmed`).
 
 ## When2Call
 
