@@ -3327,6 +3327,11 @@ recordings are three different things:
   bench recording of the releases and the chess recordings in `examples/fixtures` send the old questions, and
   `Policy.from_dict(RECORDED_BEFORE_2026_12_24)` (`probes.verify_criteria = "similar"`, `probes.unique = []`) sends
   them again (the 2026-12-10 held-out recording: 1,544 hits, no miss). Example 09 replays under it.
+- The changed wording and the golden fixtures regenerated for it → the protocol stays `jevtools/0.1` (released in
+  0.5.4). This departs from §10.2 ("regenerated only … together with a spec version bump"), as the default changes of
+  0.5.x did (`verify_min` 0.60 in 0.5.3): the questions follow from the policy, the policy is hashed into every
+  decision id, and the old questions are one setting away. A port reproduces both wordings, selected by
+  `probes.verify_criteria`.
 - `unique` on a slot the user bound → dropped (`decode.bind_value`). A free-text reply that picks a menu option
   ("the gmail one please") singles the record out; the first round's "no, several fit" no longer applies to it, and
   kept, it made the reply's call a menu again. A click already executes (`P9.<tier>.confirmed`).
