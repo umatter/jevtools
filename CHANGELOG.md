@@ -7,6 +7,8 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-27
+
 ### Added
 
 - `jevtools bench app --lookalike` (`python -m jevtools.bench.app._lookalike [--check]`): 18 pairs of records over the
@@ -21,11 +23,12 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 - **Protocol change: the questions sent changed.** The `verify` Noul's false criterion is now "No: `request` refers to
   a different one. A name in `request` with a word this one's name lacks names a different one, even if they share
-  words." (`probes.verify_criteria = "name_words"`; `"similar"` is the wording of 0.5), and `probes.unique` is on
+  words." (`probes.verify_criteria = "name_words"`; `"similar"` is the wording up to 0.5.3), and `probes.unique` is on
   for external and critical calls (it was off). Live (2026-12-23, $0.38): look-alike partner calls 92 → 33 of 174,
   held-out control false bindings 6 → 1, held-out right 807 → 813; 9 right look-alike transfers and payments become
   menus, and input tokens rise 7% (`docs/BENCH.md` "V1 with `unique` on the tiers that send"). The golden fixtures
-  and SPEC §13 R2/R3 are regenerated (R2: 17 questions); no golden decision changed.
+  and SPEC §13 R2/R3 are regenerated (R2: 17 questions); no golden decision changed. `SPEC_VERSION` stays
+  `jevtools/0.1`: a port sends either wording, selected by `probes.verify_criteria` (DECISIONS).
 - Recordings made before 2026-12-24 (the release assets, the chess recordings) replay only under the old settings:
   `Policy.from_dict(jevtools.policy.RECORDED_BEFORE_2026_12_24)`, or `--policy` with `[probes] verify_criteria =
   "similar"` and `unique = []`. Example 09 does so when it replays.
@@ -1099,7 +1102,8 @@ Protocol `jevtools/0.1`. First tagged release, licensed under Apache-2.0.
 
 - `pytest` deselects `live` tests unless `-m live` is given.
 
-[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/umatter/jevtools/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/umatter/jevtools/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/umatter/jevtools/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/umatter/jevtools/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/umatter/jevtools/compare/v0.5.0...v0.5.1
