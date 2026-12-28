@@ -7,6 +7,16 @@ a change to the bytes `tests/golden/` pins is a protocol change.
 
 ## [Unreleased]
 
+### Changed
+
+- `shapes.same_name` (default: read and write calls): a shown call becomes a menu (`P9.<tier>.ambiguous`, reason
+  `same_name`) when another record of the pool has the elected one's name apart from numbers (dates, versions,
+  waves) that the request does not tell apart, "Show me the weekly report" with three dated weekly reports. It is
+  computed in code from the pool and the request; no question is sent. Re-deciding the 2026-12-23 held-out
+  recordings: 3 of their 5–8 wrong executions become menus, the newest weekly report in all 3 replays; no right
+  decision is lost on 12 recordings, and no oracle ceiling moves (`docs/BENCH.md` "Records named alike but for a
+  number"). `Policy().sha256` and the golden ids change; no golden decision changed.
+
 ## [0.5.4] - 2026-12-27
 
 ### Added

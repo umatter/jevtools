@@ -25,6 +25,7 @@ Choice over the items of the top groups (:mod:`jevtools.kinds.widen`).
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -42,6 +43,8 @@ from jevtools.candidates import (
 )  # fmt: skip
 from jevtools.extract.base import Mention, Mentions
 from jevtools.extract.coref import coref_candidates
+from jevtools.extract.locales import all_locales
+from jevtools.extract.tokens import fold, split_identifier
 from jevtools.kinds.base import (
     ALTERNATIVE_MIN_P,
     Alternative,
@@ -63,7 +66,11 @@ from jevtools.kinds.widen import (
     hierarchy_stage,
     is_bucket_stage,
 )
+from jevtools.policy import SAME_NAME_FLAG
 from jevtools.sources.base import SourceQuery
+from jevtools.sources.files import FileIndex
+from jevtools.sources.registry import Registry
+from jevtools.sources.retrieval import field_terms, plural_stem
 from jevtools.spec.models import SlotSpec, ToolSpec
 from jevtools.wire import Answer, ChoiceAnswer, NoulAnswer
 
@@ -343,6 +350,9 @@ class RefResolver(ChoiceResolver):
                 answer.noul >= 0.5 and result.value is Bottom.MISSING
             ):
                 flags.append("presence_conflict")
+        if (tool.tier in rc.policy.shapes.same_name and slot.stakes == "identity" and rc.mode in _SAME_NAME_MODES
+                and not result.is_bottom and same_name(result.value, pool, rc.ctx.request, rc.sources)):  # fmt: skip
+            flags.append(SAME_NAME_FLAG)
         return result.with_(flags=tuple(dict.fromkeys(flags)), probes={**result.probes, **probes})
 
     @classmethod
@@ -595,6 +605,99 @@ class RefResolver(ChoiceResolver):
         return pool, []
 
 
+_SAME_NAME_MODES = frozenset({"turn", "widen", "loop"})
+"""Round modes whose request is the user's own: a reply to a menu (``resume``) names a record by another route."""
+_NAME_STOP = frozenset().union(*(loc.stopwords for loc in all_locales()))
+_WORD = re.compile(r"\w+")
+
+
+def _name_words(text: str) -> frozenset[str]:
+    """Folded, plural-stemmed words of a name or request without stop words, split as paths are
+    (``2026-Q1_board_deck`` → ``2026 q1 board deck``)."""
+    folded = (fold(t) for w in _WORD.findall(text) for t in split_identifier(w))
+    return frozenset(plural_stem(t) for t in folded if t and t not in _NAME_STOP)
+
+
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+def _row_name(candidate: Candidate, source: Registry) -> str | None:
+    """A registry row's name: the first field of the label template that is a match field (``{id} {name}`` →
+    ``name``; without a template, the first match field), past a key whose value holds a digit (``D-1003``); a key
+    that is a word (a variable ``income``) is the name. ``None`` without such a field."""
+    fields = _PLACEHOLDER.findall(source.label) if isinstance(source.label, str) else source.match
+    for field in fields:
+        value = candidate.attrs.get(field)
+        if field not in source.match or not isinstance(value, str):
+            continue
+        if field == source.key and any(ch.isdigit() for ch in value):
+            continue
+        return value
+    return None
+
+
+_RUN = re.compile(r"[^\W\d_]+|\d+")
+
+
+def _runs(tokens: frozenset[str]) -> frozenset[str]:
+    """Letter and digit runs of the tokens, numbers without leading zeros (``wave2`` → ``wave 2``, ``09`` → ``9``):
+    "wave 2" says the ``wave2`` of a name."""
+    return frozenset(str(int(r)) if r.isdigit() else r for t in tokens for r in _RUN.findall(t))
+
+
+def _names(candidate: Candidate, source: Any) -> tuple[frozenset[str], frozenset[str]] | None:
+    """``(the runs of the candidate's name, the runs of all its names)``: a file's name without the extension and its
+    path; a registry row's :func:`_row_name` and its match fields. ``None`` for a candidate the user's words did not
+    anchor, a typed key, or a source without names."""
+    if "anchor" not in candidate.prov or anchor_rank(candidate.prov)[0]:
+        return None
+    if isinstance(source, FileIndex):
+        path = str(candidate.value)
+        return _runs(_name_words(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])), _runs(_name_words(path))
+    if isinstance(source, Registry):
+        name = _row_name(candidate, source)
+        if name is None:
+            return None
+        fields = [_name_words(v) for f in source.match for v in field_terms(candidate.attrs.get(f))]
+        return _runs(_name_words(name)), _runs(frozenset().union(_name_words(name), *fields))
+    return None
+
+
+def same_name(value: Any, pool: Pool, request: str, sources: Mapping[str, Any]) -> bool:
+    """Whether another anchored candidate of ``pool`` has the elected one's name apart from numbers (dates, versions,
+    waves) that the ``request`` does not tell apart (``shapes.same_name``): "the weekly report" fits
+    ``2026-09-11_weekly_report.md`` and ``2026-09-18_weekly_report.md`` alike, and Jev's election of the newest is a
+    guess. A number the request says separates them ("the Q1 board deck" is not the Q2 one, "wave 2" not wave 1)
+    unless the rival carries it too (last year's Q1 deck), and so do the request's words in the other fields ("Julia
+    Arnold's Outlook ticket" is not Felix Arnold's of the same title). Names that differ by a word ("Globex pilot",
+    "Globex pilot extension") are left to Jev and the ``verify`` Noul, which read paraphrases; this check reads
+    words only."""
+    by_key = {value_key(c.value): c for c in pool.candidates}
+    chosen = by_key.pop(value_key(value), None)
+    if chosen is None:
+        return False
+    source = sources.get(str(chosen.prov.get("source")))
+    found = _names(chosen, source)
+    if found is None:
+        return False
+    words_of = _runs(_name_words(request))
+    name, fields = found
+    numbers = frozenset(r for r in name if r.isdigit())
+    base, said, held = name - numbers, numbers & words_of, fields & words_of
+    if not base or not held:
+        return False
+    for c in by_key.values():
+        if c.prov.get("source") != chosen.prov.get("source"):
+            continue
+        other = _names(c, source)
+        if other is None:
+            continue
+        other_numbers = frozenset(r for r in other[0] if r.isdigit())
+        if other[0] - other_numbers == base and said <= other_numbers and held <= other[1]:
+            return True
+    return False
+
+
 def member_result(
     slot: SlotSpec,
     items: Sequence[tuple[Candidate, float, Any]],
@@ -682,4 +785,4 @@ def member_result(
 
 register_resolver("ref", RefResolver())
 
-__all__ = ["ORDER_DEFAULTS", "RefResolver", "member_result", "superlative", "superlative_text"]
+__all__ = ["ORDER_DEFAULTS", "RefResolver", "member_result", "same_name", "superlative", "superlative_text"]

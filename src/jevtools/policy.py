@@ -139,11 +139,16 @@ class ShapePolicy(_Section):
     accept_min: float = 0.50
     cosmetic_floor: float = 0.50
     verify_min: float = 0.60
+    """A shown call (execute or confirm) whose elected record's ``verify`` Noul is below this gets a menu: the request
+    may name a different record than the look-alike Jev elected (§3.8.3)."""
     unique_min: float = 0.50
     """A shown call whose identity REF slot's ``unique`` Noul is below this gets a menu: the request fits several
     records and Jev's election is a guess, e.g. the newest of three "board decks" (§3.8.3)."""
-    """A shown call (execute or confirm) whose elected record's ``verify`` Noul is below this gets a menu: the request
-    may name a different record than the look-alike Jev elected (§3.8.3)."""
+    same_name: tuple[Tier, ...] = (Tier.READ, Tier.WRITE)
+    """Tiers whose shown calls get a menu when another record of the pool has the elected one's name apart from
+    numbers (dates, versions) the request does not tell apart (``same_name`` flag, :func:`jevtools.kinds.ref.same_name`,
+    §3.8.3): "the weekly report" fits three dated weekly reports alike, and Jev's election of the newest is a guess.
+    Computed in code from the pool; no question is sent. External and critical calls have ``probes.unique``."""
     alt_show_min: float = 0.10
 
 
@@ -409,6 +414,9 @@ HIDDEN_VALUE_FLAG = "hidden_value"
 and every text sent out (Jev's questions too) shows it as the marker. It changes no outcome: a card or a refusal that
 depended on it would tell whoever wrote the value that it is the secret (DECISIONS "§3.5.1 / §14 the requester sees
 no hidden value"). ``jt.verify`` accepts the marker at a path that is not secret only beside it."""
+SAME_NAME_FLAG = "same_name"
+"""Slot flag: another record of the pool has the elected one's name apart from dates and version numbers the request
+does not tell apart (``shapes.same_name``)."""
 SECRET_VALUE_CAP = "secret_value"
 """Policy-input flag and cap: a value outside the elected tool's secret paths holds a profile secret beyond guessing
 (``jevtools.redact.unguessable``: an API key, a long token). A write-side call (write, external, critical) is capped
@@ -736,6 +744,11 @@ def _p9(inp: PolicyInput, policy: Policy) -> PolicyResult:
         if several is not None:
             return PolicyResult(outcome=Outcome.CLARIFY, rule=tier_rule(tier, "ambiguous"), bottleneck=several,
                                 shape="ambiguous", caps=caps, ask="menu", reason="unique")  # fmt: skip
+        if tier in policy.shapes.same_name:
+            alike = next((s.name for s in inp.slots if SAME_NAME_FLAG in s.flags), None)
+            if alike is not None:
+                return PolicyResult(outcome=Outcome.CLARIFY, rule=tier_rule(tier, "ambiguous"), bottleneck=alike,
+                                    shape="ambiguous", caps=caps, ask="menu", reason="same_name")  # fmt: skip
         doubted = _unverified(inp, policy)
         if doubted is not None:
             return PolicyResult(outcome=Outcome.CLARIFY, rule=tier_rule(tier, "unverified"), bottleneck=doubted,
@@ -825,6 +838,7 @@ __all__ = [
     "CLICK_REQUIRED_BAND",
     "HIDDEN_VALUE_FLAG",
     "SECRET_VALUE_CAP",
+    "SAME_NAME_FLAG",
     "CONSISTENCY_FLAGS",
     "CRITICAL_CERTIFICATION_CASES",
     "RULE_CONSISTENCY",
