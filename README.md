@@ -30,8 +30,10 @@ labelled traffic (`jevtools tune --calibrate`); until then every Decision report
 > reads of the newest of several files that the request does not tell apart ("Show me the weekly report"). Those
 > controls rarely left a look-alike behind: on 18 pairs of look-alike records (2026-12-23), the record
 > left was called in 92 of 174 controls ([Honest limitations](#honest-limitations)). The verify wording and the
-> `unique` check adopted since (unreleased) took that to 33 of 174 and the held-out control false bindings from 6 to 1,
-> with the same 6 wrong reads (docs/BENCH.md "V1 with `unique` on the tiers that send"). That is one benchmark on synthetic
+> `unique` check of 0.5.4 took that to 33 of 174 and the held-out control false bindings from 6 to 1, with the same 6
+> wrong reads (docs/BENCH.md "V1 with `unique` on the tiers that send"). A check of records named alike but for a date
+> (unreleased) turns 3 of the 6, "Show me the weekly report", into menus on that recording, re-decided offline
+> (docs/BENCH.md "Records named alike but for a number"). That is one benchmark on synthetic
 > apps, not a calibration. Every other number in this README
 > (probabilities, confidences, token counts in examples and fixtures) comes from the scripted backend, the offline
 > `LexicalSimulator` or the benchmark oracle, and is never evidence about Jev's accuracy.
@@ -614,7 +616,9 @@ board deck" is read as opening that file, not as a search; on the held-out bench
 12 and cost some search requests a menu ([docs/BENCH.md](docs/BENCH.md) "Held-out"). For calls that send or
 pay, `probes.unique` also asks whether the request singles out one record, so "Share the board deck with Caroline"
 with three decks asks which instead of sharing the newest; on reads and writes it is off, because there it also
-doubted records the request named exactly.
+doubted records the request named exactly. There, `shapes.same_name` asks instead when another record has the
+elected one's name apart from a date or version the request does not give ("Show me the weekly report" with three
+dated weekly reports); it is computed from the pool, so it costs no question.
 
 These defaults are **priors, not measurements** (SPEC §3.8.3, Appendix B). A value within 0.03 of a threshold
 takes the safer side. The critical tier stays confirm-only until `jevtools tune` has certified it on ≥ 3,000

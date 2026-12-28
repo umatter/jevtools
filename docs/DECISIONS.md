@@ -3079,7 +3079,7 @@ Extends "Documentation and final merge":
   tool certain, it executes the Q3 deck (read tier, no `verify`), and "Share the board deck…" confirms it. That is an
   identity slot reading "the X" as the most recent X; it needs its own fix before hints can be the default.
 
-## Several fitting records (`unique`, experimental, off by default)
+## Several fitting records (`unique`; `same_name`)
 
 - Problem (measured): "Open the board deck" with three decks elected the newest (Q3, 0.80) although all three had the
   same match note; Jev reads "the X" as the current X. With hints off it still ended in a menu, but only because the
@@ -3103,6 +3103,27 @@ Extends "Documentation and final merge":
 - The `unique` run had one false binding in 198 controls: the original look-alike (inbox-09, budget review removed)
   passed `verify` in one of three replays. `verify` is not airtight under a changed request (0/198 when measured,
   1/198 here).
+- §3.8.3 records named alike but for a number (2026-12-28) → **`shapes.same_name`, on for reads and writes.** The
+  wrong executions left by the 2026-12-24 defaults are reads of the newest of several records the request does not
+  tell apart, which `unique` (off on those tiers, see above) and `verify` (the newest *is* a weekly report) leave
+  through. The check is computed in code: a shown call becomes a menu when another anchored record of the pool has
+  the elected one's name apart from its numbers and the request tells them apart neither by a number nor by its words
+  in the other match fields. A file's name is its file name without the extension; a registry row's is the first
+  match field of its label template, past a key that holds a digit (`{id} {name}` → name; a variable keyed by its
+  name, `income`, is that name). Words are split into letter and digit runs ("wave 2" says `wave2`, `09` is 9).
+- It is narrower than the "anchors tie" rule rejected above on purpose: Anna Keller and Anna Rossi, or Savings and
+  Travel savings, have different names, so it leaves them to Jev. A broader rule (another record holding every
+  request word the elected one holds) was tried first on the same recordings and caught all 6 wrong executions and a
+  wrong ACME confirm card, but it moved the oracle ceiling of the development cases from 99% to 97%: "the ticket
+  about the VPN dropping" fits *VPN drops every hour* and *VPN client won't install* alike to a word check, and Jev
+  had read the paraphrase. Users paraphrase, the held-out cases mostly do not, so it was not adopted.
+- Measured by re-deciding recordings, no live run (BENCH "Records named alike but for a number"): 3 wrong executions
+  fewer on each 2026-12-23 held-out recording ("Show me the weekly report"), none lost or gained elsewhere, and no
+  right decision lost on any of 12 recordings or any oracle ceiling. "Open the budget" (`2025_budget_final`,
+  `2026_budget_v3`) and "Move the ACME deal" (two deals with different names) still go through; their names differ
+  by a word. The rule was revised twice on these recordings (spelled-out numbers, same-titled tickets of two
+  requesters), so they are not an independent test of it.
+- Not computed on a reply to a menu (round mode `resume`): the reply names the record by another route.
 
 ## Held-out bench and the defaults
 

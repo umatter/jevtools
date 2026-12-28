@@ -136,6 +136,9 @@ printf '[probes]\nverify_criteria = "similar"\nunique = []\n' > before-2026-12-2
 jevtools bench app --heldout --controls --tags --replay rec/jev_heldout --policy before-2026-12-24.toml
 ```
 
+`shapes.same_name` (2026-12-28) asks no question, so these recordings replay with it on; to reproduce a table made
+before it exactly, add `[shapes]` with `same_name = []` to the policy file (it moves none of the 2026-12-10 numbers).
+
 The τ² guard rows cannot be replayed (the LLM agent and the
 simulated customer are live models); the archive holds their transcripts and per-check records instead.
 
@@ -269,6 +272,36 @@ household", "…from Car emergency fund…", "Pay Sunrise Mobile 60 francs from 
 confirm cards, and one of three "Call off the budget review". On the held-out cases 5 right decisions are lost
 ("Plot gender from survey_2024_wave1" in 2 of 3 replays) and 11 gained. One run per variant; a case flips between
 replays.
+
+### Records named alike but for a number (`shapes.same_name`, 2026-12-28)
+
+Since 2026-12-28 a read or write call becomes a menu when another record has the elected one's name apart from
+numbers the request does not tell apart (DECISIONS "Several fitting records"). The check asks Jev nothing, so it was
+measured by re-deciding the recordings above with it off and on, offline, at no cost (`--replay`, the policy each was
+recorded under, plus `[shapes] same_name = []` or the default):
+
+| Recording, re-decided | Held-out: right (of 852) | Wrong executions | Control false bindings |
+|---|---:|---:|---:|
+| 2026-12-23, the 0.5.4 defaults | 813 → **816** | 6 → **3** | 1 → 1 |
+| 2026-12-23, `unique` on external and critical | 813 → 816 | 5 → 2 | 5 → 5 |
+| 2026-12-23, V1 | 810 → 813 | 8 → 5 | 2 → 2 |
+| 2026-12-23, verify wording of 0.5 | 807 → 810 | 6 → 3 | 6 → 6 |
+| 2026-12-10, held-out | 828 → 828 | 0 → 0 | 5 → 5 |
+| 2026-12-10, all 31 tools | 806 → 806 | 3 → 3 | 4 → 4 |
+| 2026-12-10, prompt2analytics (of 159) | 118 → 118 | 3 → 3 | – |
+
+On each 2026-12-23 recording the 3 replays of "Show me the weekly report" (three dated weekly reports) become menus.
+"Open the budget" (`2025_budget_final.xlsx`, `2026_budget_v3.xlsx`) still opens the newer one: the two names differ
+by a word. The five look-alike recordings of 2026-12-23 do not move (159, 168, 168, 158 and 129 of 174 right; partner
+calls unchanged), and neither does the oracle ceiling of the development, held-out, look-alike, prompt2analytics and
+all-tools sets. On the development cases one decision changes and stays right: "Plot a histogram of income from the
+household survey" (two waves) becomes a menu, which its gold accepts.
+
+A broader rule, a menu whenever another record holds every request word the elected one holds, took all 6 wrong
+executions and the wrong "Move the ACME deal to qualified" card on the same recordings, but it lowered the oracle
+ceiling of the development cases from 99% to 97% ("the ticket about the VPN dropping" fits two VPN tickets to a word
+check); it was not adopted. Both rules were revised on these recordings, so the tables measure what the rule does
+on them, not how it generalizes.
 
 ## Live experiments E1–E10 (2026-12-15)
 

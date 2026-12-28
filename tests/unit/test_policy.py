@@ -28,6 +28,7 @@ accept_min = 0.50
 cosmetic_floor = 0.50
 verify_min = 0.60
 unique_min = 0.50
+same_name = ["read", "write"]
 alt_show_min = 0.10
 
 [tiers.read]

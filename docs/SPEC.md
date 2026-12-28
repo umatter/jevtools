@@ -771,6 +771,17 @@ for reads and writes by default: there it also doubts a record named exactly bes
 account" beside *Business checking*): on every tier it turned 30 of 174 right look-alike decisions into menus
 (DECISIONS "Look-alike pairs").
 
+**Records named alike but for a number (`P9.<tier>.ambiguous`, reason `same_name`; reads and writes by default).**
+In a tier of `shapes.same_name`, a shown call becomes `clarify(menu)` on an identity REF slot when another anchored
+record of its pool has the elected one's name apart from its numbers (dates, versions, waves) and the request tells
+them apart neither by a number ("the Q1 deck" is not the Q2 one, unless last year's Q1 deck is there too) nor by its
+words in the other match fields ("Julia Arnold's ticket"): "Show me the weekly report" with
+`2026-09-11_weekly_report.md` and `2026-09-18_weekly_report.md`. A file's name is its file name without the
+extension; a registry row's is the first match field of its label template, past a key that holds a digit. It is
+computed in code from the pool and the request, so it asks Jev nothing; names that differ by a word are left to Jev,
+since a word check cannot read a paraphrase. It is checked after `unique` and before `verify`; a click wins; it is
+not computed on a reply to a menu (DECISIONS "Several fitting records").
+
 #### 3.8.4 Prompts (no generated text)
 
 All prompts are templates filled with candidate labels. The Decision's `prompt.options` carries machine ids.
@@ -2639,6 +2650,7 @@ accept_min = 0.50          # text uncovered below this
 cosmetic_floor = 0.50
 verify_min = 0.60          # a shown call's elected record doubted below this → clarify(menu) (§3.8.3)
 unique_min = 0.50          # a slot the request does not single out → clarify(menu) (§3.8.3)
+same_name = ["read", "write"]  # another record named alike but for numbers the request lacks → clarify(menu) (§3.8.3)
 alt_show_min = 0.10        # runner-ups shown on confirm cards
 
 [tiers.read]
